@@ -1,5 +1,6 @@
 package com.infymq.server;
 
+import com.infymq.core.NotLeaderException;
 import com.infymq.core.QueueManager;
 import com.infymq.core.queue.Message;
 import com.infymq.core.queue.QueueConfig;
@@ -13,6 +14,7 @@ import com.infymq.server.security.Audit;
 import com.infymq.server.security.Permission;
 import com.infymq.server.security.Principal;
 import com.infymq.server.security.SecurityConfig;
+import com.infymq.server.replication.ReplicationService;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -42,11 +44,18 @@ public final class CommandHandler {
     private final QueueManager manager;
     private final SecurityConfig security;
     private final BrokerMetrics metrics;
+    private final ReplicationService replication;
 
-    public CommandHandler(QueueManager manager, SecurityConfig security, BrokerMetrics metrics) {
+    public CommandHandler(QueueManager manager, SecurityConfig security, BrokerMetrics metrics,
+                          ReplicationService replication) {
         this.manager = manager;
         this.security = java.util.Objects.requireNonNull(security, "security");
         this.metrics = java.util.Objects.requireNonNull(metrics, "metrics");
+        this.replication = java.util.Objects.requireNonNull(replication, "replication");
+    }
+
+    public CommandHandler(QueueManager manager, SecurityConfig security, BrokerMetrics metrics) {
+        this(manager, security, metrics, ReplicationService.standalone(manager));
     }
 
     /** For tests and for a handler used without a listener in front of it. */
@@ -124,9 +133,18 @@ public final class CommandHandler {
                 case Command.BrokerInfo ignored -> brokerInfo(session);
                 case Command.PruneLog ignored -> pruneLog(session);
                 case Command.ReloadSecurity ignored -> reloadSecurity(session);
+                case Command.FetchRecords c -> fetchRecords(session, c);
+                case Command.Promote c -> promote(session, c);
+                case Command.ReplicationStatus ignored -> replicationStatus(session);
             };
         } catch (NotAuthorizedException e) {
             return new Response.Error(ErrorCode.NOT_AUTHORIZED, e.getMessage());
+        } catch (NotLeaderException e) {
+            // Caught before IllegalStateException, which it extends. Naming the leader turns a
+            // refusal into an instruction: a client that is told where the leader is can reconnect
+            // on its own instead of waiting for somebody to notice.
+            // The message already names the leader, or says it is unknown.
+            return new Response.Error(ErrorCode.NOT_LEADER, e.getMessage());
         } catch (IllegalArgumentException e) {
             // The queue manager uses this for an unknown queue and for an unknown transaction.
             return new Response.Error(classify(e), String.valueOf(e.getMessage()));
@@ -242,11 +260,18 @@ public final class CommandHandler {
                     "body of " + c.body().length + " bytes exceeds the limit of "
                             + Protocol.MAX_BODY_BYTES);
         }
+        Response unreplicated = refuseIfUnreplicated();
+        if (unreplicated != null) {
+            return unreplicated;
+        }
         QueueManager.PutOptions options = QueueManager.PutOptions.defaults()
                 .withPriority(c.priority())
                 .withProperties(c.properties())
                 .withTimeToLive(Duration.ofMillis(Math.max(0, c.timeToLiveMillis())))
                 .inTransaction(c.txnId());
+        // The wait for replicas, when there is one, happens in the dispatcher: it must not block the
+        // thread this is running on. A transactional put is not acknowledged as durable here anyway;
+        // its commit is.
         return new Response.PutAccepted(manager.put(c.queue(), c.body(), options));
     }
 
@@ -311,6 +336,10 @@ public final class CommandHandler {
     private Response commit(Session session, Command.CommitTransaction c) throws IOException {
         if (!session.ownsTransaction(c.txnId())) {
             return notYourTransaction(c.txnId());
+        }
+        Response unreplicated = refuseIfUnreplicated();
+        if (unreplicated != null) {
+            return unreplicated;
         }
         manager.commit(c.txnId());
         session.removeTransaction(c.txnId());
@@ -462,6 +491,107 @@ public final class CommandHandler {
                 (report.users() < 0 ? "no user file" : report.users() + " user(s)")
                         + ", " + (report.rules() < 0 ? "no policy file" : report.rules() + " rule(s)"));
         return new Response.Ok();
+    }
+
+    /**
+     * Ships log records to a replica.
+     *
+     * <p>Needs {@link Permission#REPLICATE} on {@link Protocol#BROKER_TARGET}, which is the broadest
+     * read this broker grants: the log holds every message body that has passed through it, so a
+     * caller who can fetch records can read every queue regardless of the queue permissions they
+     * hold. That is why {@code replicate} is a permission of its own and is not implied by
+     * {@code admin}.
+     *
+     * <p>The caller's {@code fromSequence} is taken as an acknowledgement of everything below it, so
+     * answering the fetch and recording the position are the same act and cannot disagree.
+     */
+    private Response fetchRecords(Session session, Command.FetchRecords c) throws IOException {
+        requirePermission(session, Permission.REPLICATE, Protocol.BROKER_TARGET);
+        QueueManager.ReplicationState state = manager.replicationState();
+        if (!state.role().isLeader()) {
+            throw new NotLeaderException("serve a replica", state.leaderId());
+        }
+
+        long oldest = manager.oldestSequence();
+        if (c.fromSequence() < oldest) {
+            // The records this replica wants have been pruned. Serving it what is left would file
+            // those records under the wrong sequences, so it is refused and told what to do instead.
+            return new Response.Error(ErrorCode.INVALID_ARGUMENT,
+                    "replica '" + c.replicaId() + "' asked for record " + c.fromSequence()
+                            + " but this log now starts at " + oldest
+                            + "; those records have been pruned and cannot be shipped. Reseed this "
+                            + "replica from a copy of the leader's data directory.");
+        }
+
+        replication.recordFetch(c.replicaId(), c.fromSequence());
+
+        List<byte[]> records = manager.readReplicationRecords(
+                c.fromSequence(), c.maxRecords(), Protocol.MAX_BODY_BYTES);
+        // Answers with what there is, which may be nothing. Holding a caught-up replica's request
+        // open until the log grows is the dispatcher's job, for the same reason a waiting Get is: it
+        // must not be done by blocking the thread this is running on.
+        return new Response.Records(manager.epoch(), c.fromSequence(), manager.nextSequence(),
+                records);
+    }
+
+    /**
+     * Makes this broker the leader.
+     *
+     * <p>{@link Permission#ADMIN} on {@link Protocol#BROKER_TARGET}, because promoting a broker is
+     * the most consequential thing an operator can do to a replicated pair: done to the wrong one, or
+     * to a second one while the first is still running, it produces two brokers that both believe
+     * they are the leader. Nothing in this broker prevents that, and the README says so plainly;
+     * what this command does is make sure it takes a deliberate act by somebody with admin rights.
+     */
+    private Response promote(Session session, Command.Promote c) throws IOException {
+        requirePermission(session, Permission.ADMIN, Protocol.BROKER_TARGET);
+        ReplicationService.PromotionResult result = replication.promote(c.force());
+        if (!result.succeeded()) {
+            Audit.refused(session.sessionId(), session.remoteAddress(),
+                    "promotion refused: " + result.refusal());
+            return new Response.Error(ErrorCode.INVALID_ARGUMENT, result.refusal());
+        }
+        Audit.administered(session.sessionId(), session.principal(), "promote",
+                Protocol.BROKER_TARGET, "epoch " + result.epoch()
+                        + (result.recordsLost() > 0
+                                ? ", discarding " + result.recordsLost() + " acknowledged record(s)"
+                                : ""));
+        LOG.warning(() -> "promoted to leader of epoch " + result.epoch() + " by "
+                + session.principal().name());
+        return new Response.Promoted(result.epoch(), result.nextSequence());
+    }
+
+    /**
+     * Reports this broker's role and how its replicas are keeping up.
+     *
+     * <p>{@link Permission#BROWSE}, not {@code ADMIN}: an operator deciding whether to promote has to
+     * be able to see the positions first, and a monitoring account that can read the state but change
+     * nothing is exactly the account that should be scraping it.
+     */
+    private Response replicationStatus(Session session) {
+        requirePermission(session, Permission.BROWSE, Protocol.BROKER_TARGET);
+        return replication.status();
+    }
+
+    /**
+     * Refuses a write before it is attempted, if this leader has lost the replicas it needs.
+     *
+     * <p>Checked here rather than only after the write so that a leader which has lost its replicas
+     * refuses in a millisecond, instead of accepting the work, forcing it to disk, and then refusing
+     * it ten seconds later having already written it.
+     *
+     * @return the refusal, or null if the write may go ahead
+     */
+    private Response refuseIfUnreplicated() {
+        if (replication.acceptingWrites()) {
+            return null;
+        }
+        return new Response.Error(ErrorCode.NOT_REPLICATED, replication.unreplicatedMessage());
+    }
+
+    /** The replication layer this handler was built with, for the dispatcher's write concern. */
+    ReplicationService replication() {
+        return replication;
     }
 
     /** Whether this name belongs to the broker rather than to a queue. */

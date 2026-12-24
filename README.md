@@ -2,12 +2,13 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 6** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 7** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
-without being rewritten — TLS, authentication and per-queue authorization, and an operations layer:
-an administration CLI, a control plane, and log pruning that bounds the data directory. There is no
-clustering or replication yet; see [Roadmap](#roadmap). It is not wire-compatible with IBM MQ and
-does not try to be.
+without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
+administration CLI, a control plane, and log pruning that bounds the data directory), and
+single-leader replication with explicit failover. It does not elect a leader; promotion is an
+operator's command, for the reason in [Availability](#availability). It is not wire-compatible with
+IBM MQ and does not try to be.
 
 ## What it guarantees today
 
@@ -24,6 +25,10 @@ does not try to be.
   no ordering: the answer is yes only if something said yes.
 - **A bounded data directory.** The log is pruned of records recovery would no longer read, so disk
   use follows the depth of the queues rather than the total traffic the broker has ever carried.
+- **A replica holds what was acknowledged.** With a write concern configured, a `put` or `commit` is
+  acknowledged only once the required number of replicas have the record on their own disks. A
+  replica's log is byte-identical to its leader's, so promoting one gives a broker that recovers to
+  the same state the leader was in.
 
 It is at-least-once rather than exactly-once on purpose. A consumer can die between doing its work
 and acknowledging it, and no broker can tell that apart from dying before doing the work. Consumers
@@ -150,6 +155,9 @@ Response codes have the high bit set, so a captured frame is obviously a request
 | `BrokerInfo` | `BrokerInfo` |
 | `PruneLog` | `Pruned(horizon, segmentsRemoved, bytesReclaimed, …)` |
 | `ReloadSecurity` | `Ok`, or `Error(INVALID_ARGUMENT)` naming the file and line |
+| `FetchRecords(replicaId, fromSequence, …)` | `Records(epoch, fromSequence, leaderNextSequence, records)`, or `Error(NOT_LEADER)` |
+| `Promote(force)` | `Promoted(epoch, nextSequence)`, or `Error(INVALID_ARGUMENT)` saying how far behind it is |
+| `ReplicationStatus` | `Replication(role, epoch, leaderId, …, replicas)` |
 
 Rules worth stating:
 
@@ -188,6 +196,16 @@ that never touch the broker, and broker threads that are allowed to block. The b
 channel to one thread for its lifetime, so a client's commands take effect in the order it sent
 them. Throughput is bounded by the core's single lock, not by these pools.
 
+That pinning is why **nothing in the broker may wait by blocking**. A request that blocks its thread
+also stalls every other connection pinned to the same one, and the two places that have to wait — a
+consumer's long-polling `Get`, and a replica's parked fetch — therefore register a callback and
+return the thread. Write concern learned this the expensive way: an earlier version waited for
+replicas by blocking the thread handling the `put`, and the first two-broker demo found the bug
+within three messages. The put was sitting on the very thread its replica's fetches arrived on, so
+the fetch could never be answered, the wait could never be satisfied, and a write that *was*
+replicated was reported as not acknowledged. `ReplicationIntegrationTest` now runs a leader with a
+single broker thread, where any such wait is a certain deadlock rather than a coin toss.
+
 ## Running the broker
 
 ```bash
@@ -203,6 +221,15 @@ java -cp "infymq-server/target/classes:infymq-protocol/target/classes:infymq-cor
   --sync POLICY   ALWAYS | INTERVAL | NEVER (default: ALWAYS)
   --prune-period MINUTES   how often to discard log records recovery no
                   longer reads, or 'off' (default: 60)
+
+  --role ROLE     leader | follower; see Availability
+  --broker-id ID  this broker's name, as replicas are counted by
+  --leader HOST:PORT        the leader to follow
+  --minimum-replicas N      replicas a write must reach before it is
+                  acknowledged (leader only)
+  --replica-user NAME       the account this replica uses
+  --replica-password-stdin  its password, read from standard input
+  --leader-trust FILE       the CA that issued the leader's certificate
 ```
 
 Every default is the one that cannot lose a message or expose a queue by accident. Binding beyond
@@ -527,6 +554,8 @@ purge NAME               discard every message on a queue
 delete NAME              remove a queue and its messages
 prune                    discard log records recovery no longer reads
 reload-security          re-read the user and policy files
+replication              this broker's role and how its replicas keep up
+promote                  make this broker the leader of a new epoch
 put QUEUE BODY           send a message, for a smoke test
 get QUEUE                look at the next message
 ```
@@ -553,6 +582,7 @@ in queue names. They are granted against the reserved target `$broker`:
 ```
 broker-admin:$broker:admin,browse
 queue-admin:*:admin,browse,put
+replica:$broker:replicate
 ```
 
 A wildcard **never** matches a name beginning with `$`. An operator who writes `admin:*` means
@@ -567,6 +597,12 @@ could point `A.ORDERS` at `PAYROLL` and have the broker write there on their beh
 Purging needs `admin`, not `consume`. A consumer is trusted to take messages and deal with them;
 throwing the queue away is a different act, and an application granted consume rights to do its job
 should not be one bug away from emptying the queue.
+
+| Operation | Needs |
+|---|---|
+| `prune`, `reload-security`, `promote` | `admin` on `$broker` |
+| `info`, `replication` | `browse` on `$broker` — an operator deciding whether to promote has to read the positions first, and a monitoring account that can read and change nothing is the right account to be scraping them |
+| `FetchRecords` | `replicate` on `$broker`, which `admin` does **not** imply |
 
 ### Log pruning
 
@@ -601,6 +637,18 @@ The broker prunes hourly by default (`--prune-period`), because a broker nobody 
 still bound its own disk. `prune` is for when the disk, rather than the timer, has become the
 pressing concern.
 
+A **follower does not prune**. Pruning re-states queue definitions by appending records, and a
+follower's log has to stay byte-identical to its leader's, so a follower that pruned would write
+records of its own and diverge from the broker it is copying. Its automatic prune is therefore
+skipped and its disk use is bounded only by its leader's. Storing queue definitions in a manifest
+beside the log, rather than only in the log, is what would fix this.
+
+Nor can the leader ship records it has pruned away. A replica asking for a sequence below the
+leader's oldest is refused with `INVALID_ARGUMENT` and told to reseed from a copy of the leader's
+data directory — serving it what is left would file those records under the wrong sequences, which is
+a worse answer than a plain refusal. Folding the replicas' positions into the prune horizon, so a
+leader never prunes past what a replica has yet to receive, is not done.
+
 ### Purge and delete
 
 Both are one log record, whatever the depth. An acknowledgement per message would make purging a
@@ -625,6 +673,152 @@ says that what was in force still is.
 Sessions already open keep the identity they authenticated as; the new policy governs their next
 request. Re-authenticating live connections would mean disconnecting the clients of a broker whose
 operator was trying to change one line of a file.
+
+## Availability
+
+Two brokers: one **leader**, which serves clients and ships its log, and one or more **followers**,
+which fetch that log and serve nobody until an operator promotes one.
+
+```bash
+# The leader. --minimum-replicas 1 makes it wait for a replica before acknowledging a write.
+java -cp ... com.infymq.server.Launcher \
+  --data /var/lib/infymq/qm1 --port 7999 \
+  --users users.txt --policy policy.txt \
+  --role leader --broker-id leader-1 --minimum-replicas 1
+
+# The follower. It authenticates to the leader like any other client.
+echo "$REPLICA_PASSWORD" | java -cp ... com.infymq.server.Launcher \
+  --data /var/lib/infymq/qm2 --port 7999 \
+  --users users.txt --policy policy.txt \
+  --role follower --broker-id replica-1 --leader leader.example:7999 \
+  --replica-user replica --replica-password-stdin --leader-trust ca.pem
+```
+
+```
+$ infymq-admin --user operator replication
+FIELD             VALUE
+----------------  --------
+role              leader
+epoch             1
+leader            leader-1
+log ends at       22
+minimum replicas  1
+accepting writes  yes
+
+REPLICA    ACKNOWLEDGED  BEHIND  LAST CONTACT  CAUGHT UP
+---------  ------------  ------  ------------  ---------
+replica-1  22            0       0s            yes
+```
+
+### Shipping the log, not the state
+
+A follower receives its leader's log records **byte for byte** and applies them in order, which is
+the same thing recovery does to the same bytes. There is no second code path that builds a replica's
+state and could disagree with the one that builds a recovered broker's: a replica is a broker that
+has recovered up to the record it last received. That is why the log was built as an ordered,
+segmented, replayable sequence from the first milestone.
+
+Replication rides the **ordinary protocol on the ordinary port**, so it inherits TLS, authentication,
+authorization and audit rather than needing its own versions of all four. A replica authenticates as
+a user and is granted `replicate` on `$broker`:
+
+```
+replica:$broker:replicate
+```
+
+`replicate` is a permission of its own and is **deliberately not implied by `admin`**. It is the
+broadest read the broker grants — the log holds every message that has passed through, so a caller
+who can fetch records can read every queue whatever queue permissions they hold. A wildcard never
+matches a name beginning with `$`, so no pattern can grant it by accident.
+
+### The follower asks
+
+The follower fetches; the leader never pushes. `fromSequence` in a fetch is both the request and the
+acknowledgement: a replica asking for record *N* has said it holds everything below *N* on disk,
+because it would not ask otherwise. There is no second message to be lost, delayed, or sent
+optimistically, and so no way for a replica's reported position to run ahead of its real one. A
+broker that over-reports a replica is a broker that acknowledges writes which have not been
+replicated.
+
+A caught-up fetch is **parked** rather than answered empty, so a replica costs one held request
+instead of a poll, and a write reaches it as soon as it is logged. Parking is a registration, not a
+blocked thread — see [Threading](#threading) for why that distinction cost a bug.
+
+Every answer carries `leaderNextSequence`, where the leader's own log ends. Divergence is therefore
+noticed on the **normal path** rather than on an error path: a replica whose log is longer than its
+leader's holds records that exist nowhere else — it followed a leader that was superseded, or was
+promoted and then demoted — and truncates them. Byte-identical shipping is what makes that reasoning
+sound: a follower never writes a record of its own, so two logs cannot differ anywhere they both
+have records.
+
+### Epochs
+
+Every leadership has an **epoch**, which rises by one with each promotion and is written to the log
+as an `EpochBegin` record. A replica adopts a higher epoch from the first batch a new leader sends
+it, and refuses records from a lower one. That is what fences a superseded leader: once a replica has
+heard from epoch 3, nothing epoch 2 says is applied, so a leader that comes back from a partition
+cannot write into a log that has moved on.
+
+### Write concern
+
+`--minimum-replicas N` makes the leader hold a `put` or `commit` until *N* replicas hold the record.
+Without it, replication is asynchronous: the leader acknowledges from its own disk, and a failover
+loses whatever had not been fetched yet.
+
+Two separate checks, before and after:
+
+| Check | When | Refusal |
+|---|---|---|
+| enough replicas **in contact** within the lease | before the write | `NOT_REPLICATED`, in a millisecond |
+| enough replicas have **received** this write | after the write | `NOT_REPLICATED` after the timeout |
+
+The first exists so that a leader which has lost its replicas refuses quickly and plainly, rather
+than accepting the work, forcing it to disk, and refusing it ten seconds later having already written
+it. The second is the real guarantee. A refusal there does **not** mean nothing happened: the record
+is on the leader's disk, and the client was simply not told it was. The client is right to retry, and
+at-least-once has always allowed for that. The alternative — telling a client its message is safe
+when it sits on one disk that is about to be failed away from — is worse.
+
+Acknowledgements are **not** held for replicas. An ack that does not reach a replica means the
+message comes back after a failover, which at-least-once already allows for, and making every ack
+wait for a network round trip would double the cost of consuming for a guarantee nobody was given.
+Queue definitions are not held either: a replica cannot receive a message without having received
+the definition that precedes it in the log, so definitions catch up on their own.
+
+### Failover is explicit
+
+```
+$ infymq-admin --port 7992 --user operator promote
+this broker now leads epoch 2; its log ends at 25
+note: make sure the previous leader is stopped or cannot be reached by clients.
+      Two brokers that both lead will both accept writes.
+```
+
+**This broker never elects anybody.** Automatic election means consensus, and a subtly wrong
+consensus implementation is worse than none: it fails in the one case it exists for, and it fails
+quietly. IBM MQ's own RDQM works the same way round — Pacemaker decides who runs, MQ replicates —
+and so does this, with the operator or whatever they put in front of it in Pacemaker's place.
+
+Promotion is refused unless the follower holds everything its leader had, because promoting one that
+is behind discards records that were acknowledged to clients. `--force` accepts that loss and says
+how much of it there is. It exists because an operator facing a leader that is never coming back may
+well prefer a queue missing its last few messages to a queue nobody can reach — but it is spelled out
+so the choice is made rather than stumbled into.
+
+What a promotion does to work in progress is what recovery does, for the same reasons: transactions
+the old leader left open are dropped, since no commit record means no client was told it committed;
+messages that were in flight come back as ready, since a lease is consumer state and was never
+logged, so they are redelivered, which is what at-least-once promises.
+
+### What this is not
+
+**Split brain is not prevented.** Nothing stops an operator promoting a second broker while the first
+is still running, and nothing in the broker would detect it: both would accept writes, both logs
+would grow, and the two could not be reconciled afterwards. The leader lease bounds the window in
+which a *partitioned* leader keeps acknowledging writes — it stops as soon as its replicas fall out
+of contact — but it does not make that window zero, and it does nothing about a leader that is
+running and reachable. Fence the old leader before promoting its successor. Doing better than this
+requires consensus, which is the next milestone and is named as such rather than approximated here.
 
 ## Using the core directly
 
@@ -658,7 +852,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 318 tests
+mvn test        # 353 tests
 mvn package
 ```
 
@@ -668,7 +862,7 @@ machine-specific and untracked.
 
 ## Tests
 
-318 tests, with the weight on the failure cases rather than the happy path. Every suite above
+353 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with.
@@ -702,6 +896,8 @@ written to agree with.
 | `JmsSecurityTest` | `createConnection(user, password)` end to end, `JMSSecurityException` for both kinds of refusal, a session surviving a refusal |
 | `ControlPlaneTest` | who may send an administrative command: a consumer that cannot purge, `admin:*` that does not grant `$broker`, a queue that cannot be named `$broker`, a refused purge changing nothing, and a policy reload taking effect on a live session |
 | `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise, a prune that removed nothing explaining why |
+| `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, a follower refusing every client operation |
+| `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, pruned records refused with instructions, a parked fetch woken by a write, and a write concern satisfied on a broker with **one** broker thread |
 
 The TLS tests use real certificates, generated per run by `TestCertificates` rather than committed:
 a checked-in certificate means a checked-in private key, which then lives in every clone, CI cache
@@ -716,13 +912,19 @@ the one restart that mattered.
 
 ## Roadmap
 
-Milestones 1 to 6 are complete: the durable core, the wire protocol and listener, the Java client,
-the Jakarta Messaging provider, security, and operations. What is left:
+Milestones 1 to 7 are complete: the durable core, the wire protocol and listener, the Java client,
+the Jakarta Messaging provider, security, operations, and single-leader replication with explicit
+failover. What is left:
 
-7. **Availability.** Replication and failover. This is the largest piece and is why the log was
-   built as an ordered, segmented, replayable sequence from the start. The horizon that pruning
-   computes is the same quantity a follower's acknowledged position will have to be folded into: a
-   leader must not prune past what a follower has yet to receive.
+8. **Automatic failover.** Leader election by consensus — Raft, most likely, since its log is the
+   shape this one already has: an ordered, replayable sequence with a leader, epochs and a
+   replicated prefix. That overlap is why milestone 7 built fencing, divergence repair and quorum
+   accounting before election rather than after; what is missing is the part that decides, and
+   deciding is the part that must not be approximated. Until then, promotion is a command and split
+   brain is prevented by whatever fences the old leader.
+9. **Throughput.** Breaking up the single lock, group commit, and a paged message store, so a deep
+   backlog is bounded by disk rather than by heap.
+10. **AMQP 1.0**, for clients that are not ours.
 
 ### Known limits
 
@@ -739,6 +941,25 @@ the Jakarta Messaging provider, security, and operations. What is left:
   a restart and shrink after a prune. They describe the current log, not the broker's lifetime.
 - An `IOException` from the log is treated as fatal by convention but not yet enforced — the queue
   manager should latch into a failed state and refuse further work.
+
+Availability, specifically:
+
+- **Split brain is not prevented**, only made deliberate. See
+  [What this is not](#what-this-is-not). This is the single largest gap and the reason milestone 8
+  exists.
+- **A follower does not prune**, so its disk use is bounded only by its leader's, and a leader does
+  not fold its replicas' positions into the prune horizon. A replica that falls behind the leader's
+  oldest surviving record has to be reseeded from a copy of the data directory; the broker says so
+  rather than shipping it the wrong records, but it cannot repair it.
+- **A replica is only ever one hop from the leader.** There is no chained or cascading replication,
+  so every replica's fetches land on the leader.
+- **Promotion does not demote the old leader**, because it cannot reach it — that is usually why it
+  is being promoted. Restarting the old broker with `--role follower` is what stands it down, and
+  until then it still believes it leads.
+- **A replica's position is remembered only while the broker runs.** A leader restarted with its
+  replicas attached counts nobody until each has fetched once, so its first writes are refused under
+  a write concern. Correct, but it reads as an outage for a second or two.
+- **The write-concern timeout is not configurable**; it is ten seconds.
 
 Security, specifically:
 
@@ -772,3 +993,5 @@ Security, specifically:
 - `Connection.stop()` does not wait for a listener already inside `onMessage` to return before it
   reports the connection stopped.
 - The provider has not been run against the Jakarta Messaging TCK; the suites here are our own.
+- A replicated broker has no JMS-visible notion of failover: a client whose broker is promoted away
+  reconnects as a new session, and `InfyMqConnectionFactory` takes one address, not a list.

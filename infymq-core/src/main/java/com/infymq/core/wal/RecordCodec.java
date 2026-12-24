@@ -31,6 +31,7 @@ public final class RecordCodec {
     static final byte TYPE_QUEUE_DEFINE = 6;
     static final byte TYPE_QUEUE_PURGE = 7;
     static final byte TYPE_QUEUE_DELETE = 8;
+    static final byte TYPE_EPOCH_BEGIN = 9;
 
     private RecordCodec() {
     }
@@ -93,6 +94,11 @@ public final class RecordCodec {
                     out.writeByte(TYPE_QUEUE_DELETE);
                     writeString(out, r.queue());
                 }
+                case LogRecord.EpochBegin r -> {
+                    out.writeByte(TYPE_EPOCH_BEGIN);
+                    out.writeLong(r.epoch());
+                    writeString(out, r.leaderId());
+                }
             }
         } catch (IOException e) {
             throw new UncheckedIOException("encoding a record to a byte array cannot fail", e);
@@ -114,6 +120,7 @@ public final class RecordCodec {
                     new LogRecord.QueueDefine(readString(in), in.readInt(), readString(in), in.readLong());
             case TYPE_QUEUE_PURGE -> new LogRecord.QueuePurge(readString(in));
             case TYPE_QUEUE_DELETE -> new LogRecord.QueueDelete(readString(in));
+            case TYPE_EPOCH_BEGIN -> new LogRecord.EpochBegin(in.readLong(), readString(in));
             default -> throw new CorruptLogException("unknown record type " + type);
         };
     }

@@ -1,5 +1,6 @@
 package com.infymq.server;
 
+import com.infymq.server.replication.ReplicationConfig;
 import com.infymq.server.security.SecurityConfig;
 
 import java.time.Duration;
@@ -29,6 +30,8 @@ import java.time.Duration;
  * @param maxGetWait         longest a consumer's Get may be held open; a client asking for more
  *                           is capped at this, so no client can park a request indefinitely
  * @param security           who may connect and what they may do; see {@link SecurityConfig}
+ * @param replication        whether this broker leads, follows, or stands alone; see
+ *                           {@link ReplicationConfig}
  */
 public record ServerConfig(
         String bindAddress,
@@ -40,7 +43,8 @@ public record ServerConfig(
         Duration prunePeriod,
         int maxFrameBytes,
         Duration maxGetWait,
-        SecurityConfig security) {
+        SecurityConfig security,
+        ReplicationConfig replication) {
 
     public static final String LOOPBACK = "127.0.0.1";
     public static final String ALL_INTERFACES = "0.0.0.0";
@@ -80,6 +84,18 @@ public record ServerConfig(
             throw new IllegalArgumentException("maxGetWait must be positive, got " + maxGetWait);
         }
         java.util.Objects.requireNonNull(security, "security");
+        java.util.Objects.requireNonNull(replication, "replication");
+
+        if (replication.isReplicating() && !security.isEnforcing()) {
+            // A replica fetches the log, which holds every message on the broker. Letting anyone who
+            // can reach the port do that is worse than letting them read a queue, and the same
+            // argument as the bind-address check below applies with more force.
+            throw new IllegalArgumentException(
+                    "refusing to replicate with no authentication and an unrestricted policy: "
+                            + "anyone who could reach this broker would be able to fetch its entire "
+                            + "log, which holds every message it has carried. Configure a "
+                            + "SecurityConfig with an authenticator and a policy.");
+        }
 
         if (!LOOPBACK.equals(bindAddress) && !"localhost".equals(bindAddress)
                 && !security.isEnforcing()) {
@@ -104,7 +120,8 @@ public record ServerConfig(
         return new ServerConfig(LOOPBACK, DEFAULT_PORT, 1, 0, 4,
                 Duration.ofSeconds(5), DEFAULT_PRUNE_PERIOD,
                 com.infymq.protocol.Protocol.MAX_FRAME_BYTES,
-                Duration.ofSeconds(30), SecurityConfig.insecureDevelopment());
+                Duration.ofSeconds(30), SecurityConfig.insecureDevelopment(),
+                ReplicationConfig.standalone());
     }
 
     /** Loopback on an operating-system-chosen port, for tests. */
@@ -114,22 +131,23 @@ public record ServerConfig(
         return new ServerConfig(LOOPBACK, 0, 1, 2, 2,
                 Duration.ofSeconds(1), Duration.ZERO,
                 com.infymq.protocol.Protocol.MAX_FRAME_BYTES,
-                Duration.ofSeconds(30), SecurityConfig.insecureDevelopment());
+                Duration.ofSeconds(30), SecurityConfig.insecureDevelopment(),
+                ReplicationConfig.standalone());
     }
 
     public ServerConfig withPort(int port) {
         return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
     }
 
     public ServerConfig withSecurity(SecurityConfig security) {
         return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
     }
 
     public ServerConfig withBindAddress(String bindAddress) {
         return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
     }
 
     /**
@@ -139,12 +157,29 @@ public record ServerConfig(
      */
     public ServerConfig exposedOnAllInterfaces() {
         return new ServerConfig(ALL_INTERFACES, port, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
     }
 
     public ServerConfig withPrunePeriod(Duration prunePeriod) {
         return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
+    }
+
+    /**
+     * Changes how many threads run queue manager work.
+     *
+     * <p>One is a legitimate setting and a useful test: with a single broker thread every connection
+     * shares it, so anything that waits by blocking rather than by registering shows up immediately
+     * as a broker that answers nobody.
+     */
+    public ServerConfig withBrokerThreads(int brokerThreads) {
+        return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
+    }
+
+    public ServerConfig withReplication(ReplicationConfig replication) {
+        return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
     }
 
     public boolean isExposedBeyondLoopback() {

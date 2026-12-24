@@ -281,4 +281,33 @@ class RecoveryTest {
             assertEquals("message-0", new String(second.get(ORDERS).orElseThrow().body()));
         }
     }
+    @Test
+    @DisplayName("acknowledged messages are still counted as handled after a recovery")
+    void recoveryKeepsTheOutstandingCountHonest() throws IOException {
+        QueueManager first = open();
+        first.defineQueue(QueueConfig.persistent(ORDERS));
+        long keep = -1;
+        for (int i = 0; i < 3; i++) {
+            long id = first.put(ORDERS, bytes("message-" + i));
+            if (i == 2) {
+                keep = id;
+            }
+        }
+        for (int i = 0; i < 2; i++) {
+            long id = first.get(ORDERS).orElseThrow().id();
+            first.acknowledge(ORDERS, id);
+        }
+        first.stopAbruptly();
+
+        try (QueueManager second = open()) {
+            QueueManager.QueueStats stats = second.queueStats(ORDERS).orElseThrow();
+            assertEquals(1, stats.depth());
+            // The figure an operator reads as "still outstanding". A replayed acknowledgement that
+            // removed its message without counting it left this at 3 on a queue holding 1, on every
+            // broker that had ever restarted.
+            assertEquals(1, stats.totalEnqueued() - stats.totalAcknowledged(),
+                    "one message is left, so one is outstanding");
+            assertEquals(keep, second.get(ORDERS).orElseThrow().id());
+        }
+    }
 }

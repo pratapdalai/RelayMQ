@@ -63,6 +63,24 @@ public sealed interface LogRecord {
     }
 
     /**
+     * A new leader took over at this point in the log.
+     *
+     * <p>Written as the first record of every leadership, so the log says who wrote what and when
+     * authority changed. Two things rest on it: a replica can tell whether a stream of records comes
+     * from the leader it believes in or from one that has been superseded, and an operator reading a
+     * recovered log can see where a failover happened.
+     *
+     * <p>Epochs only ever increase. A record stream claiming an epoch below the highest a replica
+     * has seen comes from a leader that no longer is one, and is refused rather than applied.
+     */
+    record EpochBegin(long epoch, String leaderId) implements LogRecord {
+        @Override
+        public long txnId() {
+            return AUTOCOMMIT;
+        }
+    }
+
+    /**
      * Every message on a queue was discarded by an administrator.
      *
      * <p>One record, whatever the depth. The alternative — an acknowledgement per message — would

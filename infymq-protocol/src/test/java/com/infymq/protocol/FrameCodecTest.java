@@ -11,6 +11,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -75,6 +76,10 @@ class FrameCodecTest {
         assertEquals(new Command.BrokerInfo(), roundTrip(new Command.BrokerInfo()));
         assertEquals(new Command.PruneLog(), roundTrip(new Command.PruneLog()));
         assertEquals(new Command.ReloadSecurity(), roundTrip(new Command.ReloadSecurity()));
+        assertEquals(new Command.FetchRecords("replica-2", 4096L, 64, 5000L),
+                roundTrip(new Command.FetchRecords("replica-2", 4096L, 64, 5000L)));
+        assertEquals(new Command.Promote(true), roundTrip(new Command.Promote(true)));
+        assertEquals(new Command.ReplicationStatus(), roundTrip(new Command.ReplicationStatus()));
     }
 
     @Test
@@ -107,6 +112,93 @@ class FrameCodecTest {
         assertEquals(new Response.Purged(1234L), roundTrip(new Response.Purged(1234L)));
         assertEquals(new Response.Pruned(900L, 3, 4096L, 2, 8192L),
                 roundTrip(new Response.Pruned(900L, 3, 4096L, 2, 8192L)));
+        assertEquals(new Response.Promoted(7L, 1234L), roundTrip(new Response.Promoted(7L, 1234L)));
+    }
+
+    @Test
+    @DisplayName("replicated records survive a round trip exactly as bytes")
+    void roundTripsRecords() {
+        // Bytes, not objects: a replica's log has to be its leader's log, so what the codec must
+        // preserve is the encoding and not merely the meaning.
+        Response.Records original = new Response.Records(3L, 100L, 103L, List.of(
+                new byte[]{1, 2, 3},
+                "a record with text in it".getBytes(StandardCharsets.UTF_8),
+                new byte[0]));
+
+        Response.Records decoded = (Response.Records) roundTrip(original);
+
+        assertEquals(3, decoded.records().size());
+        assertArrayEquals(new byte[]{1, 2, 3}, decoded.records().get(0));
+        assertArrayEquals("a record with text in it".getBytes(StandardCharsets.UTF_8),
+                decoded.records().get(1));
+        assertEquals(0, decoded.records().get(2).length);
+        assertEquals(original, decoded);
+    }
+
+    @Test
+    @DisplayName("an empty fetch answer still says where the leader's log ends")
+    void roundTripsAnEmptyRecordsAnswer() {
+        Response.Records caughtUp = new Response.Records(3L, 100L, 100L, List.of());
+
+        Response.Records decoded = (Response.Records) roundTrip(caughtUp);
+
+        assertTrue(decoded.records().isEmpty());
+        assertEquals(100L, decoded.leaderNextSequence());
+        assertTrue(decoded.replicaIsAhead(101L), "a replica past the leader's end has diverged");
+        assertFalse(decoded.replicaIsAhead(100L), "a caught-up replica has not");
+    }
+
+    @Test
+    @DisplayName("a replication answer never prints a message body")
+    void recordsDoNotPrintTheirPayloads() {
+        Response.Records records = new Response.Records(1L, 0L, 1L,
+                List.of("TOP SECRET PAYLOAD".getBytes(StandardCharsets.UTF_8)));
+
+        // Replicated records are message bodies. Logging one of these responses must not put a
+        // customer's payload into a log file.
+        assertFalse(records.toString().contains("TOP SECRET"), records.toString());
+        assertTrue(records.toString().contains("records=1"), records.toString());
+    }
+
+    @Test
+    @DisplayName("replication status survives a round trip with its replicas")
+    void roundTripsReplicationStatus() {
+        Response.Replication original = new Response.Replication(
+                "leader", 4L, "broker-a", 9001L, true, 1, List.of(
+                        new Response.ReplicaPosition("broker-b", 9001L, 12L, true),
+                        new Response.ReplicaPosition("broker-c", 8500L, 4000L, false)));
+
+        assertEquals(original, roundTrip(original));
+    }
+
+    @Test
+    @DisplayName("a fetch asking for absurdly many records is clamped, not obeyed")
+    void fetchCountsAreClamped() {
+        Command.FetchRecords greedy =
+                new Command.FetchRecords("replica", 0L, Integer.MAX_VALUE, 0L);
+
+        Command.FetchRecords decoded = (Command.FetchRecords) roundTrip(greedy);
+
+        assertEquals(Protocol.MAX_FETCH_RECORDS, decoded.maxRecords(),
+                "how much the leader reads for a replica is the leader's decision");
+    }
+
+    @Test
+    @DisplayName("a fetch claiming more records than it carries is refused")
+    void refusesALyingRecordCount() {
+        ByteBuf frame = Unpooled.buffer();
+        frame.writeInt(0);
+        frame.writeByte(Response.CODE_RECORDS);
+        frame.writeByte(0);
+        frame.writeInt(CORRELATION);
+        frame.writeLong(1L);
+        frame.writeLong(0L);
+        frame.writeLong(10L);
+        frame.writeInt(Integer.MAX_VALUE);
+        frame.setInt(0, frame.readableBytes() - 4);
+        frame.readInt();
+
+        assertThrows(ProtocolException.class, () -> FrameCodec.decodeResponse(frame));
     }
 
     @Test

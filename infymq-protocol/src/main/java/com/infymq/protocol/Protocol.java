@@ -38,8 +38,20 @@ public final class Protocol {
      * an administrative tool needs to know whether the broker it is pointed at can answer at all,
      * and finding out from an "unknown command" error partway through is worse than being told at
      * the handshake.
+     *
+     * <p>Version 5 added replication: a replica fetches log records, and a follower can be promoted.
+     * Bumped for the same reason as version 4, and more pressingly — a replica pointed at a broker
+     * that cannot replicate must find that out before it starts reporting itself as a replica.
      */
-    public static final int VERSION = 4;
+    public static final int VERSION = 5;
+
+    /**
+     * Largest number of records a replica may ask for in one fetch.
+     *
+     * <p>A cap for the same reason {@link #MAX_FRAME_BYTES} is one: the count arrives from the
+     * network and decides how much the leader reads and buffers before answering.
+     */
+    public static final int MAX_FETCH_RECORDS = 4096;
 
     /**
      * The target naming the broker itself, for permissions on broker-wide operations.

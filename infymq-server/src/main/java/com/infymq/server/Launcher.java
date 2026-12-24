@@ -4,6 +4,8 @@ import com.infymq.core.QueueManager;
 import com.infymq.core.wal.SyncPolicy;
 import com.infymq.core.wal.WriteAheadLog;
 import com.infymq.protocol.Protocol;
+import com.infymq.core.ReplicationRole;
+import com.infymq.server.replication.ReplicationConfig;
 import com.infymq.server.security.AccessPolicy;
 import com.infymq.server.security.Authenticator;
 import com.infymq.server.security.PasswordFileAuthenticator;
@@ -63,6 +65,13 @@ public final class Launcher {
         TlsConfig.ClientCertificates clientCertificates = TlsConfig.ClientCertificates.NONE;
         boolean allowPasswordsOverPlaintext = false;
         Duration prunePeriod = ServerConfig.DEFAULT_PRUNE_PERIOD;
+        String role = null;
+        String brokerId = null;
+        String leaderAddress = null;
+        int minimumReplicas = 0;
+        String replicaUser = null;
+        char[] replicaPassword = null;
+        Path leaderTrust = null;
 
         for (int i = 0; i < args.length; i++) {
             String flag = args[i];
@@ -84,6 +93,14 @@ public final class Launcher {
                                 requireValue(args, ++i, flag).toUpperCase());
                 case "--prune-period" -> prunePeriod =
                         parsePrunePeriod(requireValue(args, ++i, flag));
+                case "--role" -> role = requireValue(args, ++i, flag);
+                case "--broker-id" -> brokerId = requireValue(args, ++i, flag);
+                case "--leader" -> leaderAddress = requireValue(args, ++i, flag);
+                case "--minimum-replicas" -> minimumReplicas =
+                        Integer.parseInt(requireValue(args, ++i, flag));
+                case "--replica-user" -> replicaUser = requireValue(args, ++i, flag);
+                case "--replica-password-stdin" -> replicaPassword = readPasswordFromStdin();
+                case "--leader-trust" -> leaderTrust = Path.of(requireValue(args, ++i, flag));
                 case "--insecure-allow-plaintext-passwords" -> allowPasswordsOverPlaintext = true;
                 case "--help", "-h" -> {
                     printUsage();
@@ -103,16 +120,19 @@ public final class Launcher {
         SecurityConfig security = buildSecurity(userFile, policyFile, tlsCertificate, tlsKey,
                 tlsKeyPassword, clientCertificates, tlsClientAuthorities,
                 allowPasswordsOverPlaintext);
+        ReplicationConfig replication = buildReplication(role, brokerId, leaderAddress,
+                minimumReplicas, replicaUser, replicaPassword, leaderTrust);
         ServerConfig serverConfig = new ServerConfig(bindAddress, port, 1, 0, 4,
                 Duration.ofSeconds(5), prunePeriod, Protocol.MAX_FRAME_BYTES,
-                Duration.ofSeconds(30), security);
+                Duration.ofSeconds(30), security, replication);
 
         if (syncPolicy != SyncPolicy.ALWAYS) {
             System.err.println("WARNING: --sync " + syncPolicy
                     + " does not give assured delivery; a power failure can lose acknowledged messages");
         }
 
-        QueueManager manager = QueueManager.open(dataDirectory, walConfig, Clock.systemUTC());
+        QueueManager manager = QueueManager.open(dataDirectory, walConfig, Clock.systemUTC(),
+                replication.role());
         QueueManager.RecoveryReport report = manager.recoveryReport();
         System.out.println("recovered " + report.messagesRecovered() + " message(s) across "
                 + report.queuesRecovered() + " queue(s) from " + report.recordsReplayed() + " log record(s)");
@@ -139,6 +159,13 @@ public final class Launcher {
 
         System.out.println("INFYMQ listening on " + server.bindAddress() + ":" + server.port()
                 + " (protocol v" + Protocol.VERSION + ", sync=" + syncPolicy + ")");
+        if (replication.isReplicating()) {
+            System.out.println("replication: " + manager.role().name().toLowerCase()
+                    + " '" + replication.brokerId() + "'"
+                    + (replication.isFollower()
+                            ? ", following " + replication.leaderHost() + ":" + replication.leaderPort()
+                            : ", requiring " + replication.minimumReplicas() + " replica(s) per write"));
+        }
         stopped.await();
     }
 
@@ -205,6 +232,107 @@ public final class Launcher {
     }
 
     /**
+     * Assembles the replication configuration, refusing combinations that cannot work.
+     *
+     * <p>A broker id is required as soon as replication is asked for: it is how a leader counts a
+     * replica towards a quorum, and two replicas sharing one would be counted as one, making a write
+     * look replicated to two machines when it reached one.
+     */
+    private static ReplicationConfig buildReplication(
+            String role, String brokerId, String leaderAddress, int minimumReplicas,
+            String replicaUser, char[] replicaPassword, Path leaderTrust) {
+
+        if (role == null) {
+            if (leaderAddress != null || minimumReplicas > 0 || brokerId != null) {
+                throw new IllegalArgumentException(
+                        "--role leader or --role follower is needed before any other replication "
+                                + "option takes effect");
+            }
+            return ReplicationConfig.standalone();
+        }
+        ReplicationRole wanted = switch (role.toLowerCase(java.util.Locale.ROOT)) {
+            case "leader" -> ReplicationRole.LEADER;
+            case "follower" -> ReplicationRole.FOLLOWER;
+            default -> throw new IllegalArgumentException(
+                    "--role takes 'leader' or 'follower', not '" + role + "'");
+        };
+        if (brokerId == null || brokerId.isBlank()) {
+            throw new IllegalArgumentException(
+                    "--broker-id is required with --role: a replica is counted towards a write by "
+                            + "that name, and two replicas sharing one would be counted as one");
+        }
+
+        if (wanted == ReplicationRole.LEADER) {
+            if (leaderAddress != null) {
+                throw new IllegalArgumentException(
+                        "--leader names the broker to follow and makes no sense with --role leader");
+            }
+            return ReplicationConfig.leader(brokerId).withMinimumReplicas(minimumReplicas);
+        }
+
+        if (leaderAddress == null) {
+            throw new IllegalArgumentException(
+                    "--role follower needs --leader HOST:PORT; a follower that does not know its "
+                            + "leader does nothing at all");
+        }
+        if (minimumReplicas > 0) {
+            throw new IllegalArgumentException(
+                    "--minimum-replicas is a leader's write concern and has no meaning on a follower");
+        }
+        int colon = leaderAddress.lastIndexOf(':');
+        if (colon <= 0 || colon == leaderAddress.length() - 1) {
+            throw new IllegalArgumentException(
+                    "--leader takes HOST:PORT, not '" + leaderAddress + "'");
+        }
+        String host = leaderAddress.substring(0, colon);
+        int leaderPort;
+        try {
+            leaderPort = Integer.parseInt(leaderAddress.substring(colon + 1));
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                    "--leader takes HOST:PORT, and '" + leaderAddress.substring(colon + 1)
+                            + "' is not a port");
+        }
+        if (replicaUser != null && replicaPassword == null) {
+            throw new IllegalArgumentException(
+                    "--replica-user needs --replica-password-stdin; a replica has to authenticate "
+                            + "like anything else that connects");
+        }
+        if (replicaPassword != null && replicaUser == null) {
+            throw new IllegalArgumentException("--replica-password-stdin needs --replica-user");
+        }
+
+        ReplicationConfig follower = ReplicationConfig.follower(brokerId, host, leaderPort);
+        if (replicaUser != null) {
+            follower = follower.withCredentials(replicaUser, replicaPassword);
+        }
+        if (leaderTrust != null) {
+            follower = follower.withLeaderTrust(leaderTrust);
+        } else if (replicaUser != null) {
+            System.err.println("WARNING: this replica authenticates to its leader without TLS, so "
+                    + "its password and every message it fetches cross the network in the clear");
+        }
+        return follower;
+    }
+
+    /**
+     * Reads the replica's password from standard input.
+     *
+     * <p>Not a {@code --replica-password} flag, because a password on a command line is visible in
+     * the process list to every user on the machine and is written to the shell's history.
+     */
+    private static char[] readPasswordFromStdin() throws IOException {
+        java.io.BufferedReader reader = new java.io.BufferedReader(
+                new java.io.InputStreamReader(System.in, java.nio.charset.StandardCharsets.UTF_8));
+        String line = reader.readLine();
+        if (line == null || line.isBlank()) {
+            throw new IllegalArgumentException(
+                    "--replica-password-stdin expects the password on standard input");
+        }
+        return line.toCharArray();
+    }
+
+    /**
      * Reads a prune period in minutes, or {@code off}.
      *
      * <p>Minutes rather than an ISO duration because this is a number an operator types, and
@@ -260,6 +388,22 @@ public final class Launcher {
                   --insecure-allow-plaintext-passwords
                                   accept passwords without TLS. Only where something
                                   else already encrypts the path.
+
+                Availability. A leader serves clients and ships its log; a follower
+                fetches that log and serves nobody until an operator promotes it.
+                Promotion is explicit: this broker never elects anybody.
+
+                  --role ROLE     leader | follower
+                  --broker-id ID  this broker's name, as replicas are counted by
+                  --leader HOST:PORT                 the leader to follow
+                  --minimum-replicas N               how many replicas must hold a
+                                  write before the leader acknowledges it (leader
+                                  only, default 0, which replicates without waiting)
+                  --replica-user NAME                the account this replica uses
+                  --replica-password-stdin           its password, read from stdin
+                  --leader-trust FILE                the CA that issued the leader's
+                                  certificate, PEM. Without it the link to the leader
+                                  is unencrypted.
 
                 Generate a password hash with:
                   java -cp ... com.infymq.server.security.PasswordTool

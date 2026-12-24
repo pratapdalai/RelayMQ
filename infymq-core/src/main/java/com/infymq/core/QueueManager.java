@@ -6,6 +6,7 @@ import com.infymq.core.queue.QueueConfig;
 import com.infymq.core.txn.Transaction;
 import com.infymq.core.txn.TransactionManager;
 import com.infymq.core.wal.LogRecord;
+import com.infymq.core.wal.RecordCodec;
 import com.infymq.core.wal.WriteAheadLog;
 
 import java.io.IOException;
@@ -204,6 +205,25 @@ public final class QueueManager implements AutoCloseable {
     private RecoveryReport recoveryReport;
     private boolean closed;
 
+    /**
+     * Records held until their transaction resolves, shared by recovery and replication.
+     *
+     * <p>A field rather than a local of {@link #recover} because a follower needs it to outlive a
+     * single pass: a transaction can be opened in one batch of replicated records and committed in
+     * the next, and buffering that spans batches is exactly what makes a follower's view of a
+     * transaction match its leader's.
+     */
+    private final Map<Long, List<Logged>> uncommitted = new TreeMap<>();
+
+    /** Messages applied, dangling acks, highest message id; shared by recovery and replication. */
+    private final long[] counters = new long[3];
+
+    private long highestTxnId;
+
+    private ReplicationRole role = ReplicationRole.LEADER;
+    private long epoch;
+    private String leaderId = "";
+
     private QueueManager(Path dataDirectory, WriteAheadLog log, Clock clock) {
         this.dataDirectory = dataDirectory;
         this.log = log;
@@ -218,8 +238,20 @@ public final class QueueManager implements AutoCloseable {
      */
     public static QueueManager open(Path dataDirectory, WriteAheadLog.Config walConfig, Clock clock)
             throws IOException {
+        return open(dataDirectory, walConfig, clock, ReplicationRole.LEADER);
+    }
+
+    /**
+     * Opens in a given role.
+     *
+     * <p>A follower recovers exactly as a leader does — its log is a log — and then refuses every
+     * client operation until something promotes it.
+     */
+    public static QueueManager open(Path dataDirectory, WriteAheadLog.Config walConfig, Clock clock,
+                                    ReplicationRole role) throws IOException {
         WriteAheadLog log = WriteAheadLog.open(dataDirectory.resolve("wal"), walConfig);
         QueueManager manager = new QueueManager(dataDirectory, log, clock);
+        manager.role = role;
         try {
             manager.recover();
         } catch (IOException | RuntimeException e) {
@@ -239,57 +271,84 @@ public final class QueueManager implements AutoCloseable {
     // ----------------------------------------------------------------------------------------
 
     private void recover() throws IOException {
-        // Records belonging to a transaction are held here until its fate is known. Anything still
-        // buffered when the log ends belonged to a transaction that was open when the broker
-        // stopped, and is discarded: no commit record means the client was never told it committed.
-        Map<Long, List<Logged>> uncommitted = new TreeMap<>();
-        long[] counters = new long[3]; // messages applied, dangling acks, highest message id
-        long[] highestTxnId = {0};
+        long records = log.recover(this::applyLogRecord);
 
-        long records = log.recover((sequence, record) -> {
-            if (record.txnId() > highestTxnId[0]) {
-                highestTxnId[0] = record.txnId();
-            }
-            switch (record) {
-                case LogRecord.QueueDefine define -> applyQueueDefine(define);
-                case LogRecord.QueuePurge purge -> {
-                    MessageQueue purged = queues.get(purge.queue());
-                    if (purged != null) {
-                        counters[0] -= purged.depth() + purged.inFlightCount();
-                        purged.clear().forEach(putSequence::remove);
-                    }
-                }
-                case LogRecord.QueueDelete delete -> {
-                    MessageQueue deleted = queues.remove(delete.queue());
-                    if (deleted != null) {
-                        counters[0] -= deleted.depth() + deleted.inFlightCount();
-                        deleted.clear().forEach(putSequence::remove);
-                    }
-                }
-                case LogRecord.TxnCommit commit -> {
-                    List<Logged> buffered = uncommitted.remove(commit.txnId());
-                    if (buffered != null) {
-                        for (Logged buffer : buffered) {
-                            applyRecovered(buffer.sequence(), buffer.record(), counters);
-                        }
-                    }
-                }
-                case LogRecord.TxnRollback rollback -> uncommitted.remove(rollback.txnId());
-                default -> {
-                    if (record.txnId() == LogRecord.AUTOCOMMIT) {
-                        applyRecovered(sequence, record, counters);
-                    } else {
-                        uncommitted.computeIfAbsent(record.txnId(), id -> new ArrayList<>())
-                                .add(new Logged(sequence, record));
-                    }
-                }
-            }
-        });
+        // Anything still buffered belonged to a transaction that was open when the broker stopped,
+        // and is discarded: no commit record means the client was never told it committed. A
+        // follower keeps its buffer instead, because its leader may yet commit.
+        int abandoned = uncommitted.size();
+        uncommitted.clear();
 
-        nextMessageId = counters[2] + 1;
-        transactions.resumeAfter(highestTxnId[0]);
+        nextMessageId = Math.max(nextMessageId, counters[2] + 1);
+        transactions.resumeAfter(highestTxnId);
         recoveryReport = new RecoveryReport(records, queues.size(), counters[0],
-                uncommitted.size(), counters[1], counters[2]);
+                abandoned, counters[1], counters[2]);
+    }
+
+    /**
+     * Applies one log record, whether it came from this machine's log or from a leader's.
+     *
+     * <p>Recovery and replication go through the same code deliberately. A follower that applied
+     * records by a different route than recovery would be a second implementation of the only thing
+     * in the system that must be exactly right, and the two would drift — most likely in the
+     * handling of transactions, which is where the subtlety is.
+     *
+     * <p>Transactional records are buffered until their fate is known. During recovery the log ends
+     * and the buffer is dropped; while following, the buffer simply waits, because a transaction the
+     * leader has not resolved is a transaction that is still open.
+     */
+    private void applyLogRecord(long sequence, LogRecord record) {
+        if (record.txnId() > highestTxnId) {
+            highestTxnId = record.txnId();
+        }
+        switch (record) {
+            case LogRecord.EpochBegin begin -> {
+                // Seen on the way past: the log records who held authority, and a replica reading
+                // its own log on start-up has to come back believing in the same epoch it last saw.
+                //
+                // At or above, not strictly above. A replica adopts an epoch from the first batch a
+                // new leader sends it, before the EpochBegin record itself arrives, so by the time
+                // the record is applied the epoch already matches — and the record is the only thing
+                // that says *who* holds it. Requiring a strictly greater epoch here left a follower
+                // correctly fenced but unable to tell a refused client where to go instead.
+                if (begin.epoch() >= epoch) {
+                    epoch = begin.epoch();
+                    leaderId = begin.leaderId();
+                }
+            }
+            case LogRecord.QueueDefine define -> applyQueueDefine(define);
+            case LogRecord.QueuePurge purge -> {
+                MessageQueue purged = queues.get(purge.queue());
+                if (purged != null) {
+                    counters[0] -= purged.depth() + purged.inFlightCount();
+                    purged.clear().forEach(putSequence::remove);
+                }
+            }
+            case LogRecord.QueueDelete delete -> {
+                MessageQueue deleted = queues.remove(delete.queue());
+                if (deleted != null) {
+                    counters[0] -= deleted.depth() + deleted.inFlightCount();
+                    deleted.clear().forEach(putSequence::remove);
+                }
+            }
+            case LogRecord.TxnCommit commit -> {
+                List<Logged> buffered = uncommitted.remove(commit.txnId());
+                if (buffered != null) {
+                    for (Logged buffer : buffered) {
+                        applyRecovered(buffer.sequence(), buffer.record(), counters);
+                    }
+                }
+            }
+            case LogRecord.TxnRollback rollback -> uncommitted.remove(rollback.txnId());
+            default -> {
+                if (record.txnId() == LogRecord.AUTOCOMMIT) {
+                    applyRecovered(sequence, record, counters);
+                } else {
+                    uncommitted.computeIfAbsent(record.txnId(), id -> new ArrayList<>())
+                            .add(new Logged(sequence, record));
+                }
+            }
+        }
     }
 
     /** A record together with where it was found, which is what pruning needs to know. */
@@ -341,7 +400,12 @@ public final class QueueManager implements AutoCloseable {
             case LogRecord.Ack ack -> {
                 MessageQueue queue = queues.get(ack.queue());
                 putSequence.remove(ack.messageId());
-                if (queue == null || !queue.remove(ack.messageId())) {
+                // discard, not remove: the message has left the queue for good, and counting it
+                // keeps totalEnqueued - totalAcknowledged — the figure an operator reads as "still
+                // outstanding" — correct. With the mechanical remove, every recovered or replicated
+                // acknowledgement went uncounted, so a broker that had restarted reported messages
+                // outstanding on a queue that was empty.
+                if (queue == null || !queue.discard(ack.messageId())) {
                     // Expected after a prune, not a fault: an acknowledgement outlives the put it
                     // cancels whenever the two landed in different segments and only the older one
                     // fell below the horizon.
@@ -399,6 +463,7 @@ public final class QueueManager implements AutoCloseable {
     public void defineQueue(QueueConfig config) throws IOException {
         synchronized (lock) {
             requireOpen();
+            requireLeader("create a queue");
             if (queues.containsKey(config.name())) {
                 throw new IllegalStateException("queue " + config.name() + " already exists");
             }
@@ -439,6 +504,7 @@ public final class QueueManager implements AutoCloseable {
     public int purgeQueue(String name) throws IOException {
         synchronized (lock) {
             requireOpen();
+            requireLeader("purge a queue");
             MessageQueue queue = requireQueue(name);
             int depth = queue.depth() + queue.inFlightCount();
             if (queue.config().persistent()) {
@@ -466,6 +532,7 @@ public final class QueueManager implements AutoCloseable {
     public int deleteQueue(String name) throws IOException {
         synchronized (lock) {
             requireOpen();
+            requireLeader("delete a queue");
             MessageQueue queue = requireQueue(name);
             if (transactions.openCount() > 0) {
                 throw new IllegalStateException("cannot delete " + name + " while "
@@ -532,6 +599,7 @@ public final class QueueManager implements AutoCloseable {
     public long put(String queueName, byte[] body, PutOptions options) throws IOException {
         synchronized (lock) {
             requireOpen();
+            requireLeader("accept a message");
             MessageQueue queue = requireQueue(queueName);
             long now = clock.millis();
             long expiry = options.timeToLive().isZero() || options.timeToLive().isNegative()
@@ -588,6 +656,7 @@ public final class QueueManager implements AutoCloseable {
     public Optional<Message> get(String queueName) throws IOException {
         synchronized (lock) {
             requireOpen();
+            requireLeader("deliver a message");
             MessageQueue queue = requireQueue(queueName);
             long now = clock.millis();
             discardExpired(queue, now);
@@ -614,6 +683,7 @@ public final class QueueManager implements AutoCloseable {
     public boolean acknowledge(String queueName, long messageId, long txnId) throws IOException {
         synchronized (lock) {
             requireOpen();
+            requireLeader("acknowledge a message");
             MessageQueue queue = requireQueue(queueName);
 
             if (txnId == LogRecord.AUTOCOMMIT) {
@@ -654,6 +724,7 @@ public final class QueueManager implements AutoCloseable {
     public boolean negativeAcknowledge(String queueName, long messageId) throws IOException {
         synchronized (lock) {
             requireOpen();
+            requireLeader("return a message");
             MessageQueue queue = requireQueue(queueName);
             if (queue.peekInFlight(messageId).isEmpty()) {
                 return false;
@@ -671,6 +742,7 @@ public final class QueueManager implements AutoCloseable {
     public long beginTransaction() {
         synchronized (lock) {
             requireOpen();
+            requireLeader("begin a transaction");
             return transactions.begin().id();
         }
     }
@@ -686,6 +758,7 @@ public final class QueueManager implements AutoCloseable {
     public void commit(long txnId) throws IOException {
         synchronized (lock) {
             requireOpen();
+            requireLeader("commit a transaction");
             Transaction transaction = transactions.require(txnId);
 
             if (transaction.hasLoggedWork()) {
@@ -717,6 +790,7 @@ public final class QueueManager implements AutoCloseable {
     public void rollback(long txnId) throws IOException {
         synchronized (lock) {
             requireOpen();
+            requireLeader("roll back a transaction");
             Transaction transaction = transactions.require(txnId);
 
             if (transaction.hasLoggedWork()) {
@@ -764,6 +838,12 @@ public final class QueueManager implements AutoCloseable {
     public int runHousekeeping() throws IOException {
         synchronized (lock) {
             requireOpen();
+            if (!role.isLeader()) {
+                // A follower's leases are its leader's business, and reclaiming one here would mean
+                // writing a record of its own. Returns zero rather than refusing, because a server
+                // runs housekeeping on a timer and a role change should not start logging failures.
+                return 0;
+            }
             long now = clock.millis();
             int reclaimed = 0;
             for (MessageQueue queue : List.copyOf(queues.values())) {
@@ -804,6 +884,10 @@ public final class QueueManager implements AutoCloseable {
     public PruneReport pruneLog() throws IOException {
         synchronized (lock) {
             requireOpen();
+            // A prune re-states the queue definitions, which means appending records. A follower's
+            // log has to stay byte-identical to its leader's, so it cannot. See the known limits in
+            // the README: a follower's log grows until it is promoted.
+            requireLeader("prune the log");
             long horizon = horizonSequence();
 
             // Rolled first so the re-stated definitions begin a segment of their own. Appending them
@@ -969,6 +1053,301 @@ public final class QueueManager implements AutoCloseable {
     private void requireOpen() {
         if (closed) {
             throw new IllegalStateException("queue manager is closed");
+        }
+    }
+
+    private void requireLeader(String operation) {
+        if (!role.isLeader()) {
+            throw new NotLeaderException(operation, leaderId);
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Replication
+    // ----------------------------------------------------------------------------------------
+
+    /** What this queue manager is, and under whose authority. */
+    public record ReplicationState(ReplicationRole role, long epoch, String leaderId,
+                                   long nextSequence) {
+    }
+
+    public ReplicationState replicationState() {
+        synchronized (lock) {
+            return new ReplicationState(role, epoch, leaderId, log.nextSequence());
+        }
+    }
+
+    public ReplicationRole role() {
+        synchronized (lock) {
+            return role;
+        }
+    }
+
+    public long epoch() {
+        synchronized (lock) {
+            return epoch;
+        }
+    }
+
+    /**
+     * The sequence the next log record will take; a replica's position is expressed against this.
+     *
+     * <p>A write is replicated once every replica has reached at least this value, read after the
+     * write. Reading it after rather than capturing it during the write is deliberately
+     * conservative: another write may have landed in between, so waiting for this sequence waits for
+     * slightly more than was asked, which is always safe. Waiting for less never is.
+     */
+    public long nextSequence() {
+        synchronized (lock) {
+            return log.nextSequence();
+        }
+    }
+
+    /**
+     * Registers a listener told the new end of the log after every append.
+     *
+     * <p>So that a replica parked on a fetch wakes the moment there is something to send it, rather
+     * than when its wait runs out. Registered on the log rather than on this class because the log is
+     * the one place every append passes through, replicated appends included.
+     *
+     * <p>The listener runs on the appending thread while the queue manager's lock is held, so it must
+     * do nothing but hand the number off — anything that blocks here blocks every writer.
+     */
+    public void onLogAppend(java.util.function.LongConsumer listener) {
+        synchronized (lock) {
+            log.onAppend(listener);
+        }
+    }
+
+    /**
+     * The oldest sequence this broker still holds, below which its log has been pruned.
+     *
+     * <p>A replica asking for a record below this cannot be served: the records are gone, and
+     * answering with what is there would number them wrongly. Such a replica has to be reseeded from
+     * a copy of the leader's data directory.
+     */
+    public long oldestSequence() throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            return log.oldestSequence();
+        }
+    }
+
+    /**
+     * Records the start of this broker's leadership in its own log.
+     *
+     * <p>Called by a server that has replication configured, and only then: a standalone broker has
+     * no authority to establish and writing an epoch record on every start would add a record to
+     * every log for nobody's benefit.
+     *
+     * @return the epoch now in force
+     */
+    public long beginEpoch(String leaderId) throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            requireLeader("begin an epoch");
+            this.epoch = Math.max(epoch, 0) + 1;
+            this.leaderId = leaderId;
+            log.append(new LogRecord.EpochBegin(epoch, leaderId));
+            log.sync();
+            LOG.log(Level.INFO, () -> "epoch " + epoch + " begins, led by " + leaderId);
+            return epoch;
+        }
+    }
+
+    /**
+     * Reads encoded records for shipping to a replica.
+     *
+     * <p>Returns fewer than asked for when the log has no more, which is how a caught-up replica
+     * finds out it is caught up.
+     */
+    public List<byte[]> readReplicationRecords(long fromSequence, int maxRecords, int maxBytes)
+            throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            return log.readEncodedFrom(fromSequence, maxRecords, maxBytes);
+        }
+    }
+
+    /**
+     * Gives up leadership and becomes a replica of {@code leaderId}.
+     *
+     * <p>A leader does this when it learns a higher epoch exists — it was partitioned away and
+     * somebody else was promoted. Stepping down is not optional at that point: the records it holds
+     * beyond the new leader's log exist nowhere else, and continuing to write would make a second
+     * history rather than a copy of the one that now counts.
+     *
+     * <p>Open transactions are rolled back first, so the messages they were holding are released
+     * rather than left invisible. Their rollback records are written to a log that is about to be
+     * the follower's, which is why {@link #repairDivergence} is what runs next.
+     */
+    public void demote(String leaderId) throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            if (!role.isLeader()) {
+                return;
+            }
+            for (long txnId : new ArrayList<>(openTransactionIds())) {
+                rollback(txnId);
+            }
+            role = ReplicationRole.FOLLOWER;
+            this.leaderId = leaderId;
+            LOG.log(Level.WARNING, () -> "stepped down from epoch " + epoch
+                    + "; following " + leaderId);
+        }
+    }
+
+    /**
+     * Applies a batch of a leader's records, in order, and makes them durable.
+     *
+     * <p>Appended and forced <em>before</em> being applied in memory, which is the same ordering
+     * every other write in this class obeys and matters for the same reason: the position this
+     * replica reports back is a promise about disk, and the leader may be counting that promise
+     * towards a client's acknowledgement.
+     *
+     * @param epoch        the epoch the sending leader claims
+     * @param fromSequence the sequence of the first record, which must be this log's next
+     * @param records      the encoded records, exactly as the leader wrote them
+     * @return the sequence this replica now wants next
+     * @throws StaleEpochException    if the sender's epoch has been superseded
+     * @throws IllegalArgumentException if the batch does not begin where this log ends
+     */
+    public long applyReplicated(long epoch, long fromSequence, List<byte[]> records)
+            throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            if (role.isLeader()) {
+                throw new IllegalStateException(
+                        "this broker is the leader of epoch " + this.epoch
+                                + " and will not apply another leader's records");
+            }
+            if (epoch < this.epoch) {
+                throw new StaleEpochException(epoch, this.epoch);
+            }
+            if (epoch > this.epoch) {
+                // A new leader has taken over. Adopting its epoch here rather than waiting for the
+                // EpochBegin record means a replica is fenced against the previous leader from the
+                // first batch of the new one, not from the first record it happens to apply.
+                this.epoch = epoch;
+            }
+            long expected = log.nextSequence();
+            if (fromSequence != expected) {
+                throw new IllegalArgumentException(
+                        "replication batch starts at " + fromSequence + " but this log ends at "
+                                + expected + "; a replica must be sent records from where it is");
+            }
+            if (records.isEmpty()) {
+                return expected;
+            }
+
+            // Decoded first, so a batch with an unreadable record in it is refused before any of it
+            // is written. A half-applied batch would leave this replica's log ending mid-transaction
+            // with no way to say so.
+            List<Logged> decoded = new ArrayList<>(records.size());
+            long sequence = expected;
+            for (byte[] encoded : records) {
+                decoded.add(new Logged(sequence++, RecordCodec.decode(encoded, 0, encoded.length)));
+            }
+            for (byte[] encoded : records) {
+                log.appendEncoded(encoded);
+            }
+            log.sync();
+            for (Logged logged : decoded) {
+                applyLogRecord(logged.sequence(), logged.record());
+            }
+            nextMessageId = Math.max(nextMessageId, counters[2] + 1);
+            transactions.resumeAfter(highestTxnId);
+            return log.nextSequence();
+        }
+    }
+
+    /**
+     * Takes over as leader, in a new epoch.
+     *
+     * <p>Transactions the old leader opened and never resolved are dropped, which is the same answer
+     * recovery gives: no commit record means no client was ever told it committed. Messages that were
+     * in flight on the old leader come back as ready, because a lease is consumer state and was never
+     * logged — so they are redelivered, which is what at-least-once promises.
+     *
+     * @return the epoch this broker now leads
+     */
+    public long promote(String leaderId) throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            if (role.isLeader()) {
+                throw new IllegalStateException("this broker already leads epoch " + epoch);
+            }
+            int abandoned = uncommitted.size();
+            uncommitted.clear();
+            role = ReplicationRole.LEADER;
+            this.epoch = epoch + 1;
+            this.leaderId = leaderId;
+            log.append(new LogRecord.EpochBegin(epoch, leaderId));
+            log.sync();
+            LOG.log(Level.WARNING, () -> "promoted to leader of epoch " + epoch + " as " + leaderId
+                    + "; dropped " + abandoned + " transaction(s) the previous leader left open");
+            return epoch;
+        }
+    }
+
+    /**
+     * Discards this replica's records from {@code sequence} onwards and rebuilds from what is left.
+     *
+     * <p>For a replica whose log holds records its leader does not: it followed a leader that was
+     * superseded before those records reached anybody else, or it was promoted from behind and then
+     * demoted. Either way those records exist nowhere else, and keeping them would mean two logs
+     * that both claim to be the record of what happened.
+     *
+     * <p>In-memory state is rebuilt by replaying the truncated log from the beginning rather than by
+     * undoing the applied records. There is no correct way to un-apply a record — an acknowledgement
+     * does not remember what it removed — and a replica is serving nobody, so the cost of a full
+     * replay is cost nobody is waiting on.
+     *
+     * @return how many records were discarded
+     */
+    public long repairDivergence(long sequence) throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            if (role.isLeader()) {
+                throw new IllegalStateException(
+                        "a leader does not truncate its own log; demote it first");
+            }
+            long removed = log.truncateFrom(sequence);
+            if (removed == 0) {
+                return 0;
+            }
+
+            queues.clear();
+            putSequence.clear();
+            transactionFirstSequence.clear();
+            uncommitted.clear();
+            counters[0] = 0;
+            counters[1] = 0;
+            counters[2] = 0;
+            highestTxnId = 0;
+            nextMessageId = 1;
+
+            long replayed = 0;
+            // From the oldest sequence still on disk, not from zero: a log that has been pruned no
+            // longer starts at zero, and numbering its surviving records from zero would file every
+            // message under the wrong log position.
+            long at = log.oldestSequence();
+            while (at < log.nextSequence()) {
+                List<byte[]> batch = log.readEncodedFrom(at, 1024, 8 * 1024 * 1024);
+                if (batch.isEmpty()) {
+                    break;
+                }
+                for (byte[] encoded : batch) {
+                    applyLogRecord(at++, RecordCodec.decode(encoded, 0, encoded.length));
+                    replayed++;
+                }
+            }
+            nextMessageId = Math.max(nextMessageId, counters[2] + 1);
+            transactions.resumeAfter(highestTxnId);
+            long finalReplayed = replayed;
+            LOG.log(Level.WARNING, () -> "repaired divergence: discarded " + removed
+                    + " record(s) and rebuilt from the remaining " + finalReplayed);
+            return removed;
         }
     }
 

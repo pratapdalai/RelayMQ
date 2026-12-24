@@ -17,6 +17,7 @@ import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import io.netty.util.concurrent.EventExecutorGroup;
 
+import com.infymq.server.replication.ReplicationService;
 import com.infymq.server.security.TlsConfig;
 
 import java.io.IOException;
@@ -73,6 +74,7 @@ public final class InfyMqServer implements AutoCloseable {
     private final CommandHandler commands;
     private final CommandDispatcher dispatcher;
     private final QueueManager manager;
+    private final ReplicationService replication;
 
     private final EventLoopGroup acceptors;
     private final EventLoopGroup ioThreads;
@@ -88,6 +90,7 @@ public final class InfyMqServer implements AutoCloseable {
     private InfyMqServer(QueueManager manager, ServerConfig config) {
         this.manager = manager;
         this.config = config;
+        this.replication = new ReplicationService(config.replication(), manager);
         this.commands = new CommandHandler(manager, config.security(), new BrokerMetrics() {
             @Override
             public long uptimeMillis() {
@@ -98,7 +101,7 @@ public final class InfyMqServer implements AutoCloseable {
             public int parkedRequests() {
                 return dispatcher == null ? 0 : dispatcher.parkedRequests();
             }
-        });
+        }, replication);
         this.acceptors = new MultiThreadIoEventLoopGroup(
                 config.acceptorThreads(), NioIoHandler.newFactory());
         this.ioThreads = new MultiThreadIoEventLoopGroup(
@@ -112,7 +115,7 @@ public final class InfyMqServer implements AutoCloseable {
         // Parked requests are woken on broker threads, and timed out by the housekeeping scheduler:
         // completing a timeout is a few microseconds of work and does not deserve a pool of its own.
         this.dispatcher = new CommandDispatcher(manager, commands, brokerThreads, housekeeping,
-                config.maxGetWait().toMillis());
+                config.maxGetWait().toMillis(), replication);
     }
 
     /**
@@ -123,11 +126,15 @@ public final class InfyMqServer implements AutoCloseable {
      * polling for readiness.
      */
     public static InfyMqServer start(QueueManager manager, ServerConfig config)
-            throws InterruptedException {
+            throws InterruptedException, IOException {
         InfyMqServer server = new InfyMqServer(manager, config);
         try {
+            // Before the socket is bound. A leader establishes its epoch before the first client can
+            // connect, so no client is ever served under an epoch that is not yet in its log.
+            server.replication.start();
             server.bind();
-        } catch (InterruptedException | RuntimeException e) {
+        } catch (InterruptedException | IOException | RuntimeException e) {
+            server.replication.close();
             server.shutdownPools();
             throw e;
         }
@@ -211,6 +218,11 @@ public final class InfyMqServer implements AutoCloseable {
         if (period <= 0) {
             return;
         }
+        if (!manager.role().isLeader()) {
+            // A follower's log must stay byte-identical to its leader's, and a prune writes records
+            // of its own; see the known limits in the README.
+            return;
+        }
         long now = System.currentTimeMillis();
         if (now - lastPruneMillis < period) {
             return;
@@ -292,6 +304,11 @@ public final class InfyMqServer implements AutoCloseable {
         return dispatcher.parkedRequests();
     }
 
+    /** How many replicas are currently parked on a fetch. */
+    public int parkedFetches() {
+        return replication.parkedFetches();
+    }
+
     public boolean isRunning() {
         return serverChannel != null && serverChannel.isActive();
     }
@@ -308,6 +325,9 @@ public final class InfyMqServer implements AutoCloseable {
             return;
         }
         closed = true;
+        // The follower loop first: it writes to the queue manager, and stopping it before the pools
+        // go means nothing is still applying records while everything else is shutting down.
+        replication.close();
         // Release parked requests before the scheduler goes, or they would wait out their timeouts
         // against a scheduler that will never run them.
         dispatcher.close();

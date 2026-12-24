@@ -29,6 +29,9 @@ public sealed interface Response {
     byte CODE_PURGED = (byte) 0x89;
     byte CODE_BROKER_INFO = (byte) 0x8A;
     byte CODE_PRUNED = (byte) 0x8B;
+    byte CODE_RECORDS = (byte) 0x8C;
+    byte CODE_PROMOTED = (byte) 0x8D;
+    byte CODE_REPLICATION = (byte) 0x8E;
     byte CODE_ERROR = (byte) 0x8F;
 
     byte code();
@@ -204,6 +207,124 @@ public sealed interface Response {
         @Override
         public byte code() {
             return CODE_PRUNED;
+        }
+    }
+
+    /**
+     * Log records for a replica, exactly as the leader wrote them.
+     *
+     * <p>{@code leaderNextSequence} is here on every answer, not only when something is wrong, and
+     * it is what lets a replica detect that its own log has gone further than its leader's. A
+     * replica compares it against its own position on each batch: if the replica is ahead, it holds
+     * records the leader does not, and the only honest repair is to discard them.
+     *
+     * <p>Reporting it in the ordinary response rather than as an error is deliberate. Divergence is
+     * discovered by a replica that is behaving correctly, so making it an exceptional path would
+     * mean the common case carried no evidence and the check could silently stop being made.
+     *
+     * @param epoch              the epoch the sending leader holds
+     * @param fromSequence       the sequence of the first record returned
+     * @param leaderNextSequence where the leader's own log ends
+     * @param records            encoded log records, possibly none if the replica is caught up
+     */
+    record Records(long epoch, long fromSequence, long leaderNextSequence, List<byte[]> records)
+            implements Response {
+
+        public Records {
+            records = List.copyOf(records);
+        }
+
+        @Override
+        public byte code() {
+            return CODE_RECORDS;
+        }
+
+        /** Whether a replica at this position holds records the leader does not. */
+        public boolean replicaIsAhead(long replicaNextSequence) {
+            return replicaNextSequence > leaderNextSequence;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (!(other instanceof Records r)
+                    || epoch != r.epoch
+                    || fromSequence != r.fromSequence
+                    || leaderNextSequence != r.leaderNextSequence
+                    || records.size() != r.records.size()) {
+                return false;
+            }
+            for (int i = 0; i < records.size(); i++) {
+                if (!Arrays.equals(records.get(i), r.records.get(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        @Override
+        public int hashCode() {
+            int hash = Objects.hash(epoch, fromSequence, leaderNextSequence, records.size());
+            for (byte[] record : records) {
+                hash = 31 * hash + Arrays.hashCode(record);
+            }
+            return hash;
+        }
+
+        @Override
+        public String toString() {
+            // The records themselves are message bodies. Summarised rather than printed, so that
+            // logging a replication response cannot put a payload in a log file.
+            return "Records[epoch=" + epoch + ", fromSequence=" + fromSequence
+                    + ", leaderNextSequence=" + leaderNextSequence
+                    + ", records=" + records.size() + "]";
+        }
+    }
+
+    /** A follower has taken over, in a new epoch. */
+    record Promoted(long epoch, long nextSequence) implements Response {
+        @Override
+        public byte code() {
+            return CODE_PROMOTED;
+        }
+    }
+
+    /** Where one replica has reached, as the leader last heard it. */
+    record ReplicaPosition(
+            String replicaId,
+            long acknowledgedSequence,
+            long millisSinceContact,
+            boolean caughtUp) {
+    }
+
+    /**
+     * This broker's replication role, and what it knows about the others.
+     *
+     * @param role             {@code leader} or {@code follower}
+     * @param epoch            the epoch in force
+     * @param leaderId         who leads it, as far as this broker knows
+     * @param nextSequence     where this broker's own log ends
+     * @param acceptingWrites  whether writes are being accepted right now; a leader that has lost
+     *                         contact with the replicas it needs reports false while still being
+     *                         the leader
+     * @param minimumReplicas  how many replicas a write must reach before it is acknowledged
+     * @param replicas         the replicas this broker is serving, if it is the leader
+     */
+    record Replication(
+            String role,
+            long epoch,
+            String leaderId,
+            long nextSequence,
+            boolean acceptingWrites,
+            int minimumReplicas,
+            List<ReplicaPosition> replicas) implements Response {
+
+        public Replication {
+            replicas = List.copyOf(replicas);
+        }
+
+        @Override
+        public byte code() {
+            return CODE_REPLICATION;
         }
     }
 

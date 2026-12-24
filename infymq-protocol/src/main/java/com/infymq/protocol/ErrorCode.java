@@ -70,7 +70,27 @@ public enum ErrorCode {
      * <p>A password sent over a plaintext socket is readable by anything on the path, so the broker
      * refuses it rather than accept a credential it has just helped leak.
      */
-    TLS_REQUIRED(13);
+    TLS_REQUIRED(13),
+
+    /**
+     * Sent to a broker that is a replica of another.
+     *
+     * <p>Carries the leader's identity in its message where the follower knows it, so a client can
+     * be pointed somewhere useful rather than left to retry against a broker that will refuse it
+     * again.
+     */
+    NOT_LEADER(14),
+
+    /**
+     * The write is durable here but has not reached as many replicas as this broker requires.
+     *
+     * <p>Deliberately not reported as success. A broker configured to need replicas has been told
+     * that surviving the loss of this machine is part of what {@code put} means, and answering
+     * {@code PutAccepted} when that has not happened would be the one lie the protocol must not
+     * tell. The message may still be delivered — it is on this broker's disk — so a producer that
+     * retries should expect a duplicate rather than assume nothing happened.
+     */
+    NOT_REPLICATED(15);
 
     private final int wireValue;
 

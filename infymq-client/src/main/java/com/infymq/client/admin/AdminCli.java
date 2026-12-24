@@ -8,6 +8,7 @@ import com.infymq.client.InfyMqClient;
 import com.infymq.client.InfyMqException;
 import com.infymq.client.InfyMqMessage;
 import com.infymq.client.PruneResult;
+import com.infymq.client.ReplicationStatus;
 import com.infymq.client.PutOptions;
 import com.infymq.client.QueueDefinition;
 import com.infymq.client.QueueStatistics;
@@ -140,6 +141,8 @@ public final class AdminCli {
                 report(options, "reloaded", "target", "security", "ok", true,
                         () -> "re-read the user and policy files");
             }
+            case "replication" -> showReplication(client, options);
+            case "promote" -> promote(client, options);
             case "put" -> put(client, options, arguments);
             case "get" -> get(client, options, arguments);
             default -> throw new IllegalArgumentException("unknown command: " + options.command());
@@ -232,6 +235,81 @@ public final class AdminCli {
         if (!info.encrypted()) {
             err.println("note: this connection is not encrypted");
         }
+    }
+
+    private void showReplication(InfyMqClient client, Options options) {
+        ReplicationStatus state = client.replicationStatus();
+        if (options.json()) {
+            out.println(Json.object(
+                    "role", Json.string(state.role()),
+                    "epoch", Json.number(state.epoch()),
+                    "leaderId", Json.string(state.leaderId()),
+                    "nextSequence", Json.number(state.nextSequence()),
+                    "acceptingWrites", Json.bool(state.acceptingWrites()),
+                    "minimumReplicas", Json.number(state.minimumReplicas()),
+                    "replicas", Json.array(state.replicas().stream()
+                            .map(replica -> Json.object(
+                                    "id", Json.string(replica.id()),
+                                    "acknowledgedSequence",
+                                            Json.number(replica.acknowledgedSequence()),
+                                    "behind", Json.number(replica.behind(state.nextSequence())),
+                                    "secondsSinceContact", replica.sinceContact() == null
+                                            ? Json.number(-1)
+                                            : Json.number(replica.sinceContact().toSeconds()),
+                                    "caughtUp", Json.bool(replica.caughtUp())))
+                            .toList())));
+            return;
+        }
+
+        Table summary = new Table("FIELD", "VALUE");
+        summary.row("role", state.role());
+        summary.row("epoch", Long.toString(state.epoch()));
+        summary.row("leader", state.leaderId().isBlank() ? "(unknown)" : state.leaderId());
+        summary.row("log ends at", Long.toString(state.nextSequence()));
+        summary.row("minimum replicas", Integer.toString(state.minimumReplicas()));
+        summary.row("accepting writes", state.acceptingWrites() ? "yes" : "no");
+        summary.print(out);
+
+        if (state.replicas().isEmpty()) {
+            out.println();
+            out.println(state.isLeader()
+                    ? "no replica has fetched from this broker"
+                    : "this broker is not following anybody");
+            return;
+        }
+        out.println();
+        Table table = new Table("REPLICA", "ACKNOWLEDGED", "BEHIND", "LAST CONTACT", "CAUGHT UP");
+        for (ReplicationStatus.Replica replica : state.replicas()) {
+            table.row(replica.id(),
+                    Long.toString(replica.acknowledgedSequence()),
+                    Long.toString(replica.behind(state.nextSequence())),
+                    replica.sinceContact() == null ? "never" : humanDuration(replica.sinceContact()),
+                    replica.caughtUp() ? "yes" : "no");
+        }
+        table.print(out);
+
+        if (state.isLeader() && !state.acceptingWrites()) {
+            err.println("note: this leader is refusing writes because fewer than "
+                    + state.minimumReplicas() + " replica(s) are in contact");
+        }
+    }
+
+    /**
+     * Promotes this broker.
+     *
+     * <p>Prints the warning on standard error whether or not the promotion was forced, because the
+     * thing that goes wrong is not a forced promotion but a second one: two brokers that both lead
+     * will both accept writes, and the logs cannot be reconciled afterwards. The CLI cannot check
+     * that the old leader is down, so it says what the operator has to check instead.
+     */
+    private void promote(InfyMqClient client, Options options) {
+        InfyMqClient.Promotion promotion = client.promote(options.force());
+        report(options, "promoted", "epoch", Long.toString(promotion.epoch()),
+                "nextSequence", promotion.nextSequence(),
+                () -> "this broker now leads epoch " + promotion.epoch()
+                        + "; its log ends at " + promotion.nextSequence());
+        err.println("note: make sure the previous leader is stopped or cannot be reached by "
+                + "clients. Two brokers that both lead will both accept writes.");
     }
 
     private void prune(InfyMqClient client, Options options) {
@@ -411,6 +489,9 @@ public final class AdminCli {
                   delete NAME              remove a queue and its messages
                   prune                    discard log records recovery no longer reads
                   reload-security          re-read the user and policy files
+                  replication              this broker's role and how its replicas
+                                           are keeping up
+                  promote                  make this broker the leader of a new epoch
                   put QUEUE BODY           send a message, for a smoke test
                   get QUEUE                look at the next message
 
@@ -440,6 +521,9 @@ public final class AdminCli {
                   --priority N             with 'put': 0 (lowest) to 9 (highest)
                   --ack                    with 'get': consume the message rather than
                                            returning it to the queue
+                  --force                  with 'promote': take over even though this
+                                           broker is behind, accepting the loss of
+                                           records its leader had acknowledged
                   --help                   this message
 
                 Exit status is 0 on success, 1 if the broker refused or could not be
@@ -468,6 +552,7 @@ public final class AdminCli {
             Duration visibilityTimeout,
             int priority,
             boolean acknowledge,
+            boolean force,
             boolean wantsHelp) {
 
         static Options parse(String[] args) {
@@ -489,6 +574,7 @@ public final class AdminCli {
             Duration visibilityTimeout = null;
             int priority = -1;
             boolean acknowledge = false;
+            boolean force = false;
             boolean wantsHelp = false;
 
             for (int i = 0; i < args.length; i++) {
@@ -514,6 +600,7 @@ public final class AdminCli {
                             Duration.ofSeconds(integer(value(args, ++i, argument), argument));
                     case "--priority" -> priority = integer(value(args, ++i, argument), argument);
                     case "--ack" -> acknowledge = true;
+                    case "--force" -> force = true;
                     case "--help", "-h" -> wantsHelp = true;
                     default -> {
                         if (argument.startsWith("-")) {
@@ -540,7 +627,7 @@ public final class AdminCli {
             return new Options(command, List.copyOf(arguments), host, port, user, password,
                     tlsTrust, tlsClientCertificate, tlsClientKey, skipHostnameVerification,
                     timeout, json, memoryOnly, deadLetterQueue, maxRedelivery, visibilityTimeout,
-                    priority, acknowledge, wantsHelp);
+                    priority, acknowledge, force, wantsHelp);
         }
 
         /**

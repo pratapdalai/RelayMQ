@@ -8,10 +8,12 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongConsumer;
 
 /**
  * The durable record of every change to every persistent queue.
@@ -74,6 +76,19 @@ public final class WriteAheadLog implements AutoCloseable {
     private final ScheduledExecutorService flusher;
     private final AtomicReference<IOException> flusherFailure = new AtomicReference<>();
 
+    /**
+     * Told when the log grows, so a parked replica can be woken instead of asking again.
+     *
+     * <p>Here rather than in the queue manager because this is the one place every append passes
+     * through. A notification hung off each of the queue manager's write methods would be a list to
+     * keep in step with, and the failure of forgetting one is silent: replication would simply be
+     * slower for whichever operation was missed.
+     *
+     * <p>A listener is called holding this log's monitor, so it must do no more than hand the news
+     * to another thread.
+     */
+    private volatile LongConsumer appendListener = sequence -> { };
+
     private LogSegment active;
     private long nextSequence;
     private boolean recovered;
@@ -83,6 +98,11 @@ public final class WriteAheadLog implements AutoCloseable {
         this.directory = directory;
         this.config = config;
         this.flusher = flusher;
+    }
+
+    /** Registers the listener told when the log grows; see {@link #appendListener}. */
+    public void onAppend(LongConsumer listener) {
+        this.appendListener = Objects.requireNonNull(listener, "listener");
     }
 
     /** Opens, or creates, a log directory. The caller must then call {@link #recover}. */
@@ -154,7 +174,9 @@ public final class WriteAheadLog implements AutoCloseable {
         rollIfFull();
         active.append(RecordCodec.encode(record));
         dirtySinceForce = true;
-        return nextSequence++;
+        long assigned = nextSequence++;
+        appendListener.accept(nextSequence);
+        return assigned;
     }
 
     /**
@@ -171,6 +193,162 @@ public final class WriteAheadLog implements AutoCloseable {
             active.force();
             dirtySinceForce = false;
         }
+    }
+
+    /**
+     * Appends a record already in its encoded form, as a follower does with a leader's bytes.
+     *
+     * <p>Takes the bytes rather than a {@link LogRecord} so that a follower's log is byte-identical
+     * to its leader's. Decoding and re-encoding would almost certainly round-trip, but a replica
+     * that is only almost a copy is not a replica: a checksum has to mean the same thing on both
+     * machines.
+     *
+     * @return the sequence number assigned, which must match the leader's for the same record
+     */
+    public synchronized long appendEncoded(byte[] encoded) throws IOException {
+        requireRecovered();
+        propagateFlusherFailure();
+        if (encoded.length == 0) {
+            throw new IllegalArgumentException("an encoded record cannot be empty");
+        }
+        rollIfFull();
+        active.append(encoded);
+        dirtySinceForce = true;
+        long assigned = nextSequence++;
+        appendListener.accept(nextSequence);
+        return assigned;
+    }
+
+    /**
+     * Reads encoded records from {@code fromSequence} onwards, for shipping to a replica.
+     *
+     * <p>Returns fewer than asked for, or none at all, when the log has no more; that is how a
+     * caught-up replica finds out it is caught up, rather than by being told separately.
+     *
+     * @param maxRecords the most records to return
+     * @param maxBytes   a soft cap on the payload bytes returned
+     */
+    public synchronized List<byte[]> readEncodedFrom(long fromSequence, int maxRecords, int maxBytes)
+            throws IOException {
+        requireRecovered();
+        if (fromSequence >= nextSequence) {
+            return List.of();
+        }
+        if (fromSequence < 0) {
+            throw new IllegalArgumentException("fromSequence must not be negative, got " + fromSequence);
+        }
+
+        List<Path> segments = listSegments();
+        List<byte[]> records = new ArrayList<>(Math.min(maxRecords, 256));
+        int bytes = 0;
+
+        for (int i = 0; i < segments.size() && records.size() < maxRecords && bytes < maxBytes; i++) {
+            Path path = segments.get(i);
+            long base = sequenceOf(path);
+            // Skip segments that end before what was asked for. The next segment's base is one past
+            // this one's last record, so a later base at or below fromSequence means skip.
+            if (i + 1 < segments.size() && sequenceOf(segments.get(i + 1)) <= fromSequence) {
+                continue;
+            }
+            // Flushed first so a reader on another channel sees what this log has appended. Under
+            // NEVER the data is still only in the page cache, which a read on the same machine sees;
+            // this matters for INTERVAL, where a force may be pending.
+            if (base == active.baseSequence()) {
+                active.force();
+                dirtySinceForce = false;
+            }
+            List<byte[]> fromSegment = LogSegment.readEncodedFrom(path, base,
+                    Math.max(fromSequence, base), maxRecords - records.size(), maxBytes - bytes);
+            for (byte[] record : fromSegment) {
+                records.add(record);
+                bytes += record.length;
+            }
+            if (fromSegment.isEmpty()) {
+                // Nothing more to be had from here or anywhere after it in this pass.
+                break;
+            }
+        }
+        return records;
+    }
+
+    /**
+     * Drops every record from {@code sequence} onwards.
+     *
+     * <p>The one operation in this class that destroys records a caller was told were durable, and
+     * it exists for exactly one situation: a follower whose log has diverged from its leader's,
+     * because it was promoted from behind or accepted records from a leader that was later
+     * superseded. Repairing that means discarding the records only this machine has.
+     *
+     * <p>Newest segment first, the reverse of {@link #pruneBefore}, and for the same reason: an
+     * interrupted truncation must leave a prefix of the log with no holes. Removing an older
+     * segment first would leave a gap with live records beyond it.
+     *
+     * @return how many records were removed
+     */
+    public synchronized long truncateFrom(long sequence) throws IOException {
+        requireRecovered();
+        propagateFlusherFailure();
+        if (sequence >= nextSequence) {
+            return 0;
+        }
+        if (sequence < 0) {
+            throw new IllegalArgumentException("cannot truncate from a negative sequence: " + sequence);
+        }
+
+        List<Path> segments = listSegments();
+        long oldestBase = sequenceOf(segments.get(0));
+        if (sequence < oldestBase) {
+            // Pruning already removed the records that would have to survive the cut, so what is
+            // left is not a prefix of the leader's log and no amount of truncating makes it one.
+            // Said outright: this replica needs its data directory emptied and a fresh copy.
+            throw new DivergedBeyondRepairException(
+                    "cannot truncate to sequence " + sequence + ": this log starts at " + oldestBase
+                            + " because everything before that was pruned. What remains is not a "
+                            + "prefix of the leader's log, so this replica cannot be repaired in "
+                            + "place and has to be rebuilt from an empty data directory.");
+        }
+
+        // Closed first so that every file is touched the same way, and reopened at the end.
+        active.force();
+        active.close();
+        active = null;
+
+        long removed = 0;
+        Path survivor = segments.get(0);
+        long survivorBase = oldestBase;
+
+        // Newest first, so an interrupted truncation leaves a prefix with no holes in it. Removing
+        // an older segment first would leave a gap with live records beyond it, and recovery would
+        // replay what came after the gap as though nothing were missing.
+        for (int i = segments.size() - 1; i >= 0; i--) {
+            Path path = segments.get(i);
+            long base = sequenceOf(path);
+            if (base >= sequence && i > 0) {
+                try (LogSegment doomed = LogSegment.createOrOpen(path, base)) {
+                    removed += doomed.countRecords();
+                }
+                Files.delete(path);
+                continue;
+            }
+            survivor = path;
+            survivorBase = base;
+            try (LogSegment segment = LogSegment.createOrOpen(path, base)) {
+                removed += segment.truncateFromSequence(sequence);
+                segment.force();
+            }
+            break;
+        }
+
+        active = LogSegment.createOrOpen(survivor, survivorBase);
+        // Counted from the file rather than assumed, so that nextSequence describes what is actually
+        // on disk even if the truncation did not land where it was asked to.
+        long surviving = active.replay((ignoredSequence, ignoredRecord) -> { });
+        nextSequence = survivorBase + surviving;
+        dirtySinceForce = false;
+
+        LOG.log(Level.WARNING, "truncated {0} record(s); this log now ends at sequence {1}",
+                removed, nextSequence);
+        return removed;
     }
 
     /**
@@ -263,6 +441,18 @@ public final class WriteAheadLog implements AutoCloseable {
     /** The sequence the next appended record will be given. */
     public synchronized long nextSequence() {
         return nextSequence;
+    }
+
+    /**
+     * The earliest sequence still on disk.
+     *
+     * <p>Not zero once the log has been pruned, which is why anything that walks the whole log has
+     * to start here rather than at zero: reading from zero would return the oldest records that do
+     * exist while the caller counted them as the ones that do not.
+     */
+    public synchronized long oldestSequence() throws IOException {
+        List<Path> segments = listSegments();
+        return segments.isEmpty() ? 0 : sequenceOf(segments.get(0));
     }
 
     /**

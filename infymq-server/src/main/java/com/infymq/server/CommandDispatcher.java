@@ -3,28 +3,45 @@ package com.infymq.server;
 import com.infymq.core.QueueManager;
 import com.infymq.protocol.Command;
 import com.infymq.protocol.Response;
+import com.infymq.server.replication.ReplicationService;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Routes a command either to an immediate answer or to a parked one.
  *
- * <p>Everything but a waiting {@code Get} is answered on the spot, so this exists almost entirely to
- * keep {@link CommandHandler} free of the asynchrony that one case needs. That handler stays a plain
- * command-in, response-out function, which is what makes it testable without a socket or a clock.
+ * <p>Everything but a waiting {@code Get} and a waiting replica fetch is answered on the spot, so
+ * this exists almost entirely to keep {@link CommandHandler} free of the asynchrony those two cases
+ * need. That handler stays a plain command-in, response-out function, which is what makes it testable
+ * without a socket or a clock.
+ *
+ * <p>Both waits are registrations rather than blocked threads. The broker pins each connection to one
+ * of its threads for that connection's lifetime, so a request that waited by blocking would stall
+ * every other connection pinned to the same thread.
  */
 final class CommandDispatcher implements AutoCloseable {
 
     private final CommandHandler commands;
     private final WaitingGets waiting;
     private final QueueManager manager;
+    private final ReplicationService replication;
+    private final Executor workers;
+    private final ScheduledExecutorService timeouts;
+    private final long maxWaitMillis;
 
     CommandDispatcher(QueueManager manager, CommandHandler commands, Executor workers,
-                      ScheduledExecutorService timeouts, long maxWaitMillis) {
+                      ScheduledExecutorService timeouts, long maxWaitMillis,
+                      ReplicationService replication) {
         this.manager = manager;
         this.commands = commands;
+        this.replication = replication;
+        this.workers = workers;
+        this.timeouts = timeouts;
+        this.maxWaitMillis = maxWaitMillis;
         this.waiting = new WaitingGets(
                 (session, queue) -> commands.handle(session, Command.Get.immediate(queue)),
                 this::returnMessage,
@@ -37,7 +54,107 @@ final class CommandDispatcher implements AutoCloseable {
         if (command instanceof Command.Get get && get.wantsToWait() && session.isConnected()) {
             return waiting.await(session, get);
         }
+        if (command instanceof Command.FetchRecords fetch && fetch.waitMillis() > 0
+                && session.isConnected()) {
+            return fetchAndWait(session, fetch);
+        }
+        if (replication.writeConcernApplies() && needsReplicas(command)) {
+            return writeAndWaitForReplicas(session, command);
+        }
         return CompletableFuture.completedFuture(commands.handle(session, command));
+    }
+
+    /**
+     * Whether this command's acknowledgement is a promise that replicas hold the write.
+     *
+     * <p>Puts outside a transaction, and commits. Not acknowledgements: an acknowledgement that does
+     * not reach a replica means the message comes back after a failover, which at-least-once delivery
+     * already allows for, and making every ack wait for a network round trip would double the cost of
+     * consuming for a guarantee nobody was given. Not queue definitions either: a replica cannot
+     * receive a message without having received the definition that precedes it in the log, so
+     * definitions catch up on their own.
+     */
+    private static boolean needsReplicas(Command command) {
+        return (command instanceof Command.Put put && put.txnId() == Command.NO_TRANSACTION)
+                || command instanceof Command.CommitTransaction;
+    }
+
+    /**
+     * Makes a write, then holds its acknowledgement until enough replicas have it.
+     *
+     * <p>Registered before the check, not after, so a replica's position advancing between the two is
+     * caught rather than missed. The write itself is already on this broker's disk by then; a timeout
+     * here means the client was not told it happened, not that it did not happen, and the client is
+     * right to retry.
+     */
+    private CompletableFuture<Response> writeAndWaitForReplicas(Session session, Command command) {
+        Response response = commands.handle(session, command);
+        if (response instanceof Response.Error) {
+            return CompletableFuture.completedFuture(response);
+        }
+        long sequence = manager.nextSequence();
+
+        CompletableFuture<Response> answer = new CompletableFuture<>();
+        Runnable replicated = () -> answer.complete(response);
+        replication.awaitReplication(sequence, replicated);
+        if (replication.isReplicated(sequence)) {
+            replication.cancelReplicationWait(replicated);
+            return CompletableFuture.completedFuture(response);
+        }
+        ScheduledFuture<?> timeout = timeouts.schedule(
+                () -> answer.complete(new Response.Error(
+                        com.infymq.protocol.ErrorCode.NOT_REPLICATED,
+                        "the write is on this broker's disk but did not reach the replicas it needs "
+                                + "in time, so it has not been acknowledged; retry it")),
+                replication.writeConcernTimeoutMillis(), TimeUnit.MILLISECONDS);
+        answer.whenComplete((ignored, failure) -> {
+            timeout.cancel(false);
+            replication.cancelReplicationWait(replicated);
+        });
+        return answer;
+    }
+
+    /**
+     * Answers a replica's fetch, holding it open while the leader has nothing new.
+     *
+     * <p>The read is attempted first and the request parked only if it came back empty, so a replica
+     * that is behind is never made to wait. Parking after the read leaves a race — a record can land
+     * between the two — and it is resolved in the replica's favour: {@code parkFetch} refuses to park
+     * if the log has already moved, and the empty answer sends the replica straight back with a new
+     * request.
+     */
+    private CompletableFuture<Response> fetchAndWait(Session session, Command.FetchRecords fetch) {
+        Command.FetchRecords now = new Command.FetchRecords(
+                fetch.replicaId(), fetch.fromSequence(), fetch.maxRecords(), 0);
+        Response immediate = commands.handle(session, now);
+        if (!(immediate instanceof Response.Records records) || !records.records().isEmpty()) {
+            return CompletableFuture.completedFuture(immediate);
+        }
+
+        CompletableFuture<Response> answer = new CompletableFuture<>();
+        // Capped at the broker's own limit, the same one a waiting Get is held to, so no client can
+        // pin a request open for as long as it likes.
+        long wait = Math.min(fetch.waitMillis(), maxWaitMillis);
+        Runnable wake = () -> workers.execute(() -> {
+            if (!answer.isDone()) {
+                answer.complete(commands.handle(session, now));
+            }
+        });
+        if (!replication.parkFetch(fetch.fromSequence(), wake)) {
+            return CompletableFuture.completedFuture(immediate);
+        }
+        ScheduledFuture<?> timeout = timeouts.schedule(() -> {
+            replication.unparkFetch(wake);
+            // Completed with the answer already in hand rather than by reading again: the log cannot
+            // have grown without waking this fetch, and a read here would run on the timeout
+            // scheduler, which must not block on the queue manager's lock.
+            answer.complete(immediate);
+        }, wait, TimeUnit.MILLISECONDS);
+        answer.whenComplete((response, failure) -> {
+            timeout.cancel(false);
+            replication.unparkFetch(wake);
+        });
+        return answer;
     }
 
     /** Releases everything a departing session held, parked requests included. */

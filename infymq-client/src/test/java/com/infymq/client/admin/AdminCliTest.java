@@ -277,6 +277,39 @@ class AdminCliTest {
     }
 
     @Test
+    @DisplayName("replication reports a standalone broker as a leader with no replicas")
+    void replicationReportsAStandaloneBroker() {
+        int status = cli("replication");
+
+        assertEquals(0, status);
+        assertTrue(output().contains("leader"), output());
+        assertTrue(output().contains("no replica has fetched from this broker"), output());
+    }
+
+    @Test
+    @DisplayName("replication --json names every field a monitor would scrape")
+    void replicationJsonIsComplete() {
+        int status = cli("--json", "replication");
+
+        assertEquals(0, status);
+        String json = output();
+        for (String field : new String[]{"\"role\"", "\"epoch\"", "\"leaderId\"",
+                "\"nextSequence\"", "\"acceptingWrites\"", "\"minimumReplicas\"",
+                "\"replicas\""}) {
+            assertTrue(json.contains(field), field + " missing from " + json);
+        }
+    }
+
+    @Test
+    @DisplayName("promoting a broker that already leads is refused, and says so")
+    void promotingALeaderIsRefused() {
+        int status = cli("promote");
+
+        assertEquals(1, status);
+        assertTrue(errors().contains("already leads"), errors());
+    }
+
+    @Test
     @DisplayName("a broker that is not there is a failure, not a crash")
     void anAbsentBrokerIsReportedPlainly() throws Exception {
         server.close();

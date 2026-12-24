@@ -29,6 +29,9 @@ public sealed interface Command {
     byte CODE_BROKER_INFO = 0x0E;
     byte CODE_PRUNE_LOG = 0x0F;
     byte CODE_RELOAD_SECURITY = 0x10;
+    byte CODE_FETCH_RECORDS = 0x11;
+    byte CODE_PROMOTE = 0x12;
+    byte CODE_REPLICATION_STATUS = 0x13;
 
     /** Transaction id meaning "not part of a transaction", matching the log's convention. */
     long NO_TRANSACTION = 0L;
@@ -259,6 +262,68 @@ public sealed interface Command {
         @Override
         public byte code() {
             return CODE_PRUNE_LOG;
+        }
+    }
+
+    /**
+     * A replica asking its leader for log records.
+     *
+     * <p>The replica pulls rather than the leader pushing. It costs a round trip of latency and buys
+     * three things: the leader needs no configured list of replica addresses, a replica behind a
+     * firewall still works, and {@code fromSequence} doubles as the replica's acknowledgement — it
+     * would not ask for record N if it did not have everything below N on disk. One command does
+     * both jobs, so there is no way for a replica's reported position and its real one to disagree.
+     *
+     * <p>{@code waitMillis} parks the fetch when the leader has nothing new, exactly as it does for
+     * a consumer's {@code Get}. Without it a caught-up replica would poll in a loop and the cost of
+     * following would be paid continuously rather than when there is something to follow.
+     *
+     * @param replicaId    stable name of the replica, so the leader can count it towards a quorum
+     * @param fromSequence the first sequence wanted, and an acknowledgement of everything below it
+     * @param maxRecords   the most records to return, capped at {@link Protocol#MAX_FETCH_RECORDS}
+     * @param waitMillis   how long the leader may hold the request open when there is nothing new
+     */
+    record FetchRecords(String replicaId, long fromSequence, int maxRecords, long waitMillis)
+            implements Command {
+
+        public FetchRecords {
+            if (fromSequence < 0) {
+                throw new IllegalArgumentException(
+                        "fromSequence must not be negative, got " + fromSequence);
+            }
+            if (waitMillis < 0) {
+                throw new IllegalArgumentException(
+                        "waitMillis must not be negative, got " + waitMillis);
+            }
+        }
+
+        @Override
+        public byte code() {
+            return CODE_FETCH_RECORDS;
+        }
+    }
+
+    /**
+     * Makes a follower into the leader of a new epoch.
+     *
+     * <p>Refused by default unless the follower has every record its leader had, because promoting
+     * one that is behind discards the records it is missing — records that were acknowledged to
+     * clients. {@code force} accepts that loss, and exists because an operator facing a leader that
+     * is never coming back may well prefer a queue that is missing its last few messages to a queue
+     * nobody can reach. It is spelled out so that the choice is made rather than stumbled into.
+     */
+    record Promote(boolean force) implements Command {
+        @Override
+        public byte code() {
+            return CODE_PROMOTE;
+        }
+    }
+
+    /** Asks what this broker's replication role is, and how its replicas are keeping up. */
+    record ReplicationStatus() implements Command {
+        @Override
+        public byte code() {
+            return CODE_REPLICATION_STATUS;
         }
     }
 

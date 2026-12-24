@@ -80,6 +80,14 @@ public final class FrameCodec {
             case Command.BrokerInfo ignored -> { }
             case Command.PruneLog ignored -> { }
             case Command.ReloadSecurity ignored -> { }
+            case Command.FetchRecords c -> {
+                WireFormat.writeString(out, c.replicaId());
+                out.writeLong(c.fromSequence());
+                out.writeInt(c.maxRecords());
+                out.writeLong(c.waitMillis());
+            }
+            case Command.Promote c -> WireFormat.writeBoolean(out, c.force());
+            case Command.ReplicationStatus ignored -> { }
         }
         endFrame(out, lengthIndex);
     }
@@ -140,6 +148,34 @@ public final class FrameCodec {
                 out.writeLong(r.bytesReclaimed());
                 out.writeInt(r.segmentsRemaining());
                 out.writeLong(r.bytesRemaining());
+            }
+            case Response.Records r -> {
+                out.writeLong(r.epoch());
+                out.writeLong(r.fromSequence());
+                out.writeLong(r.leaderNextSequence());
+                out.writeInt(r.records().size());
+                for (byte[] record : r.records()) {
+                    WireFormat.writeBytes(out, record);
+                }
+            }
+            case Response.Promoted r -> {
+                out.writeLong(r.epoch());
+                out.writeLong(r.nextSequence());
+            }
+            case Response.Replication r -> {
+                WireFormat.writeString(out, r.role());
+                out.writeLong(r.epoch());
+                WireFormat.writeString(out, r.leaderId());
+                out.writeLong(r.nextSequence());
+                WireFormat.writeBoolean(out, r.acceptingWrites());
+                out.writeInt(r.minimumReplicas());
+                out.writeInt(r.replicas().size());
+                for (Response.ReplicaPosition replica : r.replicas()) {
+                    WireFormat.writeString(out, replica.replicaId());
+                    out.writeLong(replica.acknowledgedSequence());
+                    out.writeLong(replica.millisSinceContact());
+                    WireFormat.writeBoolean(out, replica.caughtUp());
+                }
             }
             case Response.Error r -> {
                 out.writeInt(r.errorCode().wireValue());
@@ -244,6 +280,25 @@ public final class FrameCodec {
             case Command.CODE_BROKER_INFO -> new Command.BrokerInfo();
             case Command.CODE_PRUNE_LOG -> new Command.PruneLog();
             case Command.CODE_RELOAD_SECURITY -> new Command.ReloadSecurity();
+            case Command.CODE_FETCH_RECORDS -> {
+                String replicaId = WireFormat.readString(in, "fetchRecords.replicaId");
+                WireFormat.require(in, Long.BYTES * 2 + Integer.BYTES, "fetchRecords.position");
+                long fromSequence = in.readLong();
+                int maxRecords = in.readInt();
+                long waitMillis = in.readLong();
+                if (fromSequence < 0 || waitMillis < 0) {
+                    throw new ProtocolException("fetchRecords: negative sequence or wait");
+                }
+                // Clamped rather than refused: a replica asking for more than the cap is not
+                // misbehaving, and the leader deciding how much to send is the leader's business.
+                yield new Command.FetchRecords(replicaId, fromSequence,
+                        Math.min(Math.max(maxRecords, 1), Protocol.MAX_FETCH_RECORDS), waitMillis);
+            }
+            case Command.CODE_PROMOTE -> {
+                WireFormat.require(in, 1, "promote.force");
+                yield new Command.Promote(WireFormat.readBoolean(in));
+            }
+            case Command.CODE_REPLICATION_STATUS -> new Command.ReplicationStatus();
             default -> throw new ProtocolException("unknown command code 0x"
                     + Integer.toHexString(type & 0xFF));
         };
@@ -319,6 +374,48 @@ public final class FrameCodec {
                 WireFormat.require(in, Long.BYTES * 3 + Integer.BYTES * 2, "pruned.counters");
                 yield new Response.Pruned(in.readLong(), in.readInt(), in.readLong(),
                         in.readInt(), in.readLong());
+            }
+            case Response.CODE_RECORDS -> {
+                WireFormat.require(in, Long.BYTES * 3 + Integer.BYTES, "records.header");
+                long epoch = in.readLong();
+                long fromSequence = in.readLong();
+                long leaderNextSequence = in.readLong();
+                int count = in.readInt();
+                if (count < 0 || count > Protocol.MAX_FETCH_RECORDS) {
+                    throw new ProtocolException("records.count: implausible count " + count);
+                }
+                List<byte[]> records = new ArrayList<>(Math.min(count, 256));
+                for (int i = 0; i < count; i++) {
+                    records.add(WireFormat.readBytes(in, "records.record", Protocol.MAX_FRAME_BYTES));
+                }
+                yield new Response.Records(epoch, fromSequence, leaderNextSequence, records);
+            }
+            case Response.CODE_PROMOTED -> {
+                WireFormat.require(in, Long.BYTES * 2, "promoted.epoch");
+                yield new Response.Promoted(in.readLong(), in.readLong());
+            }
+            case Response.CODE_REPLICATION -> {
+                String role = WireFormat.readString(in, "replication.role");
+                WireFormat.require(in, Long.BYTES, "replication.epoch");
+                long epoch = in.readLong();
+                String leaderId = WireFormat.readString(in, "replication.leaderId");
+                WireFormat.require(in, Long.BYTES + 1 + Integer.BYTES * 2, "replication.counters");
+                long nextSequence = in.readLong();
+                boolean acceptingWrites = WireFormat.readBoolean(in);
+                int minimumReplicas = in.readInt();
+                int count = in.readInt();
+                if (count < 0) {
+                    throw new ProtocolException("replication.replicas: negative count " + count);
+                }
+                List<Response.ReplicaPosition> replicas = new ArrayList<>(Math.min(count, 64));
+                for (int i = 0; i < count; i++) {
+                    String replicaId = WireFormat.readString(in, "replication.replicaId");
+                    WireFormat.require(in, Long.BYTES * 2 + 1, "replication.replicaPosition");
+                    replicas.add(new Response.ReplicaPosition(replicaId, in.readLong(),
+                            in.readLong(), WireFormat.readBoolean(in)));
+                }
+                yield new Response.Replication(role, epoch, leaderId, nextSequence,
+                        acceptingWrites, minimumReplicas, replicas);
             }
             case Response.CODE_ERROR -> {
                 WireFormat.require(in, Integer.BYTES, "error.code");

@@ -22,7 +22,19 @@ public enum Permission {
     BROWSE,
 
     /** Create or reconfigure the queue. */
-    ADMIN;
+    ADMIN,
+
+    /**
+     * Read the raw log, as a replica does.
+     *
+     * <p>Separate from every other permission and granted on {@link
+     * com.infymq.protocol.Protocol#BROKER_TARGET} rather than on a queue, because a replica reads
+     * the log of <em>every</em> queue — bodies included. It is the broadest read there is, and
+     * anything that could be mistaken for granting it by accident would be a way to copy the whole
+     * broker. It is deliberately not implied by {@code admin}: administering queues and reading
+     * everybody's messages are different privileges.
+     */
+    REPLICATE;
 
     /** Parses a name from a policy file, case-insensitively. */
     public static Permission parse(String text) {
@@ -30,7 +42,7 @@ public enum Permission {
             return valueOf(text.strip().toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("unknown permission '" + text.strip()
-                    + "'; expected one of put, consume, browse, admin");
+                    + "'; expected one of put, consume, browse, admin, replicate");
         }
     }
 

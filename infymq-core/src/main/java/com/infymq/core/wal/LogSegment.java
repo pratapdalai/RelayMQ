@@ -6,6 +6,8 @@ import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.zip.CRC32C;
 
 /**
@@ -165,6 +167,143 @@ public final class LogSegment implements AutoCloseable {
 
         writePosition = position;
         channel.position(writePosition);
+        return records;
+    }
+
+    /**
+     * Reads encoded records from a closed or open segment file, without decoding them.
+     *
+     * <p>For replication, where records are shipped to a follower exactly as they were written.
+     * Re-encoding a decoded record would almost certainly produce the same bytes, but "almost
+     * certainly" is not a property a follower's log should rest on: the follower's copy has to be
+     * the leader's bytes, so that a checksum computed on either side means the same thing.
+     *
+     * <p>Opens its own read-only channel rather than using a live {@link LogSegment}, because the
+     * segments a follower needs are usually closed. Reading the active segment this way is safe:
+     * the file is never preallocated, so its size is exactly what has been written, and appended
+     * bytes are visible through any channel on the same machine whether or not they are forced yet.
+     *
+     * <p>Stops at a frame that does not verify. During replication that means the writer is partway
+     * through an append, not that the file is damaged, so the records before it are returned and
+     * the rest are left for the next read.
+     *
+     * @param fromSequence the first sequence wanted; earlier records in the segment are skipped
+     * @param maxRecords   stop after this many
+     * @param maxBytes     stop once the collected payloads reach this size, but always return at
+     *                     least one record so a large record cannot stall replication forever
+     * @return the encoded records, in order, starting at {@code fromSequence}
+     */
+    public static List<byte[]> readEncodedFrom(Path path, long baseSequence, long fromSequence,
+                                               int maxRecords, int maxBytes) throws IOException {
+        List<byte[]> records = new ArrayList<>();
+        if (maxRecords <= 0) {
+            return records;
+        }
+        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            long fileSize = channel.size();
+            long position = HEADER_BYTES;
+            long sequence = baseSequence;
+            int bytes = 0;
+            ByteBuffer prefix = ByteBuffer.allocate(FRAME_PREFIX_BYTES);
+
+            while (position < fileSize) {
+                long remaining = fileSize - position;
+                if (remaining < FRAME_PREFIX_BYTES) {
+                    break;
+                }
+                prefix.clear();
+                readFully(channel, prefix, position);
+                prefix.flip();
+                int payloadLength = prefix.getInt();
+                int expectedCrc = prefix.getInt();
+                if (payloadLength <= 0 || payloadLength > remaining - FRAME_PREFIX_BYTES) {
+                    break;
+                }
+
+                if (sequence >= fromSequence) {
+                    ByteBuffer payload = ByteBuffer.allocate(payloadLength);
+                    readFully(channel, payload, position + FRAME_PREFIX_BYTES);
+                    byte[] encoded = payload.array();
+                    CRC32C crc = new CRC32C();
+                    crc.update(encoded, 0, payloadLength);
+                    if ((int) crc.getValue() != expectedCrc) {
+                        break;
+                    }
+                    records.add(encoded);
+                    bytes += payloadLength;
+                    if (records.size() >= maxRecords || bytes >= maxBytes) {
+                        break;
+                    }
+                }
+                sequence++;
+                position += FRAME_PREFIX_BYTES + payloadLength;
+            }
+        }
+        return records;
+    }
+
+    /**
+     * Drops every record from {@code sequence} onwards, keeping those before it.
+     *
+     * <p>Only a follower whose log has diverged from its leader's needs this. Truncating a log is
+     * destroying durable records, so it is deliberately not reachable from any path a leader takes:
+     * see {@link WriteAheadLog#truncateFrom}.
+     *
+     * @return the number of records removed
+     */
+    public long truncateFromSequence(long sequence) throws IOException {
+        if (sequence <= baseSequence) {
+            long removed = countRecords();
+            truncateTo(HEADER_BYTES, "truncated to the segment header");
+            return removed;
+        }
+        long position = HEADER_BYTES;
+        long current = baseSequence;
+        long fileSize = channel.size();
+        ByteBuffer prefix = ByteBuffer.allocate(FRAME_PREFIX_BYTES);
+
+        while (position < fileSize && current < sequence) {
+            if (fileSize - position < FRAME_PREFIX_BYTES) {
+                break;
+            }
+            prefix.clear();
+            readFully(channel, prefix, position);
+            prefix.flip();
+            int payloadLength = prefix.getInt();
+            prefix.getInt();
+            if (payloadLength <= 0 || payloadLength > fileSize - position - FRAME_PREFIX_BYTES) {
+                break;
+            }
+            position += FRAME_PREFIX_BYTES + payloadLength;
+            current++;
+        }
+        long removed = countRecords() - (current - baseSequence);
+        truncateTo(position, "truncated from sequence " + sequence);
+        channel.position(writePosition);
+        return Math.max(0, removed);
+    }
+
+    /** How many intact records this segment holds. */
+    public long countRecords() throws IOException {
+        long fileSize = channel.size();
+        long position = HEADER_BYTES;
+        long records = 0;
+        ByteBuffer prefix = ByteBuffer.allocate(FRAME_PREFIX_BYTES);
+        while (position < fileSize) {
+            if (fileSize - position < FRAME_PREFIX_BYTES) {
+                break;
+            }
+            prefix.clear();
+            readFully(channel, prefix, position);
+            prefix.flip();
+            int payloadLength = prefix.getInt();
+            prefix.getInt();
+            if (payloadLength <= 0 || payloadLength > fileSize - position - FRAME_PREFIX_BYTES) {
+                break;
+            }
+            position += FRAME_PREFIX_BYTES + payloadLength;
+            records++;
+        }
         return records;
     }
 

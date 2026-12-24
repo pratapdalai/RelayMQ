@@ -759,6 +759,55 @@ public final class InfyMqClient implements AutoCloseable {
         expect(send(new Command.ReloadSecurity()), Response.Ok.class);
     }
 
+    /**
+     * Asks this broker what its replication role is and how its replicas are keeping up.
+     *
+     * <p>Needs browse rights on {@code $broker}, not admin: deciding whether to promote means
+     * reading the positions first, and a monitoring account that can read and change nothing is the
+     * right account to be scraping this.
+     */
+    public ReplicationStatus replicationStatus() {
+        Response.Replication state =
+                expect(send(new Command.ReplicationStatus()), Response.Replication.class);
+        java.util.List<ReplicationStatus.Replica> replicas =
+                new java.util.ArrayList<>(state.replicas().size());
+        for (Response.ReplicaPosition position : state.replicas()) {
+            replicas.add(new ReplicationStatus.Replica(
+                    position.replicaId(),
+                    position.acknowledgedSequence(),
+                    position.millisSinceContact() < 0
+                            ? null
+                            : java.time.Duration.ofMillis(position.millisSinceContact()),
+                    position.caughtUp()));
+        }
+        return new ReplicationStatus(state.role(), state.epoch(), state.leaderId(),
+                state.nextSequence(), state.acceptingWrites(), state.minimumReplicas(), replicas);
+    }
+
+    /**
+     * Makes this broker the leader of a new epoch.
+     *
+     * <p>Refused unless the follower holds everything its leader had. {@code force} overrides that
+     * and accepts the loss of whatever it is missing — records that were acknowledged to clients, so
+     * this is a real decision and not a retry flag.
+     *
+     * <p>Nothing here prevents promoting a second broker while the first is still running, and
+     * nothing on the broker does either. Two brokers that both believe they lead will both accept
+     * writes, and the two logs will not be reconcilable afterwards. Promote the old leader's
+     * successor only once you know the old leader is down or fenced off.
+     *
+     * @return the epoch this broker now leads, and where its log ends
+     */
+    public Promotion promote(boolean force) {
+        Response.Promoted promoted =
+                expect(send(new Command.Promote(force)), Response.Promoted.class);
+        return new Promotion(promoted.epoch(), promoted.nextSequence());
+    }
+
+    /** The result of a promotion: the epoch now led, and where that broker's log ends. */
+    public record Promotion(long epoch, long nextSequence) {
+    }
+
     /** Checks the broker is answering. */
     public void ping() {
         expect(send(new Command.Ping()), Response.Pong.class);
