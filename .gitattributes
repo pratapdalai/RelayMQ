@@ -1,0 +1,13 @@
+# Normalise to LF in the repository, whatever the checkout platform does locally.
+# Without this, a repo authored on Windows and cloned on Linux shows every line as
+# changed. Binary log segments are excluded: they must never be newline-translated.
+* text=auto eol=lf
+
+*.java   text eol=lf
+*.xml    text eol=lf
+*.md     text eol=lf
+*.sh     text eol=lf
+*.cmd    text eol=crlf
+
+*.seg    binary
+*.jar    binary
