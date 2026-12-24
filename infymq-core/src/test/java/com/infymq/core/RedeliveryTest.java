@@ -204,4 +204,49 @@ class RedeliveryTest {
             assertEquals(2, manager.runHousekeeping());
         }
     }
+
+    @Test
+    @DisplayName("a redelivery is not counted as a second arrival")
+    void redeliveryDoesNotInflateTheArrivalCount() throws IOException {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(queueWith(5, null));
+            long id = manager.put(ORDERS, bytes("one"));
+
+            Message first = manager.get(ORDERS).orElseThrow();
+            manager.negativeAcknowledge(ORDERS, first.id());
+            Message again = manager.get(ORDERS).orElseThrow();
+            assertEquals(1, again.redeliveryCount());
+            assertTrue(manager.acknowledge(ORDERS, again.id()));
+
+            QueueManager.QueueStats stats = manager.queueStats(ORDERS).orElseThrow();
+            assertEquals(1, stats.totalEnqueued(),
+                    "one message arrived once, however many times it was delivered");
+            assertEquals(1, stats.totalAcknowledged());
+            assertEquals(0, stats.depth());
+            assertEquals(0, stats.inFlight());
+            assertEquals(id, again.id());
+        }
+    }
+
+    @Test
+    @DisplayName("the arrival count survives a restart unchanged by a redelivery")
+    void arrivalCountIsStableAcrossRestart() throws IOException {
+        long enqueuedBefore;
+        try (QueueManager manager = open()) {
+            manager.defineQueue(queueWith(5, null));
+            manager.put(ORDERS, bytes("one"));
+            Message delivered = manager.get(ORDERS).orElseThrow();
+            manager.negativeAcknowledge(ORDERS, delivered.id());
+            enqueuedBefore = manager.queueStats(ORDERS).orElseThrow().totalEnqueued();
+        }
+
+        // The log now holds a put and a redeliver; replaying them must reach the same count.
+        try (QueueManager manager = open()) {
+            assertEquals(enqueuedBefore, manager.queueStats(ORDERS).orElseThrow().totalEnqueued(),
+                    "statistics must not change just because the broker was restarted");
+            assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth());
+            assertEquals(1, manager.get(ORDERS).orElseThrow().redeliveryCount(),
+                    "and the backout count must still be remembered");
+        }
+    }
 }

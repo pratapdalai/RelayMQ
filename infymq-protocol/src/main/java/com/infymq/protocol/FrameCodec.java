@@ -56,7 +56,10 @@ public final class FrameCodec {
                 WireFormat.writeMap(out, c.properties());
                 WireFormat.writeBytes(out, c.body());
             }
-            case Command.Get c -> WireFormat.writeString(out, c.queue());
+            case Command.Get c -> {
+                    WireFormat.writeString(out, c.queue());
+                    out.writeLong(c.waitMillis());
+                }
             case Command.Ack c -> {
                 WireFormat.writeString(out, c.queue());
                 out.writeLong(c.messageId());
@@ -171,7 +174,15 @@ public final class FrameCodec {
                 yield new Command.Put(queue, priority, ttl, txnId, properties,
                         WireFormat.readBytes(in, "put.body", Protocol.MAX_BODY_BYTES));
             }
-            case Command.CODE_GET -> new Command.Get(WireFormat.readString(in, "get.queue"));
+            case Command.CODE_GET -> {
+                String queue = WireFormat.readString(in, "get.queue");
+                WireFormat.require(in, Long.BYTES, "get.waitMillis");
+                long waitMillis = in.readLong();
+                if (waitMillis < 0) {
+                    throw new ProtocolException("get.waitMillis: negative wait " + waitMillis);
+                }
+                yield new Command.Get(queue, waitMillis);
+            }
             case Command.CODE_ACK -> {
                 String queue = WireFormat.readString(in, "ack.queue");
                 WireFormat.require(in, Long.BYTES * 2, "ack.ids");

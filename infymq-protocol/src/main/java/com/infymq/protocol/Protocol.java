@@ -23,8 +23,16 @@ package com.infymq.protocol;
  */
 public final class Protocol {
 
-    /** The only protocol version this build speaks. */
-    public static final int VERSION = 1;
+    /**
+     * The only protocol version this build speaks.
+     *
+     * <p>Version 2 added a wait to {@code Get}, so a consumer can ask the broker to hold the
+     * request open until a message arrives instead of asking again in a loop. That changed an
+     * existing command's payload rather than adding a new code, which is why it is a version bump:
+     * a version 1 client is refused at the handshake with a clear reason, rather than having its
+     * {@code Get} misread.
+     */
+    public static final int VERSION = 2;
 
     /** Bytes of frame header after the length prefix: type, flags, correlation id. */
     public static final int HEADER_BYTES = 6;

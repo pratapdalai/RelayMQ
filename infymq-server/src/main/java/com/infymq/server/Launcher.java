@@ -57,7 +57,7 @@ public final class Launcher {
         WriteAheadLog.Config walConfig = new WriteAheadLog.Config(
                 syncPolicy, 64L * 1024 * 1024, syncPolicy == SyncPolicy.INTERVAL ? 100 : 0);
         ServerConfig serverConfig = new ServerConfig(bindAddress, port, 1, 0, 4,
-                Duration.ofSeconds(5), Protocol.MAX_FRAME_BYTES);
+                Duration.ofSeconds(5), Protocol.MAX_FRAME_BYTES, Duration.ofSeconds(30));
 
         if (syncPolicy != SyncPolicy.ALWAYS) {
             System.err.println("WARNING: --sync " + syncPolicy

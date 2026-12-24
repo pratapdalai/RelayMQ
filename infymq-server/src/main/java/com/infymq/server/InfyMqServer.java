@@ -58,6 +58,7 @@ public final class InfyMqServer implements AutoCloseable {
 
     private final ServerConfig config;
     private final CommandHandler commands;
+    private final CommandDispatcher dispatcher;
     private final QueueManager manager;
 
     private final EventLoopGroup acceptors;
@@ -82,6 +83,10 @@ public final class InfyMqServer implements AutoCloseable {
             thread.setDaemon(true);
             return thread;
         });
+        // Parked requests are woken on broker threads, and timed out by the housekeeping scheduler:
+        // completing a timeout is a few microseconds of work and does not deserve a pool of its own.
+        this.dispatcher = new CommandDispatcher(manager, commands, brokerThreads, housekeeping,
+                config.maxGetWait().toMillis());
     }
 
     /**
@@ -127,7 +132,7 @@ public final class InfyMqServer implements AutoCloseable {
                                 .addLast("frameEncoder", new ResponseFrameEncoder())
                                 // On the broker pool, not the I/O pool: this one blocks on disk.
                                 .addLast(brokerThreads, "broker",
-                                        new BrokerChannelHandler(commands));
+                                        new BrokerChannelHandler(dispatcher));
                     }
                 });
 
@@ -172,6 +177,11 @@ public final class InfyMqServer implements AutoCloseable {
         return config.bindAddress();
     }
 
+    /** How many consumer requests are currently parked waiting for a message. */
+    public int parkedRequests() {
+        return dispatcher.parkedRequests();
+    }
+
     public boolean isRunning() {
         return serverChannel != null && serverChannel.isActive();
     }
@@ -188,6 +198,9 @@ public final class InfyMqServer implements AutoCloseable {
             return;
         }
         closed = true;
+        // Release parked requests before the scheduler goes, or they would wait out their timeouts
+        // against a scheduler that will never run them.
+        dispatcher.close();
         housekeeping.shutdownNow();
         if (serverChannel != null) {
             serverChannel.close().syncUninterruptibly();

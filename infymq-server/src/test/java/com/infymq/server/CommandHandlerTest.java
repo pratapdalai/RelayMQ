@@ -72,7 +72,7 @@ class CommandHandlerTest {
     void refusesCommandsBeforeConnect() {
         assertEquals(ErrorCode.NOT_CONNECTED, errorCodeOf(handler.handle(session, new Command.Ping())));
         assertEquals(ErrorCode.NOT_CONNECTED,
-                errorCodeOf(handler.handle(session, new Command.Get(ORDERS))));
+                errorCodeOf(handler.handle(session, Command.Get.immediate(ORDERS))));
     }
 
     @Test
@@ -114,7 +114,7 @@ class CommandHandlerTest {
                 new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of("k", "v"), bytes("order-1")));
         long messageId = assertInstanceOf(Response.PutAccepted.class, put).messageId();
 
-        Response got = handler.handle(session, new Command.Get(ORDERS));
+        Response got = handler.handle(session, Command.Get.immediate(ORDERS));
         Response.Delivered delivered = assertInstanceOf(Response.Delivered.class, got);
         assertEquals(messageId, delivered.messageId());
         assertEquals("order-1", new String(delivered.body(), StandardCharsets.UTF_8));
@@ -131,7 +131,7 @@ class CommandHandlerTest {
     void emptyQueueAnswersNoMessage() {
         connectAndDefineOrders();
 
-        assertInstanceOf(Response.NoMessage.class, handler.handle(session, new Command.Get(ORDERS)));
+        assertInstanceOf(Response.NoMessage.class, handler.handle(session, Command.Get.immediate(ORDERS)));
     }
 
     @Test
@@ -140,7 +140,7 @@ class CommandHandlerTest {
         handler.handle(session, new Command.Connect(Protocol.VERSION, "test"));
 
         assertEquals(ErrorCode.UNKNOWN_QUEUE,
-                errorCodeOf(handler.handle(session, new Command.Get("NO.SUCH.QUEUE"))));
+                errorCodeOf(handler.handle(session, Command.Get.immediate("NO.SUCH.QUEUE"))));
         assertEquals(ErrorCode.UNKNOWN_QUEUE, errorCodeOf(handler.handle(session,
                 new Command.Put("NO.SUCH.QUEUE", (byte) 4, 0L, 0L, Map.of(), bytes("x")))));
     }
@@ -160,7 +160,7 @@ class CommandHandlerTest {
         connectAndDefineOrders();
         long messageId = ((Response.PutAccepted) handler.handle(session,
                 new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of(), bytes("slow")))).messageId();
-        handler.handle(session, new Command.Get(ORDERS));
+        handler.handle(session, Command.Get.immediate(ORDERS));
 
         clock.advance(Duration.ofSeconds(31));
         // Reclaim through housekeeping rather than another Get: a Get would reclaim the lapsed
@@ -185,12 +185,12 @@ class CommandHandlerTest {
         handler.handle(session, new Command.Put(ORDERS, (byte) 4, 0L, txnId, Map.of(), bytes("a")));
         handler.handle(session, new Command.Put(ORDERS, (byte) 4, 0L, txnId, Map.of(), bytes("b")));
 
-        assertInstanceOf(Response.NoMessage.class, handler.handle(session, new Command.Get(ORDERS)),
+        assertInstanceOf(Response.NoMessage.class, handler.handle(session, Command.Get.immediate(ORDERS)),
                 "uncommitted puts must not be deliverable");
 
         assertInstanceOf(Response.Ok.class,
                 handler.handle(session, new Command.CommitTransaction(txnId)));
-        assertInstanceOf(Response.Delivered.class, handler.handle(session, new Command.Get(ORDERS)));
+        assertInstanceOf(Response.Delivered.class, handler.handle(session, Command.Get.immediate(ORDERS)));
     }
 
     @Test
@@ -203,7 +203,7 @@ class CommandHandlerTest {
 
         assertInstanceOf(Response.Ok.class,
                 handler.handle(session, new Command.RollbackTransaction(txnId)));
-        assertInstanceOf(Response.NoMessage.class, handler.handle(session, new Command.Get(ORDERS)));
+        assertInstanceOf(Response.NoMessage.class, handler.handle(session, Command.Get.immediate(ORDERS)));
     }
 
     @Test
@@ -246,7 +246,7 @@ class CommandHandlerTest {
     void disconnectReleasesEverythingTheSessionHeld() {
         connectAndDefineOrders();
         handler.handle(session, new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of(), bytes("held")));
-        handler.handle(session, new Command.Get(ORDERS));
+        handler.handle(session, Command.Get.immediate(ORDERS));
         long txnId = ((Response.TransactionBegun) handler.handle(session,
                 new Command.BeginTransaction())).txnId();
         handler.handle(session, new Command.Put(ORDERS, (byte) 4, 0L, txnId, Map.of(), bytes("pending")));
@@ -257,11 +257,11 @@ class CommandHandlerTest {
         Session next = new Session();
         handler.handle(next, new Command.Connect(Protocol.VERSION, "next"));
         Response.Delivered redelivered = assertInstanceOf(Response.Delivered.class,
-                handler.handle(next, new Command.Get(ORDERS)));
+                handler.handle(next, Command.Get.immediate(ORDERS)));
         assertEquals("held", new String(redelivered.body(), StandardCharsets.UTF_8));
         assertEquals(1, redelivered.redeliveryCount(),
                 "the consumer that vanished counts as one failed attempt");
-        assertInstanceOf(Response.NoMessage.class, handler.handle(next, new Command.Get(ORDERS)),
+        assertInstanceOf(Response.NoMessage.class, handler.handle(next, Command.Get.immediate(ORDERS)),
                 "the uncommitted transactional put must not have survived the disconnect");
         assertEquals(0, manager.openTransactionCount());
     }

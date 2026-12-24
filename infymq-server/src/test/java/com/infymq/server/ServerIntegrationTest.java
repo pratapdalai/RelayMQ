@@ -148,14 +148,14 @@ class ServerIntegrationTest {
             long messageId = assertInstanceOf(Response.PutAccepted.class, put).messageId();
 
             Response.Delivered delivered = assertInstanceOf(Response.Delivered.class,
-                    client.send(new Command.Get(ORDERS)));
+                    client.send(Command.Get.immediate(ORDERS)));
             assertEquals(messageId, delivered.messageId());
             assertArrayEquals(bytes("order-4711"), delivered.body());
             assertEquals("abc-123", delivered.properties().get("correlationId"));
 
             assertInstanceOf(Response.Ok.class,
                     client.send(new Command.Ack(ORDERS, messageId, 0L)));
-            assertInstanceOf(Response.NoMessage.class, client.send(new Command.Get(ORDERS)));
+            assertInstanceOf(Response.NoMessage.class, client.send(Command.Get.immediate(ORDERS)));
         }
     }
 
@@ -168,7 +168,7 @@ class ServerIntegrationTest {
             producer.send(new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of(), bytes("hello")));
 
             Response.Delivered delivered = assertInstanceOf(Response.Delivered.class,
-                    consumer.send(new Command.Get(ORDERS)));
+                    consumer.send(Command.Get.immediate(ORDERS)));
 
             assertArrayEquals(bytes("hello"), delivered.body());
         }
@@ -187,7 +187,7 @@ class ServerIntegrationTest {
             client.send(new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of(), large));
 
             Response.Delivered delivered = assertInstanceOf(Response.Delivered.class,
-                    client.send(new Command.Get(ORDERS)));
+                    client.send(Command.Get.immediate(ORDERS)));
 
             assertArrayEquals(large, delivered.body(),
                     "a two megabyte body must survive framing in both directions");
@@ -202,7 +202,7 @@ class ServerIntegrationTest {
             client.send(new Command.Put(ORDERS, (byte) 1, 0L, 0L, Map.of(), bytes("bulk")));
             client.send(new Command.Put(ORDERS, (byte) 9, 0L, 0L, Map.of(), bytes("urgent")));
 
-            Response.Delivered first = (Response.Delivered) client.send(new Command.Get(ORDERS));
+            Response.Delivered first = (Response.Delivered) client.send(Command.Get.immediate(ORDERS));
 
             assertArrayEquals(bytes("urgent"), first.body());
         }
@@ -220,13 +220,13 @@ class ServerIntegrationTest {
             client.send(new Command.Put(ORDERS, (byte) 4, 0L, txnId, Map.of(), bytes("a")));
             client.send(new Command.Put(ORDERS, (byte) 4, 0L, txnId, Map.of(), bytes("b")));
 
-            assertInstanceOf(Response.NoMessage.class, observer.send(new Command.Get(ORDERS)),
+            assertInstanceOf(Response.NoMessage.class, observer.send(Command.Get.immediate(ORDERS)),
                     "another client must not see uncommitted work");
 
             assertInstanceOf(Response.Ok.class, client.send(new Command.CommitTransaction(txnId)));
 
-            assertInstanceOf(Response.Delivered.class, observer.send(new Command.Get(ORDERS)));
-            assertInstanceOf(Response.Delivered.class, observer.send(new Command.Get(ORDERS)));
+            assertInstanceOf(Response.Delivered.class, observer.send(Command.Get.immediate(ORDERS)));
+            assertInstanceOf(Response.Delivered.class, observer.send(Command.Get.immediate(ORDERS)));
         }
     }
 
@@ -254,7 +254,7 @@ class ServerIntegrationTest {
         }
 
         TestClient dying = client("dying-consumer");
-        assertInstanceOf(Response.Delivered.class, dying.send(new Command.Get(ORDERS)));
+        assertInstanceOf(Response.Delivered.class, dying.send(Command.Get.immediate(ORDERS)));
         dying.close();
 
         // The server handles the disconnect on another thread, so wait for it rather than assume.
@@ -263,7 +263,7 @@ class ServerIntegrationTest {
 
         try (TestClient next = client("next-consumer")) {
             Response.Delivered redelivered = assertInstanceOf(Response.Delivered.class,
-                    next.send(new Command.Get(ORDERS)));
+                    next.send(Command.Get.immediate(ORDERS)));
             assertArrayEquals(bytes("work"), redelivered.body());
             assertEquals(1, redelivered.redeliveryCount());
         }
@@ -284,7 +284,7 @@ class ServerIntegrationTest {
         awaitTrue("the abandoned transaction to be rolled back", () -> manager.openTransactionCount() == 0);
 
         try (TestClient next = client("next")) {
-            assertInstanceOf(Response.NoMessage.class, next.send(new Command.Get(ORDERS)));
+            assertInstanceOf(Response.NoMessage.class, next.send(Command.Get.immediate(ORDERS)));
         }
     }
 
@@ -424,7 +424,7 @@ class ServerIntegrationTest {
 
         try (TestClient client = client("after-restart")) {
             Response.Delivered delivered = assertInstanceOf(Response.Delivered.class,
-                    client.send(new Command.Get(ORDERS)));
+                    client.send(Command.Get.immediate(ORDERS)));
             assertArrayEquals(bytes("persisted"), delivered.body());
         }
     }

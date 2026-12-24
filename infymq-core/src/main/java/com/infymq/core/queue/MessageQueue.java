@@ -69,6 +69,24 @@ public final class MessageQueue {
      *                               a message twice or an id was reused
      */
     public void enqueue(Message message) {
+        makeReady(message);
+        totalEnqueued++;
+    }
+
+    /**
+     * Makes a message available again without counting it as a new arrival.
+     *
+     * <p>This is how a redelivery re-seats a message. It matters for more than tidiness: a
+     * redelivery that counted as an arrival would leave {@code totalEnqueued} permanently ahead of
+     * {@code totalAcknowledged}, so a queue that had ever redelivered anything would report
+     * outstanding work forever, even once every message had been acknowledged. That is precisely
+     * the queue an operator is watching, and the number has to be trustworthy there.
+     */
+    public void requeue(Message message) {
+        makeReady(message);
+    }
+
+    private void makeReady(Message message) {
         long id = message.id();
         if (readyById.containsKey(id) || inFlight.containsKey(id)) {
             throw new IllegalStateException(
@@ -76,7 +94,6 @@ public final class MessageQueue {
         }
         ready.add(message);
         readyById.put(id, message);
-        totalEnqueued++;
     }
 
     /**

@@ -69,9 +69,11 @@ public final class InfyMqClient implements AutoCloseable {
 
     private static final Logger LOG = Logger.getLogger(InfyMqClient.class.getName());
 
-    /** How often {@link #receive} asks again while waiting. */
+    /** Floor on the wait asked of the broker, so a tiny request timeout still asks for something. */
     private static final Duration POLL_MINIMUM = Duration.ofMillis(10);
-    private static final Duration POLL_MAXIMUM = Duration.ofMillis(250);
+
+    /** Kept back from the request timeout, so a parked request is never abandoned at its own deadline. */
+    private static final Duration WAIT_HEADROOM = Duration.ofSeconds(2);
 
     private final ClientConfig config;
     private final EventLoopGroup group;
@@ -465,10 +467,11 @@ public final class InfyMqClient implements AutoCloseable {
     /**
      * Takes the next message, or returns empty at once if the queue has nothing ready.
      *
-     * <p>The message is leased to this client until it is acknowledged or the lease lapses.
+     * <p>Does not wait; {@link #receive(String, Duration)} is the one that does. The message is
+     * leased to this client until it is acknowledged or the lease lapses.
      */
     public Optional<InfyMqMessage> get(String queue) {
-        Response response = send(new Command.Get(queue));
+        Response response = send(Command.Get.immediate(queue));
         if (response instanceof Response.NoMessage) {
             return Optional.empty();
         }
@@ -478,33 +481,58 @@ public final class InfyMqClient implements AutoCloseable {
     /**
      * Waits up to {@code timeout} for a message.
      *
-     * <p>Implemented by asking repeatedly, backing off between attempts. The protocol has no
-     * long-poll yet, so this is honest about being a poll rather than pretending to be a
-     * subscription; when the broker grows a waiting {@code Get}, this method's contract will not
-     * change, only its cost.
+     * <p>The broker holds the request open rather than being asked again in a loop, so an idle
+     * consumer costs one parked request and a message is handed over the moment it arrives. A
+     * {@code timeout} longer than one request allows is served by asking again, which is invisible
+     * to the caller.
      */
     public Optional<InfyMqMessage> receive(String queue, Duration timeout) {
         long deadline = System.nanoTime() + timeout.toNanos();
-        long waitMillis = POLL_MINIMUM.toMillis();
-
         while (true) {
-            Optional<InfyMqMessage> message = get(queue);
+            long remainingMillis = (deadline - System.nanoTime()) / 1_000_000;
+            if (remainingMillis <= 0) {
+                return Optional.empty();
+            }
+            Optional<InfyMqMessage> message = waitForMessage(queue, remainingMillis);
             if (message.isPresent()) {
                 return message;
             }
-            long remaining = deadline - System.nanoTime();
-            if (remaining <= 0) {
-                return Optional.empty();
-            }
-            long sleepFor = Math.min(waitMillis, Math.max(1, remaining / 1_000_000));
-            try {
-                Thread.sleep(sleepFor);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return Optional.empty();
-            }
-            waitMillis = Math.min(POLL_MAXIMUM.toMillis(), waitMillis * 2);
         }
+    }
+
+    /**
+     * Waits indefinitely for a message.
+     *
+     * <p>What {@code MessageConsumer.receive()} needs. Returns empty only if the client is closed or
+     * the waiting thread is interrupted, since otherwise there is nothing to report.
+     */
+    public Optional<InfyMqMessage> receive(String queue) {
+        while (!closed && !Thread.currentThread().isInterrupted()) {
+            Optional<InfyMqMessage> message = waitForMessage(queue, Long.MAX_VALUE);
+            if (message.isPresent()) {
+                return message;
+            }
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * One parked request, for at most as long as this client will wait for any answer.
+     *
+     * <p>The wait asked of the broker is kept below the request timeout on purpose. If they were
+     * equal, a request the broker was still legitimately holding would be abandoned by the client at
+     * the same moment, and every idle consumer would see a spurious timeout.
+     */
+    private Optional<InfyMqMessage> waitForMessage(String queue, long remainingMillis) {
+        long headroomMillis = Math.max(POLL_MINIMUM.toMillis(),
+                config.requestTimeout().toMillis() - WAIT_HEADROOM.toMillis());
+        long waitMillis = Math.min(remainingMillis, headroomMillis);
+
+        Response response = send(new Command.Get(queue, waitMillis));
+        if (response instanceof Response.NoMessage) {
+            return Optional.empty();
+        }
+        return Optional.of(toMessage(expect(response, Response.Delivered.class)));
     }
 
     /**

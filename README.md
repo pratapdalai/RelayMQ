@@ -2,10 +2,10 @@
 
 A durable, transactional message queuing broker.
 
-This is **milestone 1: the durable core**. It is the part that everything else depends on and the
-part that cannot be retrofitted — a write-ahead log, crash-safe queue state, and local
-transactions. There is no network listener, no clustering, and no admin console yet; see
-[Roadmap](#roadmap).
+Through **milestone 4** it has a durable core, a binary wire protocol with a Netty listener, a Java
+client, and a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
+without being rewritten. There is no security, clustering or admin console yet; see
+[Roadmap](#roadmap). It is not wire-compatible with IBM MQ and does not try to be.
 
 ## What it guarantees today
 
@@ -26,6 +26,9 @@ needing exactly-once deduplicate on `Message.id()`, which is stable across redel
 
 ```
   application
+       |
+  jakarta.jms interfaces                                   infymq-jms
+  Connection / Session / Producer / Consumer
        |
   InfyMqClient / ClientTransaction                         infymq-client
   reconnection, correlation, session epoch
@@ -51,8 +54,9 @@ needing exactly-once deduplicate on `Message.id()`, which is stable across redel
                                         framing, CRC32C, torn tails
 ```
 
-Three modules, in dependency order: `infymq-core` knows nothing of the network, `infymq-protocol`
-knows nothing of the broker, and `infymq-server` joins them.
+Five modules, in dependency order: `infymq-core` knows nothing of the network, `infymq-protocol`
+knows nothing of the broker, `infymq-server` joins them, `infymq-client` speaks the protocol, and
+`infymq-jms` maps Jakarta Messaging onto the client. Each depends only on the ones above it.
 
 **Everything durable is written and forced before it is visible.** In-memory state is never ahead
 of disk. Disk ahead of memory is fine and is exactly what recovery resolves.
@@ -124,7 +128,7 @@ Response codes have the high bit set, so a captured frame is obviously a request
 | `Connect` | `Connected`, or `Error(UNSUPPORTED_VERSION)` |
 | `DefineQueue` | `Ok`, or `Error(QUEUE_EXISTS)` |
 | `Put` | `PutAccepted(messageId)` |
-| `Get` | `Delivered`, or `NoMessage` |
+| `Get(queue, waitMillis)` | `Delivered`, or `NoMessage` once the wait runs out |
 | `Ack` / `Nack` | `Ok`, or `Error(LEASE_LAPSED)` |
 | `BeginTransaction` | `TransactionBegun(txnId)` |
 | `CommitTransaction` / `RollbackTransaction` | `Ok` |
@@ -143,6 +147,12 @@ Rules worth stating:
   error, so nothing after it can be trusted to be a frame boundary — but the client is told what was
   wrong first, because a dropped connection is indistinguishable from a network fault.
 - **`NoMessage` is not an error.** An empty queue is a normal outcome.
+- **A `Get` may wait on the server.** With a positive `waitMillis` the server parks the request and
+  answers the moment a message arrives on that queue, rather than making the client poll. One
+  delivery pump per queue serialises the parked requests, so two waiting consumers cannot be handed
+  the same message. A consumer that gives up and a message that arrives can still race; the server
+  hands such a message straight back for redelivery rather than dropping it. `waitMillis = 0` is the
+  immediate form, which is what `receiveNoWait()` needs.
 - **Every length is bounds-checked.** Each one is a number a client chose; a declared length longer
   than the frame is refused before anything is allocated for it.
 
@@ -170,7 +180,7 @@ java -cp "infymq-server/target/classes:infymq-protocol/target/classes:infymq-cor
 
 Every default is the one that cannot lose a message or expose a queue by accident. **Binding beyond
 loopback exposes an unauthenticated broker** — there is no TLS, authentication or authorization yet,
-so that bind logs a warning and should wait for milestone 4.
+so that bind logs a warning and should wait for milestone 5.
 
 ## Using the client
 
@@ -247,6 +257,83 @@ result in practice is a great deal of code that catches and swallows.
 | `RequestTimeoutException` | The broker did not answer in time. |
 | `SessionLostException` | A reconnection invalidated this transaction or message. |
 
+## Using JMS
+
+`infymq-jms` is a Jakarta Messaging 3.1 provider, so an application written against `jakarta.jms`
+runs on INFYMQ without knowing what is underneath it.
+
+```java
+ConnectionFactory factory = new InfyMqConnectionFactory("localhost", 7999);
+
+try (Connection connection = factory.createConnection()) {
+    Session session = connection.createSession(Session.SESSION_TRANSACTED);
+    Queue payments = session.createQueue("PAYMENTS");
+
+    TextMessage message = session.createTextMessage("payment 1");
+    message.setStringProperty("account", "ACC-1");
+    session.createProducer(payments).send(message);
+    session.commit();                    // nothing is visible before this
+
+    connection.start();                  // delivery starts here, not before
+    session.createConsumer(payments).setMessageListener(received -> handle(received));
+}
+```
+
+A queue has to exist before JMS can use it; JMS has no way to create one, so define queues with
+`infymq-client` or the broker's own configuration first.
+
+### What is supported
+
+Point-to-point queues, `TextMessage` and `BytesMessage`, priority, time to live, transacted
+sessions, `AUTO_ACKNOWLEDGE`, `CLIENT_ACKNOWLEDGE` and `DUPS_OK_ACKNOWLEDGE`, synchronous
+`receive()`, `MessageListener`, `start()`/`stop()` gating, `recover()`, and messages copied in from
+another provider.
+
+### What is refused, and why
+
+Refused with a `JMSException` carrying `INFYMQ-UNSUPPORTED` and a sentence saying why — never
+silently ignored, because an application that is told nothing assumes it got what it asked for.
+
+| Not supported | Why |
+|---|---|
+| Topics, durable and shared subscriptions | There is no topic store, no subscription state and no fan-out; emulating them would mean dropping the guarantees the API promises. |
+| Message selectors | The broker cannot filter, so a selector could only be applied after delivery — which would consume messages meant for another consumer. |
+| `QueueBrowser` | No command reads a message without leasing it, so browsing would take messages away from real consumers. |
+| `ObjectMessage` | It would deserialise whatever a sender put on a queue. Serialise into a `BytesMessage` instead. |
+| `MapMessage`, `StreamMessage` | The wire format carries bytes and string properties; `BytesMessage` covers it. |
+| Temporary destinations | The broker has no queue whose life is tied to a connection. |
+| `JMSContext` | The simplified API hides when an acknowledgement is sent, which is the thing worth seeing. |
+| Asynchronous send, delivery delay | The broker makes a message available as soon as it is logged, and this provider sends on the caller's thread. |
+| `createConnection(user, password)` | The broker does not authenticate yet. Accepting credentials and not checking them would let an application believe its queues were protected. |
+
+### Delivery mode against a per-queue store
+
+JMS picks persistence per message; INFYMQ fixes it per queue. The two meet like this:
+
+- `NON_PERSISTENT` to a persistent queue is **accepted**. Being stored more durably than asked for
+  harms nobody and the specification permits it.
+- `PERSISTENT` to a non-persistent queue is **refused**, with `INFYMQ-DURABILITY`. Accepting it
+  would lose messages on a restart that the sender was told would survive one.
+
+### Where the lease shows through
+
+INFYMQ leases a message and expects the acknowledgement before the lease lapses, so each JMS
+acknowledge mode becomes a policy for when that acknowledgement is sent:
+
+| Mode | When the broker is told |
+|---|---|
+| `AUTO_ACKNOWLEDGE`, `DUPS_OK_ACKNOWLEDGE` | As the message is handed over: on return from `receive`, or after `onMessage` returns normally. A listener that throws does not acknowledge, so the message is redelivered. |
+| `CLIENT_ACKNOWLEDGE` | On `Message.acknowledge()`, which settles every message the session has delivered — not just that one. |
+| `SESSION_TRANSACTED` | On `commit()`. `rollback()` returns the messages for redelivery with their backout counts advanced. |
+
+In every mode the lease is the limit. An application that holds a message past the queue's
+visibility timeout will see it redelivered and its late acknowledgement refused; that is the
+broker's contract and this provider does not hide it.
+
+An indefinite `receive()` is made of bounded waits of five seconds, so that `close()` can bring a
+blocked receive back — the broker cannot cancel a request it has already parked. Closing therefore
+returns a blocked `receive()` within five seconds at worst.
+
 ## Using the core directly
 
 ```java
@@ -279,7 +366,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 51 tests
+mvn test        # 196 tests
 mvn package
 ```
 
@@ -289,7 +376,10 @@ machine-specific and untracked.
 
 ## Tests
 
-51 tests, with the weight on the failure cases rather than the happy path:
+196 tests, with the weight on the failure cases rather than the happy path. Every suite above
+`infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
+framing, correlation, and what happens when a connection drops — exactly the things a stub would be
+written to agree with.
 
 | Suite | Covers |
 |-------|--------|
@@ -297,18 +387,27 @@ machine-specific and untracked.
 | `LogSegmentTest` | framing, torn-tail truncation, zero-filled tails, mid-segment corruption, foreign files |
 | `QueueManagerTest` | put/get/acknowledge, priority and FIFO ordering, transaction visibility, expiry |
 | `RecoveryTest` | every test kills the broker with `stopAbruptly()` — no clean shutdown, nothing forced on the way out |
-| `RedeliveryTest` | lapsed leases, acknowledgement after a lapse, poison messages, dead-letter atomicity across a crash |
+| `RedeliveryTest` | lapsed leases, acknowledgement after a lapse, poison messages, dead-letter atomicity across a crash, arrival counts that a redelivery must not inflate |
+| `FrameCodecTest` | every command and response round-tripped, truncated frames, declared lengths that exceed the frame |
+| `CommandHandlerTest` | one command at a time, with no Netty in the way |
+| `ServerIntegrationTest` | real sockets: ordering per connection, malformed frames, what a disconnect releases |
+| `LongPollTest` | parked requests: delivery on arrival, timeout, disconnect, two consumers on one queue, no leaked waiters |
+| `InfyMqClientTest` | pipelining, correlation, timeouts, statistics |
+| `ClientTransactionTest` | isolation between clients, rollback on an unresolved close |
+| `ClientReconnectionTest` | a broker killed mid-flight: session epoch, refused stale work, held messages returned |
+| `ReconnectPolicyTest` | backoff arithmetic, including the bounds |
+| `JmsMessagingTest` | round trips, the headers the provider owns, read-only received messages, the durability refusal, foreign messages, every refusal carrying a reason |
+| `JmsAcknowledgementTest` | *when* the acknowledgement actually reaches the broker, in each mode — the tests most likely to catch a provider that looks right |
+| `JmsListenerTest` | asynchronous delivery, a listener that throws, `start()`/`stop()` gating, closing a blocked receive |
 
-`RecoveryTest` is the suite that matters. A clean `close()` rolls transactions back and forces the
-log, so reopening after one proves very little; reopening after a kill proves the guarantee.
+`RecoveryTest` is the suite that matters most. A clean `close()` rolls transactions back and forces
+the log, so reopening after one proves very little; reopening after a kill proves the guarantee.
 
 ## Roadmap
 
-Milestones 1 to 3 are complete. In dependency order:
+Milestones 1 to 4 are complete: the durable core, the wire protocol and listener, the Java client,
+and the Jakarta Messaging provider. In dependency order, what is left:
 
-4. **JMS 3.0 provider.** `ConnectionFactory`, `Session`, `MessageProducer` and `MessageConsumer` over
-   `infymq-client`, which is what gets INFYMQ into existing enterprise applications without them
-   rewriting anything. Wants a long-polling `Get` first, so `MessageConsumer.receive()` is not a spin.
 5. **Security.** TLS, authentication, and per-queue authorization. Needed before the broker is bound
    anywhere but loopback, and the reason the default bind is what it is.
 6. **Operations.** Admin CLI and a control-plane API over the queue statistics already collected;
@@ -326,3 +425,9 @@ Milestones 1 to 3 are complete. In dependency order:
 - The log is never pruned, so the data directory grows without bound.
 - An `IOException` from the log is treated as fatal by convention but not yet enforced — the queue
   manager should latch into a failed state and refuse further work.
+- A JMS queue must be defined before it can be used; the JMS API cannot create one.
+- A JMS consumer sees a message redelivered if it holds it past the queue's visibility timeout. The
+  provider cannot extend a lease, because the protocol has no command to extend one.
+- `Connection.stop()` does not wait for a listener already inside `onMessage` to return before it
+  reports the connection stopped.
+- The provider has not been run against the Jakarta Messaging TCK; the suites here are our own.

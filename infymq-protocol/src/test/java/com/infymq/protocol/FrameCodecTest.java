@@ -62,7 +62,7 @@ class FrameCodecTest {
                 roundTrip(new Command.Connect(1, "reporting-service")));
         assertEquals(new Command.DefineQueue("ORDERS", true, 5, "ORDERS.DLQ", 30_000L),
                 roundTrip(new Command.DefineQueue("ORDERS", true, 5, "ORDERS.DLQ", 30_000L)));
-        assertEquals(new Command.Get("ORDERS"), roundTrip(new Command.Get("ORDERS")));
+        assertEquals(Command.Get.immediate("ORDERS"), roundTrip(Command.Get.immediate("ORDERS")));
         assertEquals(new Command.Ack("ORDERS", 42L, 7L), roundTrip(new Command.Ack("ORDERS", 42L, 7L)));
         assertEquals(new Command.Nack("ORDERS", 42L), roundTrip(new Command.Nack("ORDERS", 42L)));
         assertEquals(new Command.BeginTransaction(), roundTrip(new Command.BeginTransaction()));

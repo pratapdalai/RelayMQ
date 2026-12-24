@@ -19,6 +19,8 @@ import java.time.Duration;
  * @param brokerThreads      threads running queue manager work, which blocks on fsync
  * @param housekeepingPeriod how often lapsed leases are reclaimed and expired messages dropped
  * @param maxFrameBytes      largest frame accepted from a client
+ * @param maxGetWait         longest a consumer's Get may be held open; a client asking for more
+ *                           is capped at this, so no client can park a request indefinitely
  */
 public record ServerConfig(
         String bindAddress,
@@ -27,7 +29,8 @@ public record ServerConfig(
         int ioThreads,
         int brokerThreads,
         Duration housekeepingPeriod,
-        int maxFrameBytes) {
+        int maxFrameBytes,
+        Duration maxGetWait) {
 
     public static final String LOOPBACK = "127.0.0.1";
     public static final String ALL_INTERFACES = "0.0.0.0";
@@ -50,23 +53,28 @@ public record ServerConfig(
         if (maxFrameBytes < 1024) {
             throw new IllegalArgumentException("maxFrameBytes is implausibly small: " + maxFrameBytes);
         }
+        if (maxGetWait.isNegative() || maxGetWait.isZero()) {
+            throw new IllegalArgumentException("maxGetWait must be positive, got " + maxGetWait);
+        }
     }
 
     /** Loopback on the default port. */
     public static ServerConfig localhost() {
         return new ServerConfig(LOOPBACK, DEFAULT_PORT, 1, 0, 4,
-                Duration.ofSeconds(5), com.infymq.protocol.Protocol.MAX_FRAME_BYTES);
+                Duration.ofSeconds(5), com.infymq.protocol.Protocol.MAX_FRAME_BYTES,
+                Duration.ofSeconds(30));
     }
 
     /** Loopback on an operating-system-chosen port, for tests. */
     public static ServerConfig ephemeral() {
         return new ServerConfig(LOOPBACK, 0, 1, 2, 2,
-                Duration.ofSeconds(1), com.infymq.protocol.Protocol.MAX_FRAME_BYTES);
+                Duration.ofSeconds(1), com.infymq.protocol.Protocol.MAX_FRAME_BYTES,
+                Duration.ofSeconds(30));
     }
 
     public ServerConfig withPort(int port) {
         return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, maxFrameBytes);
+                housekeepingPeriod, maxFrameBytes, maxGetWait);
     }
 
     /**
@@ -75,7 +83,7 @@ public record ServerConfig(
      */
     public ServerConfig exposedOnAllInterfaces() {
         return new ServerConfig(ALL_INTERFACES, port, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, maxFrameBytes);
+                housekeepingPeriod, maxFrameBytes, maxGetWait);
     }
 
     public boolean isExposedBeyondLoopback() {

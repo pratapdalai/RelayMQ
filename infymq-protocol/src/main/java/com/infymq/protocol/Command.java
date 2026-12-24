@@ -100,8 +100,36 @@ public sealed interface Command {
         }
     }
 
-    /** Asks for the next message, leasing it to this client. */
-    record Get(String queue) implements Command {
+    /**
+     * Asks for the next message, leasing it to this client.
+     *
+     * <p>{@code waitMillis} is how long the broker may hold the request open when the queue is
+     * empty. {@link #NO_WAIT} answers immediately, which is what a poller wants; anything else
+     * parks the request until a message arrives or the wait runs out, which is what a consumer
+     * wants and what keeps an idle consumer from spinning.
+     *
+     * <p>The broker caps the wait at its own limit, so a client cannot pin a request open forever.
+     */
+    record Get(String queue, long waitMillis) implements Command {
+
+        /** Answer at once, even if the queue is empty. */
+        public static final long NO_WAIT = 0L;
+
+        public Get {
+            if (waitMillis < 0) {
+                throw new IllegalArgumentException("waitMillis must not be negative, got " + waitMillis);
+            }
+        }
+
+        /** A Get that does not wait. */
+        public static Get immediate(String queue) {
+            return new Get(queue, NO_WAIT);
+        }
+
+        public boolean wantsToWait() {
+            return waitMillis > NO_WAIT;
+        }
+
         @Override
         public byte code() {
             return CODE_GET;

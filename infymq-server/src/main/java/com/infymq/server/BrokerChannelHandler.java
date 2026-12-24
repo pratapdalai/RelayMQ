@@ -33,22 +33,32 @@ public final class BrokerChannelHandler extends SimpleChannelInboundHandler<Fram
      */
     private static final int UNKNOWN_CORRELATION_ID = 0;
 
-    private final CommandHandler commands;
+    private final CommandDispatcher dispatcher;
     private final Session session = new Session();
 
-    public BrokerChannelHandler(CommandHandler commands) {
-        this.commands = commands;
+    public BrokerChannelHandler(CommandDispatcher dispatcher) {
+        this.dispatcher = dispatcher;
     }
 
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, FrameCodec.CommandEnvelope envelope) {
-        Response response = commands.handle(session, envelope.command());
-        ctx.writeAndFlush(new FrameCodec.ResponseEnvelope(envelope.correlationId(), response));
+        // Most commands are answered before this returns. A waiting Get is not, so the answer is
+        // written from whichever thread completes it; Netty moves that onto the event loop itself.
+        dispatcher.dispatch(session, envelope.command())
+                .whenComplete((response, failure) -> {
+                    Response toSend = failure == null
+                            ? response
+                            : new Response.Error(ErrorCode.INTERNAL_ERROR, String.valueOf(failure));
+                    if (ctx.channel().isActive()) {
+                        ctx.writeAndFlush(
+                                new FrameCodec.ResponseEnvelope(envelope.correlationId(), toSend));
+                    }
+                });
     }
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) {
-        commands.onDisconnect(session);
+        dispatcher.onDisconnect(session);
         ctx.fireChannelInactive();
     }
 

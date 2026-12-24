@@ -20,6 +20,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * A queue manager: the unit that owns a set of queues, their log, and the guarantees over both.
@@ -44,6 +47,8 @@ import java.util.TreeMap;
  * writer, group-forceable — anticipates that.
  */
 public final class QueueManager implements AutoCloseable {
+
+    private static final Logger LOG = Logger.getLogger(QueueManager.class.getName());
 
     /** Options for a single put. */
     public record PutOptions(byte priority, Map<String, String> properties, Duration timeToLive, long txnId) {
@@ -92,6 +97,47 @@ public final class QueueManager implements AutoCloseable {
             int inFlight,
             long totalEnqueued,
             long totalAcknowledged) {
+    }
+
+    /**
+     * Told when a message becomes available on a queue.
+     *
+     * <p>Exists so a server can park a consumer's request and wake it the moment there is something
+     * to deliver, instead of having the consumer ask again in a loop.
+     *
+     * <h2>What a listener must not do</h2>
+     *
+     * <p>Listeners are called while the queue manager's lock is held, so one must do no more than
+     * hand the news to another thread. Blocking here stalls every other queue operation, and calling
+     * back into the queue manager would do the work of the whole broker on whichever thread happened
+     * to put a message.
+     */
+    @FunctionalInterface
+    public interface ActivityListener {
+        void onQueueActivity(String queue);
+    }
+
+    private final List<ActivityListener> activityListeners = new CopyOnWriteArrayList<>();
+
+    /** Registers a listener; see {@link ActivityListener} for what it may do. */
+    public void addActivityListener(ActivityListener listener) {
+        activityListeners.add(listener);
+    }
+
+    public void removeActivityListener(ActivityListener listener) {
+        activityListeners.remove(listener);
+    }
+
+    private void fireActivity(String queue) {
+        for (ActivityListener listener : activityListeners) {
+            try {
+                listener.onQueueActivity(queue);
+            } catch (RuntimeException e) {
+                // A broken listener must not fail the put that triggered it: the message is already
+                // durable and the caller is entitled to be told it succeeded.
+                LOG.log(Level.WARNING, "a queue activity listener failed for " + queue, e);
+            }
+        }
     }
 
     private final Path dataDirectory;
@@ -225,7 +271,9 @@ public final class QueueManager implements AutoCloseable {
                     if (existing.isPresent()) {
                         Message m = existing.get();
                         queue.remove(m.id());
-                        queue.enqueue(new Message(m.id(), m.queue(), m.priority(), m.persistent(),
+                        // Re-seated, not newly arrived: replaying the log must not inflate the
+                        // arrival count, or the statistics would change across a restart.
+                        queue.requeue(new Message(m.id(), m.queue(), m.priority(), m.persistent(),
                                 m.enqueueTime(), m.expiryTime(), redeliver.redeliveryCount(),
                                 m.properties(), m.bodyNoCopy()));
                     }
@@ -345,6 +393,7 @@ public final class QueueManager implements AutoCloseable {
                     log.sync();
                 }
                 queue.enqueue(message);
+                fireActivity(queueName);
             } else {
                 Transaction transaction = transactions.require(options.txnId());
                 if (queue.config().persistent()) {
@@ -485,6 +534,9 @@ public final class QueueManager implements AutoCloseable {
             for (Message message : transaction.pendingPuts()) {
                 queues.get(message.queue()).enqueue(message);
             }
+            for (Message message : transaction.pendingPuts()) {
+                fireActivity(message.queue());
+            }
             for (Transaction.PendingAck ack : transaction.pendingAcks()) {
                 queues.get(ack.queue()).acknowledge(ack.messageId());
             }
@@ -592,7 +644,9 @@ public final class QueueManager implements AutoCloseable {
             log.sync();
         }
         queue.takeInFlight(messageId);
-        queue.enqueue(retried);
+        // A redelivery is the same arrival again, not a new one, so the arrival count stands.
+        queue.requeue(retried);
+        fireActivity(queue.name());
     }
 
     /**
@@ -635,6 +689,7 @@ public final class QueueManager implements AutoCloseable {
         }
         source.remove(message.id());
         dlq.enqueue(dead);
+        fireActivity(dlqName);
     }
 
     // ----------------------------------------------------------------------------------------
