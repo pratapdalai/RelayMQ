@@ -2,13 +2,15 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 8** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 9** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
 administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
-replication, and **automatic failover**: a cluster of brokers elects its own leader by consensus, and
-elects another when that one dies. Explicit promotion is still there for the deployments that want a
-fencing agent to decide instead. It is not wire-compatible with IBM MQ and does not try to be.
+replication, **automatic failover** — a cluster of brokers elects its own leader by consensus, and
+elects another when that one dies — and **group commit**, which took durable writes from a few
+hundred a second to several thousand by letting concurrent producers share one disk flush. Explicit
+promotion is still there for the deployments that want a fencing agent to decide instead. It is not
+wire-compatible with IBM MQ and does not try to be.
 
 ## What it guarantees today
 
@@ -29,6 +31,10 @@ fencing agent to decide instead. It is not wire-compatible with IBM MQ and does 
   acknowledged only once the required number of replicas have the record on their own disks. A
   replica's log is byte-identical to its leader's, so promoting one gives a broker that recovers to
   the same state the leader was in.
+- **Concurrent producers do not queue behind each other's disk flushes.** A durable write is
+  acknowledged only once it is forced, but one force serves every record written while it was
+  running, so throughput rises with the number of producers instead of staying flat. See
+  [Throughput](#throughput).
 - **An acknowledged write survives the loss of the leader.** In a cluster, a write is acknowledged
   only once a majority holds it, and only a broker holding everything a majority holds can be
   elected. The two rules together mean the new leader has every record the old one acknowledged —
@@ -204,7 +210,14 @@ Rules worth stating:
 Queue manager operations block on `fsync`, so the server runs three pools: acceptors, I/O threads
 that never touch the broker, and broker threads that are allowed to block. The broker pool pins each
 channel to one thread for its lifetime, so a client's commands take effect in the order it sent
-them. Throughput is bounded by the core's single lock, not by these pools.
+them.
+
+A put blocks its broker thread until its record is forced, so **the size of the broker pool is the
+write concurrency** — not the number of clients connected. It is also how many writes can be
+collected into one disk flush, which makes it the first thing to raise on a busy broker and the
+reason the default is four times the core count rather than the core count: these threads wait on a
+disk, they do not compute. `--broker-threads` sets it. See [Throughput](#throughput) for what it is
+worth in messages a second.
 
 That pinning is why **nothing in the broker may wait by blocking**. A request that blocks its thread
 also stalls every other connection pinned to the same one, and the two places that have to wait — a
@@ -231,6 +244,9 @@ java -cp "infymq-server/target/classes:infymq-protocol/target/classes:infymq-cor
   --sync POLICY   ALWAYS | INTERVAL | NEVER (default: ALWAYS)
   --prune-period MINUTES   how often to discard log records recovery no
                   longer reads, or 'off' (default: 60)
+  --broker-threads N       threads running queue work, which block on fsync
+                  (default: 4x cores, 16 to 64). Also how many writes can
+                  share one disk flush, so it bounds write throughput
 
   --broker-id ID  this broker's name, as replicas are counted by
   --peer ID@HOST:PORT       a member of the cluster, repeated once per
@@ -943,6 +959,132 @@ it the gap, and the replica has to be reseeded from a copy of a data directory. 
 answer than Raft's, which sends a snapshot; it is honest about it rather than shipping records that
 would be filed under the wrong sequences.
 
+## Throughput
+
+Durable messaging is bounded by one thing: how often the disk can be made to promise it has your
+data. Everything else in this broker costs microseconds; an `fsync` costs a millisecond or more. So
+the only way to go faster without giving up the guarantee is to **make one flush do for many
+messages**.
+
+### What it was
+
+Measured first, because "make it faster" is not a claim anybody can check. `Throughput` in the server
+test tree puts messages through the queue manager at a range of producer counts and reports what came
+back:
+
+```
+CASE                           PUTS/SEC PER FSYNC   MEAN ms    p99 ms    MAX ms
+durable, 1 producer                 638      1.0     1.566     3.925   116.876
+durable, 8 producers                722      1.0    11.082   219.943  3225.079
+durable, 32 producers               517      1.0    61.793     4.487 35773.096
+unsynced, 8 producers           104,459        -     0.076     1.171    18.053
+```
+
+Three things in that table. Throughput **did not improve with more producers** — it got slightly
+worse. Every put cost its own flush, whatever else was going on. And the same code with the flush
+taken out ran 160 times faster, which says the disk was essentially the whole cost. The last column
+is the other half of the problem: a producer could wait **35 seconds**.
+
+### What was wrong, in two parts
+
+**The lock was held across the flush.** Every queue manager method took one lock, the `fsync`
+happened inside it, and so the whole broker queued behind one disk flush at a time. There was never a
+group to commit, because only one thread was ever inside a write.
+
+Dropping the lock for the flush is most of the fix, and it is why a durable write is now three steps
+rather than one — log it holding the lock, force it holding nothing, apply it holding the lock again.
+Nothing about durability moved: the record is still forced before it is applied. What changed is that
+the middle step no longer excludes anybody.
+
+**Then the appends stalled anyway**, and the measurement said so: with eight producers, seven were
+waiting at the flush and every flush still covered exactly one record. The cause was not in this
+code at all:
+
+```
+write, nobody forcing   :   10.8 us
+write, a force in flight: 5462.5 us mean
+```
+
+A write and a flush on the same file handle do not run concurrently. An append was therefore waiting
+for whatever flush was in progress — and since appends happen holding the lock, that wait became the
+whole broker's wait again, one layer down. So **an append no longer touches the file**. It copies
+into a buffer, and the bytes reach the operating system on the force path: one write, then one flush,
+for the whole batch.
+
+**And a third, found the same way.** With both fixed, the flush was shared — but only by one record
+in five. The waiters were queued on a mutex they could only test *after* acquiring, so a thread whose
+record another thread's flush had already made durable still sat there for a millisecond, while
+newly arriving threads barged past it. The forcing thread now releases the monitor while it is at the
+disk and the others wait on it properly, which is what turns a queue of waiters into a batch.
+
+### What it is now
+
+```
+CASE                           PUTS/SEC PER FSYNC   MEAN ms    p99 ms    MAX ms
+durable, 1 producer                 957      1.0     1.044     1.585     7.879
+durable, 4 producers              1,743      2.3     2.294     6.996   123.556
+durable, 8 producers              4,086      4.3     1.957     3.174    12.951
+durable, 16 producers             7,542      8.3     2.120     3.378     9.472
+durable, 32 producers            15,109     16.4     2.116     3.214    13.061
+```
+
+`PER FSYNC` is the number to read, because it is the mechanism rather than the machine: it was 1.0 at
+every producer count and is now half the producer count. That ratio holds run to run, where the
+throughput column swings by a factor of two depending on what else the disk is doing. Worst-case
+latency went from 35 seconds to 13 milliseconds, which matters more than the average — the average
+was never the complaint.
+
+Over a socket, which is what a client actually gets:
+
+```
+CASE                         PUTS/SEC    MEAN ms     p99 ms
+32 clients,  8 broker threads   3,495      9.037     13.740
+32 clients, 16 broker threads   6,528      4.856     15.624
+32 clients, 32 broker threads  12,289      2.596      7.997
+32 clients, 64 broker threads  13,742      2.321      6.863
+```
+
+Which is the [threading](#threading) note in numbers: a put holds its broker thread across the force,
+so the pool size is the write concurrency. With enough threads the wire path reaches about 80% of
+what the queue manager can do on its own, and the remaining gap is framing and the round trip.
+
+### What this cost, and what it did not
+
+The window between logging a record and applying it is the only place in this broker where the lock
+is deliberately let go mid-operation, so it is where the care went:
+
+- **Records are applied out of log order.** Harmless for messages, because delivery order is
+  `(priority, enqueueTime, id)` — an order over the messages themselves, not over the order they
+  were inserted — so the queue sorts them back into exactly what replay would produce. Not harmless
+  for an operation that clears a queue wholesale, so `purge`, `delete` and `close` wait for every
+  logged record to be applied before they touch anything.
+- **Each apply does what replay does.** An acknowledgement applies as the same `discard` that
+  `applyRecovered` uses, so a lease lapsing mid-flush leaves live state and recovered state
+  agreeing. A put checks its queue is still the same object, because a queue deleted and redefined
+  under the same name during the flush is a different queue and replay would not put the message in
+  it.
+- **A buffered record is not a durable record, and never was.** Nothing is reported durable before
+  the force returns. What a buffered record will not survive is a *process kill*, where the page
+  cache used to hold it — so appends that their own caller will not force (a put or acknowledgement
+  inside a transaction) are written through, and the policies that never force keep writing through
+  as they always did. Under `ALWAYS` no caller is told about a record before it is forced, so there
+  is nothing in that window anybody was promised.
+
+Verified with 24 clients putting concurrently against a real broker on a real socket, then
+`Stop-Process -Force` and a restart: 4,800 puts confirmed, 4,800 recovered, byte for byte, nothing
+lost and nothing invented.
+
+### What is still slow
+
+The lock is still one lock — it is simply no longer what bounds throughput, since the same code with
+no flush runs at 65,000 to 110,000 puts a second through it. Breaking it up is worth doing when
+something else makes it the limit, and nothing does yet.
+
+Two things would matter more, and neither is done. **A put should not hold its broker thread across
+the force**, the way a long-polling `Get` and the write-concern wait already do not; that would
+decouple write concurrency from the thread pool entirely. And **every message is still held in
+memory**, which bounds how deep a queue can get whatever the write path does.
+
 ## Using the core directly
 
 ```java
@@ -975,7 +1117,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 363 tests
+mvn test        # 370 tests
 mvn package
 ```
 
@@ -983,9 +1125,26 @@ mvn package
 the toolchain already. `env.sh` does the same for a shell started before that was configured; it is
 machine-specific and untracked.
 
+### Benchmarks
+
+Two, both `main` classes in test trees so that `mvn test` compiles them and does not run them. They
+are measuring instruments rather than tests: there is nothing to assert, because the answer depends
+on the disk.
+
+```bash
+# The core write path: producers against the queue manager, no sockets.
+java -cp "...:$(cat cp.txt)" com.infymq.server.bench.Throughput [messages] [bodyBytes]
+
+# End to end: real clients, real sockets, a real broker.
+java -cp "...:$(cat cp.txt)" com.infymq.client.bench.WireThroughput [perClient] [bodyBytes]
+```
+
+Both print records-per-flush beside throughput, which is the figure to compare across machines: it
+describes how well writes are being collected rather than how fast this particular disk is.
+
 ## Tests
 
-363 tests, with the weight on the failure cases rather than the happy path. Every suite above
+370 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with.
@@ -998,6 +1157,7 @@ written to agree with.
 | `RecoveryTest` | every test kills the broker with `stopAbruptly()` — no clean shutdown, nothing forced on the way out |
 | `LogPruningTest` | the only operation that destroys log records: every test prunes, kills the broker, reopens, and checks what comes back — a live message in the middle of the log, a dead letter target whose define record was dropped, a backout count, an open transaction pinning the log, a prefix-truncated log still readable |
 | `QueueAdministrationTest` | purge and delete across a kill, in-flight messages, a purge that must not reach forwards, delete refused during a transaction, a reused queue name honouring its *second* definition, and an empty queue reporting no outstanding work however the messages left it |
+| `GroupCommitTest` | the write path with several producers on it, which is the one place the lock is let go mid-operation: that forces really are shared rather than one per record, that every put which returned survives a kill, that priority order is indifferent to the order applies land in, and that a purge, a delete or a commit racing concurrent puts leaves memory and replay describing the same queue |
 | `RedeliveryTest` | lapsed leases, acknowledgement after a lapse, poison messages, dead-letter atomicity across a crash, arrival counts that a redelivery must not inflate |
 | `FrameCodecTest` | every command and response round-tripped, truncated frames, declared lengths that exceed the frame |
 | `CommandHandlerTest` | one command at a time, with no Netty in the way |
@@ -1036,16 +1196,23 @@ the one restart that mattered.
 
 ## Roadmap
 
-Milestones 1 to 8 are complete: the durable core, the wire protocol and listener, the Java client,
-the Jakarta Messaging provider, security, operations, single-leader replication, and leader election
-by consensus. Election is Raft's, which fitted because the log was already the shape Raft wants — an
-ordered, replayable sequence with a leader, epochs and a replicated prefix — so milestone 8 added the
-three things it lacked (a durable vote, agreement checked by epoch rather than by length, and the
-epoch of any record) rather than a second replication mechanism beside the first. What is left:
+Milestones 1 to 9 are complete: the durable core, the wire protocol and listener, the Java client,
+the Jakarta Messaging provider, security, operations, single-leader replication, leader election by
+consensus, and group commit.
 
-9. **Throughput.** Breaking up the single lock, group commit, and a paged message store, so a deep
-   backlog is bounded by disk rather than by heap.
-10. **AMQP 1.0**, for clients that are not ours.
+**10. AMQP 1.0**, for clients that are not ours, is what remains of the original list.
+
+Milestone 9 was written down as "breaking up the single lock, group commit, and a paged message
+store", and only one of those three turned out to be the work. Group commit is done, measured, and
+described in [Throughput](#throughput). The lock did not need breaking up: with the flush outside it,
+the same code runs at 65,000 to 110,000 puts a second through that lock, which is far above anything
+the wire path delivers — so splitting it now would be effort spent against a number that is not the
+limit, and the measurement is in the repository for whoever disagrees. The paged message store is a
+memory problem rather than a throughput one, and is still outstanding.
+
+Measured against where the time actually goes, the next two things worth doing are a put that does
+not hold its broker thread across the force, which would decouple write concurrency from the thread
+pool, and that paged store. Both are in [Known limits](#known-limits).
 
 Dynamic membership — adding or removing a broker without stopping the cluster — sits outside that
 list on purpose. It needs joint consensus, which is a second decision procedure as subtle as the
@@ -1054,12 +1221,23 @@ restart is a poor answer but it is a correct one.
 
 ### Known limits
 
-- One lock serialises every operation. Deliberate: the durability argument is much easier to make
-  and to test against a single serialised writer. It is the first thing to break up for throughput,
-  and the log's one-writer design anticipates group commit.
+- One lock serialises every operation except the `fsync`, which happens with it released; see
+  [Throughput](#throughput). It is no longer what bounds throughput and breaking it up is not
+  currently worth doing, but it is still a single serialised writer, and a workload that made
+  in-memory work the cost rather than the disk would find it.
+- **A put holds its broker thread for the whole of its force.** So write concurrency is the size of
+  the broker pool, not the number of clients, and `--broker-threads` is the knob that matters most
+  on a busy broker. The fix is to make a put register a continuation and return the thread, exactly
+  as a long-polling `Get` and the write-concern wait already do; that is the single highest-value
+  piece of work left in the broker and it is not done.
 - Every message is held in memory. Fine for queues that drain; it will not hold a deep backlog.
   Needs a paged message store. Pruning bounds the *log*, not memory: a queue nobody drains still
   pins both.
+- **A benchmark is not a performance guarantee.** Every figure quoted here came off one Windows
+  laptop, and the throughput columns move by a factor of two between runs on that same machine. The
+  records-per-flush ratio is the part that is stable, because it measures the mechanism rather than
+  the disk. Nobody has run this on server hardware, and no figure here should be read as a capacity
+  number.
 - Pruning drops whole segments only, so a long-lived unacknowledged message pins every segment from
   its own onwards, however much of what follows is redundant. Compaction — rewriting a segment
   without its dead records — would fix that and is not done.

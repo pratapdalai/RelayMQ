@@ -65,6 +65,7 @@ public final class Launcher {
         TlsConfig.ClientCertificates clientCertificates = TlsConfig.ClientCertificates.NONE;
         boolean allowPasswordsOverPlaintext = false;
         Duration prunePeriod = ServerConfig.DEFAULT_PRUNE_PERIOD;
+        int brokerThreads = ServerConfig.defaultBrokerThreads();
         String role = null;
         String brokerId = null;
         String leaderAddress = null;
@@ -95,6 +96,8 @@ public final class Launcher {
                                 requireValue(args, ++i, flag).toUpperCase());
                 case "--prune-period" -> prunePeriod =
                         parsePrunePeriod(requireValue(args, ++i, flag));
+                case "--broker-threads" -> brokerThreads =
+                        Integer.parseInt(requireValue(args, ++i, flag));
                 case "--role" -> role = requireValue(args, ++i, flag);
                 case "--broker-id" -> brokerId = requireValue(args, ++i, flag);
                 case "--leader" -> leaderAddress = requireValue(args, ++i, flag);
@@ -127,7 +130,7 @@ public final class Launcher {
                 allowPasswordsOverPlaintext);
         ReplicationConfig replication = buildReplication(role, brokerId, leaderAddress,
                 minimumReplicas, replicaUser, replicaPassword, leaderTrust, peers, electionTimeout);
-        ServerConfig serverConfig = new ServerConfig(bindAddress, port, 1, 0, 4,
+        ServerConfig serverConfig = new ServerConfig(bindAddress, port, 1, 0, brokerThreads,
                 Duration.ofSeconds(5), prunePeriod, Protocol.MAX_FRAME_BYTES,
                 Duration.ofSeconds(30), security, replication);
 
@@ -441,6 +444,10 @@ public final class Launcher {
                   --prune-period MINUTES             how often to discard log records
                                   recovery no longer reads, or 'off' (default: 60).
                                   Pruning is what keeps the data directory bounded.
+                  --broker-threads N                 threads running queue work, which
+                                  block on fsync (default: 4x cores, 16 to 64). This is
+                                  also how many writes can share one disk flush, so it
+                                  bounds write throughput; raise it before anything else.
                   --help          this message
 
                 Security. --users and --policy go together; neither alone is a

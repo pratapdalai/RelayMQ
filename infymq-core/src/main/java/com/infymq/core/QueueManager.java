@@ -44,10 +44,48 @@ import java.util.logging.Logger;
  *
  * <h2>Concurrency</h2>
  *
- * <p>Every public method synchronises on a single lock. That is deliberate for this milestone: the
- * durability argument above is much easier to make, and to test, against one serialised writer.
- * The lock is the first thing to break up when throughput work starts, and the log's design — one
- * writer, group-forceable — anticipates that.
+ * <p>Every public method synchronises on a single lock, with one deliberate exception: the
+ * {@code fsync} on the write path happens with that lock <em>released</em>.
+ *
+ * <h2>Group commit, and why the lock is dropped</h2>
+ *
+ * <p>An {@code fsync} costs a millisecond or more; everything else here costs microseconds. Forcing
+ * the disk while holding the lock therefore put the whole broker behind one disk flush at a time and
+ * capped it at a few hundred messages a second however many clients were connected — measured, not
+ * assumed: around 640 a second, against 104,000 for the same code with the force taken out.
+ *
+ * <p>So a durable write is three steps rather than one:
+ *
+ * <ol>
+ *   <li><strong>Log it</strong>, holding the lock. The record is in the page cache and its sequence
+ *       is assigned.
+ *   <li><strong>Force it</strong>, holding nothing. Other producers go on logging meanwhile, and one
+ *       force covers all of them — see {@link WriteAheadLog#syncThrough}.
+ *   <li><strong>Apply it</strong>, holding the lock again. Only now is the message on a queue.
+ * </ol>
+ *
+ * <p>Nothing about durability changes: the record is still forced before it is applied, which is the
+ * invariant the whole design rests on. What changes is that step 2 no longer excludes anybody.
+ *
+ * <p>Two consequences have to be reasoned about rather than hoped about.
+ *
+ * <p><strong>Records are applied out of log order.</strong> Two producers can force concurrently and
+ * apply in either order. That is harmless for messages because delivery order is
+ * {@code (priority, enqueueTime, id)} — a total order over the messages themselves, not over the
+ * order they were inserted in — so the queue sorts them back into the order recovery would produce.
+ * It would not be harmless for an operation that clears a queue wholesale, so {@link #purgeQueue},
+ * {@link #deleteQueue} and {@link #close} first wait for every logged record to be applied; see
+ * {@link #awaitAppliedLog()}.
+ *
+ * <p><strong>Each apply does exactly what replay does for the same record.</strong> An acknowledgement
+ * applies as {@code discard}, which is what {@link #applyRecovered} does, so a lease that lapses
+ * while the acknowledgement is being forced leaves live state and recovered state agreeing. A put
+ * checks that its queue is still the same object before enqueueing, because a queue deleted and
+ * redefined under the same name during the force is a different queue, and replay would not put the
+ * message in it.
+ *
+ * <p>The lock itself is still one lock. With the force outside it, it is no longer what bounds
+ * throughput; a paged message store is the next thing, and it is not done.
  */
 public final class QueueManager implements AutoCloseable {
 
@@ -191,6 +229,13 @@ public final class QueueManager implements AutoCloseable {
      * nothing, so it pins nothing.
      */
     private final Map<Long, Long> putSequence = new HashMap<>();
+
+    /**
+     * Records appended to the log but not yet applied in memory — writes inside the window where
+     * the lock is released for the {@code fsync}. Guarded by {@code lock}, and waited on by anything
+     * that cannot tolerate an apply landing after it; see {@link #awaitAppliedLog()}.
+     */
+    private int logWritesInFlight;
 
     /**
      * Where each open transaction's first record sits in the log.
@@ -544,6 +589,9 @@ public final class QueueManager implements AutoCloseable {
         synchronized (lock) {
             requireOpen();
             requireLeader("purge a queue");
+            // See deleteQueue: a purge must not land between another thread's append and its apply,
+            // or a message replay discards would survive in memory.
+            awaitAppliedLog();
             MessageQueue queue = requireQueue(name);
             int depth = queue.depth() + queue.inFlightCount();
             if (queue.config().persistent()) {
@@ -572,6 +620,9 @@ public final class QueueManager implements AutoCloseable {
         synchronized (lock) {
             requireOpen();
             requireLeader("delete a queue");
+            // Before anything else: a put between its append and its apply would otherwise come back
+            // after the delete record and leave a message on a queue replay says is gone.
+            awaitAppliedLog();
             MessageQueue queue = requireQueue(name);
             if (transactions.openCount() > 0) {
                 throw new IllegalStateException("cannot delete " + name + " while "
@@ -636,6 +687,9 @@ public final class QueueManager implements AutoCloseable {
      * @return the broker-assigned message id
      */
     public long put(String queueName, byte[] body, PutOptions options) throws IOException {
+        Message message;
+        MessageQueue logged;
+        long sequence;
         synchronized (lock) {
             requireOpen();
             requireLeader("accept a message");
@@ -645,31 +699,109 @@ public final class QueueManager implements AutoCloseable {
                     ? Message.NEVER_EXPIRES
                     : now + options.timeToLive().toMillis();
 
-            Message message = new Message(nextMessageId++, queueName, options.priority(),
+            message = new Message(nextMessageId++, queueName, options.priority(),
                     queue.config().persistent(), now, expiry, 0, options.properties(), body);
 
-            if (options.txnId() == LogRecord.AUTOCOMMIT) {
-                if (queue.config().persistent()) {
-                    long sequence = log.append(toPutRecord(LogRecord.AUTOCOMMIT, message));
-                    log.sync();
-                    putSequence.put(message.id(), sequence);
-                }
-                queue.enqueue(message);
-                fireActivity(queueName);
-            } else {
+            if (options.txnId() != LogRecord.AUTOCOMMIT) {
                 Transaction transaction = transactions.require(options.txnId());
                 if (queue.config().persistent()) {
-                    long sequence = log.append(toPutRecord(transaction.id(), message));
+                    long txnSequence = log.append(toPutRecord(transaction.id(), message));
                     transaction.markLogged();
-                    noteTransactionRecord(transaction.id(), sequence);
+                    noteTransactionRecord(transaction.id(), txnSequence);
                     // Pinned from the moment it is logged, not from the commit: until the
                     // transaction resolves this record has to survive, because a commit that found
-                    // its put missing would commit nothing.
-                    putSequence.put(message.id(), sequence);
+                    // its put missing would commit nothing. Nothing is forced here; the commit is
+                    // what the client is told about, and the commit forces. Handed to the operating
+                    // system all the same, so that a crash before the commit still leaves the
+                    // evidence recovery reports -- see WriteAheadLog#flush.
+                    log.flush();
+                    putSequence.put(message.id(), txnSequence);
                 }
                 transaction.addPut(message);
+                return message.id();
             }
-            return message.id();
+
+            if (!queue.config().persistent()) {
+                // Nothing to force, so nothing to leave the lock for.
+                queue.enqueue(message);
+                fireActivity(queueName);
+                return message.id();
+            }
+
+            sequence = log.append(toPutRecord(LogRecord.AUTOCOMMIT, message));
+            putSequence.put(message.id(), sequence);
+            logged = queue;
+            logWritesInFlight++;
+        }
+
+        // The fsync, with the lock released. Every producer behind this one is appending meanwhile
+        // and one force covers them all; see the class javadoc.
+        try {
+            log.syncThrough(sequence);
+        } catch (IOException | RuntimeException e) {
+            synchronized (lock) {
+                // The record may well be on the disk all the same, in which case recovery will
+                // deliver this message after all. That is at-least-once, and a failed put has always
+                // meant "it may or may not have happened" -- but this broker will not hand out a
+                // message it could not confirm, so in memory it did not happen.
+                putSequence.remove(message.id());
+                finishLogWrite();
+            }
+            throw e;
+        }
+
+        synchronized (lock) {
+            try {
+                if (queues.get(queueName) == logged) {
+                    logged.enqueue(message);
+                    fireActivity(queueName);
+                } else {
+                    // Deleted, and possibly redefined under the same name, while the record was being
+                    // forced. Replay sees the delete record after the put and ends with the message
+                    // gone, so this ends the same way: a queue that merely shares a name is not the
+                    // queue this message was accepted for.
+                    putSequence.remove(message.id());
+                }
+            } finally {
+                finishLogWrite();
+            }
+        }
+        return message.id();
+    }
+
+    /**
+     * Waits until every record already appended has been applied in memory.
+     *
+     * <p>For the operations that cannot be reordered against a put: one that clears a queue wholesale
+     * would otherwise be able to land <em>between</em> another thread's append and its apply, leaving
+     * a message in memory that replay — which sees the clearing record after the put — would not
+     * produce. Every one of them is rare next to a put, so the wait costs nothing that matters.
+     *
+     * <p>Must be called holding {@code lock}, which it releases while waiting.
+     */
+    private void awaitAppliedLog() {
+        boolean interrupted = false;
+        while (logWritesInFlight > 0) {
+            try {
+                lock.wait();
+            } catch (InterruptedException e) {
+                // Swallowed and re-asserted at the end rather than thrown. This thread may be inside
+                // a log operation, and a Java FileChannel is interruptible: letting an interrupt out
+                // here would close the log's channel for good. The flag is restored so the caller
+                // still learns about it.
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /** Marks one of the writes counted by {@link #logWritesInFlight} as applied. Holds {@code lock}. */
+    private void finishLogWrite() {
+        logWritesInFlight--;
+        if (logWritesInFlight == 0) {
+            lock.notifyAll();
         }
     }
 
@@ -720,6 +852,7 @@ public final class QueueManager implements AutoCloseable {
 
     /** Acknowledges within a transaction; see {@link #acknowledge(String, long)}. */
     public boolean acknowledge(String queueName, long messageId, long txnId) throws IOException {
+        long sequence;
         synchronized (lock) {
             requireOpen();
             requireLeader("acknowledge a message");
@@ -729,29 +862,58 @@ public final class QueueManager implements AutoCloseable {
                 if (!queue.isInFlight(messageId)) {
                     return false;
                 }
+                if (!queue.config().persistent()) {
+                    queue.acknowledge(messageId);
+                    putSequence.remove(messageId);
+                    return true;
+                }
                 // Logged and forced before the message leaves memory. The reverse order would let a
                 // crash in between lose the acknowledgement of a message already dropped in memory.
-                if (queue.config().persistent()) {
-                    log.append(new LogRecord.Ack(LogRecord.AUTOCOMMIT, queueName, messageId));
-                    log.sync();
+                sequence = log.append(new LogRecord.Ack(LogRecord.AUTOCOMMIT, queueName, messageId));
+                logWritesInFlight++;
+                // Falls out of the lock to force; applied below.
+            } else {
+                Transaction transaction = transactions.require(txnId);
+                if (!queue.contains(messageId)) {
+                    return false;
                 }
-                queue.acknowledge(messageId);
-                putSequence.remove(messageId);
+                if (queue.config().persistent()) {
+                    long txnSequence =
+                            log.append(new LogRecord.Ack(transaction.id(), queueName, messageId));
+                    log.flush();
+                    transaction.markLogged();
+                    noteTransactionRecord(transaction.id(), txnSequence);
+                }
+                transaction.addAck(queueName, messageId);
                 return true;
             }
-
-            Transaction transaction = transactions.require(txnId);
-            if (!queue.contains(messageId)) {
-                return false;
-            }
-            if (queue.config().persistent()) {
-                long sequence = log.append(new LogRecord.Ack(transaction.id(), queueName, messageId));
-                transaction.markLogged();
-                noteTransactionRecord(transaction.id(), sequence);
-            }
-            transaction.addAck(queueName, messageId);
-            return true;
         }
+
+        try {
+            log.syncThrough(sequence);
+        } catch (IOException | RuntimeException e) {
+            synchronized (lock) {
+                finishLogWrite();
+            }
+            throw e;
+        }
+
+        synchronized (lock) {
+            try {
+                MessageQueue queue = queues.get(queueName);
+                // discard, not acknowledge: exactly what replay does with an Ack record, and for the
+                // same reason -- the lease may have lapsed and the message gone back to ready while
+                // this record was being forced. Replay would remove it from wherever it sits, so this
+                // does too, and live state and recovered state cannot disagree.
+                if (queue != null) {
+                    queue.discard(messageId);
+                }
+                putSequence.remove(messageId);
+            } finally {
+                finishLogWrite();
+            }
+        }
+        return true;
     }
 
     /**
@@ -795,31 +957,70 @@ public final class QueueManager implements AutoCloseable {
      * no window in which it is half done.
      */
     public void commit(long txnId) throws IOException {
+        long sequence = -1;
         synchronized (lock) {
             requireOpen();
             requireLeader("commit a transaction");
             Transaction transaction = transactions.require(txnId);
 
             if (transaction.hasLoggedWork()) {
-                log.append(new LogRecord.TxnCommit(txnId));
-                log.sync();
+                sequence = log.append(new LogRecord.TxnCommit(txnId));
+                logWritesInFlight++;
             }
-
-            for (Message message : transaction.pendingPuts()) {
-                queues.get(message.queue()).enqueue(message);
-            }
-            for (Message message : transaction.pendingPuts()) {
-                fireActivity(message.queue());
-            }
-            for (Transaction.PendingAck ack : transaction.pendingAcks()) {
-                queues.get(ack.queue()).acknowledge(ack.messageId());
-                putSequence.remove(ack.messageId());
-            }
-
-            transaction.markCommitted();
-            transactions.release(txnId);
-            transactionFirstSequence.remove(txnId);
         }
+
+        if (sequence >= 0) {
+            // The commit record is forced here, with the lock released, and applied below. Up to the
+            // force the transaction is not committed and a crash discards it; after it, a crash
+            // replays it. Dropping the lock moves nothing across that line -- it only lets other
+            // producers log while this one waits on the disk.
+            try {
+                log.syncThrough(sequence);
+            } catch (IOException | RuntimeException e) {
+                synchronized (lock) {
+                    finishLogWrite();
+                }
+                throw e;
+            }
+        }
+
+        synchronized (lock) {
+            try {
+                applyCommitted(txnId);
+            } finally {
+                if (sequence >= 0) {
+                    finishLogWrite();
+                }
+            }
+        }
+    }
+
+    /** Applies a committed transaction in memory. Holds {@code lock}; the commit record is forced. */
+    private void applyCommitted(long txnId) {
+        Transaction transaction = transactions.require(txnId);
+        for (Message message : transaction.pendingPuts()) {
+            MessageQueue queue = queues.get(message.queue());
+            if (queue != null) {
+                queue.enqueue(message);
+            }
+        }
+        for (Message message : transaction.pendingPuts()) {
+            fireActivity(message.queue());
+        }
+        for (Transaction.PendingAck ack : transaction.pendingAcks()) {
+            MessageQueue queue = queues.get(ack.queue());
+            // discard rather than acknowledge, matching what replay does with the same Ack record:
+            // a lease that lapsed while the commit was being forced put the message back in the
+            // ready set, where acknowledge would not find it and replay would.
+            if (queue != null) {
+                queue.discard(ack.messageId());
+            }
+            putSequence.remove(ack.messageId());
+        }
+
+        transaction.markCommitted();
+        transactions.release(txnId);
+        transactionFirstSequence.remove(txnId);
     }
 
     /**
@@ -993,6 +1194,12 @@ public final class QueueManager implements AutoCloseable {
     }
 
     /** A point-in-time view of the log, for monitoring and for deciding when to prune. */
+    /** How many times the log has forced the disk; see {@link WriteAheadLog#forceCount()}. */
+    public long forceCount() {
+        return log.forceCount();
+    }
+
+
     public LogStats logStats() throws IOException {
         synchronized (lock) {
             return new LogStats(log.segmentCount(), log.totalBytes(), log.nextSequence(),
@@ -1625,6 +1832,10 @@ public final class QueueManager implements AutoCloseable {
             if (closed) {
                 return;
             }
+            // Let the writes that are mid-force finish and apply. Closing the log out from under
+            // them would fail puts whose records are already on the disk, so that recovery would
+            // deliver messages this broker had told their producers it could not accept.
+            awaitAppliedLog();
             for (long txnId : new ArrayList<>(openTransactionIds())) {
                 rollback(txnId);
             }
@@ -1640,6 +1851,10 @@ public final class QueueManager implements AutoCloseable {
      * <p>This is how recovery is tested. A clean {@link #close()} rolls open transactions back in
      * memory and forces the log, so reopening after one proves very little; reopening after this
      * proves the guarantee.
+     *
+     * <p>Unlike {@link #close()} this does <em>not</em> wait for writes that are part-way through
+     * their force. It is imitating a process kill, and a process kill does not wait: a producer
+     * inside one finds the log shut under it, which is exactly what it would find on a real crash.
      */
     public void stopAbruptly() throws IOException {
         synchronized (lock) {

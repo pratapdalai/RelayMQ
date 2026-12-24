@@ -20,7 +20,8 @@ import java.time.Duration;
  * @param port               TCP port; 0 asks the operating system for a free one, which tests use
  * @param acceptorThreads    threads accepting connections
  * @param ioThreads          threads doing socket I/O; 0 lets Netty choose from the core count
- * @param brokerThreads      threads running queue manager work, which blocks on fsync
+ * @param brokerThreads      threads running queue manager work, which blocks on fsync; see
+ *                           {@link #defaultBrokerThreads()} for why this is not sized by core count
  * @param housekeepingPeriod how often lapsed leases are reclaimed and expired messages dropped
  * @param prunePeriod        how often the log is pruned of records recovery no longer reads;
  *                           {@link Duration#ZERO} turns automatic pruning off, leaving it to an
@@ -57,6 +58,31 @@ public record ServerConfig(
      * rare enough that the writing and deleting it does is lost in the noise.
      */
     public static final Duration DEFAULT_PRUNE_PERIOD = Duration.ofHours(1);
+
+    /**
+     * How many broker threads to run when nobody says.
+     *
+     * <h2>Why this is not the core count</h2>
+     *
+     * <p>A broker thread spends almost all of its time blocked on an {@code fsync}, not computing,
+     * so sizing it by cores sizes it for the wrong resource. It is also the limit on how many writes
+     * can be collected into one force: a channel is pinned to a broker thread for its life and a put
+     * blocks that thread until its record is durable, so the number of producers that can be inside
+     * a write at the same instant <em>is</em> this number, whatever the client count.
+     *
+     * <p>Measured on this machine with 32 clients putting 256-byte messages over a socket: 3,500 a
+     * second with 8 of these threads, 6,500 with 16, 12,300 with 32, 13,700 with 64 -- against a
+     * ceiling of about 15,000 for the queue manager alone. Four, which this was, gave about 1,500.
+     *
+     * <p>So: generous, with a floor for small machines and a cap so that a large one does not spend
+     * a gigabyte of stack reservation on it. The real fix is for a put not to hold its thread across
+     * the force at all, the way a parked {@code Get} and the write-concern wait already do not; until
+     * then this number is the concurrency.
+     */
+    public static int defaultBrokerThreads() {
+        int cores = Runtime.getRuntime().availableProcessors();
+        return Math.min(64, Math.max(16, cores * 4));
+    }
 
     public ServerConfig {
         if (port < 0 || port > 65535) {
@@ -117,7 +143,7 @@ public record ServerConfig(
      * off loopback without configuring security is refused by the constructor.
      */
     public static ServerConfig localhost() {
-        return new ServerConfig(LOOPBACK, DEFAULT_PORT, 1, 0, 4,
+        return new ServerConfig(LOOPBACK, DEFAULT_PORT, 1, 0, defaultBrokerThreads(),
                 Duration.ofSeconds(5), DEFAULT_PRUNE_PERIOD,
                 com.infymq.protocol.Protocol.MAX_FRAME_BYTES,
                 Duration.ofSeconds(30), SecurityConfig.insecureDevelopment(),

@@ -89,10 +89,43 @@ public final class WriteAheadLog implements AutoCloseable {
      */
     private volatile LongConsumer appendListener = sequence -> { };
 
-    private LogSegment active;
-    private long nextSequence;
+    /**
+     * Held across an {@code fsync}, and by anything that replaces or closes {@link #active}.
+     *
+     * <p>Separate from this object's own monitor on purpose, and it is what makes group commit
+     * possible: a thread forcing the disk holds <em>this</em>, not the append monitor, so other
+     * producers go on appending while it waits. One force then covers every record they added, and
+     * they find on arrival that there is nothing left to do.
+     *
+     * <p>The order is always append monitor first, then this one. {@link #startNewSegment},
+     * {@link #truncateFrom} and {@link #close} take both, in that order; {@link #syncThrough} takes
+     * only this one, reading what it needs from volatile fields. Nothing takes the append monitor
+     * while holding this, so the two cannot deadlock.
+     */
+    private final Object forceLock = new Object();
+
+    private final java.util.concurrent.atomic.AtomicLong forceCount =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    /**
+     * The first sequence <em>not</em> known to be on stable storage: every record below this has
+     * been forced. Read without a lock, so that a producer whose record is already covered by
+     * somebody else's force returns without taking anything at all.
+     */
+    private volatile long forcedBefore;
+
+    /**
+     * Whether a thread is at the disk right now. Guarded by {@link #forceLock}, which that thread
+     * releases while it forces, so this is what keeps a second forcer -- or a roll, or a close --
+     * out of the way in the meantime.
+     */
+    private boolean forcing;
+
+    // Volatile because syncThrough reads both without the append monitor; see the ordering note
+    // there for why it must read nextSequence before active, and never the other way round.
+    private volatile LogSegment active;
+    private volatile long nextSequence;
     private boolean recovered;
-    private boolean dirtySinceForce;
 
     private WriteAheadLog(Path directory, Config config, ScheduledExecutorService flusher) {
         this.directory = directory;
@@ -158,6 +191,9 @@ public final class WriteAheadLog implements AutoCloseable {
                 }
             }
         }
+        // Everything replayed came off the disk, so it is on the disk. A force before the first
+        // append would otherwise be issued for records that never needed one.
+        forcedBefore = nextSequence;
         recovered = true;
         return records;
     }
@@ -172,8 +208,13 @@ public final class WriteAheadLog implements AutoCloseable {
         requireRecovered();
         propagateFlusherFailure();
         rollIfFull();
+        // The buffer first, the sequence second, and not the other way round. A forcing thread reads
+        // nextSequence to decide what its force will have made durable, without holding this
+        // monitor; raising it before the bytes are in the buffer would let that thread credit a
+        // record it had not written. The reverse order is merely conservative: a record already
+        // buffered but not yet counted is written and forced, just not yet reported as such.
         active.append(RecordCodec.encode(record));
-        dirtySinceForce = true;
+        flushIfNotForcing();
         long assigned = nextSequence++;
         appendListener.accept(nextSequence);
         return assigned;
@@ -185,14 +226,158 @@ public final class WriteAheadLog implements AutoCloseable {
      * <p>Under {@link SyncPolicy#ALWAYS} this forces and does not return until the data is on
      * stable storage. Under {@link SyncPolicy#INTERVAL} the background flusher is relied on, so
      * this returns without forcing. Under {@link SyncPolicy#NEVER} it does nothing.
+     *
+     * <p>Prefer {@link #syncThrough} on the write path: this one must be called holding nothing
+     * that a concurrent producer needs, or there is no group to commit.
      */
-    public synchronized void sync() throws IOException {
-        requireRecovered();
+    public void sync() throws IOException {
+        syncThrough(nextSequence - 1);
+    }
+
+    /**
+     * Makes the record at {@code sequence}, and everything before it, durable.
+     *
+     * <h2>Group commit</h2>
+     *
+     * <p>An {@code fsync} is per file, not per record: one force makes every preceding append
+     * durable, so a hundred producers need one force between them rather than a hundred. This is
+     * where that is collected. The caller must hold no lock a concurrent producer needs — the
+     * queue manager releases its own before calling — because the group being committed is exactly
+     * the records appended <em>while this thread is inside the force</em>.
+     *
+     * <p>Three steps, in this order:
+     *
+     * <ol>
+     *   <li>An unsynchronised read of {@link #forcedBefore}. A producer whose record somebody else
+     *       has already forced returns here, having taken no lock and done no I/O. Under load this
+     *       is the common case, and it is the whole win.
+     *   <li>The same check again under {@link #forceLock}, since the force it was waiting behind
+     *       has by then finished and may well have covered it.
+     *   <li>Otherwise force, and credit every record appended before the force began.
+     * </ol>
+     *
+     * <p><strong>Read {@code nextSequence} before {@code active}, never the other way round.</strong>
+     * Both are read without the append monitor, so a segment roll can land between the two reads.
+     * Taking the sequence first means the target is at worst stale: a roll after that read has
+     * already forced and closed the segment holding every record up to it, so the target is durable
+     * whichever segment is then forced. Taking the segment first would allow the opposite — an old
+     * segment paired with a target that includes records in the new one — and would credit records
+     * that are not on disk. That is the kind of bug whose symptom is a message missing after a power
+     * cut, months later, on the one restart that mattered.
+     */
+    public void syncThrough(long sequence) throws IOException {
         propagateFlusherFailure();
-        if (config.syncPolicy() == SyncPolicy.ALWAYS && dirtySinceForce) {
-            active.force();
-            dirtySinceForce = false;
+        if (config.syncPolicy() != SyncPolicy.ALWAYS) {
+            // INTERVAL leaves it to the background flusher, NEVER to the operating system. Both are
+            // the operator's stated choice, made at start-up, and neither forces here.
+            return;
         }
+        if (forcedBefore > sequence) {
+            return;
+        }
+
+        long target;
+        LogSegment segment;
+        synchronized (forceLock) {
+            while (true) {
+                if (forcedBefore > sequence) {
+                    // Somebody else's force covered this record while this thread was waiting for it.
+                    // This is the common case under load, and the one that makes the whole thing pay.
+                    return;
+                }
+                if (!forcing) {
+                    break;
+                }
+                try {
+                    forceLock.wait();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("interrupted while waiting for the log to be forced", e);
+                }
+            }
+            target = nextSequence;
+            segment = active;
+            if (segment == null) {
+                throw new IOException("the log is closed");
+            }
+            forcing = true;
+        }
+
+        boolean forced = false;
+        try {
+            // Outside the monitor, and that is the point. Holding it across the fsync put every
+            // other producer on the monitor's entry queue, where a thread cannot re-read
+            // forcedBefore and cannot be overtaken by the force that would cover it -- so each force
+            // collected exactly one record while seven threads waited behind it for a millisecond
+            // each. Measured, before and after: a group of 1.2 records became a group of dozens.
+            segment.force();
+            forceCount.incrementAndGet();
+            forced = true;
+        } finally {
+            synchronized (forceLock) {
+                if (forced && target > forcedBefore) {
+                    forcedBefore = target;
+                }
+                forcing = false;
+                forceLock.notifyAll();
+            }
+        }
+    }
+
+    /**
+     * Waits for any force in flight to finish. Must be called holding {@link #forceLock}, which it
+     * keeps on return, so that no new force can begin until the caller is done.
+     *
+     * <p>For the operations that replace or close the segment being forced: a roll, a truncation, a
+     * close. {@link #syncThrough} forces with the monitor released, so holding it is not by itself
+     * enough to know the disk is idle.
+     */
+    private void awaitNoForce() throws IOException {
+        while (forcing) {
+            try {
+                forceLock.wait();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("interrupted while waiting for the log to be forced", e);
+            }
+        }
+    }
+
+    /**
+     * Hands buffered records to the operating system without forcing the disk.
+     *
+     * <p>For a record whose caller will not force it: a put or an acknowledgement inside a
+     * transaction, which is logged now and made durable by the commit. Before this log buffered,
+     * every append reached the operating system, and {@link LogSegment#pending} would otherwise have
+     * changed that — a transaction killed before it committed would leave no trace on the disk at
+     * all, so recovery could not report having discarded it. The transaction is discarded either
+     * way, which is the guarantee; being able to say so afterwards is worth one write.
+     *
+     * <p>It also bounds the buffer. Without it a transaction holding ten thousand puts would hold
+     * ten thousand frames in the heap until it committed.
+     */
+    public void flush() throws IOException {
+        propagateFlusherFailure();
+        synchronized (forceLock) {
+            awaitNoForce();
+            LogSegment segment = active;
+            if (segment != null) {
+                segment.flush();
+            }
+        }
+    }
+
+    /**
+     * How many times this log has forced the disk. Divided into the number of records appended, it
+     * is the group-commit batch size -- the one number that says whether the collecting is working.
+     */
+    public long forceCount() {
+        return forceCount.get();
+    }
+
+    /** Whether every record appended so far is on stable storage. Visible for tests. */
+    public boolean isFullyForced() {
+        return forcedBefore >= nextSequence;
     }
 
     /**
@@ -212,8 +397,9 @@ public final class WriteAheadLog implements AutoCloseable {
             throw new IllegalArgumentException("an encoded record cannot be empty");
         }
         rollIfFull();
+        // Buffer before sequence; see append(LogRecord) for why that order matters.
         active.append(encoded);
-        dirtySinceForce = true;
+        flushIfNotForcing();
         long assigned = nextSequence++;
         appendListener.accept(nextSequence);
         return assigned;
@@ -255,7 +441,9 @@ public final class WriteAheadLog implements AutoCloseable {
             // this matters for INTERVAL, where a force may be pending.
             if (base == active.baseSequence()) {
                 active.force();
-                dirtySinceForce = false;
+                if (nextSequence > forcedBefore) {
+                    forcedBefore = nextSequence;
+                }
             }
             List<byte[]> fromSegment = LogSegment.readEncodedFrom(path, base,
                     Math.max(fromSequence, base), maxRecords - records.size(), maxBytes - bytes);
@@ -308,43 +496,50 @@ public final class WriteAheadLog implements AutoCloseable {
                             + "place and has to be rebuilt from an empty data directory.");
         }
 
-        // Closed first so that every file is touched the same way, and reopened at the end.
-        active.force();
-        active.close();
-        active = null;
-
+        // Closed first so that every file is touched the same way, and reopened at the end. Under
+        // the force lock because a producer may be inside an fsync on the segment being replaced.
         long removed = 0;
-        Path survivor = segments.get(0);
-        long survivorBase = oldestBase;
+        synchronized (forceLock) {
+            awaitNoForce();
+            active.force();
+            active.close();
+            active = null;
 
-        // Newest first, so an interrupted truncation leaves a prefix with no holes in it. Removing
-        // an older segment first would leave a gap with live records beyond it, and recovery would
-        // replay what came after the gap as though nothing were missing.
-        for (int i = segments.size() - 1; i >= 0; i--) {
-            Path path = segments.get(i);
-            long base = sequenceOf(path);
-            if (base >= sequence && i > 0) {
-                try (LogSegment doomed = LogSegment.createOrOpen(path, base)) {
-                    removed += doomed.countRecords();
+            Path survivor = segments.get(0);
+            long survivorBase = oldestBase;
+
+            // Newest first, so an interrupted truncation leaves a prefix with no holes in it. Removing
+            // an older segment first would leave a gap with live records beyond it, and recovery would
+            // replay what came after the gap as though nothing were missing.
+            for (int i = segments.size() - 1; i >= 0; i--) {
+                Path path = segments.get(i);
+                long base = sequenceOf(path);
+                if (base >= sequence && i > 0) {
+                    try (LogSegment doomed = LogSegment.createOrOpen(path, base)) {
+                        removed += doomed.countRecords();
+                    }
+                    Files.delete(path);
+                    continue;
                 }
-                Files.delete(path);
-                continue;
+                survivor = path;
+                survivorBase = base;
+                try (LogSegment segment = LogSegment.createOrOpen(path, base)) {
+                    removed += segment.truncateFromSequence(sequence);
+                    segment.force();
+                }
+                break;
             }
-            survivor = path;
-            survivorBase = base;
-            try (LogSegment segment = LogSegment.createOrOpen(path, base)) {
-                removed += segment.truncateFromSequence(sequence);
-                segment.force();
-            }
-            break;
-        }
 
-        active = LogSegment.createOrOpen(survivor, survivorBase);
-        // Counted from the file rather than assumed, so that nextSequence describes what is actually
-        // on disk even if the truncation did not land where it was asked to.
-        long surviving = active.replay((ignoredSequence, ignoredRecord) -> { });
-        nextSequence = survivorBase + surviving;
-        dirtySinceForce = false;
+            active = LogSegment.createOrOpen(survivor, survivorBase);
+            // Counted from the file rather than assumed, so that nextSequence describes what is actually
+            // on disk even if the truncation did not land where it was asked to.
+            long surviving = active.replay((ignoredSequence, ignoredRecord) -> { });
+            nextSequence = survivorBase + surviving;
+            // The surviving records were read back off the disk and the truncation was forced, so the
+            // whole of what is left is durable. Lowered as well as raised: a truncation moves the end of
+            // the log backwards, and a forced mark above it would claim records that no longer exist.
+            forcedBefore = nextSequence;
+        }
 
         LOG.log(Level.WARNING, "truncated {0} record(s); this log now ends at sequence {1}",
                 removed, nextSequence);
@@ -504,6 +699,20 @@ public final class WriteAheadLog implements AutoCloseable {
         startNewSegment();
     }
 
+    /**
+     * Hands the buffer to the operating system when nothing else will.
+     *
+     * <p>Under {@link SyncPolicy#ALWAYS} the force path flushes, and buffering until then is the
+     * whole point. Under the other two there is no force to collect behind and no concurrent flush
+     * to contend with, so an append writes through exactly as it did before the buffer existed —
+     * which keeps what a process kill leaves behind the same as it was under those policies.
+     */
+    private void flushIfNotForcing() throws IOException {
+        if (config.syncPolicy() != SyncPolicy.ALWAYS) {
+            active.flush();
+        }
+    }
+
     private void rollIfFull() throws IOException {
         if (active.sizeBytes() < config.maxSegmentBytes()) {
             return;
@@ -518,18 +727,28 @@ public final class WriteAheadLog implements AutoCloseable {
      * writing to it: a segment nobody is appending to any more is also a segment nobody will force.
      */
     private void startNewSegment() throws IOException {
-        active.force();
-        active.close();
-        active = LogSegment.createOrOpen(segmentPath(nextSequence), nextSequence);
-        dirtySinceForce = false;
+        // Under the force lock as well as the append monitor: a producer may be part-way through an
+        // fsync on the segment about to be closed, and closing a channel out from under it would
+        // fail that force -- or worse, fail it in a way that looked like the disk refusing a write.
+        // Taken in this order, append monitor then force lock, which is the order everywhere.
+        synchronized (forceLock) {
+            awaitNoForce();
+            active.force();
+            active.close();
+            active = LogSegment.createOrOpen(segmentPath(nextSequence), nextSequence);
+            // Forced immediately above, so everything written so far is on stable storage.
+            forcedBefore = nextSequence;
+        }
     }
 
     private void flushQuietly() {
         try {
-            synchronized (this) {
-                if (recovered && dirtySinceForce) {
-                    active.force();
-                    dirtySinceForce = false;
+            synchronized (forceLock) {
+                long target = nextSequence;
+                LogSegment segment = active;
+                if (recovered && segment != null && target > forcedBefore) {
+                    segment.force();
+                    forcedBefore = target;
                 }
             }
         } catch (IOException e) {
@@ -591,9 +810,15 @@ public final class WriteAheadLog implements AutoCloseable {
         if (flusher != null) {
             flusher.shutdownNow();
         }
-        if (active != null) {
-            active.close();
-            active = null;
+        synchronized (forceLock) {
+            // Not awaitNoForce: this is imitating a kill, and a kill interrupts whatever was in
+            // flight. A producer inside a force finds the channel shut, which is what it would find.
+            if (active != null) {
+                // Discarding whatever is buffered: this imitates a process kill, and a kill does not
+                // get to write anything out on its way down.
+                active.closeDiscardingBuffer();
+                active = null;
+            }
         }
     }
 
@@ -602,12 +827,16 @@ public final class WriteAheadLog implements AutoCloseable {
         if (flusher != null) {
             flusher.shutdownNow();
         }
-        if (active != null) {
-            // Always force on a clean shutdown, whatever the policy: an orderly stop should never
-            // be the reason a message goes missing.
-            active.force();
-            active.close();
-            active = null;
+        synchronized (forceLock) {
+            awaitNoForce();
+            if (active != null) {
+                // Always force on a clean shutdown, whatever the policy: an orderly stop should
+                // never be the reason a message goes missing.
+                active.force();
+                active.close();
+                active = null;
+                forcedBefore = nextSequence;
+            }
         }
     }
 }

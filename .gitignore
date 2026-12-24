@@ -4,6 +4,11 @@ target/
 # Local toolchain helper; paths are machine-specific
 env.sh
 
+# Classpath files written by `mvn dependency:build-classpath` when running a benchmark
+# by hand. Machine-specific absolute paths; regenerate rather than commit.
+cp*.txt
+*.cp
+
 # Queue manager data directories
 data/
 *.seg
