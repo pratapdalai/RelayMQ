@@ -1,0 +1,252 @@
+package com.infymq.core.queue;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.TreeSet;
+
+/**
+ * The in-memory state of one queue: what is ready to deliver, and what is out with a consumer.
+ *
+ * <p>A message is in exactly one of two places. It is <em>ready</em>, ordered by priority and then
+ * by arrival, or it is <em>in flight</em>, meaning a consumer has it and holds a lease. A lease that
+ * lapses returns the message for redelivery, which is what makes a consumer that dies mid-work
+ * harmless rather than a cause of message loss.
+ *
+ * <h2>What this class deliberately does not do</h2>
+ *
+ * <p>It does not write to the log, and it does not decide a poison message's fate. It reports which
+ * messages lapsed or expired and lets {@link com.infymq.core.QueueManager} choose between
+ * redelivery and the dead letter queue, because that choice has to be made in the same
+ * transaction as the log write. Keeping policy out of here is what lets this class be tested as a
+ * pure state machine.
+ *
+ * <p>Not thread safe. The queue manager above it holds a lock across every mutation.
+ */
+public final class MessageQueue {
+
+    /** Highest priority first, then oldest first, with the id as a tie-break to keep ordering total. */
+    private static final Comparator<Message> DELIVERY_ORDER = Comparator
+            .comparingInt((Message m) -> -m.priority())
+            .thenComparingLong(Message::enqueueTime)
+            .thenComparingLong(Message::id);
+
+    private record Lease(Message message, long expiresAt) {
+    }
+
+    private static final Comparator<Lease> LEASE_ORDER = Comparator
+            .comparingLong(Lease::expiresAt)
+            .thenComparingLong(lease -> lease.message().id());
+
+    private final QueueConfig config;
+    private final TreeSet<Message> ready = new TreeSet<>(DELIVERY_ORDER);
+    private final Map<Long, Message> readyById = new HashMap<>();
+    private final Map<Long, Lease> inFlight = new HashMap<>();
+    private final TreeSet<Lease> leasesByExpiry = new TreeSet<>(LEASE_ORDER);
+
+    private long totalEnqueued;
+    private long totalAcknowledged;
+
+    public MessageQueue(QueueConfig config) {
+        this.config = config;
+    }
+
+    public QueueConfig config() {
+        return config;
+    }
+
+    public String name() {
+        return config.name();
+    }
+
+    /**
+     * Makes a message available for delivery.
+     *
+     * @throws IllegalStateException if the id is already present, which would mean the log replayed
+     *                               a message twice or an id was reused
+     */
+    public void enqueue(Message message) {
+        long id = message.id();
+        if (readyById.containsKey(id) || inFlight.containsKey(id)) {
+            throw new IllegalStateException(
+                    "message " + id + " is already on queue " + config.name());
+        }
+        ready.add(message);
+        readyById.put(id, message);
+        totalEnqueued++;
+    }
+
+    /**
+     * Hands the highest priority ready message to a consumer and starts its lease.
+     *
+     * <p>Expired messages are not returned. Call {@link #removeExpired} first so that they are
+     * accounted for rather than silently skipped on every poll.
+     *
+     * @param nowMillis   current time
+     * @param leaseMillis how long the consumer may hold it before it is offered to someone else
+     * @return the message, or empty if nothing is ready
+     */
+    public Optional<Message> poll(long nowMillis, long leaseMillis) {
+        Message next = ready.pollFirst();
+        if (next == null) {
+            return Optional.empty();
+        }
+        readyById.remove(next.id());
+        Lease lease = new Lease(next, nowMillis + leaseMillis);
+        inFlight.put(next.id(), lease);
+        leasesByExpiry.add(lease);
+        return Optional.of(next);
+    }
+
+    /**
+     * Drops a message permanently; the consumer is done with it.
+     *
+     * @return true if it was in flight, false if the lease had already lapsed and it was handed to
+     *         another consumer, in which case this acknowledgement must not take effect
+     */
+    public boolean acknowledge(long messageId) {
+        Lease lease = inFlight.remove(messageId);
+        if (lease == null) {
+            return false;
+        }
+        leasesByExpiry.remove(lease);
+        totalAcknowledged++;
+        return true;
+    }
+
+    /**
+     * Takes a message back from its consumer without acknowledging it, as on an explicit negative
+     * acknowledgement or a rolled back transaction. The caller decides where it goes next.
+     *
+     * @return the message as it was delivered, or empty if its lease had already lapsed
+     */
+    public Optional<Message> takeInFlight(long messageId) {
+        Lease lease = inFlight.remove(messageId);
+        if (lease == null) {
+            return Optional.empty();
+        }
+        leasesByExpiry.remove(lease);
+        return Optional.of(lease.message());
+    }
+
+    /**
+     * Names every message whose lease has lapsed, without taking any of them back yet.
+     *
+     * <p>Reporting rather than removing is deliberate. The caller has to write to the log before it
+     * may move a message, and if it had already been taken out of here, a failed log write would
+     * leave the message in neither the ready set nor in flight -- lost until the next recovery.
+     *
+     * @return the lapsed message ids, oldest lease first
+     */
+    public List<Long> lapsedLeaseIds(long nowMillis) {
+        List<Long> lapsed = new ArrayList<>();
+        for (Lease lease : leasesByExpiry) {
+            if (lease.expiresAt() > nowMillis) {
+                break;
+            }
+            lapsed.add(lease.message().id());
+        }
+        return lapsed;
+    }
+
+    /**
+     * Removes ready messages that have passed their expiry time. In-flight messages are left alone;
+     * a consumer already holding one is allowed to finish with it.
+     *
+     * @return the expired messages
+     */
+    public List<Message> removeExpired(long nowMillis) {
+        List<Message> expired = new ArrayList<>();
+        for (Message message : new ArrayList<>(ready)) {
+            if (message.isExpired(nowMillis)) {
+                ready.remove(message);
+                readyById.remove(message.id());
+                expired.add(message);
+            }
+        }
+        return expired;
+    }
+
+    /**
+     * Removes a message outright, wherever it currently sits.
+     *
+     * <p>Used by log replay, where an acknowledgement means "this message is gone" rather than
+     * "a consumer finished with it": nothing is in flight during recovery, because leases are
+     * consumer state and are deliberately not logged.
+     *
+     * @return true if the message was present
+     */
+    public boolean remove(long messageId) {
+        Message readyMessage = readyById.remove(messageId);
+        if (readyMessage != null) {
+            ready.remove(readyMessage);
+            return true;
+        }
+        Lease lease = inFlight.remove(messageId);
+        if (lease != null) {
+            leasesByExpiry.remove(lease);
+            return true;
+        }
+        return false;
+    }
+
+    /** The ready message with this id, if it is ready rather than in flight or absent. */
+    public Optional<Message> findReady(long messageId) {
+        return Optional.ofNullable(readyById.get(messageId));
+    }
+
+    /** The ready messages in delivery order. A copy, for monitoring and for tests. */
+    public List<Message> snapshotReady() {
+        return List.copyOf(ready);
+    }
+
+    /** Whether a consumer currently holds this message under a lease. */
+    public boolean isInFlight(long messageId) {
+        return inFlight.containsKey(messageId);
+    }
+
+    /** The in-flight message with this id, without taking it back from its consumer. */
+    public Optional<Message> peekInFlight(long messageId) {
+        Lease lease = inFlight.get(messageId);
+        return lease == null ? Optional.empty() : Optional.of(lease.message());
+    }
+
+    /** Whether this queue holds the given message, ready or in flight. */
+    public boolean contains(long messageId) {
+        return readyById.containsKey(messageId) || inFlight.containsKey(messageId);
+    }
+
+    /** Messages ready for delivery. This is the depth an operator watches. */
+    public int depth() {
+        return ready.size();
+    }
+
+    /** Messages handed out but not yet acknowledged. */
+    public int inFlightCount() {
+        return inFlight.size();
+    }
+
+    public long totalEnqueued() {
+        return totalEnqueued;
+    }
+
+    public long totalAcknowledged() {
+        return totalAcknowledged;
+    }
+
+    /** The earliest lease expiry, used to decide when the reaper next needs to run. */
+    public Optional<Long> nextLeaseExpiry() {
+        return leasesByExpiry.isEmpty()
+                ? Optional.empty()
+                : Optional.of(leasesByExpiry.first().expiresAt());
+    }
+
+    @Override
+    public String toString() {
+        return "MessageQueue[" + config.name() + ", depth=" + depth()
+                + ", inFlight=" + inFlightCount() + "]";
+    }
+}

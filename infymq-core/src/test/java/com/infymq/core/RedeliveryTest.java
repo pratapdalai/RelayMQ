@@ -1,0 +1,207 @@
+package com.infymq.core;
+
+import com.infymq.core.queue.Message;
+import com.infymq.core.queue.QueueConfig;
+import com.infymq.core.wal.WriteAheadLog;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Leases, redelivery, and what becomes of a message no consumer can handle.
+ *
+ * <p>These are the cases that separate a queue from a list. A consumer may die holding a message,
+ * and a message may be one the consumer simply cannot process; neither may be allowed to lose work
+ * or to block the queue forever.
+ */
+class RedeliveryTest {
+
+    private static final String ORDERS = "ORDERS";
+    private static final String DLQ = "ORDERS.DLQ";
+
+    @TempDir
+    Path tempDir;
+
+    private final MutableClock clock = MutableClock.startingAt(1_700_000_000_000L);
+
+    private QueueManager open() throws IOException {
+        return QueueManager.open(tempDir, WriteAheadLog.Config.durable(), clock);
+    }
+
+    private static byte[] bytes(String text) {
+        return text.getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** A queue that dead-letters after {@code maxRedelivery} failures, with a 30s lease. */
+    private static QueueConfig queueWith(int maxRedelivery, String deadLetterQueue) {
+        return new QueueConfig(ORDERS, true, maxRedelivery, deadLetterQueue, Duration.ofSeconds(30));
+    }
+
+    @Test
+    @DisplayName("a consumer that dies holding a message loses its lease, and the message returns")
+    void lapsedLeaseReturnsTheMessage() throws IOException {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(queueWith(5, DLQ));
+            manager.put(ORDERS, bytes("work"));
+            manager.get(ORDERS).orElseThrow();
+
+            assertEquals(Optional.empty(), manager.get(ORDERS), "still leased, so not yet available");
+
+            clock.advance(Duration.ofSeconds(31));
+            assertEquals(1, manager.runHousekeeping());
+
+            Message returned = manager.get(ORDERS).orElseThrow();
+            assertEquals("work", new String(returned.body()));
+            assertEquals(1, returned.redeliveryCount(), "the lapsed attempt counts as a failure");
+        }
+    }
+
+    @Test
+    @DisplayName("a lease that has not run out is left alone")
+    void liveLeaseIsNotReclaimed() throws IOException {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(queueWith(5, DLQ));
+            manager.put(ORDERS, bytes("work"));
+            manager.get(ORDERS).orElseThrow();
+
+            clock.advance(Duration.ofSeconds(29));
+
+            assertEquals(0, manager.runHousekeeping());
+            assertEquals(1, manager.queueStats(ORDERS).orElseThrow().inFlight());
+        }
+    }
+
+    @Test
+    @DisplayName("acknowledging after the lease has lapsed has no effect")
+    void acknowledgeAfterLeaseLapsedIsRejected() throws IOException {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(queueWith(5, DLQ));
+            long id = manager.put(ORDERS, bytes("slow"));
+            manager.get(ORDERS).orElseThrow();
+
+            clock.advance(Duration.ofSeconds(31));
+            manager.runHousekeeping();
+
+            assertFalse(manager.acknowledge(ORDERS, id),
+                    "a consumer whose lease lapsed must not be able to acknowledge work that was "
+                            + "already handed to somebody else");
+            assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth());
+        }
+    }
+
+    @Test
+    @DisplayName("a message that keeps failing is dead-lettered rather than retried forever")
+    void poisonMessageIsDeadLettered() throws IOException {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(queueWith(2, DLQ));
+            long id = manager.put(ORDERS, bytes("poison"));
+
+            // Two tolerated failures, then the third sends it aside.
+            for (int attempt = 1; attempt <= 3; attempt++) {
+                Message message = manager.get(ORDERS).orElseThrow();
+                assertEquals(attempt - 1, message.redeliveryCount());
+                manager.negativeAcknowledge(ORDERS, id);
+            }
+
+            assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth(),
+                    "the poison message must be off the working queue");
+            assertEquals(1, manager.queueStats(DLQ).orElseThrow().depth());
+        }
+    }
+
+    @Test
+    @DisplayName("a dead-lettered message records where it came from and how often it failed")
+    void deadLetteredMessageIsAnnotated() throws IOException {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(queueWith(0, DLQ));
+            long id = manager.put(ORDERS, bytes("poison"));
+            manager.get(ORDERS).orElseThrow();
+            manager.negativeAcknowledge(ORDERS, id);
+
+            Message dead = manager.get(DLQ).orElseThrow();
+
+            assertEquals(id, dead.id(), "the id must be stable so the message can be traced");
+            assertEquals("poison", new String(dead.body()));
+            assertEquals(ORDERS, dead.properties().get("INFYMQ_SourceQueue"));
+            assertEquals("1", dead.properties().get("INFYMQ_RedeliveryCount"));
+        }
+    }
+
+    @Test
+    @DisplayName("with no dead letter queue configured, a poison message is discarded")
+    void poisonMessageIsDiscardedWhenNoDeadLetterQueue() throws IOException {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(queueWith(0, null));
+            long id = manager.put(ORDERS, bytes("poison"));
+            manager.get(ORDERS).orElseThrow();
+            manager.negativeAcknowledge(ORDERS, id);
+
+            assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth());
+            assertTrue(manager.queueNames().stream().noneMatch(name -> name.endsWith("DLQ")));
+        }
+    }
+
+    @Test
+    @DisplayName("repeatedly lapsed leases eventually dead-letter the message")
+    void repeatedlyLapsedLeasesDeadLetter() throws IOException {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(queueWith(2, DLQ));
+            manager.put(ORDERS, bytes("nobody-finishes-this"));
+
+            for (int attempt = 0; attempt < 3; attempt++) {
+                manager.get(ORDERS).orElseThrow();
+                clock.advance(Duration.ofSeconds(31));
+                manager.runHousekeeping();
+            }
+
+            assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth());
+            assertEquals(1, manager.queueStats(DLQ).orElseThrow().depth());
+        }
+    }
+
+    @Test
+    @DisplayName("a dead letter move survives a crash, on exactly one queue")
+    void deadLetterMoveIsAtomicAcrossACrash() throws IOException {
+        QueueManager first = open();
+        first.defineQueue(queueWith(0, DLQ));
+        long id = first.put(ORDERS, bytes("poison"));
+        first.get(ORDERS).orElseThrow();
+        first.negativeAcknowledge(ORDERS, id);
+        first.stopAbruptly();
+
+        try (QueueManager second = open()) {
+            assertEquals(0, second.queueStats(ORDERS).orElseThrow().depth(),
+                    "the message must not reappear on the queue it was moved off");
+            assertEquals(1, second.queueStats(DLQ).orElseThrow().depth(),
+                    "and it must not have vanished either");
+        }
+    }
+
+    @Test
+    @DisplayName("housekeeping across many queues reclaims all of their lapsed leases")
+    void housekeepingCoversEveryQueue() throws IOException {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(queueWith(5, DLQ));
+            manager.defineQueue(new QueueConfig("PAYMENTS", true, 5, null, Duration.ofSeconds(30)));
+
+            manager.put(ORDERS, bytes("a"));
+            manager.put("PAYMENTS", bytes("b"));
+            manager.get(ORDERS).orElseThrow();
+            manager.get("PAYMENTS").orElseThrow();
+
+            clock.advance(Duration.ofSeconds(31));
+
+            assertEquals(2, manager.runHousekeeping());
+        }
+    }
+}

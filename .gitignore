@@ -1,0 +1,13 @@
+target/
+*.class
+
+# Local toolchain helper; paths are machine-specific
+env.sh
+
+# Queue manager data directories
+data/
+*.seg
+
+.idea/
+*.iml
+.vscode/

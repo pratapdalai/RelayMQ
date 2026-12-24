@@ -1,0 +1,154 @@
+package com.infymq.core.wal;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * Converts {@link LogRecord} values to and from their on-disk byte form.
+ *
+ * <p>The encoding is a one byte discriminator followed by a type specific payload. Strings are
+ * length prefixed UTF-8 rather than {@code DataOutput#writeUTF} so that message properties are not
+ * silently capped at 64 KiB. Everything is big endian.
+ *
+ * <p>This format is versioned by the segment header, not per record; see
+ * {@link LogSegment#FORMAT_VERSION}. A reader that does not recognise a discriminator fails loudly
+ * instead of skipping, because silently ignoring a record would corrupt the recovered queue state.
+ */
+public final class RecordCodec {
+
+    static final byte TYPE_PUT = 1;
+    static final byte TYPE_ACK = 2;
+    static final byte TYPE_REDELIVER = 3;
+    static final byte TYPE_TXN_COMMIT = 4;
+    static final byte TYPE_TXN_ROLLBACK = 5;
+    static final byte TYPE_QUEUE_DEFINE = 6;
+
+    private RecordCodec() {
+    }
+
+    /** Encodes a record as discriminator plus payload. The framing is added by {@link LogSegment}. */
+    public static byte[] encode(LogRecord record) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(256);
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            switch (record) {
+                case LogRecord.Put r -> {
+                    out.writeByte(TYPE_PUT);
+                    out.writeLong(r.txnId());
+                    out.writeLong(r.messageId());
+                    writeString(out, r.queue());
+                    out.writeByte(r.priority());
+                    out.writeLong(r.enqueueTime());
+                    out.writeLong(r.expiryTime());
+                    out.writeInt(r.redeliveryCount());
+                    Map<String, String> props = r.properties();
+                    out.writeInt(props.size());
+                    for (Map.Entry<String, String> e : props.entrySet()) {
+                        writeString(out, e.getKey());
+                        writeString(out, e.getValue());
+                    }
+                    out.writeInt(r.body().length);
+                    out.write(r.body());
+                }
+                case LogRecord.Ack r -> {
+                    out.writeByte(TYPE_ACK);
+                    out.writeLong(r.txnId());
+                    writeString(out, r.queue());
+                    out.writeLong(r.messageId());
+                }
+                case LogRecord.Redeliver r -> {
+                    out.writeByte(TYPE_REDELIVER);
+                    writeString(out, r.queue());
+                    out.writeLong(r.messageId());
+                    out.writeInt(r.redeliveryCount());
+                }
+                case LogRecord.TxnCommit r -> {
+                    out.writeByte(TYPE_TXN_COMMIT);
+                    out.writeLong(r.txnId());
+                }
+                case LogRecord.TxnRollback r -> {
+                    out.writeByte(TYPE_TXN_ROLLBACK);
+                    out.writeLong(r.txnId());
+                }
+                case LogRecord.QueueDefine r -> {
+                    out.writeByte(TYPE_QUEUE_DEFINE);
+                    writeString(out, r.queue());
+                    out.writeInt(r.maxRedelivery());
+                    writeString(out, r.deadLetterQueue());
+                    out.writeLong(r.visibilityTimeoutMillis());
+                }
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException("encoding a record to a byte array cannot fail", e);
+        }
+        return bytes.toByteArray();
+    }
+
+    /** Decodes discriminator plus payload back into a record. */
+    public static LogRecord decode(byte[] frame, int offset, int length) throws IOException {
+        DataInputStream in = new DataInputStream(new ByteArrayInputStream(frame, offset, length));
+        byte type = in.readByte();
+        return switch (type) {
+            case TYPE_PUT -> decodePut(in);
+            case TYPE_ACK -> new LogRecord.Ack(in.readLong(), readString(in), in.readLong());
+            case TYPE_REDELIVER -> new LogRecord.Redeliver(readString(in), in.readLong(), in.readInt());
+            case TYPE_TXN_COMMIT -> new LogRecord.TxnCommit(in.readLong());
+            case TYPE_TXN_ROLLBACK -> new LogRecord.TxnRollback(in.readLong());
+            case TYPE_QUEUE_DEFINE ->
+                    new LogRecord.QueueDefine(readString(in), in.readInt(), readString(in), in.readLong());
+            default -> throw new CorruptLogException("unknown record type " + type);
+        };
+    }
+
+    private static LogRecord.Put decodePut(DataInputStream in) throws IOException {
+        long txnId = in.readLong();
+        long messageId = in.readLong();
+        String queue = readString(in);
+        byte priority = in.readByte();
+        long enqueueTime = in.readLong();
+        long expiryTime = in.readLong();
+        int redeliveryCount = in.readInt();
+        int propCount = in.readInt();
+        if (propCount < 0) {
+            throw new CorruptLogException("negative property count " + propCount);
+        }
+        Map<String, String> props = new LinkedHashMap<>(Math.max(4, propCount * 2));
+        for (int i = 0; i < propCount; i++) {
+            props.put(readString(in), readString(in));
+        }
+        int bodyLength = in.readInt();
+        if (bodyLength < 0) {
+            throw new CorruptLogException("negative body length " + bodyLength);
+        }
+        byte[] body = in.readNBytes(bodyLength);
+        if (body.length != bodyLength) {
+            throw new CorruptLogException("truncated body: wanted " + bodyLength + " got " + body.length);
+        }
+        return new LogRecord.Put(txnId, messageId, queue, priority, enqueueTime, expiryTime,
+                redeliveryCount, props, body);
+    }
+
+    private static void writeString(DataOutputStream out, String value) throws IOException {
+        byte[] utf8 = value.getBytes(StandardCharsets.UTF_8);
+        out.writeInt(utf8.length);
+        out.write(utf8);
+    }
+
+    private static String readString(DataInputStream in) throws IOException {
+        int length = in.readInt();
+        if (length < 0) {
+            throw new CorruptLogException("negative string length " + length);
+        }
+        byte[] utf8 = in.readNBytes(length);
+        if (utf8.length != length) {
+            throw new CorruptLogException("truncated string: wanted " + length + " got " + utf8.length);
+        }
+        return new String(utf8, StandardCharsets.UTF_8);
+    }
+}
