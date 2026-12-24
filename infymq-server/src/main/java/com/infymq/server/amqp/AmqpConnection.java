@@ -10,6 +10,7 @@ import com.infymq.amqp.codec.ULong;
 import com.infymq.amqp.codec.UShort;
 import com.infymq.amqp.message.AmqpMessage;
 import com.infymq.amqp.message.DeliveryState;
+import com.infymq.amqp.message.Transactions;
 import com.infymq.amqp.transport.AmqpError;
 import com.infymq.amqp.transport.AmqpFraming;
 import com.infymq.amqp.transport.Performative;
@@ -18,6 +19,7 @@ import com.infymq.amqp.transport.SaslPerformative;
 import com.infymq.amqp.transport.Terminus;
 import com.infymq.core.QueueManager;
 import com.infymq.core.queue.Message;
+import com.infymq.core.wal.LogRecord;
 import com.infymq.protocol.Credentials;
 import com.infymq.server.security.AccessPolicy;
 import com.infymq.server.security.AuthenticationException;
@@ -67,11 +69,24 @@ import java.util.logging.Logger;
  * this broker grants a fixed window and tops it up as each message becomes durable, so a producer
  * can have several writes in flight but not an unbounded number.
  *
+ * <h2>Transactions</h2>
+ *
+ * <p>A client attaches a link whose target is a {@code coordinator} and sends {@code declare} and
+ * {@code discharge} to it as messages; work joins a transaction through the {@code state} field of
+ * a {@code transfer} or a {@code disposition}. See {@link Transactions}. A transaction maps onto one
+ * of the queue manager's own, so a commit over AMQP and a commit over the native protocol are the
+ * same operation on the same log, and nothing downstream can tell which protocol wrote what.
+ *
+ * <p>Every transaction still open when its coordinator detaches, its session ends, or its connection
+ * goes is <em>rolled back</em>. One left open would hold messages nobody can see for as long as the
+ * broker ran.
+ *
  * <h2>What this deliberately does not do</h2>
  *
- * <p>No transactions: a {@code coordinator} target is refused with {@code amqp:not-implemented}
- * rather than attached and then ignored, because a client told its transaction was open would
- * believe a commit it never got. No dynamic nodes, no link resumption, no filters. See the README.
+ * <p>No distributed transactions: a {@code declare} carrying a {@code global-id} is refused rather
+ * than treated as a local one, because a client that enlisted this broker in a two-phase commit and
+ * was told nothing would believe its commit was coordinated. No dynamic nodes, no link resumption,
+ * no filters. See the README.
  */
 public final class AmqpConnection {
 
@@ -638,6 +653,17 @@ public final class AmqpConnection {
         /** Deliveries this broker has sent and the peer has not yet settled. */
         private final Map<Long, Outgoing> unsettled = new LinkedHashMap<>();
 
+        /**
+         * Transactions open on this session: the client's id against the queue manager's own.
+         *
+         * <p>Per session rather than per connection, which is the narrower of the two readings the
+         * specification allows and the one this broker tells clients about: it offers
+         * {@code amqp:local-transactions} and not {@code amqp:multi-ssns-per-txn}, so a transaction
+         * declared here cannot be used from another session. Keyed by {@link Binary}, which has
+         * value equality — an array would make every lookup miss.
+         */
+        private final Map<Binary, Long> transactions = new LinkedHashMap<>();
+
         SessionState(int channel, Performative.Begin begin) {
             this.channel = channel;
             this.nextIncomingId = begin.nextOutgoingId() == null
@@ -660,11 +686,7 @@ public final class AmqpConnection {
             Terminus other = clientIsReceiver ? attach.target() : attach.source();
 
             if (attach.target() != null && attach.target().isCoordinator()) {
-                // A transaction coordinator. Refused explicitly: a client told its coordinator was
-                // attached would declare a transaction and believe its commit.
-                refuseAttach(attach, AmqpError.of(AmqpError.NOT_IMPLEMENTED,
-                        "this broker does not support transactions over AMQP; use a non-transacted "
-                                + "session, or the INFYMQ protocol, which has them"));
+                attachCoordinator(attach, handle);
                 return;
             }
             if (terminus != null && terminus.isDynamic()) {
@@ -726,6 +748,38 @@ public final class AmqpConnection {
         }
 
         /**
+         * Attaches a transaction coordinator.
+         *
+         * <p>No permission is checked, and that is a decision rather than an omission. A transaction
+         * by itself touches no queue: it is the puts and acknowledgements inside it that do, and
+         * each of those arrives on a link that was authorized when it was attached. A permission on
+         * the coordinator would grant nothing and could only be forgotten.
+         */
+        private void attachCoordinator(Performative.Attach attach, long handle) {
+            if (attach.isReceiver()) {
+                refuseAttach(attach, AmqpError.of(AmqpError.INVALID_FIELD,
+                        "a coordinator belongs in the target of a sending link; this attach put one "
+                                + "where a source belongs, and there is nothing to receive from it"));
+                return;
+            }
+            LinkState link = new LinkState(handle, attach.name(), null, false, false);
+            link.isCoordinator = true;
+            links.put(handle, link);
+
+            send(channel, new Performative.Attach(attach.name(), attach.handle(),
+                    Boolean.TRUE, UByte.of(0), UByte.of(0),
+                    attach.source(),
+                    Terminus.coordinator(List.of(Transactions.LOCAL_TRANSACTIONS)),
+                    null, null, null, null, null, null, null));
+
+            // Credit, as for any other sending link: a declare is a message, and a client given
+            // none would wait for a flow that never came.
+            link.credit = PRODUCER_CREDIT;
+            sendFlow(link, false);
+            out.flush();
+        }
+
+        /**
          * Attaches a link and immediately detaches it with the reason.
          *
          * <p>This is how AMQP says no to a link. The echoed attach carries a null terminus, which
@@ -764,6 +818,11 @@ public final class AmqpConnection {
                 closeWithError(AmqpError.of(AmqpError.NOT_ALLOWED,
                         "handle " + handle + " is not attached on this session"));
                 return;
+            }
+            if (link.isCoordinator) {
+                // The resource that was holding the transactions has gone. Rolled back rather than
+                // left open: there is no longer any link on which a discharge could arrive.
+                rollbackEverything("its coordinator was detached");
             }
             link.releaseEverything();
             send(channel, new Performative.Detach(detach.handle(), detach.closed(), null));
@@ -1007,6 +1066,7 @@ public final class AmqpConnection {
                 // withdrawn.
                 link.partial = null;
                 link.partialDeliveryId = -1;
+                link.partialState = null;
                 replenish(link);
                 return;
             }
@@ -1014,6 +1074,9 @@ public final class AmqpConnection {
             if (transfer.deliveryId() != null) {
                 link.partialDeliveryId = transfer.deliveryId().longValue();
                 link.partialSettled = transfer.isSettled();
+                // Which transaction this delivery belongs to, if any. Only on the first frame: the
+                // continuations of a fragmented message carry the handle and nothing else.
+                link.partialState = transfer.state();
             }
             if (link.partial == null) {
                 link.partial = out.alloc().buffer(payload.readableBytes() + 64);
@@ -1033,16 +1096,22 @@ public final class AmqpConnection {
             link.partial = null;
             long deliveryId = link.partialDeliveryId;
             boolean presettled = link.partialSettled;
+            Object state = link.partialState;
+            link.partialState = null;
             try {
-                store(link, assembled, deliveryId, presettled);
+                if (link.isCoordinator) {
+                    coordinate(link, assembled, deliveryId, presettled);
+                } else {
+                    store(link, assembled, deliveryId, presettled, state);
+                }
             } finally {
                 assembled.release();
             }
             replenish(link);
         }
 
-        private void store(LinkState link, ByteBuf assembled, long deliveryId, boolean presettled)
-                throws IOException {
+        private void store(LinkState link, ByteBuf assembled, long deliveryId, boolean presettled,
+                           Object state) throws IOException {
             byte[] encoded = new byte[assembled.readableBytes()];
             assembled.getBytes(assembled.readerIndex(), encoded);
 
@@ -1058,10 +1127,22 @@ public final class AmqpConnection {
                 return;
             }
 
+            Binary txnId = Transactions.txnIdOf(state);
+            long txn = LogRecord.AUTOCOMMIT;
+            if (txnId != null) {
+                Long open = transactions.get(txnId);
+                if (open == null) {
+                    reject(deliveryId, presettled, AmqpError.of(Transactions.UNKNOWN_ID,
+                            "this transfer names transaction " + txnId
+                                    + ", which is not open on this session"));
+                    return;
+                }
+                txn = open;
+            }
+
             AmqpMessageMapping.Stored stored = AmqpMessageMapping.toStored(encoded, decoded);
             try {
-                manager.put(link.queue, stored.body(),
-                        stored.putOptions(com.infymq.core.wal.LogRecord.AUTOCOMMIT));
+                manager.put(link.queue, stored.body(), stored.putOptions(txn));
             } catch (IllegalArgumentException e) {
                 reject(deliveryId, presettled, AmqpError.of(AmqpError.NOT_FOUND, e.getMessage()));
                 return;
@@ -1071,13 +1152,119 @@ public final class AmqpConnection {
                 return;
             }
 
-            if (!presettled) {
-                // Accepted only now. The put returned, which for a persistent queue means the
-                // message is on disk: a disposition sent before that would be a promise the broker
-                // had not yet kept.
-                send(channel, new Performative.Disposition(Boolean.TRUE, UInt.of(deliveryId),
-                        UInt.of(deliveryId), Boolean.TRUE, DeliveryState.ACCEPTED, null));
+            // Accepted only now. Outside a transaction the put returned, which for a persistent
+            // queue means the message is on disk, so this is a promise already kept. Inside one the
+            // outcome is wrapped in the transactional state, which is how the client is told that
+            // the broker took the message *into the transaction* rather than onto the queue -- and
+            // it is provisional until the discharge.
+            settle(deliveryId, presettled, txnId == null
+                    ? DeliveryState.ACCEPTED
+                    : Transactions.transactionalState(txnId, DeliveryState.ACCEPTED));
+        }
+
+        // -- the coordinator ---------------------------------------------------------------
+
+        /**
+         * Handles a message sent to a coordinator: a declare or a discharge.
+         *
+         * <p>Both are answered by the {@code disposition} for the message that carried them, which
+         * is why a pre-settled one cannot be honoured: the client has asked a question and then
+         * declined to hear the answer, and a transaction declared into that silence would be one
+         * nobody could ever discharge.
+         */
+        private void coordinate(LinkState link, ByteBuf assembled, long deliveryId,
+                                boolean presettled) throws IOException {
+            if (presettled) {
+                detachWithError(link, AmqpError.of(AmqpError.INVALID_FIELD,
+                        "a message to a coordinator was pre-settled, so its answer -- the "
+                                + "transaction id, or the result of the discharge -- could not be "
+                                + "delivered to anyone"));
+                return;
             }
+            Transactions.Request request;
+            try {
+                request = Transactions.readRequest(AmqpMessage.decode(assembled));
+            } catch (AmqpDecodeException e) {
+                reject(deliveryId, false,
+                        AmqpError.of(AmqpError.DECODE_ERROR, e.getMessage()));
+                return;
+            }
+            switch (request) {
+                case Transactions.Declare declare -> declare(declare, deliveryId);
+                case Transactions.Discharge discharge -> discharge(discharge, deliveryId);
+            }
+        }
+
+        private void declare(Transactions.Declare declare, long deliveryId) {
+            if (declare.globalId() != null) {
+                reject(deliveryId, false, AmqpError.of(AmqpError.NOT_IMPLEMENTED,
+                        "this broker does not take part in distributed transactions, so it cannot "
+                                + "honour the global transaction id " + declare.globalId()
+                                + "; declare a local transaction instead"));
+                return;
+            }
+            long open;
+            try {
+                open = manager.beginTransaction();
+            } catch (IllegalStateException e) {
+                // Not the leader, or closing. Refused on the link rather than fatally: the client
+                // can reconnect to whoever is the leader now.
+                reject(deliveryId, false, AmqpError.of(AmqpError.NOT_ALLOWED, e.getMessage()));
+                return;
+            }
+            Binary txnId = Transactions.txnId(open);
+            transactions.put(txnId, open);
+            LOG.fine(() -> "AMQP container '" + containerId + "' declared transaction " + txnId);
+            settle(deliveryId, false, Transactions.declared(txnId));
+        }
+
+        private void discharge(Transactions.Discharge discharge, long deliveryId)
+                throws IOException {
+            Long open = transactions.remove(discharge.txnId());
+            if (open == null) {
+                // Removed before this, or never declared here. Named rather than ignored: a client
+                // that discharged twice has lost track of its own state and should be told.
+                reject(deliveryId, false, AmqpError.of(Transactions.UNKNOWN_ID,
+                        "no transaction " + discharge.txnId() + " is open on this session"));
+                return;
+            }
+            try {
+                if (discharge.isFail()) {
+                    manager.rollback(open);
+                } else {
+                    manager.commit(open);
+                }
+            } catch (IllegalStateException e) {
+                // The transaction did not resolve the way the client asked. amqp:transaction:
+                // rollback is the condition for exactly that, and is more use to a client than an
+                // internal error, because it says what state the transaction is now in.
+                reject(deliveryId, false, AmqpError.of(Transactions.ROLLBACK, e.getMessage()));
+                return;
+            }
+            // Accepted, not 'declared': what is being accepted here is the discharge message, and
+            // for a commit it is accepted only once the queue manager has forced the commit record.
+            settle(deliveryId, false, DeliveryState.ACCEPTED);
+        }
+
+        /**
+         * Rolls back every transaction still open on this session.
+         *
+         * <p>Failures are logged and dropped. This runs on the paths where something has already
+         * gone — a detach, an end, a dropped connection — and there is nobody left to tell.
+         */
+        private void rollbackEverything(String why) {
+            if (transactions.isEmpty()) {
+                return;
+            }
+            transactions.forEach((txnId, open) -> {
+                LOG.fine(() -> "rolling back AMQP transaction " + txnId + " because " + why);
+                try {
+                    manager.rollback(open);
+                } catch (IOException | RuntimeException e) {
+                    LOG.log(Level.FINE, "could not roll back transaction " + txnId, e);
+                }
+            });
+            transactions.clear();
         }
 
         private void reject(long deliveryId, boolean presettled, AmqpError error) {
@@ -1086,8 +1273,33 @@ public final class AmqpConnection {
                 LOG.fine(() -> "dropping a pre-settled AMQP delivery: " + error.description());
                 return;
             }
+            settle(deliveryId, false, DeliveryState.rejected(error));
+        }
+
+        /** Tells the sender what became of one delivery it sent, and settles it. */
+        private void settle(long deliveryId, boolean presettled, Object state) {
+            if (presettled) {
+                return;
+            }
             send(channel, new Performative.Disposition(Boolean.TRUE, UInt.of(deliveryId),
-                    UInt.of(deliveryId), Boolean.TRUE, DeliveryState.rejected(error), null));
+                    UInt.of(deliveryId), Boolean.TRUE, state, null));
+        }
+
+        /**
+         * Closes one link with a reason, leaving the connection and its other links alone.
+         *
+         * <p>For a client that has misused a link rather than the protocol. Taking the connection
+         * down would also take down every other session and link on it, which for one bad attach on
+         * one session is a punishment the other work did nothing to earn.
+         */
+        private void detachWithError(LinkState link, AmqpError error) {
+            links.remove(link.handle);
+            if (link.isCoordinator) {
+                rollbackEverything("its coordinator was detached: " + error.description());
+            }
+            link.releaseEverything();
+            send(channel, new Performative.Detach(UInt.of(link.handle), Boolean.TRUE, error));
+            out.flush();
         }
 
         private void replenish(LinkState link) {
@@ -1115,13 +1327,35 @@ public final class AmqpConnection {
                 // role=receiver is about deliveries this broker sent.
                 long first = disposition.first() == null ? 0 : disposition.first().longValue();
                 long last = disposition.last() == null ? first : disposition.last().longValue();
+
+                Binary txnId = Transactions.txnIdOf(disposition.state());
+                Long transaction = txnId == null ? null : transactions.get(txnId);
+                if (txnId != null && transaction == null) {
+                    // The client acknowledged into a transaction this session does not have. The
+                    // session is ended rather than the disposition ignored: ignoring it would leave
+                    // the client believing its acknowledgement was pending in a transaction, and
+                    // ending the session hands every message it was holding back to the queues.
+                    endSession(AmqpError.of(Transactions.UNKNOWN_ID,
+                            "a disposition named transaction " + txnId
+                                    + ", which is not open on this session"));
+                    return;
+                }
+
                 DeliveryState.Outcome outcome = DeliveryState.outcomeOf(disposition.state());
                 for (long id = first; id <= last; id++) {
                     Outgoing delivery = unsettled.remove(id);
                     if (delivery == null) {
                         continue;
                     }
-                    apply(delivery, outcome);
+                    if (transaction != null && outcome.isAccepted()) {
+                        acknowledgeInTransaction(delivery, transaction);
+                    } else {
+                        // Not accepted, so not transactional work however it was labelled. A
+                        // release or a rejection says the consumer is not taking the message, and
+                        // making that wait for a commit would hold a message back from every other
+                        // consumer for as long as the client kept its transaction open.
+                        apply(delivery, outcome);
+                    }
                 }
                 if (!disposition.isSettled()) {
                     // The receiver wants this broker to settle; it already has.
@@ -1171,7 +1405,37 @@ public final class AmqpConnection {
             manager.release(delivery.queue(), delivery.messageId());
         }
 
+        /**
+         * Acknowledges a delivery inside a transaction.
+         *
+         * <p>The message stays in flight in the queue manager until the commit, and a rollback hands
+         * it back for redelivery. Dropped from this session's own in-flight list now, though,
+         * because the queue manager owns its fate from here: a disconnect must not try to return a
+         * message a transaction is already holding.
+         */
+        private void acknowledgeInTransaction(Outgoing delivery, long transaction)
+                throws IOException {
+            LinkState link = links.get(delivery.handle());
+            if (link != null) {
+                link.inFlight.remove(Long.valueOf(delivery.messageId()));
+            }
+            manager.acknowledge(delivery.queue(), delivery.messageId(), transaction);
+        }
+
+        /** Ends this session with an error, handing back everything it held. */
+        private void endSession(AmqpError error) {
+            LOG.fine(() -> "ending AMQP session on channel " + channel + ": "
+                    + error.condition() + " " + error.description());
+            releaseEverything();
+            sessions.remove(channel);
+            send(channel, new Performative.End(error));
+            out.flush();
+        }
+
         void releaseEverything() {
+            // Transactions first. A rollback returns the messages they were holding, and doing it
+            // after the links were cleared would mean rolling back into links that no longer exist.
+            rollbackEverything("its session ended");
             for (LinkState link : links.values()) {
                 link.releaseEverything();
             }
@@ -1189,6 +1453,9 @@ public final class AmqpConnection {
         private final boolean clientIsReceiver;
         private final boolean senderSettled;
 
+        /** Whether this link is a transaction coordinator rather than a link to a queue. */
+        private boolean isCoordinator;
+
         private long deliveryCount;
         private long credit;
         private boolean drain;
@@ -1200,6 +1467,9 @@ public final class AmqpConnection {
         private ByteBuf partial;
         private long partialDeliveryId = -1;
         private boolean partialSettled;
+
+        /** The {@code state} off the delivery's first frame: which transaction it belongs to. */
+        private Object partialState;
 
         LinkState(long handle, String name, String queue, boolean clientIsReceiver,
                   boolean senderSettled) {

@@ -233,8 +233,12 @@ public record AmqpMessage(
             AmqpCodec.write(out,
                     new Described(ULong.of(APPLICATION_PROPERTIES_CODE), applicationProperties));
         }
-        for (Object section : bodySections) {
-            AmqpCodec.write(out, section);
+        if (bodySections != null) {
+            // Guarded like every other section: a message with no body at all is legal, and a
+            // broker that cannot encode one would fall over on a delivery it is only relaying.
+            for (Object section : bodySections) {
+                AmqpCodec.write(out, section);
+            }
         }
         if (footer != null && !footer.isEmpty()) {
             AmqpCodec.write(out, new Described(ULong.of(FOOTER_CODE), footer));

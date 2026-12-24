@@ -18,8 +18,11 @@ import java.util.Map;
  *   <tr><td>{@code released}</td><td>not handled, no opinion</td><td>back on the queue, backout
  *       count untouched</td></tr>
  *   <tr><td>{@code rejected}</td><td>unprocessable</td><td>dead letter, or discard</td></tr>
- *   <tr><td>{@code modified}</td><td>not handled, with advice</td><td>backout count advanced, and
- *       dead-lettered at once if {@code undeliverable-here}</td></tr>
+ *   <tr><td>{@code modified}</td><td>not handled, with advice</td><td>backout count advanced</td>
+ *       </tr>
+ *   <tr><td>{@code transactional-state}</td><td>one of the above, inside a transaction</td>
+ *       <td>unwrapped; the transaction decides when it takes effect. See {@link Transactions}</td>
+ *       </tr>
  * </table>
  *
  * <p>{@code released} and {@code modified} are not the same thing and conflating them loses the
@@ -77,7 +80,11 @@ public final class DeliveryState {
      * strength of a frame nobody here understood.
      */
     public static Outcome outcomeOf(Object state) {
-        if (!(state instanceof Described described)) {
+        // A transactional state wraps the real outcome. Unwrapped here so that every caller reads
+        // an outcome the same way whether a transaction was involved or not; which transaction it
+        // belongs to is Transactions.txnIdOf's business, not this one's.
+        Object unwrapped = Transactions.unwrap(state);
+        if (!(unwrapped instanceof Described described)) {
             return new Outcome(RELEASED_CODE, false, false);
         }
         long code = described.code();

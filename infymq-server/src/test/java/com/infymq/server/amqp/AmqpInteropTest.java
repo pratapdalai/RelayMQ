@@ -29,6 +29,7 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -258,24 +259,189 @@ class AmqpInteropTest {
     }
 
     @Test
-    @DisplayName("a transacted session is refused with a reason, and the connection survives")
-    void transactionsAreRefused() throws Exception {
+    @DisplayName("a transacted session's sends are invisible until it commits")
+    void transactionalSendsAreInvisibleUntilCommit() throws Exception {
         try (Connection connection = connect()) {
-            // This broker has transactions; it does not have them over AMQP. A client told its
-            // coordinator was attached would commit into nothing.
-            JMSException refused = assertThrows(JMSException.class,
-                    () -> connection.createSession(true, Session.SESSION_TRANSACTED));
-            assertTrue(String.valueOf(refused.getMessage()).contains("transactions"),
-                    "the client should be told what is missing, not handed a codec error: "
-                            + refused.getMessage());
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            try (MessageProducer producer = session.createProducer(session.createQueue(QUEUE))) {
+                for (int i = 1; i <= 3; i++) {
+                    producer.send(session.createTextMessage("in-txn-" + i));
+                }
+                assertEquals(0, manager.queueStats(QUEUE).orElseThrow().depth(),
+                        "an uncommitted put must not be visible to anybody");
 
-            // And the connection is still usable. A coordinator arrives in the target field where a
-            // queue belongs, so a broker that refuses to decode it takes the whole connection down
-            // over a feature one session asked for.
-            Session plain = connection.createSession(Session.AUTO_ACKNOWLEDGE);
-            try (MessageProducer producer = plain.createProducer(plain.createQueue(QUEUE))) {
-                producer.send(plain.createTextMessage("still working"));
+                session.commit();
+                assertEquals(3, manager.queueStats(QUEUE).orElseThrow().depth());
             }
+        }
+    }
+
+    @Test
+    @DisplayName("a rolled back send leaves nothing behind")
+    void rolledBackSendsDisappear() throws Exception {
+        try (Connection connection = connect()) {
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            try (MessageProducer producer = session.createProducer(session.createQueue(QUEUE))) {
+                producer.send(session.createTextMessage("doomed"));
+                session.rollback();
+            }
+            assertEquals(0, manager.queueStats(QUEUE).orElseThrow().depth());
+
+            // And the session still works afterwards, on a second transaction.
+            try (MessageProducer producer = session.createProducer(session.createQueue(QUEUE))) {
+                producer.send(session.createTextMessage("kept"));
+                session.commit();
+            }
+            assertEquals(1, manager.queueStats(QUEUE).orElseThrow().depth());
+        }
+    }
+
+    @Test
+    @DisplayName("an uncommitted transaction dies with the connection that opened it")
+    void uncommittedWorkDiesWithTheConnection() throws Exception {
+        try (Connection connection = connect()) {
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            MessageProducer producer = session.createProducer(session.createQueue(QUEUE));
+            producer.send(session.createTextMessage("never committed"));
+            // No commit, no rollback: the connection simply goes.
+        }
+
+        long deadline = System.currentTimeMillis() + 10_000;
+        while (manager.openTransactionCount() > 0 && System.currentTimeMillis() < deadline) {
+            Thread.sleep(25);
+        }
+        assertEquals(0, manager.openTransactionCount(),
+                "a transaction left open would hold its messages for as long as the broker ran");
+        assertEquals(0, manager.queueStats(QUEUE).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("transactional consumption: a commit acknowledges, nothing before it does")
+    void transactionalConsumptionCommits() throws Exception {
+        for (int i = 1; i <= 3; i++) {
+            manager.put(QUEUE, ("work-" + i).getBytes(StandardCharsets.UTF_8));
+        }
+        try (Connection connection = connect()) {
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            try (MessageConsumer consumer = session.createConsumer(session.createQueue(QUEUE))) {
+                for (int i = 1; i <= 3; i++) {
+                    assertNotNull(consumer.receive(10_000), "message " + i + " did not arrive");
+                }
+                assertEquals(0, manager.queueStats(QUEUE).orElseThrow().totalAcknowledged(),
+                        "nothing is acknowledged until the transaction commits");
+
+                session.commit();
+                assertEquals(3, manager.queueStats(QUEUE).orElseThrow().totalAcknowledged());
+                assertEquals(0, manager.queueStats(QUEUE).orElseThrow().depth());
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("a rolled back consumption gives the messages back, marked as redelivered")
+    void rolledBackConsumptionReturnsTheMessages() throws Exception {
+        manager.put(QUEUE, "retry me".getBytes(StandardCharsets.UTF_8));
+
+        try (Connection connection = connect()) {
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            try (MessageConsumer consumer = session.createConsumer(session.createQueue(QUEUE))) {
+                jakarta.jms.Message first = consumer.receive(10_000);
+                assertNotNull(first);
+                assertFalse(first.getJMSRedelivered(), "the first attempt is not a redelivery");
+
+                session.rollback();
+
+                jakarta.jms.Message again = consumer.receive(10_000);
+                assertNotNull(again, "a rolled back message must come back");
+                assertTrue(again.getJMSRedelivered(),
+                        "the second attempt is a redelivery, and the client must be able to tell");
+                session.commit();
+            }
+        }
+        assertEquals(0, manager.queueStats(QUEUE).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("a consume and a send commit together or not at all")
+    void consumeAndSendAreOneTransaction() throws Exception {
+        manager.defineQueue(QueueConfig.persistent("SECOND"));
+        manager.put(QUEUE, "move me".getBytes(StandardCharsets.UTF_8));
+
+        try (Connection connection = connect()) {
+            Session session = connection.createSession(true, Session.SESSION_TRANSACTED);
+            try (MessageConsumer consumer = session.createConsumer(session.createQueue(QUEUE));
+                 MessageProducer producer = session.createProducer(session.createQueue("SECOND"))) {
+                assertNotNull(consumer.receive(10_000));
+                producer.send(session.createTextMessage("moved"));
+
+                // Mid-transaction: taken off neither queue and put on neither.
+                assertEquals(0, manager.queueStats("SECOND").orElseThrow().depth());
+                assertEquals(0, manager.queueStats(QUEUE).orElseThrow().totalAcknowledged());
+
+                session.rollback();
+                assertEquals(0, manager.queueStats("SECOND").orElseThrow().depth(),
+                        "the send must not survive a rollback");
+                assertEquals(1, manager.queueStats(QUEUE).orElseThrow().depth(),
+                        "nor may the consume");
+
+                assertNotNull(consumer.receive(10_000));
+                producer.send(session.createTextMessage("moved"));
+                session.commit();
+            }
+        }
+        assertEquals(1, manager.queueStats("SECOND").orElseThrow().depth());
+        assertEquals(0, manager.queueStats(QUEUE).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("a committed transaction survives a power failure; an open one does not")
+    void commitIsDurableAndAnOpenTransactionIsNot() throws Exception {
+        try (Connection connection = connect()) {
+            Session committed = connection.createSession(true, Session.SESSION_TRANSACTED);
+            MessageProducer producer = committed.createProducer(committed.createQueue(QUEUE));
+            for (int i = 1; i <= 10; i++) {
+                producer.send(committed.createTextMessage("committed-" + i));
+            }
+            committed.commit();
+
+            Session open = connection.createSession(true, Session.SESSION_TRANSACTED);
+            MessageProducer second = open.createProducer(open.createQueue(QUEUE));
+            second.send(open.createTextMessage("still open"));
+
+            Path data = manager.dataDirectory();
+            server.close();
+            server = null;
+            manager.stopAbruptly();
+            manager = null;
+
+            try (QueueManager reopened = QueueManager.open(data)) {
+                assertEquals(10, reopened.queueStats(QUEUE).orElseThrow().depth(),
+                        "a commit the client was told succeeded must survive the kill, and the "
+                                + "eleventh message, which was never committed, must not");
+            }
+        } catch (JMSException expected) {
+            // The connection was killed under the client; whether the close reports that is the
+            // client's business, and the assertion above has already run.
+        }
+    }
+
+    @Test
+    @DisplayName("a transaction belongs to its session, not to the connection")
+    void transactionsAreScopedToTheirSession() throws Exception {
+        try (Connection connection = connect()) {
+            Session one = connection.createSession(true, Session.SESSION_TRANSACTED);
+            Session two = connection.createSession(true, Session.SESSION_TRANSACTED);
+
+            MessageProducer first = one.createProducer(one.createQueue(QUEUE));
+            MessageProducer second = two.createProducer(two.createQueue(QUEUE));
+            first.send(one.createTextMessage("from one"));
+            second.send(two.createTextMessage("from two"));
+
+            one.commit();
+            assertEquals(1, manager.queueStats(QUEUE).orElseThrow().depth(),
+                    "committing one session must not commit the other");
+
+            two.rollback();
             assertEquals(1, manager.queueStats(QUEUE).orElseThrow().depth());
         }
     }

@@ -71,6 +71,20 @@ public record Terminus(
         return capabilities != null && capabilities.contains(COORDINATOR);
     }
 
+    /**
+     * A coordinator's real capabilities, without the marker this broker added to recognise it.
+     *
+     * <p>Stripped on the way out so that a coordinator read and written again is the frame it
+     * arrived as. Leaving the marker in would send a client a capability it never heard of, in the
+     * one field it reads to find out what the broker supports.
+     */
+    public List<Symbol> coordinatorCapabilities() {
+        if (capabilities == null) {
+            return List.of();
+        }
+        return capabilities.stream().filter(symbol -> !COORDINATOR.equals(symbol)).toList();
+    }
+
     /** A plain source or target naming one queue, which is all this broker ever sends. */
     public static Terminus of(boolean isSource, String address) {
         return new Terminus(isSource, address, null, null, null, null, null, null, null, null,

@@ -2,14 +2,14 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 10** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 11** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
 administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
 replication, **automatic failover** — a cluster of brokers elects its own leader by consensus, and
 elects another when that one dies — **group commit**, which took durable writes from a few hundred a
-second to several thousand by letting concurrent producers share one disk flush, and **AMQP 1.0**, so
-clients nobody here wrote can use it. Explicit promotion is still there for the deployments that want
+second to several thousand by letting concurrent producers share one disk flush, and **AMQP 1.0**
+with **transactions**, so clients nobody here wrote can use it and can commit through it. Explicit promotion is still there for the deployments that want
 a fencing agent to decide instead. It is not wire-compatible with IBM MQ and does not try to be.
 
 ## What it guarantees today
@@ -39,7 +39,9 @@ a fencing agent to decide instead. It is not wire-compatible with IBM MQ and doe
   Apache Qpid's JMS client, which was written against the specification by people who have never
   seen this broker. A message sent by that client is stored, readable by the native client and the
   administration CLI, survives a kill, and comes back through AMQP with its property types intact.
-  See [AMQP 1.0](#amqp-10).
+  That client can also **commit**: a transaction it declared and discharged is the same transaction
+  the native protocol uses, and the same guarantee — 300 messages committed over AMQP and 100 left
+  uncommitted, then the broker killed, recovers as 300. See [AMQP 1.0](#amqp-10).
 - **An acknowledged write survives the loss of the leader.** In a cluster, a write is acknowledged
   only once a majority holds it, and only a broker holding everything a majority holds can be
   elected. The two rules together mean the new leader has every record the old one acknowledged —
@@ -499,6 +501,19 @@ try (Connection connection = factory.createConnection()) {
 The queue must already exist; see [the administration CLI](#the-administration-cli). An address that
 names no queue is refused with `amqp:not-found` naming it, rather than created.
 
+Transactions need nothing added either — `SESSION_TRANSACTED` is all of it, and the coordinator link
+underneath is the client's business, not the application's:
+
+```java
+Session session = connection.createSession(Session.SESSION_TRANSACTED);
+MessageConsumer consumer = session.createConsumer(session.createQueue("ORDERS"));
+MessageProducer producer = session.createProducer(session.createQueue("SHIPPED"));
+
+Message order = consumer.receive(5000);
+producer.send(session.createTextMessage(process(order)));
+session.commit();   // the consume and the send commit together, or neither does
+```
+
 ### Interoperability is tested, not asserted
 
 `AmqpInteropTest` and `AmqpSecurityInteropTest` run a real third-party client against a real broker
@@ -518,8 +533,9 @@ It found two, in the first ten minutes:
 - **A transaction coordinator was failing to decode.** A client asking for a transacted session
   attaches a link whose target is a `coordinator`, a different described type in the field where a
   queue's address belongs. Refusing to decode it took the whole connection down with a codec error,
-  where the honest answer is one line: this broker has no transactions over AMQP. A coordinator is
-  now read and the *link* refused, with the reason, and the connection carries on.
+  where the honest answer was one line: at the time, this broker had no transactions over AMQP. It
+  has them now (below), but the decoding fix was worth having on its own — a described type a broker
+  does not implement should still be read far enough to be refused by name.
 
 A third defect was a race the client provoked rather than a misreading. The frame decoder has to be
 switched from frame mode back to header mode between the SASL outcome and the second protocol
@@ -528,6 +544,14 @@ I/O thread was already reading the client's reply. A fast client's header then a
 `"AMQP"` was decoded as a frame length of 1,095,586,128 bytes. It failed about one connection in
 fifty, which is the worst possible frequency: often enough to lose production traffic, rare enough
 to be dismissed as the network.
+
+Interoperability catches a misreading but says nothing about whether a test is testing anything, and
+a suite that passes on the first run is exactly when that question is worth asking. The transaction
+tests were checked by breaking the code on purpose: disabling the rollback-on-disconnect path failed
+four tests and no others, turning the unknown-transaction guard into a silent fallback failed the one
+test written for it, and leaving the broker's internal coordinator marker on the wire failed the
+byte-level assertion while the round-trip test beside it passed — which is the same blind spot the
+`multiple`-field defect above hid in.
 
 ### The three scopes
 
@@ -584,6 +608,51 @@ this particular consumer not see the message again, and this broker has no per-c
 Counting it is the closest true thing, and it at least stops a consumer looping on a message
 forever. An unrecognised state is read as `released` and never as `accepted`: guessing `accepted`
 would throw a message away on the strength of a frame nobody understood.
+
+### Transactions, which arrive as messages
+
+AMQP has no begin-transaction frame. A client that wants a transaction attaches a link whose
+*target* is a `coordinator` rather than a queue, and then sends `declare` and `discharge` down that
+link **as the bodies of ordinary messages**. The answer is the `disposition` for that message: a
+`declared` outcome carrying a `txn-id`. Work joins a transaction by putting a `transactional-state`
+in the `state` field of a `transfer` (a put) or a `disposition` (an acknowledgement), not by putting
+the session into a mode.
+
+That design is better than it first looks. Because a transaction is named in every frame that joins
+it rather than implied by the session, a client can run two at once, and a broker can tell the
+difference between "this message is on the queue" and "this message is in your transaction" in the
+acceptance itself. It is also why a transaction cannot be bolted on at the session layer: the txn-id
+has to be resolved on the path of every put and every acknowledgement.
+
+The mapping onto the broker's own local transactions is direct. A `declare` opens one and the txn-id
+handed back is the broker's own transaction number, eight bytes big endian, which is readable in a
+frame trace and is none of a client's business. A `discharge` commits or rolls back. Underneath, an
+AMQP transaction is the same transaction the native protocol and `infymq-jms` use, with the same
+log-before-apply rule: the commit record is forced to disk before the work becomes visible, so a
+commit a client was told about has survived whatever happened next.
+
+What it does with the awkward cases, each chosen so a client is never left waiting:
+
+- **A transfer or disposition naming a transaction that is not open** is refused with
+  `amqp:transaction:unknown-id` rather than ignored. For a put, the delivery is rejected. For an
+  acknowledgement the whole **session is ended**, because ignoring it would leave the client
+  believing an acknowledgement was pending in a transaction that will never be discharged, with the
+  message stranded in a lease; ending the session hands every held message straight back.
+- **A commit that fails** is rejected with `amqp:transaction:rollback`, which is AMQP's way of
+  saying the transaction is gone and was not applied.
+- **A transactional disposition whose inner outcome is not `accepted`** is applied *immediately* and
+  non-transactionally. A release or a rejection means the consumer is not taking the message, and
+  holding that back until a commit would keep the message away from every other consumer for as
+  long as the client kept its transaction open.
+- **Every transaction still open** when its coordinator link detaches, its session ends, or its
+  connection drops is **rolled back**. A transaction is not a durable object; nothing in it is
+  visible, so there is nothing to preserve and no reason to make the next client wait for a timeout.
+- **A pre-settled message on a coordinator link** detaches that link with `amqp:invalid-field`. The
+  client asked for a transaction id and declined to hear the answer, and declaring a transaction
+  nobody could ever discharge would leak one per request.
+
+Transactions are scoped to the session that declared them, which follows from offering
+`amqp:local-transactions` and not `amqp:multi-ssns-per-txn`.
 
 ### How an AMQP message lives in an INFYMQ queue
 
@@ -647,9 +716,11 @@ gate — so every rule in [Security](#security) has an AMQP test of its own.
 Each of these is **refused with a reason**, not ignored. A client told its request succeeded will
 act as though it did.
 
-- **Transactions.** No `coordinator`, `declare` or `discharge`. A JMS-over-AMQP client asking for a
-  transacted session gets a `JMSException` naming transactions, and its connection survives. The
-  broker has transactions; they are reachable over the native protocol and over `infymq-jms`.
+- **Distributed transactions.** A `declare` carrying a `global-id` is refused with
+  `amqp:not-implemented`, and the broker offers `amqp:local-transactions` and neither
+  `amqp:multi-txns-per-ssn` nor `amqp:multi-ssns-per-txn`. Enlisting in a two-phase transaction and
+  silently getting a local one is worse than being told no: the client's other resource manager
+  would commit against a promise this broker never made.
 - **Dynamic nodes.** `dynamic: true` asks the broker to create a node and name it. Refused with
   `amqp:not-implemented`, because attaching it would hand back a link to a queue that does not
   exist. Define the queue first.
@@ -1342,7 +1413,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 463 tests
+mvn test        # 504 tests
 mvn package
 ```
 
@@ -1369,7 +1440,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-463 tests, with the weight on the failure cases rather than the happy path. Every suite above
+504 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -1409,12 +1480,14 @@ written to agree with. Two suites go further and run somebody else's client agai
 | `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, pruned records refused with instructions, a parked fetch woken by a write, and a write concern satisfied on a broker with **one** broker thread |
 | `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch |
 | `AmqpCodecTest` | the AMQP type system, weighted towards *reading* encodings this codec does not write: every legal form of the same value, a compound whose size width comes from its constructor and not its value, arrays sharing one element constructor, a described array's descriptor written once, declared lengths bounds-checked before anything is allocated, and that a symbol array is written as an **array** and never a list |
-| `PerformativeCodecTest` | all nine performatives: a short field list being legal (absent is not zero), a long one ignored rather than refused, a `flow` distinguishing absent credit from no credit, capabilities in every shape a peer sends, a wrongly typed field refused *by position*, and a transaction coordinator decoded so it can be refused by name |
+| `PerformativeCodecTest` | all nine performatives: a short field list being legal (absent is not zero), a long one ignored rather than refused, a `flow` distinguishing absent credit from no credit, capabilities in every shape a peer sends, a wrongly typed field refused *by position*, and a coordinator read and written back as a coordinator rather than as a target wearing a label — asserted on the bytes, because this codec would read its own mistake back perfectly |
 | `AmqpFramingTest` | the frame header, including an extended header actually sent — `DOFF` is a word count, and a decoder that assumes the body starts at byte 8 passes every other test; heartbeats, a frame smaller than its own header, the three protocol headers, and that a SASL init never prints its password |
 | `AmqpMessageTest` | the message sections: order, unknown sections from a newer peer skipped, several data sections joined, an `amqp-value` body, header defaults, and an application property keeping the exact type it was sent as |
+| `TransactionsTest` | the transaction types on their own: a `declare` and a `discharge` read out of a message body, a discharge defaulting to *commit* and one naming no transaction refused, a body that is neither refused with its descriptor named, a `declared` outcome checked at the constructor byte, a transactional state with and without an inner outcome, and an outcome reading the same whether or not a transaction wrapped it |
 | `DeliveryStateTest` | the four outcomes mapped onto broker actions, that `released` does not advance the backout count, and that an unrecognised state is read as `released` and never `accepted` |
 | `AmqpMessageMappingTest` | both halves of the storage bargain: a plain message projected so a native consumer reads it as text, every scalar property type surviving storage, and a footer, an `amqp-sequence`, a map-valued property or a property named like one of the broker's own fields sending the whole message down the byte-for-byte path instead |
-| `AmqpInteropTest` | **Apache Qpid's JMS client against this broker, over a socket.** A send stored and readable natively; a native put received as AMQP; a round trip with typed properties, priority and delivery mode; a 400 kB message fragmented across frames and reassembled; credit holding a queue back; an unsettled delivery returned when its connection dies; a transacted session refused with a reason and the connection surviving; a `MapMessage` carried through the byte-for-byte path; two sessions not seeing each other's deliveries; and fifty sends still on disk after `stopAbruptly()` |
+| `AmqpInteropTest` | **Apache Qpid's JMS client against this broker, over a socket.** A send stored and readable natively; a native put received as AMQP; a round trip with typed properties, priority and delivery mode; a 400 kB message fragmented across frames and reassembled; credit holding a queue back; an unsettled delivery returned when its connection dies; a `MapMessage` carried through the byte-for-byte path; two sessions not seeing each other's deliveries; fifty sends still on disk after `stopAbruptly()`; and **eight transaction tests** — sends invisible until the commit, a rollback leaving nothing, uncommitted work dying with the connection, a transacted consume committing and rolling back, a consume and a send committing as one, a commit surviving `stopAbruptly()` while an open transaction does not, and two sessions' transactions staying apart |
+| `AmqpTransactionTest` | the transaction paths a well-behaved client never reaches, driven frame by frame: a transfer and a disposition naming a transaction nobody declared, a discharge arriving twice, a `declare` carrying a `global-id`, a coordinator put where a source belongs, a pre-settled coordinator message, nonsense sent to a coordinator, a transactional *rejection* applied at once rather than held, and a rollback on each of detach, end, close and a dropped socket |
 | `AmqpSecurityInteropTest` | the same client against an authenticating TLS broker: a correct password putting where its role allows, a wrong password and an unknown user refused in **identical** words, a producer refused a consumer link and vice versa, a queue outside the policy refused, and no credential reachable through a frame's `toString` |
 
 The TLS tests use real certificates, generated per run by `TestCertificates` rather than committed:
@@ -1442,10 +1515,11 @@ way — against somebody else's implementation, early.
 
 What is left is no longer a feature list. The two pieces of work that the measurements point at are
 a put that does not hold its broker thread across the force, and a paged message store; both are in
-[Known limits](#known-limits). On the AMQP side, transactions over AMQP are the one absence a user is
-likely to notice, and they are a real piece of work rather than an oversight: `declare` and
-`discharge` have to map onto this broker's own transactions, including what a `discharge` that never
-arrives means for a connection that has gone.
+[Known limits](#known-limits). Transactions over AMQP, which milestone 10 called out as the one
+absence a user was likely to notice, are done: a coordinator link, `declare` and `discharge` mapped
+onto this broker's own transactions, and an answer for every way a `discharge` can fail to arrive.
+What is left on the AMQP side is link recovery, which is the only path to anything better than
+at-least-once, and distributed transactions, which are a different piece of work again.
 
 Milestone 9 was written down as "breaking up the single lock, group commit, and a paged message
 store", and only one of those three turned out to be the work. Group commit is done, measured, and
@@ -1494,9 +1568,9 @@ restart is a poor answer but it is a correct one.
 AMQP 1.0, specifically. Each of these is refused with a reason rather than ignored; see
 [What is deliberately not supported](#what-is-deliberately-not-supported):
 
-- **No transactions over AMQP.** A client asking for a transacted session is told so and its
-  connection survives, but a JMS-over-AMQP application that needs one has to use `infymq-jms` and
-  the native protocol instead.
+- **Transactions are local, not distributed.** A `declare` carrying a `global-id` is refused; there
+  is no two-phase commit and no XA. An application that needs one transaction to span this broker
+  and a database has to arrange that itself.
 - **No dynamic nodes, no link recovery, no filters, no topics.** A delivery in flight when a
   connection drops is returned to the queue and redelivered rather than resumed, so AMQP's
   exactly-once recovery path is not available.

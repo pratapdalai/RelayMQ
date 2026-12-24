@@ -91,17 +91,24 @@ public final class PerformativeCodec {
         if (terminus == null) {
             return Absent.VALUE;
         }
+        if (terminus.isCoordinator()) {
+            // A coordinator is its own described type with a single field, not a target with seven.
+            // Written back as one so that a client sees the coordinator it attached to rather than
+            // a target that happens to carry a capability nobody has heard of.
+            return new Described(ULong.of(Terminus.COORDINATOR_CODE), trimTrailingNulls(
+                    List.of(symbolArray(terminus.coordinatorCapabilities()))));
+        }
         List<Object> fields = terminus.isSource()
                 ? List.of(nullable(terminus.address()), nullable(terminus.durable()),
                         nullable(terminus.expiryPolicy()), nullable(terminus.timeoutSeconds()),
                         nullable(terminus.dynamic()), nullableMap(terminus.dynamicNodeProperties()),
                         nullable(terminus.distributionMode()), nullableMap(terminus.filter()),
                         nullable(terminus.defaultOutcome()), symbolArray(terminus.outcomes()),
-                        symbolArray(terminus.capabilities()))
+                        symbolArray(terminus.coordinatorCapabilities()))
                 : List.of(nullable(terminus.address()), nullable(terminus.durable()),
                         nullable(terminus.expiryPolicy()), nullable(terminus.timeoutSeconds()),
                         nullable(terminus.dynamic()), nullableMap(terminus.dynamicNodeProperties()),
-                        symbolArray(terminus.capabilities()));
+                        symbolArray(terminus.coordinatorCapabilities()));
         return new Described(ULong.of(terminus.descriptor()), trimTrailingNulls(fields));
     }
 

@@ -1,6 +1,7 @@
 package com.infymq.amqp.transport;
 
 import com.infymq.amqp.codec.AmqpCodec;
+import com.infymq.amqp.message.Transactions;
 import com.infymq.amqp.codec.AmqpDecodeException;
 import com.infymq.amqp.codec.Binary;
 import com.infymq.amqp.codec.Described;
@@ -346,6 +347,79 @@ class PerformativeCodecTest {
             assertNull(attach.target().address(), "a coordinator names no queue");
             assertTrue(attach.target().capabilities().contains(Symbol.of("amqp:local-transactions")),
                     "the coordinator's own capabilities should survive");
+        } finally {
+            buffer.release();
+        }
+    }
+
+    @Test
+    @DisplayName("a coordinator is written back as a coordinator, not as a target wearing a label")
+    void coordinatorsAreWritten() {
+        // This broker marks a coordinator by putting amqp:coordinator first in a Terminus's
+        // capabilities, which is its own invention and means nothing on the wire. So what matters
+        // is the bytes: descriptor 0x30, and the marker gone. A round trip proves neither, because
+        // this codec would read its own mistake back perfectly.
+        ByteBuf buffer = Unpooled.buffer();
+        try {
+            PerformativeCodec.write(buffer, new Performative.Attach(
+                    "txn-link", UInt.ZERO, Boolean.TRUE, UByte.of(0), UByte.of(0),
+                    Terminus.of(true, null),
+                    Terminus.coordinator(List.of(Transactions.LOCAL_TRANSACTIONS)),
+                    null, null, null, null, null, null, null));
+
+            Described frame = (Described) AmqpCodec.read(buffer);
+            Described target = (Described) ((List<?>) frame.value()).get(6);
+            assertEquals(Terminus.COORDINATOR_CODE, target.code(),
+                    "a coordinator is its own described type, not a target");
+
+            List<?> fields = (List<?>) target.value();
+            assertEquals(1, fields.size(), "a coordinator has exactly one field: its capabilities");
+            assertEquals(Transactions.LOCAL_TRANSACTIONS, fields.get(0),
+                    "one capability is written bare, and the amqp:coordinator marker this broker "
+                            + "uses internally must not leak onto the wire");
+        } finally {
+            buffer.release();
+        }
+    }
+
+    @Test
+    @DisplayName("a coordinator survives a round trip as a coordinator")
+    void coordinatorsRoundTrip() {
+        ByteBuf buffer = Unpooled.buffer();
+        try {
+            PerformativeCodec.write(buffer, new Performative.Attach(
+                    "txn-link", UInt.ZERO, Boolean.TRUE, UByte.of(0), UByte.of(0),
+                    Terminus.of(true, null),
+                    Terminus.coordinator(List.of(Transactions.LOCAL_TRANSACTIONS,
+                            Transactions.MULTI_TXNS_PER_SESSION)),
+                    null, null, null, null, null, null, null));
+            Performative.Attach read = (Performative.Attach) PerformativeCodec.read(buffer);
+
+            assertTrue(read.target().isCoordinator());
+            assertEquals(List.of(Transactions.LOCAL_TRANSACTIONS,
+                            Transactions.MULTI_TXNS_PER_SESSION),
+                    read.target().coordinatorCapabilities(),
+                    "several capabilities go out as an array and come back in order");
+        } finally {
+            buffer.release();
+        }
+    }
+
+    @Test
+    @DisplayName("a coordinator with no capabilities is still a coordinator")
+    void bareCoordinators() {
+        ByteBuf buffer = Unpooled.buffer();
+        try {
+            PerformativeCodec.write(buffer, new Performative.Attach(
+                    "txn-link", UInt.ZERO, Boolean.TRUE, UByte.of(0), UByte.of(0),
+                    Terminus.of(true, null), Terminus.coordinator(List.of()),
+                    null, null, null, null, null, null, null));
+            Performative.Attach read = (Performative.Attach) PerformativeCodec.read(buffer);
+
+            assertTrue(read.target().isCoordinator(),
+                    "a client that asks for a transaction without naming a capability still wants "
+                            + "a coordinator");
+            assertTrue(read.target().coordinatorCapabilities().isEmpty());
         } finally {
             buffer.release();
         }
