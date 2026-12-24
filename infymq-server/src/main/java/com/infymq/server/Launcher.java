@@ -22,7 +22,8 @@ import java.util.concurrent.CountDownLatch;
  * Starts a broker from the command line.
  *
  * <pre>
- *   java -jar infymq-server.jar [--data DIR] [--port N] [--bind ADDRESS] [--sync POLICY]
+ *   java -jar infymq-server.jar [--data DIR] [--port N] [--amqp-port N] [--bind ADDRESS]
+ *                              [--sync POLICY]
  * </pre>
  *
  * <p>Defaults are the safe ones: {@code ./infymq-data}, port {@value ServerConfig#DEFAULT_PORT},
@@ -54,6 +55,7 @@ public final class Launcher {
     private static void run(String[] args) throws Exception {
         Path dataDirectory = Path.of("infymq-data");
         int port = ServerConfig.DEFAULT_PORT;
+        int amqpPort = ServerConfig.DEFAULT_AMQP_PORT;
         String bindAddress = ServerConfig.LOOPBACK;
         SyncPolicy syncPolicy = SyncPolicy.ALWAYS;
         Path userFile = null;
@@ -81,6 +83,7 @@ public final class Launcher {
             switch (flag) {
                 case "--data" -> dataDirectory = Path.of(requireValue(args, ++i, flag));
                 case "--port" -> port = Integer.parseInt(requireValue(args, ++i, flag));
+                case "--amqp-port" -> amqpPort = parseAmqpPort(requireValue(args, ++i, flag));
                 case "--bind" -> bindAddress = requireValue(args, ++i, flag);
                 case "--sync" -> syncPolicy = SyncPolicy.valueOf(
                         requireValue(args, ++i, flag).toUpperCase());
@@ -130,7 +133,7 @@ public final class Launcher {
                 allowPasswordsOverPlaintext);
         ReplicationConfig replication = buildReplication(role, brokerId, leaderAddress,
                 minimumReplicas, replicaUser, replicaPassword, leaderTrust, peers, electionTimeout);
-        ServerConfig serverConfig = new ServerConfig(bindAddress, port, 1, 0, brokerThreads,
+        ServerConfig serverConfig = new ServerConfig(bindAddress, port, amqpPort, 1, 0, brokerThreads,
                 Duration.ofSeconds(5), prunePeriod, Protocol.MAX_FRAME_BYTES,
                 Duration.ofSeconds(30), security, replication);
 
@@ -167,6 +170,12 @@ public final class Launcher {
 
         System.out.println("INFYMQ listening on " + server.bindAddress() + ":" + server.port()
                 + " (protocol v" + Protocol.VERSION + ", sync=" + syncPolicy + ")");
+        if (serverConfig.isAmqpEnabled()) {
+            // On its own line and in the same place an operator looks for the first one. A second
+            // listener nobody mentions is a port somebody finds open and cannot account for.
+            System.out.println("AMQP 1.0 listening on " + server.bindAddress() + ":"
+                    + server.amqpPort());
+        }
         if (replication.electsItsLeader()) {
             System.out.println("cluster: '" + replication.brokerId() + "' of "
                     + replication.peers().size() + " (" + replication.peers()
@@ -180,6 +189,24 @@ public final class Launcher {
                             : ", requiring " + replication.minimumReplicas() + " replica(s) per write"));
         }
         stopped.await();
+    }
+
+    /**
+     * Parses an AMQP port, where 'off' is a legitimate answer.
+     *
+     * <p>Spelled as a word rather than as -1, because an operator turning the listener off should
+     * be able to read the command line back and see that they did.
+     */
+    private static int parseAmqpPort(String value) {
+        if ("off".equalsIgnoreCase(value) || "none".equalsIgnoreCase(value)) {
+            return ServerConfig.AMQP_DISABLED;
+        }
+        int port = Integer.parseInt(value);
+        if (port < 0) {
+            throw new IllegalArgumentException(
+                    "--amqp-port takes a port or 'off', not " + value);
+        }
+        return port;
     }
 
     private static String requireValue(String[] args, int index, String flag) {
@@ -439,6 +466,10 @@ public final class Launcher {
 
                   --data DIR      data directory (default: ./infymq-data)
                   --port N        TCP port, 0 for any free port (default: 7999)
+                  --amqp-port N   TCP port for AMQP 1.0, 0 for any free port, or 'off'
+                                  (default: 5672, the port IANA assigns to AMQP). A
+                                  separate listener, because the two protocols have
+                                  different first bytes and guessing is not a handshake.
                   --bind ADDRESS  interface to bind (default: 127.0.0.1)
                   --sync POLICY   ALWAYS | INTERVAL | NEVER (default: ALWAYS)
                   --prune-period MINUTES             how often to discard log records

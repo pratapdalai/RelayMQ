@@ -48,6 +48,60 @@ class RedeliveryTest {
     }
 
     @Test
+    @DisplayName("a release returns the message without counting a redelivery")
+    void releaseDoesNotCountAsARedelivery() throws IOException {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(queueWith(2, DLQ));
+            manager.put(ORDERS, bytes("work"));
+
+            // Released many more times than the queue's redelivery limit. A release is a consumer
+            // saying it did not take the message, not that it tried and failed, so none of these
+            // counts towards the limit and the message never reaches the dead letter queue.
+            for (int i = 0; i < 10; i++) {
+                Message delivered = manager.get(ORDERS).orElseThrow();
+                assertEquals(0, delivered.redeliveryCount(),
+                        "a release must leave the redelivery count where it was");
+                assertTrue(manager.release(ORDERS, delivered.id()));
+            }
+
+            assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth());
+            assertEquals(0, manager.queueStats(ORDERS).orElseThrow().inFlight());
+            assertTrue(manager.queueStats(DLQ).isEmpty(),
+                    "nothing should have been dead-lettered, so the queue should not even exist");
+        }
+    }
+
+    @Test
+    @DisplayName("releasing a message nobody holds is refused, not silently accepted")
+    void releasingAnUnheldMessageIsRefused() throws IOException {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(queueWith(5, DLQ));
+            long id = manager.put(ORDERS, bytes("work"));
+            // Still on the queue, not leased to anyone: there is no lease to return.
+            assertFalse(manager.release(ORDERS, id));
+        }
+    }
+
+    @Test
+    @DisplayName("a released message survives a restart with its count intact")
+    void releaseIsConsistentWithRecovery() throws IOException {
+        long id;
+        try (QueueManager manager = open()) {
+            manager.defineQueue(queueWith(2, DLQ));
+            id = manager.put(ORDERS, bytes("work"));
+            manager.get(ORDERS).orElseThrow();
+            manager.release(ORDERS, id);
+        }
+        try (QueueManager manager = open()) {
+            // A release writes nothing to the log, which is only correct if recovery already puts
+            // an unacknowledged message back as ready with the count it had.
+            Message recovered = manager.get(ORDERS).orElseThrow();
+            assertEquals(id, recovered.id());
+            assertEquals(0, recovered.redeliveryCount());
+        }
+    }
+
+    @Test
     @DisplayName("a consumer that dies holding a message loses its lease, and the message returns")
     void lapsedLeaseReturnsTheMessage() throws IOException {
         try (QueueManager manager = open()) {

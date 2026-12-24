@@ -2,15 +2,15 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 9** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 10** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
 administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
 replication, **automatic failover** — a cluster of brokers elects its own leader by consensus, and
-elects another when that one dies — and **group commit**, which took durable writes from a few
-hundred a second to several thousand by letting concurrent producers share one disk flush. Explicit
-promotion is still there for the deployments that want a fencing agent to decide instead. It is not
-wire-compatible with IBM MQ and does not try to be.
+elects another when that one dies — **group commit**, which took durable writes from a few hundred a
+second to several thousand by letting concurrent producers share one disk flush, and **AMQP 1.0**, so
+clients nobody here wrote can use it. Explicit promotion is still there for the deployments that want
+a fencing agent to decide instead. It is not wire-compatible with IBM MQ and does not try to be.
 
 ## What it guarantees today
 
@@ -35,6 +35,11 @@ wire-compatible with IBM MQ and does not try to be.
   acknowledged only once it is forced, but one force serves every record written while it was
   running, so throughput rises with the number of producers instead of staying flat. See
   [Throughput](#throughput).
+- **A client this project did not write can use it.** The AMQP 1.0 listener is exercised against
+  Apache Qpid's JMS client, which was written against the specification by people who have never
+  seen this broker. A message sent by that client is stored, readable by the native client and the
+  administration CLI, survives a kill, and comes back through AMQP with its property types intact.
+  See [AMQP 1.0](#amqp-10).
 - **An acknowledged write survives the loss of the leader.** In a cluster, a write is acknowledged
   only once a majority holds it, and only a broker holding everything a majority holds can be
   elected. The two rules together mean the new leader has every record the old one acknowledged —
@@ -47,43 +52,56 @@ needing exactly-once deduplicate on `Message.id()`, which is stable across redel
 ## Design
 
 ```
-  application
-       |
-  jakarta.jms interfaces                                   infymq-jms
-  Connection / Session / Producer / Consumer
-       |
-  InfyMqClient / ClientTransaction                         infymq-client
-  reconnection, correlation, session epoch
-  SslContext: trust, hostname verification
-       |
-      TLS over TCP
-       v
-                   InfyMqServer            infymq-server
+  application                                any AMQP 1.0 client
+       |                                     (qpid-jms, proton, ...)
+  jakarta.jms interfaces      infymq-jms              |
+  Connection / Session / Producer / Consumer          |
+       |                                              |
+  InfyMqClient / ClientTransaction    infymq-client    |
+  reconnection, correlation, session epoch            |
+  SslContext: trust, hostname verification            |
+       |                                              |
+      TLS over TCP  : 7999                 TLS over TCP  : 5672
+       v                                              v
+   ----------------------------------------------------------------
+                   InfyMqServer                       infymq-server
                    acceptors / IO / broker pools
-                         |
-                   SslHandler                              (first in the pipeline)
-                         |
-                   CommandFrameDecoder  ──  FrameCodec    infymq-protocol
-                   BrokerChannelHandler      Command/Response/Credentials
-                         |
-                   CommandHandler + Session(principal)
-                         |         |
-                         |    Authenticator + AccessPolicy  server.security
-                         |    PBKDF2 user file, role rules
-                         v
-                      QueueManager                        infymq-core
-             (one lock, log-before-apply, recovery)
-                  |              |             |
-         MessageQueue     TransactionManager   WriteAheadLog
-      ready set + leases     open txns          segments
-                                                   |
-                                               LogSegment
-                                        framing, CRC32C, torn tails
+                   SslHandler first in both pipelines
+   ----------------------------------------------------------------
+       |                                              |
+  CommandFrameDecoder   FrameCodec    AmqpFrameDecoder   AmqpCodec
+  BrokerChannelHandler  Command/      AmqpConnection     performatives
+       |                Response/     sessions, links,   SASL, message
+       |                Credentials   credit             sections
+       |                                |                      |
+       |              infymq-protocol   |            infymq-amqp
+       |                                |
+  CommandHandler + Session        AmqpMessageMapping
+  (principal)                     projection or encoded bytes
+       |                                |
+       +---------------+----------------+
+                       |
+          Authenticator + AccessPolicy          server.security
+          PBKDF2 user file, role rules          one gate, both ports
+                       |
+                       v
+                  QueueManager                         infymq-core
+         (one lock, log-before-apply, recovery)
+              |              |             |
+     MessageQueue     TransactionManager   WriteAheadLog
+  ready set + leases     open txns          segments
+                                               |
+                                           LogSegment
+                                    framing, CRC32C, torn tails
 ```
 
-Five modules, in dependency order: `infymq-core` knows nothing of the network, `infymq-protocol`
-knows nothing of the broker, `infymq-server` joins them, `infymq-client` speaks the protocol, and
+Six modules, in dependency order: `infymq-core` knows nothing of the network, `infymq-protocol` and
+`infymq-amqp` know nothing of the broker — each is a codec and nothing else, depending only on
+Netty's buffers — `infymq-server` joins them, `infymq-client` speaks the native protocol, and
 `infymq-jms` maps Jakarta Messaging onto the client. Each depends only on the ones above it.
+
+`infymq-amqp` holds no listener on purpose. A protocol module that knew how to serve itself would be
+a protocol module that depended on the broker, and the broker already depends on it.
 
 **Everything durable is written and forced before it is visible.** In-memory state is never ahead
 of disk. Disk ahead of memory is fine and is exactly what recovery resolves.
@@ -240,6 +258,8 @@ java -cp "infymq-server/target/classes:infymq-protocol/target/classes:infymq-cor
 ```
   --data DIR      data directory (default: ./infymq-data)
   --port N        TCP port, 0 for any free port (default: 7999)
+  --amqp-port N   TCP port for AMQP 1.0, 0 for any free port, or 'off'
+                  (default: 5672, the port IANA assigns to AMQP)
   --bind ADDRESS  interface to bind (default: 127.0.0.1)
   --sync POLICY   ALWAYS | INTERVAL | NEVER (default: ALWAYS)
   --prune-period MINUTES   how often to discard log records recovery no
@@ -447,6 +467,211 @@ broker's contract and this provider does not hide it.
 An indefinite `receive()` is made of bounded waits of five seconds, so that `close()` can bring a
 blocked receive back — the broker cannot cancel a request it has already parked. Closing therefore
 returns a blocked `receive()` within five seconds at worst.
+
+## AMQP 1.0
+
+A second listener, on the port IANA assigns to AMQP, speaking OASIS AMQP 1.0. It exists so that
+clients this project did not write can use the broker.
+
+One such client is tested against on every build: **Apache Qpid's JMS client**, which carries Qpid
+Proton's Java codec, so proton-j's reading of the specification is what the tests measure against.
+Nothing else has been tried. The AMQP libraries for Python, .NET, Go and Rust mostly sit on Proton's
+C implementation, which is a different codebase and makes different choices within what the
+specification allows — so they are a reasonable expectation and not a claim. If one of them does not
+work, that is a defect here until shown otherwise.
+
+```bash
+java ... com.infymq.server.Launcher --data ./infymq-data --port 7999 --amqp-port 5672
+```
+
+```java
+// Nothing of this project appears in this code. It is Apache Qpid's JMS client.
+ConnectionFactory factory = new JmsConnectionFactory("amqp://127.0.0.1:5672");
+try (Connection connection = factory.createConnection()) {
+    connection.start();
+    Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+    MessageProducer producer = session.createProducer(session.createQueue("ORDERS"));
+    producer.setDeliveryMode(DeliveryMode.PERSISTENT);
+    producer.send(session.createTextMessage("order-4711"));
+}
+```
+
+The queue must already exist; see [the administration CLI](#the-administration-cli). An address that
+names no queue is refused with `amqp:not-found` naming it, rather than created.
+
+### Interoperability is tested, not asserted
+
+`AmqpInteropTest` and `AmqpSecurityInteropTest` run a real third-party client against a real broker
+over a real socket. That matters more than the number of tests behind it: every other test in this
+repository was written by whoever wrote the code it covers, so a misreading of the specification
+would be in both halves and agree with itself. Qpid's client cannot agree with a misreading.
+
+It found two, in the first ten minutes:
+
+- **A `multiple` field was being written as a list.** AMQP declares several fields — a link's
+  `outcomes` and `capabilities`, a connection's locales, the SASL mechanism list — as `multiple`,
+  which means one bare value or an *array*. A list is neither. Proton answers one with
+  `amqp:decode-error` and "Incorrect type used", then hangs up. The codec read arrays correctly and
+  round-tripped its own output, so every test passed; the broker was simply unusable. The second
+  instance of the same mistake was in the SASL mechanism list, which is the *first frame a client
+  sees*, so the broker accepted connections and served nobody.
+- **A transaction coordinator was failing to decode.** A client asking for a transacted session
+  attaches a link whose target is a `coordinator`, a different described type in the field where a
+  queue's address belongs. Refusing to decode it took the whole connection down with a codec error,
+  where the honest answer is one line: this broker has no transactions over AMQP. A coordinator is
+  now read and the *link* refused, with the reason, and the connection carries on.
+
+A third defect was a race the client provoked rather than a misreading. The frame decoder has to be
+switched from frame mode back to header mode between the SASL outcome and the second protocol
+header, and it was being switched after the outcome was written — by the broker thread, while the
+I/O thread was already reading the client's reply. A fast client's header then arrived first and
+`"AMQP"` was decoded as a frame length of 1,095,586,128 bytes. It failed about one connection in
+fifty, which is the worst possible frequency: often enough to lose production traffic, rare enough
+to be dismissed as the network.
+
+### The three scopes
+
+AMQP nests three things where the native protocol has one.
+
+| | What it is | What it bounds |
+|---|---|---|
+| **Connection** | the socket, and the security context settled by SASL | who you are |
+| **Session** | a window of delivery ids, numbered independently of every other session | how many deliveries may be in flight |
+| **Link** | one direction of flow between a client and one queue | credit: how many messages may be sent |
+
+A client may open several sessions on a connection and several links on a session, and none may
+interfere with another. A connection is pinned to one broker thread for its life, so the state of
+all three needs no locking.
+
+### Credit, which the native protocol does not have
+
+An AMQP sender may not send until the receiver has said how much it will take. That is the one
+thing this protocol has that the native one does not, and it cuts both ways:
+
+- **For a consumer**, the broker holds messages back until a `flow` grants credit and sends at most
+  that many. A slow consumer applies backpressure by not granting more — it does not have to poll,
+  and it cannot be flooded. When the queue is empty and credit remains, the broker waits, and a
+  `put` from anywhere wakes it; that is the same mechanism as a parked `Get`, reached differently.
+- **For a producer**, the broker grants a window on attach and tops it up as each message becomes
+  durable. A producer can have several writes in flight but not an unbounded number.
+
+A `drain` — the client asking "send what you have, then tell me you are at the end" — consumes the
+remaining credit without a transfer and is answered with a `flow`, which is how a client implements
+`receiveNoWait` against a queue that might be empty.
+
+### What an outcome means
+
+A receiver settles a delivery with one of four outcomes, and they are four different things. A
+broker that collapses them loses something a user can see.
+
+| Outcome | What the client is saying | What the broker does |
+|---|---|---|
+| `accepted` | handled | acknowledge; the message is gone |
+| `released` | I am not taking this | back on the queue, **backout count untouched** |
+| `rejected` | I tried and it is bad | count the attempt; dead-letter once past the limit |
+| `modified` with `delivery-failed` | I tried and failed | the same |
+| `modified` with `undeliverable-here` | do not send it to *me* again | counted as an attempt; see below |
+| anything unrecognised | — | treated as `released` |
+
+The distinction between `released` and the rest is the one that costs messages if you get it wrong.
+A client releases its prefetch when it shuts down cleanly; if that counted as a failed delivery, a
+consumer restarting would dead-letter a queue's worth of messages on its way out, and the operator
+would find them with nothing in any log to say why. The native protocol had no way to express it —
+`negativeAcknowledge` always advanced the count — so `QueueManager.release` was added for this.
+
+`undeliverable-here` is folded into "count the attempt" rather than honoured exactly: it asks that
+this particular consumer not see the message again, and this broker has no per-consumer routing.
+Counting it is the closest true thing, and it at least stops a consumer looping on a message
+forever. An unrecognised state is read as `released` and never as `accepted`: guessing `accepted`
+would throw a message away on the strength of a frame nobody understood.
+
+### How an AMQP message lives in an INFYMQ queue
+
+An INFYMQ message is a body and a map of string to string. An AMQP message is a sequence of
+described sections over a type system. Something has to give, and there are two honest answers:
+keep the sender's bytes and hand them back unchanged, which loses nothing but leaves a native
+consumer holding an opaque blob; or project the message into the map, which keeps the queue readable
+by every client but comes back subtly different when the shape does not fit.
+
+So the message decides. One that fits the projection **exactly** is projected — body pulled out,
+application properties flattened into the map under their own names, AMQP's own fields under an
+`amqp.` prefix — and a native consumer or the administration CLI reads it as ordinary text. Anything
+else is stored as its encoding and marked, and is readable only over AMQP.
+
+```
+$ infymq-admin get ORDERS                 # a message sent by qpid-jms
+message 1 on ORDERS (priority 4, redelivered 0 time(s))
+order-1
+```
+
+A property's AMQP type is recorded separately, in one `amqp.types` field, so the map holds
+`retries=3` for a human and the AMQP side still gives back an `int` where an `int` was sent — qpid-jms
+checks, and a widened property is a `MessageFormatException` at the client. The shapes that send a
+message down the byte-for-byte path are: a footer, delivery annotations, an `amqp-sequence` body,
+more than one kind of body section, a map-, list- or array-valued property, and a property named
+like one of the broker's own fields.
+
+The test of a projection is not that it round-trips something. It is that it round-trips byte for
+byte what the peer sent, or declines — because a projection that is *nearly* right is how a footer
+checksum comes to fail at the far end of a chain of three brokers, with nothing in any log to say
+which one did it.
+
+### Security is the same gate
+
+The AMQP listener reaches the same queues through the same `Authenticator` and the same
+`AccessPolicy`, with the same audit log. Adding a protocol is the classic way to add a security
+hole — the new listener reaches the same data and nobody checks that it reaches it through the same
+gate — so every rule in [Security](#security) has an AMQP test of its own.
+
+- **SASL**, with `PLAIN` and `ANONYMOUS`. `PLAIN` is **not offered** unless the connection is
+  encrypted or an operator passed `--insecure-allow-plaintext-passwords`: the mechanism list is the
+  only thing a client consults before putting a password on the wire.
+- A client that skips the SASL layer on a broker with a user store is answered with the SASL
+  protocol header and disconnected, which is how it learns it must authenticate. Answering with the
+  AMQP header and then refusing every attach would be the same refusal with no explanation.
+- A wrong password and an unknown user get **the same** `sasl-outcome`, and the real reason goes to
+  the audit log only. A client that can tell them apart can enumerate accounts.
+- `attach` is the authorization point: a source needs `consume` on the queue, a target needs `put`.
+  A refusal is an `attach` with a null terminus followed by a `detach` carrying
+  `amqp:unauthorized-access` and the reason — the AMQP way of saying no to one link without
+  destroying the connection.
+- The authorization identity in a `PLAIN` response is ignored rather than honoured. Honouring it
+  would be letting one account act as another, which this broker has no notion of; treating it as
+  the user name would let a client choose which account its password was checked against.
+- TLS comes from the same `SecurityConfig`, so a broker configured for TLS is encrypted on both
+  ports. `AMQP 2.1.0.0` — TLS negotiated *inside* AMQP — is refused with an explanation pointing at
+  the TLS listener, rather than half-implemented.
+
+### What is deliberately not supported
+
+Each of these is **refused with a reason**, not ignored. A client told its request succeeded will
+act as though it did.
+
+- **Transactions.** No `coordinator`, `declare` or `discharge`. A JMS-over-AMQP client asking for a
+  transacted session gets a `JMSException` naming transactions, and its connection survives. The
+  broker has transactions; they are reachable over the native protocol and over `infymq-jms`.
+- **Dynamic nodes.** `dynamic: true` asks the broker to create a node and name it. Refused with
+  `amqp:not-implemented`, because attaching it would hand back a link to a queue that does not
+  exist. Define the queue first.
+- **Link recovery.** No `resume`, and `unsettled` maps are not honoured across a reconnect. A
+  delivery that was in flight when a connection dropped is returned to the queue and redelivered,
+  which is at-least-once rather than the exactly-once recovery AMQP allows for.
+- **Filters**, **topics and pub/sub** — this broker has no topics — and SASL mechanisms beyond
+  `PLAIN` and `ANONYMOUS`.
+
+### The frame details that bite
+
+Two pieces of the specification are easy to implement in a way that passes every test and then
+fails against one real peer.
+
+- **`DOFF` is a word count, not a byte offset, and there may be an extended header.** A decoder that
+  assumes the body begins at byte 8 works against every peer that sends no extended header, which is
+  almost all of them, and then reads one peer's padding as a frame. `AmqpFramingTest` sends one.
+- **Every type has several legal encodings and a peer picks whichever is shortest.** A `uint` of
+  zero is one byte; of 200, two; of 70,000, five. A decoder that only accepts the encodings its own
+  writer produces passes its whole test suite. `AmqpCodecTest` weighs reading over writing for
+  exactly this reason, and accepts a signed integer where a `uint` was expected, a string where a
+  symbol was, and a bare value where a `multiple` was.
 
 ## Security
 
@@ -1117,7 +1342,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 370 tests
+mvn test        # 463 tests
 mvn package
 ```
 
@@ -1144,10 +1369,11 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-370 tests, with the weight on the failure cases rather than the happy path. Every suite above
+463 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
-written to agree with.
+written to agree with. Two suites go further and run somebody else's client against the broker; see
+[Interoperability is tested, not asserted](#interoperability-is-tested-not-asserted).
 
 | Suite | Covers |
 |-------|--------|
@@ -1182,6 +1408,14 @@ written to agree with.
 | `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, a follower refusing every client operation |
 | `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, pruned records refused with instructions, a parked fetch woken by a write, and a write concern satisfied on a broker with **one** broker thread |
 | `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch |
+| `AmqpCodecTest` | the AMQP type system, weighted towards *reading* encodings this codec does not write: every legal form of the same value, a compound whose size width comes from its constructor and not its value, arrays sharing one element constructor, a described array's descriptor written once, declared lengths bounds-checked before anything is allocated, and that a symbol array is written as an **array** and never a list |
+| `PerformativeCodecTest` | all nine performatives: a short field list being legal (absent is not zero), a long one ignored rather than refused, a `flow` distinguishing absent credit from no credit, capabilities in every shape a peer sends, a wrongly typed field refused *by position*, and a transaction coordinator decoded so it can be refused by name |
+| `AmqpFramingTest` | the frame header, including an extended header actually sent — `DOFF` is a word count, and a decoder that assumes the body starts at byte 8 passes every other test; heartbeats, a frame smaller than its own header, the three protocol headers, and that a SASL init never prints its password |
+| `AmqpMessageTest` | the message sections: order, unknown sections from a newer peer skipped, several data sections joined, an `amqp-value` body, header defaults, and an application property keeping the exact type it was sent as |
+| `DeliveryStateTest` | the four outcomes mapped onto broker actions, that `released` does not advance the backout count, and that an unrecognised state is read as `released` and never `accepted` |
+| `AmqpMessageMappingTest` | both halves of the storage bargain: a plain message projected so a native consumer reads it as text, every scalar property type surviving storage, and a footer, an `amqp-sequence`, a map-valued property or a property named like one of the broker's own fields sending the whole message down the byte-for-byte path instead |
+| `AmqpInteropTest` | **Apache Qpid's JMS client against this broker, over a socket.** A send stored and readable natively; a native put received as AMQP; a round trip with typed properties, priority and delivery mode; a 400 kB message fragmented across frames and reassembled; credit holding a queue back; an unsettled delivery returned when its connection dies; a transacted session refused with a reason and the connection surviving; a `MapMessage` carried through the byte-for-byte path; two sessions not seeing each other's deliveries; and fifty sends still on disk after `stopAbruptly()` |
+| `AmqpSecurityInteropTest` | the same client against an authenticating TLS broker: a correct password putting where its role allows, a wrong password and an unknown user refused in **identical** words, a producer refused a consumer link and vice versa, a queue outside the policy refused, and no credential reachable through a frame's `toString` |
 
 The TLS tests use real certificates, generated per run by `TestCertificates` rather than committed:
 a checked-in certificate means a checked-in private key, which then lives in every clone, CI cache
@@ -1196,11 +1430,22 @@ the one restart that mattered.
 
 ## Roadmap
 
-Milestones 1 to 9 are complete: the durable core, the wire protocol and listener, the Java client,
-the Jakarta Messaging provider, security, operations, single-leader replication, leader election by
-consensus, and group commit.
+**The original list is finished.** Milestones 1 to 10 are complete: the durable core, the wire
+protocol and listener, the Java client, the Jakarta Messaging provider, security, operations,
+single-leader replication, leader election by consensus, group commit, and AMQP 1.0.
 
-**10. AMQP 1.0**, for clients that are not ours, is what remains of the original list.
+Milestone 10 was the first one measured against something outside this repository, and that is worth
+recording: the codec passed fifty-nine of its own tests while being unusable by any real client,
+because a list where the specification says array round-trips perfectly through a codec that makes
+the same mistake twice. Everything after this that claims to interoperate should be built the same
+way — against somebody else's implementation, early.
+
+What is left is no longer a feature list. The two pieces of work that the measurements point at are
+a put that does not hold its broker thread across the force, and a paged message store; both are in
+[Known limits](#known-limits). On the AMQP side, transactions over AMQP are the one absence a user is
+likely to notice, and they are a real piece of work rather than an oversight: `declare` and
+`discharge` have to map onto this broker's own transactions, including what a `discharge` that never
+arrives means for a connection that has gone.
 
 Milestone 9 was written down as "breaking up the single lock, group commit, and a paged message
 store", and only one of those three turned out to be the work. Group commit is done, measured, and
@@ -1245,6 +1490,27 @@ restart is a poor answer but it is a correct one.
   a restart and shrink after a prune. They describe the current log, not the broker's lifetime.
 - An `IOException` from the log is treated as fatal by convention but not yet enforced — the queue
   manager should latch into a failed state and refuse further work.
+
+AMQP 1.0, specifically. Each of these is refused with a reason rather than ignored; see
+[What is deliberately not supported](#what-is-deliberately-not-supported):
+
+- **No transactions over AMQP.** A client asking for a transacted session is told so and its
+  connection survives, but a JMS-over-AMQP application that needs one has to use `infymq-jms` and
+  the native protocol instead.
+- **No dynamic nodes, no link recovery, no filters, no topics.** A delivery in flight when a
+  connection drops is returned to the queue and redelivered rather than resumed, so AMQP's
+  exactly-once recovery path is not available.
+- **SASL `PLAIN` and `ANONYMOUS` only.** No `SCRAM`, no `GSSAPI`, no `EXTERNAL` — so a client
+  certificate authenticates the *channel* but cannot by itself name the principal.
+- **A message that does not fit the projection is readable only over AMQP.** It is kept byte for
+  byte and comes back to an AMQP receiver unchanged, but a native consumer or the administration CLI
+  reading that queue gets the encoded message rather than a body. Which shapes those are is listed
+  under [How an AMQP message lives in an INFYMQ queue](#how-an-amqp-message-lives-in-an-infymq-queue).
+- **`max-message-size` is advertised but not enforced.** A fragmented message is capped at 16 MiB in
+  assembly, which bounds the memory a single delivery can take but is not the limit the broker told
+  the client about.
+- **The idle timeout is fixed at 60 seconds** and heartbeats are sent at half whatever the peer
+  asked for. Neither is configurable.
 
 Availability, specifically:
 

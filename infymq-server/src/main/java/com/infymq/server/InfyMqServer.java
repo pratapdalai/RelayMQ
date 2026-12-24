@@ -17,6 +17,9 @@ import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import io.netty.util.concurrent.EventExecutorGroup;
 
+import com.infymq.server.amqp.AmqpChannelHandler;
+import com.infymq.server.amqp.AmqpConnection;
+import com.infymq.server.amqp.AmqpFrameDecoder;
 import com.infymq.server.replication.ReplicationService;
 import com.infymq.server.security.TlsConfig;
 
@@ -84,6 +87,7 @@ public final class InfyMqServer implements AutoCloseable {
     private final long startedAtMillis = System.currentTimeMillis();
 
     private Channel serverChannel;
+    private Channel amqpChannel;
     private boolean closed;
     private long lastPruneMillis = System.currentTimeMillis();
 
@@ -182,12 +186,73 @@ public final class InfyMqServer implements AutoCloseable {
                 .sync()
                 .channel();
 
+        if (config.isAmqpEnabled()) {
+            bindAmqp(tls);
+        }
+
         long periodMillis = config.housekeepingPeriod().toMillis();
         housekeeping.scheduleWithFixedDelay(this::runHousekeeping,
                 periodMillis, periodMillis, TimeUnit.MILLISECONDS);
 
         LOG.info(() -> "INFYMQ protocol v" + Protocol.VERSION + " listening on "
                 + config.bindAddress() + ":" + port());
+    }
+
+    /**
+     * Binds the AMQP 1.0 listener.
+     *
+     * <p>A port of its own, sharing this broker's pools, its TLS context and its security
+     * configuration. A port rather than a negotiation on the first one because the two protocols
+     * open with different bytes and nothing announces which is coming: sniffing would mean holding
+     * a client's first bytes while guessing who it is, and guessing wrong is a connection that
+     * hangs rather than one that fails.
+     *
+     * <p>The same {@code SslContext}, so a broker configured for TLS is encrypted on both ports.
+     * Binding one of them in the clear would make the encryption on the other decorative.
+     */
+    private void bindAmqp(SslContext tls) throws InterruptedException {
+        ServerBootstrap bootstrap = new ServerBootstrap()
+                .group(acceptors, ioThreads)
+                .channel(NioServerSocketChannel.class)
+                .option(ChannelOption.SO_BACKLOG, 128)
+                .option(ChannelOption.SO_REUSEADDR, true)
+                .childOption(ChannelOption.TCP_NODELAY, true)
+                .childOption(ChannelOption.SO_KEEPALIVE, true)
+                .childHandler(new ChannelInitializer<SocketChannel>() {
+                    @Override
+                    protected void initChannel(SocketChannel channel) {
+                        if (tls != null) {
+                            channel.pipeline().addLast("tls", tls.newHandler(channel.alloc()));
+                        }
+                        AmqpFrameDecoder decoder =
+                                new AmqpFrameDecoder(AmqpConnection.MAX_FRAME_SIZE);
+                        channel.pipeline()
+                                .addLast("amqpFrameDecoder", decoder)
+                                // On the broker pool: a transfer ends in a put, and a put blocks.
+                                .addLast(brokerThreads, "amqp",
+                                        new AmqpChannelHandler(manager, config.security(),
+                                                decoder, tls != null));
+                    }
+                });
+
+        amqpChannel = bootstrap
+                .bind(new InetSocketAddress(config.bindAddress(), config.amqpPort()))
+                .sync()
+                .channel();
+
+        LOG.info(() -> "AMQP 1.0 listening on " + config.bindAddress() + ":" + amqpPort());
+    }
+
+    /**
+     * The AMQP port actually bound.
+     *
+     * @throws IllegalStateException if no AMQP listener was configured
+     */
+    public int amqpPort() {
+        if (amqpChannel == null) {
+            throw new IllegalStateException("no AMQP listener is bound");
+        }
+        return ((InetSocketAddress) amqpChannel.localAddress()).getPort();
     }
 
     private void runHousekeeping() {
@@ -343,6 +408,9 @@ public final class InfyMqServer implements AutoCloseable {
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+        if (amqpChannel != null) {
+            amqpChannel.close().syncUninterruptibly();
         }
         if (serverChannel != null) {
             serverChannel.close().syncUninterruptibly();

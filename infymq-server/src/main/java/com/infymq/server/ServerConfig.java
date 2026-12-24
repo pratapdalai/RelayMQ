@@ -18,6 +18,11 @@ import java.time.Duration;
  *
  * @param bindAddress        interface to listen on
  * @param port               TCP port; 0 asks the operating system for a free one, which tests use
+ * @param amqpPort           TCP port for the AMQP 1.0 listener; {@link #AMQP_DISABLED} turns it off,
+ *                           0 asks the operating system for a free one. A port of its own rather
+ *                           than a negotiation on the first one: the two protocols begin with
+ *                           different bytes and sniffing which is which would mean reading a
+ *                           client's first frame before deciding who it is
  * @param acceptorThreads    threads accepting connections
  * @param ioThreads          threads doing socket I/O; 0 lets Netty choose from the core count
  * @param brokerThreads      threads running queue manager work, which blocks on fsync; see
@@ -37,6 +42,7 @@ import java.time.Duration;
 public record ServerConfig(
         String bindAddress,
         int port,
+        int amqpPort,
         int acceptorThreads,
         int ioThreads,
         int brokerThreads,
@@ -50,6 +56,12 @@ public record ServerConfig(
     public static final String LOOPBACK = "127.0.0.1";
     public static final String ALL_INTERFACES = "0.0.0.0";
     public static final int DEFAULT_PORT = 7999;
+
+    /** The port IANA assigns to AMQP. Clients default to it, so this broker listens on it. */
+    public static final int DEFAULT_AMQP_PORT = 5672;
+
+    /** No AMQP listener at all. */
+    public static final int AMQP_DISABLED = -1;
 
     /**
      * How often an unattended broker prunes its log.
@@ -87,6 +99,16 @@ public record ServerConfig(
     public ServerConfig {
         if (port < 0 || port > 65535) {
             throw new IllegalArgumentException("port must be 0..65535, got " + port);
+        }
+        if (amqpPort < AMQP_DISABLED || amqpPort > 65535) {
+            throw new IllegalArgumentException("amqpPort must be " + AMQP_DISABLED
+                    + " (off) or 0..65535, got " + amqpPort);
+        }
+        if (amqpPort > 0 && amqpPort == port) {
+            // Both listeners on one port would bind twice and the second would fail at startup; and
+            // if it somehow did not, the two protocols would be reading each other's bytes.
+            throw new IllegalArgumentException(
+                    "the INFYMQ and AMQP listeners cannot share port " + port);
         }
         if (acceptorThreads < 1) {
             throw new IllegalArgumentException("need at least one acceptor thread");
@@ -143,7 +165,7 @@ public record ServerConfig(
      * off loopback without configuring security is refused by the constructor.
      */
     public static ServerConfig localhost() {
-        return new ServerConfig(LOOPBACK, DEFAULT_PORT, 1, 0, defaultBrokerThreads(),
+        return new ServerConfig(LOOPBACK, DEFAULT_PORT, DEFAULT_AMQP_PORT, 1, 0, defaultBrokerThreads(),
                 Duration.ofSeconds(5), DEFAULT_PRUNE_PERIOD,
                 com.infymq.protocol.Protocol.MAX_FRAME_BYTES,
                 Duration.ofSeconds(30), SecurityConfig.insecureDevelopment(),
@@ -154,7 +176,7 @@ public record ServerConfig(
     public static ServerConfig ephemeral() {
         // Automatic pruning off: a test that wants a prune calls for one, and a background prune
         // firing mid-test would make its log assertions depend on timing.
-        return new ServerConfig(LOOPBACK, 0, 1, 2, 2,
+        return new ServerConfig(LOOPBACK, 0, 0, 1, 2, 2,
                 Duration.ofSeconds(1), Duration.ZERO,
                 com.infymq.protocol.Protocol.MAX_FRAME_BYTES,
                 Duration.ofSeconds(30), SecurityConfig.insecureDevelopment(),
@@ -162,17 +184,34 @@ public record ServerConfig(
     }
 
     public ServerConfig withPort(int port) {
-        return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
+        return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
                 housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
     }
 
+    /**
+     * Changes the AMQP port, or turns the listener off with {@link #AMQP_DISABLED}.
+     *
+     * <p>Zero asks the operating system for a free one, which is what a test wants and what makes
+     * two brokers in one JVM possible.
+     */
+    public ServerConfig withAmqpPort(int amqpPort) {
+        return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads,
+                brokerThreads, housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait,
+                security, replication);
+    }
+
+    /** Whether an AMQP 1.0 listener is configured at all. */
+    public boolean isAmqpEnabled() {
+        return amqpPort != AMQP_DISABLED;
+    }
+
     public ServerConfig withSecurity(SecurityConfig security) {
-        return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
+        return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
                 housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
     }
 
     public ServerConfig withBindAddress(String bindAddress) {
-        return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
+        return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
                 housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
     }
 
@@ -182,12 +221,12 @@ public record ServerConfig(
      * <p>Refused unless {@link #security()} actually enforces something; see the constructor.
      */
     public ServerConfig exposedOnAllInterfaces() {
-        return new ServerConfig(ALL_INTERFACES, port, acceptorThreads, ioThreads, brokerThreads,
+        return new ServerConfig(ALL_INTERFACES, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
                 housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
     }
 
     public ServerConfig withPrunePeriod(Duration prunePeriod) {
-        return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
+        return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
                 housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
     }
 
@@ -199,12 +238,12 @@ public record ServerConfig(
      * as a broker that answers nobody.
      */
     public ServerConfig withBrokerThreads(int brokerThreads) {
-        return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
+        return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
                 housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
     }
 
     public ServerConfig withReplication(ReplicationConfig replication) {
-        return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
+        return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
                 housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
     }
 

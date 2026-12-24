@@ -15,6 +15,7 @@
   <modules>
     <module>infymq-core</module>
     <module>infymq-protocol</module>
+    <module>infymq-amqp</module>
     <module>infymq-server</module>
     <module>infymq-client</module>
     <module>infymq-jms</module>
@@ -26,6 +27,7 @@
     <junit.version>5.11.3</junit.version>
     <netty.version>4.2.22.Final</netty.version>
     <jakarta.jms.version>3.1.0</jakarta.jms.version>
+    <qpid.jms.version>2.11.0</qpid.jms.version>
   </properties>
 
   <dependencyManagement>
@@ -49,6 +51,11 @@
       </dependency>
       <dependency>
         <groupId>com.infymq</groupId>
+        <artifactId>infymq-amqp</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.infymq</groupId>
         <artifactId>infymq-server</artifactId>
         <version>${project.version}</version>
       </dependency>
@@ -67,6 +74,19 @@
         <groupId>io.netty</groupId>
         <artifactId>netty-pkitesting</artifactId>
         <version>${netty.version}</version>
+        <scope>test</scope>
+      </dependency>
+      <!--
+        A third-party AMQP 1.0 client, used in tests only. The point of having it is that
+        interoperability is then demonstrated rather than asserted: this client was written by
+        people who have never seen this broker, against the specification, and it either works or
+        it does not. Its own Netty is excluded so that one version is on the classpath rather than
+        two, which is a thing the test will notice if it is wrong.
+      -->
+      <dependency>
+        <groupId>org.apache.qpid</groupId>
+        <artifactId>qpid-jms-client</artifactId>
+        <version>${qpid.jms.version}</version>
         <scope>test</scope>
       </dependency>
       <dependency>

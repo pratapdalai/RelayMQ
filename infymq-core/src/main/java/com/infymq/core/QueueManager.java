@@ -922,6 +922,42 @@ public final class QueueManager implements AutoCloseable {
      *
      * @return false if the lease had already lapsed
      */
+    /**
+     * Returns a leased message to its queue without counting a redelivery.
+     *
+     * <p>Distinct from {@link #negativeAcknowledge} on purpose, and the distinction matters. A
+     * negative acknowledgement means "I tried to handle this and could not", which is what the
+     * redelivery count counts and what eventually sends a poison message to the dead letter queue.
+     * This means "I am not going to handle this", which is a different statement: a consumer
+     * shutting down cleanly, or one releasing what it holds because its credit was withdrawn.
+     *
+     * <p>Counting the second as the first would let a client that releases everything on its way out
+     * dead-letter a whole queue, and an operator would find a queue's worth of messages in the dead
+     * letter queue with nothing in any log to say why. AMQP names both outcomes separately --
+     * {@code released} and {@code modified} -- which is what made the gap visible here.
+     *
+     * <p>Nothing is written to the log, because nothing durable changed: a lease is not durable, so
+     * a message that was in flight is already a ready message as far as recovery is concerned, and
+     * the redelivery count this leaves alone is the one already on disk.
+     *
+     * @return false if the lease had already lapsed and the message went to another consumer
+     */
+    public boolean release(String queueName, long messageId) throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            requireLeader("return a message");
+            MessageQueue queue = requireQueue(queueName);
+            Optional<Message> leased = queue.peekInFlight(messageId);
+            if (leased.isEmpty()) {
+                return false;
+            }
+            queue.takeInFlight(messageId);
+            queue.requeue(leased.get());
+            fireActivity(queueName);
+            return true;
+        }
+    }
+
     public boolean negativeAcknowledge(String queueName, long messageId) throws IOException {
         synchronized (lock) {
             requireOpen();
