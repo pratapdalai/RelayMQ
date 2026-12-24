@@ -10,6 +10,7 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /** Round-trips every record type, including the awkward encodings. */
@@ -91,6 +92,60 @@ class RecordCodecTest {
         assertEquals(new LogRecord.TxnRollback(5L), roundTrip(new LogRecord.TxnRollback(5L)));
         assertEquals(new LogRecord.QueueDefine("Q", 5, "DLQ", 30_000L),
                 roundTrip(new LogRecord.QueueDefine("Q", 5, "DLQ", 30_000L)));
+    }
+
+    @Test
+    @DisplayName("a put carries the delivery its sender claimed it under")
+    void roundTripsADeliveryKey() throws IOException {
+        DeliveryKey key = DeliveryKey.of("container-7", "producer-link",
+                "tag-1".getBytes(StandardCharsets.UTF_8));
+        LogRecord.Put put = new LogRecord.Put(0L, 9L, "Q", (byte) 4, 100L, 0L, 0,
+                Map.of(), "body".getBytes(StandardCharsets.UTF_8), key);
+
+        LogRecord.Put read = (LogRecord.Put) roundTrip(put);
+        assertEquals(key, read.deliveryKey());
+        assertArrayEquals("tag-1".getBytes(StandardCharsets.UTF_8), read.deliveryKey().tag());
+        assertEquals(new LogRecord.DeliverySettled(key),
+                roundTrip(new LogRecord.DeliverySettled(key)));
+    }
+
+    @Test
+    @DisplayName("a put nobody claimed says so, rather than carrying an empty claim")
+    void anUnclaimedPutHasNoKey() throws IOException {
+        LogRecord.Put put = new LogRecord.Put(0L, 9L, "Q", (byte) 4, 100L, 0L, 0,
+                Map.of(), "body".getBytes(StandardCharsets.UTF_8));
+
+        assertNull(((LogRecord.Put) roundTrip(put)).deliveryKey(),
+                "no claim and an empty claim are different, and only one of them is legal");
+    }
+
+    @Test
+    @DisplayName("a put written before delivery keys existed still reads")
+    void readsAPutFromAnOlderLog() throws IOException {
+        // The old encoding simply ended after the body, with no flag byte. Chopping it off is
+        // exactly what such a record looks like, and a broker carrying this change has to be able
+        // to open a data directory written by one that did not -- otherwise an upgrade becomes a
+        // migration, for a field almost no record carries.
+        byte[] current = RecordCodec.encode(new LogRecord.Put(0L, 9L, "Q", (byte) 4, 100L, 0L, 0,
+                Map.of("k", "v"), "body".getBytes(StandardCharsets.UTF_8)));
+        byte[] older = java.util.Arrays.copyOf(current, current.length - 1);
+
+        LogRecord.Put read = (LogRecord.Put) RecordCodec.decode(older, 0, older.length);
+        assertEquals(9L, read.messageId());
+        assertEquals(Map.of("k", "v"), read.properties());
+        assertNull(read.deliveryKey());
+    }
+
+    @Test
+    @DisplayName("a corrupt delivery tag is refused rather than trusted")
+    void refusesANonsenseTag() throws IOException {
+        byte[] good = RecordCodec.encode(new LogRecord.DeliverySettled(
+                DeliveryKey.of("c", "l", new byte[] {1, 2, 3})));
+        byte[] bad = good.clone();
+        // The tag length is the last four bytes before the tag itself.
+        bad[bad.length - 4] = 0x7F;
+
+        assertThrows(CorruptLogException.class, () -> RecordCodec.decode(bad, 0, bad.length));
     }
 
     @Test

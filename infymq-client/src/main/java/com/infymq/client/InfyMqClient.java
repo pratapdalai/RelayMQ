@@ -705,6 +705,7 @@ public final class InfyMqClient implements AutoCloseable {
                 info.logBytes(),
                 info.nextLogSequence(),
                 info.liveMessages(),
+                info.unsettledDeliveries(),
                 info.encrypted(),
                 info.authenticationRequired());
     }

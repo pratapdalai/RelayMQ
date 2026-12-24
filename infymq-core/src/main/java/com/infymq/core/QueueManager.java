@@ -5,6 +5,7 @@ import com.infymq.core.queue.MessageQueue;
 import com.infymq.core.queue.QueueConfig;
 import com.infymq.core.txn.Transaction;
 import com.infymq.core.txn.TransactionManager;
+import com.infymq.core.wal.DeliveryKey;
 import com.infymq.core.wal.LogRecord;
 import com.infymq.core.wal.RecordCodec;
 import com.infymq.core.wal.WriteAheadLog;
@@ -21,6 +22,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -92,31 +94,41 @@ public final class QueueManager implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(QueueManager.class.getName());
 
     /** Options for a single put. */
-    public record PutOptions(byte priority, Map<String, String> properties, Duration timeToLive, long txnId) {
+    public record PutOptions(byte priority, Map<String, String> properties, Duration timeToLive,
+                             long txnId, DeliveryKey deliveryKey) {
 
         public PutOptions {
             properties = Map.copyOf(properties);
         }
 
-        /** Default priority, no properties, no expiry, not transactional. */
+        /** Default priority, no properties, no expiry, not transactional, unclaimed. */
         public static PutOptions defaults() {
-            return new PutOptions(Message.DEFAULT_PRIORITY, Map.of(), Duration.ZERO, LogRecord.AUTOCOMMIT);
+            return new PutOptions(Message.DEFAULT_PRIORITY, Map.of(), Duration.ZERO,
+                    LogRecord.AUTOCOMMIT, null);
         }
 
         public PutOptions withPriority(int priority) {
-            return new PutOptions((byte) priority, properties, timeToLive, txnId);
+            return new PutOptions((byte) priority, properties, timeToLive, txnId, deliveryKey);
         }
 
         public PutOptions withProperties(Map<String, String> properties) {
-            return new PutOptions(priority, properties, timeToLive, txnId);
+            return new PutOptions(priority, properties, timeToLive, txnId, deliveryKey);
         }
 
         public PutOptions withTimeToLive(Duration timeToLive) {
-            return new PutOptions(priority, properties, timeToLive, txnId);
+            return new PutOptions(priority, properties, timeToLive, txnId, deliveryKey);
         }
 
         public PutOptions inTransaction(long txnId) {
-            return new PutOptions(priority, properties, timeToLive, txnId);
+            return new PutOptions(priority, properties, timeToLive, txnId, deliveryKey);
+        }
+
+        /**
+         * Claims this put under a sender's own name for the delivery, so that a resend of it can be
+         * recognised instead of stored twice. See {@link DeliveryKey}.
+         */
+        public PutOptions forDelivery(DeliveryKey deliveryKey) {
+            return new PutOptions(priority, properties, timeToLive, txnId, deliveryKey);
         }
     }
 
@@ -156,7 +168,8 @@ public final class QueueManager implements AutoCloseable {
             long bytes,
             long nextSequence,
             long liveMessages,
-            int openTransactions) {
+            int openTransactions,
+            int unsettledDeliveries) {
     }
 
     /** A point-in-time view of one queue, for monitoring. */
@@ -229,6 +242,38 @@ public final class QueueManager implements AutoCloseable {
      * nothing, so it pins nothing.
      */
     private final Map<Long, Long> putSequence = new HashMap<>();
+
+    /**
+     * Deliveries a sender has claimed and not yet given up, by the name it claimed them under.
+     *
+     * <p>This is the broker's half of exactly-once producing: a resend whose key is in here is
+     * answered with the message id it already has, instead of becoming a second message. Entries
+     * leave only when the sender settles, because until then the sender may still ask again.
+     *
+     * <p>Rebuilt by replay like everything else, so the answer survives a restart. That is the part
+     * that matters: the failure most likely to leave a producer unsure whether its message landed
+     * is the one where the broker itself went away, and an index held only in memory would have
+     * forgotten precisely when it is needed.
+     */
+    private final Map<DeliveryKey, Unsettled> unsettled = new LinkedHashMap<>();
+
+    /** The default ceiling on claimed deliveries; see {@link #limitUnsettledDeliveries(int)}. */
+    public static final int DEFAULT_MAX_UNSETTLED_DELIVERIES = 10_000;
+
+    private int maxUnsettledDeliveries = DEFAULT_MAX_UNSETTLED_DELIVERIES;
+
+    /** Keys claimed inside a transaction, which join {@link #unsettled} only if it commits. */
+    private final Map<Long, Map<DeliveryKey, Unsettled>> unsettledInTransaction = new HashMap<>();
+
+    /**
+     * What the broker remembers about one claimed delivery.
+     *
+     * <p>{@code sequence} is the log position of the put, pinned so pruning cannot delete the
+     * record this entry was rebuilt from. It is -1 for a message on a non-persistent queue, which
+     * pins nothing because there is nothing to rebuild.
+     */
+    private record Unsettled(long messageId, String queue, long sequence) {
+    }
 
     /**
      * Records appended to the log but not yet applied in memory — writes inside the window where
@@ -476,6 +521,12 @@ public final class QueueManager implements AutoCloseable {
                 }
                 queue.enqueue(toMessage(put));
                 putSequence.put(put.messageId(), sequence);
+                if (put.deliveryKey() != null) {
+                    // Rebuilt from the record that created it, which is what makes the answer to
+                    // 'did my message arrive' survive the broker going away mid-conversation.
+                    unsettled.put(put.deliveryKey(),
+                            new Unsettled(put.messageId(), put.queue(), sequence));
+                }
                 counters[0]++;
                 if (put.messageId() > counters[2]) {
                     counters[2] = put.messageId();
@@ -501,6 +552,7 @@ public final class QueueManager implements AutoCloseable {
                     counters[2] = ack.messageId();
                 }
             }
+            case LogRecord.DeliverySettled settled -> unsettled.remove(settled.deliveryKey());
             case LogRecord.Redeliver redeliver -> {
                 MessageQueue queue = queues.get(redeliver.queue());
                 if (queue != null) {
@@ -694,6 +746,27 @@ public final class QueueManager implements AutoCloseable {
             requireOpen();
             requireLeader("accept a message");
             MessageQueue queue = requireQueue(queueName);
+
+            if (options.deliveryKey() != null) {
+                Unsettled already = unsettled.get(options.deliveryKey());
+                if (already != null) {
+                    // The sender is asking again for a delivery this broker already took. Answering
+                    // with the id it already has is the whole point: the sender gets the same
+                    // acceptance it would have got the first time, and no second message exists.
+                    LOG.fine(() -> "delivery " + options.deliveryKey() + " was already stored as "
+                            + "message " + already.messageId() + "; not storing it again");
+                    return already.messageId();
+                }
+                if (unsettled.size() >= maxUnsettledDeliveries) {
+                    // Each entry pins its put record against pruning, so an unbounded index is an
+                    // unbounded log. Refused rather than quietly dropped, so a sender that never
+                    // settles learns that it never settles.
+                    throw new IllegalStateException("this broker is holding " + unsettled.size()
+                            + " unsettled deliveries, which is the configured maximum; senders "
+                            + "using delivery keys must settle them");
+                }
+            }
+
             long now = clock.millis();
             long expiry = options.timeToLive().isZero() || options.timeToLive().isNegative()
                     ? Message.NEVER_EXPIRES
@@ -705,7 +778,8 @@ public final class QueueManager implements AutoCloseable {
             if (options.txnId() != LogRecord.AUTOCOMMIT) {
                 Transaction transaction = transactions.require(options.txnId());
                 if (queue.config().persistent()) {
-                    long txnSequence = log.append(toPutRecord(transaction.id(), message));
+                    long txnSequence =
+                            log.append(toPutRecord(transaction.id(), message, options.deliveryKey()));
                     transaction.markLogged();
                     noteTransactionRecord(transaction.id(), txnSequence);
                     // Pinned from the moment it is logged, not from the commit: until the
@@ -718,17 +792,36 @@ public final class QueueManager implements AutoCloseable {
                     putSequence.put(message.id(), txnSequence);
                 }
                 transaction.addPut(message);
+                if (options.deliveryKey() != null) {
+                    // Held aside, not indexed. A transaction that rolls back took no message, so
+                    // the sender's claim on this delivery has to disappear with it -- otherwise a
+                    // resend after a rollback would be answered 'already have it' for a message
+                    // that no longer exists anywhere.
+                    long pinned = queue.config().persistent()
+                            ? putSequence.getOrDefault(message.id(), -1L)
+                            : -1L;
+                    unsettledInTransaction
+                            .computeIfAbsent(transaction.id(), id -> new LinkedHashMap<>())
+                            .put(options.deliveryKey(),
+                                    new Unsettled(message.id(), queueName, pinned));
+                }
                 return message.id();
             }
 
             if (!queue.config().persistent()) {
                 // Nothing to force, so nothing to leave the lock for.
                 queue.enqueue(message);
+                if (options.deliveryKey() != null) {
+                    // In memory only, and pinning nothing, because there is no record to pin. A
+                    // non-persistent message does not survive a restart, so neither does the claim
+                    // on it; there would be nothing for the sender to be told about.
+                    unsettled.put(options.deliveryKey(), new Unsettled(message.id(), queueName, -1));
+                }
                 fireActivity(queueName);
                 return message.id();
             }
 
-            sequence = log.append(toPutRecord(LogRecord.AUTOCOMMIT, message));
+            sequence = log.append(toPutRecord(LogRecord.AUTOCOMMIT, message, options.deliveryKey()));
             putSequence.put(message.id(), sequence);
             logged = queue;
             logWritesInFlight++;
@@ -754,6 +847,10 @@ public final class QueueManager implements AutoCloseable {
             try {
                 if (queues.get(queueName) == logged) {
                     logged.enqueue(message);
+                    if (options.deliveryKey() != null) {
+                        unsettled.put(options.deliveryKey(),
+                                new Unsettled(message.id(), queueName, sequence));
+                    }
                     fireActivity(queueName);
                 } else {
                     // Deleted, and possibly redefined under the same name, while the record was being
@@ -806,9 +903,13 @@ public final class QueueManager implements AutoCloseable {
     }
 
     private static LogRecord.Put toPutRecord(long txnId, Message message) {
+        return toPutRecord(txnId, message, null);
+    }
+
+    private static LogRecord.Put toPutRecord(long txnId, Message message, DeliveryKey key) {
         return new LogRecord.Put(txnId, message.id(), message.queue(), message.priority(),
                 message.enqueueTime(), message.expiryTime(), message.redeliveryCount(),
-                message.properties(), message.bodyNoCopy());
+                message.properties(), message.bodyNoCopy(), key);
     }
 
     // ----------------------------------------------------------------------------------------
@@ -942,6 +1043,127 @@ public final class QueueManager implements AutoCloseable {
      *
      * @return false if the lease had already lapsed and the message went to another consumer
      */
+    // ----------------------------------------------------------------------------------------
+    // Claimed deliveries
+    // ----------------------------------------------------------------------------------------
+
+    /**
+     * The message id this broker already stored for a claimed delivery, if it holds one.
+     *
+     * <p>A sender asks this, through its protocol, when it does not know whether its last send
+     * arrived: an answer means it did, and resending would duplicate it.
+     */
+    public OptionalLong recordedDelivery(DeliveryKey key) {
+        synchronized (lock) {
+            Unsettled found = unsettled.get(key);
+            return found == null ? OptionalLong.empty() : OptionalLong.of(found.messageId());
+        }
+    }
+
+    /**
+     * Records that a sender has given up its claim on a delivery, so the key may be reused.
+     *
+     * <p>Logged rather than merely forgotten, because a broker that forgot a settlement in memory
+     * and then restarted would report the delivery as unsettled again, and a sender using the same
+     * tag for a genuinely new message would have it answered 'already have it' and silently
+     * dropped. The record is flushed, not forced: losing it costs one redundant round trip on the
+     * next attach, and nothing else.
+     *
+     * @return false if this broker was not holding that delivery, which is not an error -- a sender
+     *         settling twice, or settling after a restart that had already recorded it, is normal.
+     */
+    public boolean settleDelivery(DeliveryKey key) throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            Unsettled removed = unsettled.remove(key);
+            if (removed == null) {
+                return false;
+            }
+            if (removed.sequence() >= 0) {
+                log.append(new LogRecord.DeliverySettled(key));
+                log.flush();
+            }
+            return true;
+        }
+    }
+
+    /**
+     * Every delivery a sender still has a claim on, on one link.
+     *
+     * <p>This is what a recovering sender needs: it reattaches, and the broker tells it which of
+     * its deliveries are already here. Anything on this list must not be sent again; anything
+     * missing from it never arrived.
+     */
+    public List<DeliveryKey> unsettledDeliveries(String sender, String link) {
+        synchronized (lock) {
+            List<DeliveryKey> found = new ArrayList<>();
+            for (DeliveryKey key : unsettled.keySet()) {
+                if (key.sender().equals(sender) && key.link().equals(link)) {
+                    found.add(key);
+                }
+            }
+            return Collections.unmodifiableList(found);
+        }
+    }
+
+    /**
+     * Forgets every claim on one link, because the sender has finished with it for good.
+     *
+     * <p>A sender that closes a link rather than suspending it is saying it will never resume it,
+     * so keeping its claims would pin log records nothing can ever release. A sender that merely
+     * disconnects says no such thing, and its claims are kept -- that is the difference the whole
+     * mechanism rests on.
+     *
+     * @return how many claims were forgotten.
+     */
+    public int forgetDeliveries(String sender, String link) throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            List<DeliveryKey> going = unsettledDeliveries(sender, link);
+            boolean logged = false;
+            for (DeliveryKey key : going) {
+                Unsettled removed = unsettled.remove(key);
+                if (removed != null && removed.sequence() >= 0) {
+                    log.append(new LogRecord.DeliverySettled(key));
+                    logged = true;
+                }
+            }
+            if (logged) {
+                log.flush();
+            }
+            return going.size();
+        }
+    }
+
+    /** How many claimed deliveries this broker is holding, across every sender. */
+    public int unsettledDeliveryCount() {
+        synchronized (lock) {
+            return unsettled.size();
+        }
+    }
+
+    /** The most claimed deliveries this broker will hold before refusing more. */
+    public int maxUnsettledDeliveries() {
+        return maxUnsettledDeliveries;
+    }
+
+    /**
+     * Sets the ceiling on claimed deliveries. Configuration: call it before serving clients.
+     *
+     * <p>There has to be a ceiling, because every claim pins a log record against pruning, so a
+     * sender that claims and never settles would grow the data directory without bound. Reaching it
+     * refuses further claimed puts rather than dropping the oldest claims, because forgetting a
+     * claim is how duplicates get in.
+     */
+    public void limitUnsettledDeliveries(int max) {
+        if (max < 1) {
+            throw new IllegalArgumentException("the unsettled delivery limit must be at least 1");
+        }
+        synchronized (lock) {
+            maxUnsettledDeliveries = max;
+        }
+    }
+
     public boolean release(String queueName, long messageId) throws IOException {
         synchronized (lock) {
             requireOpen();
@@ -1034,6 +1256,10 @@ public final class QueueManager implements AutoCloseable {
     /** Applies a committed transaction in memory. Holds {@code lock}; the commit record is forced. */
     private void applyCommitted(long txnId) {
         Transaction transaction = transactions.require(txnId);
+        Map<DeliveryKey, Unsettled> claimed = unsettledInTransaction.remove(txnId);
+        if (claimed != null) {
+            unsettled.putAll(claimed);
+        }
         for (Message message : transaction.pendingPuts()) {
             MessageQueue queue = queues.get(message.queue());
             if (queue != null) {
@@ -1085,6 +1311,10 @@ public final class QueueManager implements AutoCloseable {
                     returnForRedelivery(queue, ack.messageId());
                 }
             }
+
+            // The claims go with the messages. A sender resending after a rollback is sending
+            // something this broker does not have, and must be allowed to.
+            unsettledInTransaction.remove(txnId);
 
             transaction.markRolledBack();
             transactions.release(txnId);
@@ -1222,6 +1452,21 @@ public final class QueueManager implements AutoCloseable {
         for (long sequence : transactionFirstSequence.values()) {
             horizon = Math.min(horizon, sequence);
         }
+        // A claimed delivery pins the put it was recorded in, even after that message has been
+        // consumed and acknowledged: the record is the only evidence that this broker already took
+        // the delivery, and pruning it would let a resend through as a new message.
+        for (Unsettled claim : unsettled.values()) {
+            if (claim.sequence() >= 0) {
+                horizon = Math.min(horizon, claim.sequence());
+            }
+        }
+        for (Map<DeliveryKey, Unsettled> pending : unsettledInTransaction.values()) {
+            for (Unsettled claim : pending.values()) {
+                if (claim.sequence() >= 0) {
+                    horizon = Math.min(horizon, claim.sequence());
+                }
+            }
+        }
         return horizon;
     }
 
@@ -1239,7 +1484,7 @@ public final class QueueManager implements AutoCloseable {
     public LogStats logStats() throws IOException {
         synchronized (lock) {
             return new LogStats(log.segmentCount(), log.totalBytes(), log.nextSequence(),
-                    putSequence.size(), transactions.openCount());
+                    putSequence.size(), transactions.openCount(), unsettled.size());
         }
     }
 
@@ -1819,6 +2064,8 @@ public final class QueueManager implements AutoCloseable {
             epochStarts.tailMap(sequence, true).clear();
             queues.clear();
             putSequence.clear();
+            unsettled.clear();
+            unsettledInTransaction.clear();
             transactionFirstSequence.clear();
             uncommitted.clear();
             counters[0] = 0;

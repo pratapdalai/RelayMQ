@@ -23,6 +23,12 @@ public sealed interface LogRecord {
 
     /**
      * A message was enqueued. The body is owned by the record and must not be mutated by callers.
+     *
+     * <p>{@code deliveryKey} is the sender's own name for this delivery, or null if it gave none.
+     * It rides <em>inside</em> this record rather than in one of its own, and that is the whole
+     * reason the mechanism works: a crash between storing a message and recording how to recognise
+     * its resend would leave the broker holding a message it could no longer identify, which is
+     * exactly the duplicate the key exists to prevent. One record cannot be half written.
      */
     record Put(
             long txnId,
@@ -33,7 +39,35 @@ public sealed interface LogRecord {
             long expiryTime,
             int redeliveryCount,
             Map<String, String> properties,
-            byte[] body) implements LogRecord {
+            byte[] body,
+            DeliveryKey deliveryKey) implements LogRecord {
+
+        /** A put no sender claimed, which is every put that did not come in over a recovering link. */
+        public Put(long txnId, long messageId, String queue, byte priority, long enqueueTime,
+                   long expiryTime, int redeliveryCount, Map<String, String> properties,
+                   byte[] body) {
+            this(txnId, messageId, queue, priority, enqueueTime, expiryTime, redeliveryCount,
+                    properties, body, null);
+        }
+    }
+
+    /**
+     * A sender gave up its claim on a delivery, so the broker may forget the key.
+     *
+     * <p>Needed because a delivery tag is only unique among a link's <em>unsettled</em> deliveries:
+     * once settled, a sender is free to use the tag again, and a broker still holding the old entry
+     * would answer the next genuine message with 'already have it' and silently drop it.
+     *
+     * <p>Unlike the put, this one is safe to lose. A crash between the sender settling and this
+     * record reaching disk leaves the key in place, so on recovery the broker still reports the
+     * delivery as unsettled, the sender settles it again, and the record is written again. Doing
+     * the same thing twice costs nothing; the alternative — inferring settlement — costs a message.
+     */
+    record DeliverySettled(DeliveryKey deliveryKey) implements LogRecord {
+        @Override
+        public long txnId() {
+            return AUTOCOMMIT;
+        }
     }
 
     /**

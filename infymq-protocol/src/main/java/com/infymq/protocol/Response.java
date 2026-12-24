@@ -191,6 +191,7 @@ public sealed interface Response {
             long logBytes,
             long nextLogSequence,
             long liveMessages,
+            int unsettledDeliveries,
             boolean encrypted,
             boolean authenticationRequired) implements Response {
         @Override

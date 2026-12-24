@@ -156,9 +156,25 @@ class ControlPlaneTest {
         assertEquals(1, info.totalDepth(), "one message is still waiting");
         assertEquals(1, info.totalInFlight(), "one message is leased");
         assertEquals(2, info.liveMessages(), "both are still in the log");
+        assertEquals(0, info.unsettledDeliveries(), "nobody claimed either of them");
         assertTrue(info.logBytes() > 0);
         assertFalse(info.encrypted(), "this handler has no TLS");
         assertFalse(info.authenticationRequired(), "this handler authenticates nobody");
+    }
+
+    @Test
+    @DisplayName("a claimed delivery is visible to an operator, because it pins the log")
+    void brokerInfoReportsClaimedDeliveries() throws java.io.IOException {
+        manager.put(ORDERS, "one".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                QueueManager.PutOptions.defaults().forDelivery(
+                        com.infymq.core.wal.DeliveryKey.of("sender", "link", new byte[] {1})));
+
+        Response.BrokerInfo info = assertInstanceOf(Response.BrokerInfo.class,
+                handler.handle(session, new Command.BrokerInfo()));
+
+        // Each claim holds its put record against pruning, so a figure that will not come down is
+        // the explanation for a prune that reclaims nothing. An invisible one is a support call.
+        assertEquals(1, info.unsettledDeliveries());
     }
 
     @Test

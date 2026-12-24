@@ -210,6 +210,7 @@ public final class AdminCli {
                     "logBytes", Json.number(info.logBytes()),
                     "nextLogSequence", Json.number(info.nextLogSequence()),
                     "liveMessages", Json.number(info.liveMessages()),
+                    "unsettledDeliveries", Json.number(info.unsettledDeliveries()),
                     "encrypted", Json.bool(info.encrypted()),
                     "authenticationRequired", Json.bool(info.authenticationRequired())));
             return;
@@ -227,6 +228,7 @@ public final class AdminCli {
         table.row("log size", humanBytes(info.logBytes()));
         table.row("log records written", Long.toString(info.nextLogSequence()));
         table.row("live messages", Long.toString(info.liveMessages()));
+        table.row("claimed deliveries", Integer.toString(info.unsettledDeliveries()));
         table.row("redundant log", Math.round(info.redundantFraction() * 100) + "%");
         table.row("connection", info.encrypted() ? "TLS" : "plaintext");
         table.row("authentication", info.authenticationRequired() ? "required" : "none");

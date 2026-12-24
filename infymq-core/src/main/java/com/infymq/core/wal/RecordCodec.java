@@ -32,6 +32,7 @@ public final class RecordCodec {
     static final byte TYPE_QUEUE_PURGE = 7;
     static final byte TYPE_QUEUE_DELETE = 8;
     static final byte TYPE_EPOCH_BEGIN = 9;
+    static final byte TYPE_DELIVERY_SETTLED = 10;
 
     private RecordCodec() {
     }
@@ -58,6 +59,7 @@ public final class RecordCodec {
                     }
                     out.writeInt(r.body().length);
                     out.write(r.body());
+                    writeDeliveryKey(out, r.deliveryKey());
                 }
                 case LogRecord.Ack r -> {
                     out.writeByte(TYPE_ACK);
@@ -94,6 +96,10 @@ public final class RecordCodec {
                     out.writeByte(TYPE_QUEUE_DELETE);
                     writeString(out, r.queue());
                 }
+                case LogRecord.DeliverySettled r -> {
+                    out.writeByte(TYPE_DELIVERY_SETTLED);
+                    writeDeliveryKey(out, r.deliveryKey());
+                }
                 case LogRecord.EpochBegin r -> {
                     out.writeByte(TYPE_EPOCH_BEGIN);
                     out.writeLong(r.epoch());
@@ -121,6 +127,13 @@ public final class RecordCodec {
             case TYPE_QUEUE_PURGE -> new LogRecord.QueuePurge(readString(in));
             case TYPE_QUEUE_DELETE -> new LogRecord.QueueDelete(readString(in));
             case TYPE_EPOCH_BEGIN -> new LogRecord.EpochBegin(in.readLong(), readString(in));
+            case TYPE_DELIVERY_SETTLED -> {
+                DeliveryKey key = readDeliveryKey(in);
+                if (key == null) {
+                    throw new CorruptLogException("a delivery-settled record named no delivery");
+                }
+                yield new LogRecord.DeliverySettled(key);
+            }
             default -> throw new CorruptLogException("unknown record type " + type);
         };
     }
@@ -150,7 +163,55 @@ public final class RecordCodec {
             throw new CorruptLogException("truncated body: wanted " + bodyLength + " got " + body.length);
         }
         return new LogRecord.Put(txnId, messageId, queue, priority, enqueueTime, expiryTime,
-                redeliveryCount, props, body);
+                redeliveryCount, props, body, readDeliveryKey(in));
+    }
+
+    /**
+     * Writes a delivery key, or one byte saying there is none.
+     *
+     * <p>A flag rather than an empty string, because 'no key' and 'a key with empty parts' are
+     * different and only one of them is legal.
+     */
+    private static void writeDeliveryKey(DataOutputStream out, DeliveryKey key) throws IOException {
+        if (key == null) {
+            out.writeByte(0);
+            return;
+        }
+        out.writeByte(1);
+        writeString(out, key.sender());
+        writeString(out, key.link());
+        byte[] tag = key.tagNoCopy();
+        out.writeInt(tag.length);
+        out.write(tag);
+    }
+
+    /**
+     * Reads a delivery key, treating the end of the payload as 'none'.
+     *
+     * <p>The end-of-payload case is what lets a broker carrying this change open a log written
+     * before it. The alternative was to bump the segment format version, which would refuse such a
+     * log outright and turn an upgrade into a migration -- for a field that is absent from almost
+     * every record anyway.
+     */
+    private static DeliveryKey readDeliveryKey(DataInputStream in) throws IOException {
+        if (in.available() == 0) {
+            return null;
+        }
+        if (in.readByte() == 0) {
+            return null;
+        }
+        String sender = readString(in);
+        String link = readString(in);
+        int tagLength = in.readInt();
+        if (tagLength < 1 || tagLength > DeliveryKey.MAX_TAG_BYTES) {
+            throw new CorruptLogException("delivery tag length " + tagLength + " is out of range");
+        }
+        byte[] tag = in.readNBytes(tagLength);
+        if (tag.length != tagLength) {
+            throw new CorruptLogException("truncated delivery tag: wanted " + tagLength
+                    + " got " + tag.length);
+        }
+        return new DeliveryKey(sender, link, tag);
     }
 
     private static void writeString(DataOutputStream out, String value) throws IOException {

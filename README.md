@@ -2,14 +2,15 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 11** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 12** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
 administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
 replication, **automatic failover** — a cluster of brokers elects its own leader by consensus, and
 elects another when that one dies — **group commit**, which took durable writes from a few hundred a
 second to several thousand by letting concurrent producers share one disk flush, and **AMQP 1.0**
-with **transactions**, so clients nobody here wrote can use it and can commit through it. Explicit promotion is still there for the deployments that want
+with **transactions** and **link recovery**, so clients nobody here wrote can use it, commit through
+it, and resend a message after a failure without creating a second one. Explicit promotion is still there for the deployments that want
 a fencing agent to decide instead. It is not wire-compatible with IBM MQ and does not try to be.
 
 ## What it guarantees today
@@ -42,6 +43,12 @@ a fencing agent to decide instead. It is not wire-compatible with IBM MQ and doe
   That client can also **commit**: a transaction it declared and discharged is the same transaction
   the native protocol uses, and the same guarantee — 300 messages committed over AMQP and 100 left
   uncommitted, then the broker killed, recovers as 300. See [AMQP 1.0](#amqp-10).
+- **A producer's resend is not a second message.** On a link that asked for it, a sender names each
+  delivery, and the broker remembers what it took under that name until the sender gives the name
+  up. A producer whose acknowledgement never arrived can therefore resend without having to choose
+  between a duplicate and a loss. The memory is in the log, so it survives the broker's own death,
+  which is the failure that leaves a producer least able to tell what happened. See
+  [Link recovery](#link-recovery-which-is-how-a-resend-stops-being-a-duplicate).
 - **An acknowledged write survives the loss of the leader.** In a cluster, a write is acknowledged
   only once a majority holds it, and only a broker holding everything a majority holds can be
   elected. The two rules together mean the new leader has every record the old one acknowledged —
@@ -654,6 +661,101 @@ What it does with the awkward cases, each chosen so a client is never left waiti
 Transactions are scoped to the session that declared them, which follows from offering
 `amqp:local-transactions` and not `amqp:multi-ssns-per-txn`.
 
+### Link recovery, which is how a resend stops being a duplicate
+
+A producer sends a message and the acknowledgement does not come back. It cannot tell whether the
+broker stored the message and the answer was lost, or whether the message was lost, and it has to
+choose between resending — risking a duplicate — and not resending — risking a loss. No amount of
+care on the producer's side settles this, because the information it needs is on the broker.
+
+A consumer has a way out of the matching problem: it can discard a message it has seen before,
+because `Message.id()` is stable across redeliveries, and the README has said so since milestone 1.
+A producer has no equivalent. That asymmetry is why this milestone does the producing direction and
+not the consuming one: it is the half the application cannot do for itself.
+
+**How a client asks for it.** Two things. The link's `rcv-settle-mode` must be `second`, and each
+transfer must carry a delivery tag. That is all; both are ordinary AMQP, and a client that asks for
+neither is unaffected.
+
+**Why the settlement mode is the gate.** In the default mode the broker settles an incoming delivery
+the moment it accepts it, which leaves nothing for a resend to be recognised against — the sender's
+claim and the broker's memory of it end in the same instant. `second` keeps the delivery open until
+the sender gives it up, and that interval is the whole mechanism. So this is not a mode the broker
+could usefully honour in spirit while settling early.
+
+**What the broker remembers.** For each open delivery: the sender's container id, the link name, the
+tag, and the message id it stored. Three opaque strings and a number, written *inside* the put
+record rather than in one of their own — because a crash between storing a message and recording how
+to recognise its resend would leave the broker holding a message it could no longer identify, which
+is exactly the duplicate the mechanism exists to prevent. One record cannot be half written.
+
+**What that buys.**
+
+```
+producer                                     broker
+   |-- attach(orders-producer, second) ------->|
+   |<------------------- attach(unsettled: {}) |
+   |-- transfer(tag=order-1) ----------------->|   stored, logged, forced
+   |<--------- disposition(accepted, settled=false)   claim stays open
+   |                                           |
+   |  ...the broker is killed, and restarts... |
+   |                                           |   claim rebuilt by replay
+   |-- attach(orders-producer, unsettled: {order-1}) -->|
+   |<---- attach(unsettled: {order-1: accepted})|   "I already have that one"
+   |-- transfer(tag=order-1, resume=true) ---->|   recognised, not stored again
+   |<--------- disposition(accepted, settled=false)
+   |-- disposition(settled=true) ------------->|   claim released, tag reusable
+```
+
+The attach's unsettled map is the whole of it from the client's side: a tag listed there must not be
+sent again, and a tag missing from it never landed and must be.
+
+**The decisions, and what each one costs.**
+
+- **A tag is released on settlement, not kept forever.** AMQP only requires a tag to be unique among
+  a link's *unsettled* deliveries, so a sender may reuse one afterwards. A broker that kept the old
+  entry would answer the next genuine message with "already have it" and drop it silently. So
+  settlement is recorded in the log too — losing that record costs one redundant round trip on the
+  next attach, where inferring settlement would cost a message.
+- **A claim outlives the message.** Once consumed and acknowledged, the message is gone but the
+  sender still has not settled, so a resend is still a resend and is answered as one. Answering it
+  as new would put a duplicate on a queue whose consumer has already dealt with the original.
+- **A claim pins its log record against pruning**, because that record is the only evidence the
+  broker ever took the delivery. An unbounded index is therefore an unbounded log, so there is a
+  ceiling — 10,000 by default — past which a claimed put is refused with
+  `amqp:resource-limit-exceeded`. Refused rather than quietly forgetting the oldest claim: forgetting
+  a claim is how duplicates get in. `infymq-admin info` reports **claimed deliveries** for the same
+  reason, since a figure that will not come down is the explanation for a prune that reclaims
+  nothing.
+- **A closing detach forgets the link's claims; a dropped connection keeps them.** That is exactly
+  what AMQP's `closed` flag means, and it is what bounds the index for a well-behaved client: a
+  client that says it will never resume cannot leave claims nothing can release.
+- **A transaction's claims commit and roll back with it.** A sender resending after a rollback is
+  sending something the broker does not have, and must be allowed to.
+- **Resuming a delivery the broker never had stores it.** The sender is wrong about what the broker
+  holds; believing it would mean dropping a message on its say-so. A message wrongly stored twice can
+  be deduplicated downstream; one never stored cannot be recovered at all.
+- **A resend may carry no body.** A sender resuming purely to settle need not send the message again,
+  so the claim is checked before the body is decoded — otherwise the broker would reject the very
+  frame that was about to resolve the delivery.
+
+**What the evidence is, and what it is not.** Nothing in JMS can reach any of this: a JMS client has
+no link names, no delivery tags and no resume, so Apache Qpid's client — which is what proves every
+other part of this implementation against someone else's reading of the specification — cannot
+exercise a single line of it. That is a real gap and it is recorded as one. Two things were done
+instead. The frames are built and read by hand in `AmqpLinkRecoveryTest`, against the specification
+rather than against a convenient client. And the one structure that is new on the wire, the attach's
+unsettled map, is handed to Qpid Proton's own encoder and decoder in `AmqpUnsettledMapInteropTest` —
+because milestone 10 twice produced a frame this codec round-tripped perfectly and no real peer
+would accept, and a map with binary keys and described values has the same shape of risk. Writing
+that map as a list makes Proton answer `Decode Incorrect type used`, which is the same sentence
+milestone 10's defects produced.
+
+Out of process, over a socket, against a broker killed with `Stop-Process -Force`: 50 deliveries
+sent and none settled, the broker killed and restarted, the producer reattaching and being told all
+50 were already held, then resending all 50 — and the queue ending with 50 messages and a
+`total enqueued` of 50, not 100. Every frame in that run was encoded and decoded by proton-j.
+
 ### How an AMQP message lives in an INFYMQ queue
 
 An INFYMQ message is a body and a map of string to string. An AMQP message is a sequence of
@@ -724,9 +826,11 @@ act as though it did.
 - **Dynamic nodes.** `dynamic: true` asks the broker to create a node and name it. Refused with
   `amqp:not-implemented`, because attaching it would hand back a link to a queue that does not
   exist. Define the queue first.
-- **Link recovery.** No `resume`, and `unsettled` maps are not honoured across a reconnect. A
-  delivery that was in flight when a connection dropped is returned to the queue and redelivered,
-  which is at-least-once rather than the exactly-once recovery AMQP allows for.
+- **Link recovery in the receiving direction.** A link this broker *sends* on keeps no unsettled
+  state: a delivery in flight when a connection drops goes back on the queue and is delivered again,
+  which is at-least-once. A source asking for `durable: 2` is refused rather than humoured, because
+  echoing it would be a promise. The *sending* direction — a client producing into this broker — does
+  recover, durably; see below.
 - **Filters**, **topics and pub/sub** — this broker has no topics — and SASL mechanisms beyond
   `PLAIN` and `ANONYMOUS`.
 
@@ -1413,7 +1517,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 504 tests
+mvn test        # 550 tests
 mvn package
 ```
 
@@ -1440,7 +1544,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-504 tests, with the weight on the failure cases rather than the happy path. Every suite above
+550 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -1448,7 +1552,8 @@ written to agree with. Two suites go further and run somebody else's client agai
 
 | Suite | Covers |
 |-------|--------|
-| `RecordCodecTest` | round-trips, non-ASCII text, bodies past the 64 KiB `writeUTF` ceiling, unknown record types |
+| `RecordCodecTest` | round-trips, non-ASCII text, bodies past the 64 KiB `writeUTF` ceiling, unknown record types, a delivery claim surviving the encoding, and a put written *before* claims existed still reading — so an upgrade is not a migration |
+| `ClaimedDeliveryTest` | the producer's half of exactly-once: a resend answered rather than stored, a different tag being a different message, a tag reusable once settled, a claim outliving the message it was made for and pinning its log record until it is given up, a bounded index that refuses rather than forgets, a transaction's claims committing and rolling back with it, and — the one that carries the feature — all of it surviving `stopAbruptly()` |
 | `LogSegmentTest` | framing, torn-tail truncation, zero-filled tails, mid-segment corruption, foreign files |
 | `QueueManagerTest` | put/get/acknowledge, priority and FIFO ordering, transaction visibility, expiry |
 | `RecoveryTest` | every test kills the broker with `stopAbruptly()` — no clean shutdown, nothing forced on the way out |
@@ -1474,7 +1579,7 @@ written to agree with. Two suites go further and run somebody else's client agai
 | `SecurityIntegrationTest` | authentication and authorization through a socket: the connection dropped after a refusal, `NOT_AUTHORIZED` before `UNKNOWN_QUEUE`, filtered listing, the dead-letter injection path, a transaction not widening permissions |
 | `TlsConnectionTest` | real certificates: a wrong authority refused, a hostname the certificate does not cover refused, plaintext refused by a TLS listener, mutual TLS, re-authentication on reconnect |
 | `JmsSecurityTest` | `createConnection(user, password)` end to end, `JMSSecurityException` for both kinds of refusal, a session surviving a refusal |
-| `ControlPlaneTest` | who may send an administrative command: a consumer that cannot purge, `admin:*` that does not grant `$broker`, a queue that cannot be named `$broker`, a refused purge changing nothing, and a policy reload taking effect on a live session |
+| `ControlPlaneTest` | who may send an administrative command: a consumer that cannot purge, `admin:*` that does not grant `$broker`, a queue that cannot be named `$broker`, a refused purge changing nothing, a policy reload taking effect on a live session, and a claimed delivery showing up in the broker's own statistics, because a claim that pins the log and cannot be seen is a support call |
 | `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise, a prune that removed nothing explaining why |
 | `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, a follower refusing every client operation |
 | `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, pruned records refused with instructions, a parked fetch woken by a write, and a write concern satisfied on a broker with **one** broker thread |
@@ -1488,6 +1593,8 @@ written to agree with. Two suites go further and run somebody else's client agai
 | `AmqpMessageMappingTest` | both halves of the storage bargain: a plain message projected so a native consumer reads it as text, every scalar property type surviving storage, and a footer, an `amqp-sequence`, a map-valued property or a property named like one of the broker's own fields sending the whole message down the byte-for-byte path instead |
 | `AmqpInteropTest` | **Apache Qpid's JMS client against this broker, over a socket.** A send stored and readable natively; a native put received as AMQP; a round trip with typed properties, priority and delivery mode; a 400 kB message fragmented across frames and reassembled; credit holding a queue back; an unsettled delivery returned when its connection dies; a `MapMessage` carried through the byte-for-byte path; two sessions not seeing each other's deliveries; fifty sends still on disk after `stopAbruptly()`; and **eight transaction tests** — sends invisible until the commit, a rollback leaving nothing, uncommitted work dying with the connection, a transacted consume committing and rolling back, a consume and a send committing as one, a commit surviving `stopAbruptly()` while an open transaction does not, and two sessions' transactions staying apart |
 | `AmqpTransactionTest` | the transaction paths a well-behaved client never reaches, driven frame by frame: a transfer and a disposition naming a transaction nobody declared, a discharge arriving twice, a `declare` carrying a `global-id`, a coordinator put where a source belongs, a pre-settled coordinator message, nonsense sent to a coordinator, a transactional *rejection* applied at once rather than held, and a rollback on each of detach, end, close and a dropped socket |
+| `AmqpLinkRecoveryTest` | link recovery driven frame by frame, because no JMS client can reach it: the default mode settling on the spot and claiming nothing, `second` holding the delivery open, a reattached link being told what arrived, a resend not stored twice, a resend with no body at all still resolved, a closing detach forgetting the claims where a dropped connection keeps them, `durable: 2` refused on a source and honoured on a target, claims kept apart by link and by container, and the claim surviving the broker restarting |
+| `AmqpUnsettledMapInteropTest` | the attach's unsettled map handed to **Qpid Proton's own encoder and decoder**, both directions. The one new structure on the wire, checked against a codec written by people who have never seen this broker — because milestone 10 twice shipped a frame this one round-tripped perfectly and no real peer accepted |
 | `AmqpSecurityInteropTest` | the same client against an authenticating TLS broker: a correct password putting where its role allows, a wrong password and an unknown user refused in **identical** words, a producer refused a consumer link and vice versa, a queue outside the policy refused, and no credential reachable through a frame's `toString` |
 
 The TLS tests use real certificates, generated per run by `TestCertificates` rather than committed:
@@ -1518,8 +1625,10 @@ a put that does not hold its broker thread across the force, and a paged message
 [Known limits](#known-limits). Transactions over AMQP, which milestone 10 called out as the one
 absence a user was likely to notice, are done: a coordinator link, `declare` and `discharge` mapped
 onto this broker's own transactions, and an answer for every way a `discharge` can fail to arrive.
-What is left on the AMQP side is link recovery, which is the only path to anything better than
-at-least-once, and distributed transactions, which are a different piece of work again.
+Link recovery followed in milestone 12, in the direction where it changes an outcome the
+application cannot change for itself: a producer's resend. What is left on the AMQP side is
+recovery in the other direction, and distributed transactions, which are a different piece of work
+again.
 
 Milestone 9 was written down as "breaking up the single lock, group commit, and a paged message
 store", and only one of those three turned out to be the work. Group commit is done, measured, and
@@ -1571,9 +1680,11 @@ AMQP 1.0, specifically. Each of these is refused with a reason rather than ignor
 - **Transactions are local, not distributed.** A `declare` carrying a `global-id` is refused; there
   is no two-phase commit and no XA. An application that needs one transaction to span this broker
   and a database has to arrange that itself.
-- **No dynamic nodes, no link recovery, no filters, no topics.** A delivery in flight when a
-  connection drops is returned to the queue and redelivered rather than resumed, so AMQP's
-  exactly-once recovery path is not available.
+- **Recovery is one-directional.** A producer's resend cannot create a duplicate, durably. A
+  delivery this broker *sent* and did not hear about goes back on the queue and is delivered again,
+  so consumers are still at-least-once and still deduplicate on `Message.id()`. That asymmetry is
+  deliberate: a consumer can dedupe for itself, a producer cannot.
+- **No dynamic nodes, no filters, no topics.**
 - **SASL `PLAIN` and `ANONYMOUS` only.** No `SCRAM`, no `GSSAPI`, no `EXTERNAL` — so a client
   certificate authenticates the *channel* but cannot by itself name the principal.
 - **A message that does not fit the projection is readable only over AMQP.** It is kept byte for

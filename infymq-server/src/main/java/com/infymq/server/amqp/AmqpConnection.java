@@ -18,6 +18,7 @@ import com.infymq.amqp.transport.PerformativeCodec;
 import com.infymq.amqp.transport.SaslPerformative;
 import com.infymq.amqp.transport.Terminus;
 import com.infymq.core.QueueManager;
+import com.infymq.core.wal.DeliveryKey;
 import com.infymq.core.queue.Message;
 import com.infymq.core.wal.LogRecord;
 import com.infymq.protocol.Credentials;
@@ -36,6 +37,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -103,6 +105,14 @@ public final class AmqpConnection {
 
     /** How much credit a producer link is granted, and topped back up to. */
     private static final int PRODUCER_CREDIT = 100;
+
+    /**
+     * The most claimed deliveries reported in one attach.
+     *
+     * <p>An attach is one frame, and a map of a thousand 32-byte tags with their outcomes is
+     * already a third of it. Past this the {@code incomplete-unsettled} flag says there are more.
+     */
+    private static final int MAX_UNSETTLED_IN_ATTACH = 500;
 
     /** How long this broker waits for a frame before declaring the peer gone. */
     private static final long IDLE_TIMEOUT_MILLIS = 60_000;
@@ -719,17 +729,38 @@ public final class AmqpConnection {
                 return;
             }
 
+            if (clientIsReceiver && wantsDurableUnsettledState(terminus)) {
+                // Asking that the unsettled state of a *receiving* link survive a restart. This
+                // broker keeps no such state in that direction: a delivery it sent and did not hear
+                // about goes back on the queue and is delivered again, which is at-least-once and
+                // is what the source's durability field would be promising to improve on. Refused
+                // rather than echoed, because echoing it is a promise, and the client would settle
+                // its side of a conversation this broker will not remember.
+                refuseAttach(attach, AmqpError.of(AmqpError.NOT_IMPLEMENTED,
+                        "this broker does not preserve the unsettled state of a receiving link; a "
+                                + "delivery left unsettled when a connection drops returns to the "
+                                + "queue and is delivered again. A sending link may ask for "
+                                + "durable unsettled state, and gets it."));
+                return;
+            }
+
             LinkState link = new LinkState(handle, attach.name(), queue, clientIsReceiver,
                     settleMode(attach.sendSettleMode()));
+            // Two-phase settlement is only offered where it means something: on a link this broker
+            // receives on. Agreeing to it as a sender would commit it to remembering outgoing
+            // deliveries across a restart, which it does not do.
+            link.twoPhase = !clientIsReceiver && secondMode(attach.receiveSettleMode());
             links.put(handle, link);
 
+            Map<Object, Object> resumed = link.twoPhase ? heldDeliveries(link) : null;
             send(channel, new Performative.Attach(attach.name(), attach.handle(),
                     clientIsReceiver ? Boolean.FALSE : Boolean.TRUE,
                     UByte.of(link.senderSettled ? 1 : 0),
-                    UByte.of(0),
+                    UByte.of(link.twoPhase ? 1 : 0),
                     clientIsReceiver ? terminus : other,
                     clientIsReceiver ? other : terminus,
-                    null, null,
+                    resumed == null || resumed.isEmpty() ? null : resumed,
+                    link.incompleteUnsettled ? Boolean.TRUE : null,
                     clientIsReceiver ? UInt.ZERO : null,
                     ULong.of(MAX_FRAME_SIZE * 16L),
                     null, null, null));
@@ -799,6 +830,52 @@ public final class AmqpConnection {
             out.flush();
         }
 
+        /**
+         * Whether a terminus asked for its unsettled state to outlive a restart.
+         *
+         * <p>AMQP grades a terminus's durability: 0 nothing, 1 its configuration, 2 its unsettled
+         * state as well. Only 2 is a claim about deliveries.
+         */
+        private boolean wantsDurableUnsettledState(Terminus terminus) {
+            return terminus != null && terminus.durable() != null
+                    && terminus.durable().longValue() == 2;
+        }
+
+        /** 0 first -- settle on accepting; 1 second -- settle once the sender has. */
+        private boolean secondMode(UByte receiveSettleMode) {
+            return receiveSettleMode != null && receiveSettleMode.intValue() == 1;
+        }
+
+        /**
+         * The deliveries this broker is already holding for a link, as an attach's unsettled map.
+         *
+         * <p>This is the whole of link recovery from the client's side: it reattaches a link it had
+         * before, and this map is the answer to 'which of my sends arrived'. A tag listed here must
+         * not be sent again; a tag missing from it never landed, and must be.
+         *
+         * <p>Every entry's state is {@code accepted}, because this broker only holds a claim for a
+         * delivery it took. There is no middle state to report: it stored the message or it did not.
+         */
+        private Map<Object, Object> heldDeliveries(LinkState link) {
+            List<DeliveryKey> held = manager.unsettledDeliveries(containerId, link.name);
+            if (held.isEmpty()) {
+                return null;
+            }
+            Map<Object, Object> map = new LinkedHashMap<>();
+            for (DeliveryKey key : held) {
+                if (map.size() >= MAX_UNSETTLED_IN_ATTACH) {
+                    // The map has to fit in a frame. Saying so is part of the protocol: the client
+                    // reattaches and asks again rather than assuming this is all of them.
+                    link.incompleteUnsettled = true;
+                    break;
+                }
+                map.put(new Binary(key.tag()), DeliveryState.ACCEPTED);
+            }
+            LOG.fine(() -> "link '" + link.name + "' of container '" + containerId + "' resumed with "
+                    + map.size() + " delivery/deliveries already held");
+            return map;
+        }
+
         private boolean settleMode(UByte sendSettleMode) {
             // 0 unsettled, 1 settled, 2 mixed. Unsettled unless the peer insists on settled: a
             // settled transfer is at-most-once, and choosing that for a client that said 'mixed'
@@ -824,6 +901,23 @@ public final class AmqpConnection {
                 // left open: there is no longer any link on which a discharge could arrive.
                 rollbackEverything("its coordinator was detached");
             }
+            if (link.twoPhase && Boolean.TRUE.equals(detach.closed())) {
+                // Closed, not suspended. The client has said it will never resume this link, so the
+                // claims it left behind can never be asked about, and keeping them would pin log
+                // records nothing can release. A detach that does *not* close says the opposite,
+                // and so does a connection that simply drops -- those keep their claims, which is
+                // the whole point of the mechanism.
+                try {
+                    int forgotten = manager.forgetDeliveries(containerId, link.name);
+                    if (forgotten > 0) {
+                        LOG.fine(() -> "link '" + link.name + "' of container '" + containerId
+                                + "' was closed, forgetting " + forgotten + " claimed delivery/ies");
+                    }
+                } catch (IOException | RuntimeException e) {
+                    LOG.log(Level.FINE, "could not forget the claims of link '" + link.name + "'", e);
+                }
+            }
+            link.awaitingSettlement.clear();
             link.releaseEverything();
             send(channel, new Performative.Detach(detach.handle(), detach.closed(), null));
             out.flush();
@@ -1067,6 +1161,8 @@ public final class AmqpConnection {
                 link.partial = null;
                 link.partialDeliveryId = -1;
                 link.partialState = null;
+                link.partialTag = null;
+                link.partialResume = false;
                 replenish(link);
                 return;
             }
@@ -1077,6 +1173,8 @@ public final class AmqpConnection {
                 // Which transaction this delivery belongs to, if any. Only on the first frame: the
                 // continuations of a fragmented message carry the handle and nothing else.
                 link.partialState = transfer.state();
+                link.partialTag = transfer.deliveryTag();
+                link.partialResume = Boolean.TRUE.equals(transfer.resume());
             }
             if (link.partial == null) {
                 link.partial = out.alloc().buffer(payload.readableBytes() + 64);
@@ -1097,12 +1195,16 @@ public final class AmqpConnection {
             long deliveryId = link.partialDeliveryId;
             boolean presettled = link.partialSettled;
             Object state = link.partialState;
+            Binary tag = link.partialTag;
+            boolean resume = link.partialResume;
             link.partialState = null;
+            link.partialTag = null;
+            link.partialResume = false;
             try {
                 if (link.isCoordinator) {
                     coordinate(link, assembled, deliveryId, presettled);
                 } else {
-                    store(link, assembled, deliveryId, presettled, state);
+                    store(link, assembled, deliveryId, presettled, state, tag, resume);
                 }
             } finally {
                 assembled.release();
@@ -1111,7 +1213,30 @@ public final class AmqpConnection {
         }
 
         private void store(LinkState link, ByteBuf assembled, long deliveryId, boolean presettled,
-                           Object state) throws IOException {
+                           Object state, Binary tag, boolean resume) throws IOException {
+            DeliveryKey claim = claimOf(link, tag);
+            if (claim != null) {
+                OptionalLong already = manager.recordedDelivery(claim);
+                if (already.isPresent()) {
+                    // This exact delivery is already here. Answered without decoding the body,
+                    // which is not only cheaper: a sender resuming a delivery purely to settle it
+                    // is allowed to send no body at all, and decoding one would reject the very
+                    // frame that was about to resolve it.
+                    LOG.fine(() -> "link '" + link.name + "' re-sent delivery " + claim
+                            + ", already stored as message " + already.getAsLong());
+                    link.awaitingSettlement.put(deliveryId, claim);
+                    settle(deliveryId, presettled, DeliveryState.ACCEPTED, false);
+                    return;
+                }
+                if (resume) {
+                    // Resuming something this broker never had. Stored as new rather than refused:
+                    // the alternative is to drop a message on the sender's word that it already sent
+                    // it, and a message wrongly stored twice is recoverable where one dropped is not.
+                    LOG.fine(() -> "link '" + link.name + "' resumed delivery " + claim
+                            + ", which this broker does not hold; treating it as new");
+                }
+            }
+
             byte[] encoded = new byte[assembled.readableBytes()];
             assembled.getBytes(assembled.readerIndex(), encoded);
 
@@ -1142,14 +1267,22 @@ public final class AmqpConnection {
 
             AmqpMessageMapping.Stored stored = AmqpMessageMapping.toStored(encoded, decoded);
             try {
-                manager.put(link.queue, stored.body(), stored.putOptions(txn));
+                manager.put(link.queue, stored.body(), stored.putOptions(txn, claim));
             } catch (IllegalArgumentException e) {
                 reject(deliveryId, presettled, AmqpError.of(AmqpError.NOT_FOUND, e.getMessage()));
                 return;
             } catch (IllegalStateException e) {
-                reject(deliveryId, presettled,
-                        AmqpError.of(AmqpError.NOT_ALLOWED, e.getMessage()));
+                // Includes the ceiling on claimed deliveries, which is a resource limit and reads
+                // as one: a sender that never settles is told, rather than quietly cut off.
+                reject(deliveryId, presettled, AmqpError.of(
+                        claim != null && e.getMessage() != null && e.getMessage().contains("unsettled")
+                                ? AmqpError.RESOURCE_LIMIT_EXCEEDED
+                                : AmqpError.NOT_ALLOWED,
+                        e.getMessage()));
                 return;
+            }
+            if (claim != null) {
+                link.awaitingSettlement.put(deliveryId, claim);
             }
 
             // Accepted only now. Outside a transaction the put returned, which for a persistent
@@ -1158,8 +1291,25 @@ public final class AmqpConnection {
             // the broker took the message *into the transaction* rather than onto the queue -- and
             // it is provisional until the discharge.
             settle(deliveryId, presettled, txnId == null
-                    ? DeliveryState.ACCEPTED
-                    : Transactions.transactionalState(txnId, DeliveryState.ACCEPTED));
+                            ? DeliveryState.ACCEPTED
+                            : Transactions.transactionalState(txnId, DeliveryState.ACCEPTED),
+                    claim == null);
+        }
+
+        /**
+         * The name this delivery is claimed under, or null if this link does not claim deliveries.
+         *
+         * <p>Three things have to be true. The link must settle in two phases, because otherwise
+         * there is no interval in which a claim could be asked about. The sender must have given a
+         * tag, because that is the name. And the tag must be a legal length -- a check that belongs
+         * here rather than in the core, which is given keys and does not negotiate them.
+         */
+        private DeliveryKey claimOf(LinkState link, Binary tag) {
+            if (!link.twoPhase || tag == null || tag.length() == 0
+                    || tag.length() > DeliveryKey.MAX_TAG_BYTES) {
+                return null;
+            }
+            return DeliveryKey.of(containerId, link.name, tag.bytes());
         }
 
         // -- the coordinator ---------------------------------------------------------------
@@ -1278,11 +1428,23 @@ public final class AmqpConnection {
 
         /** Tells the sender what became of one delivery it sent, and settles it. */
         private void settle(long deliveryId, boolean presettled, Object state) {
+            settle(deliveryId, presettled, state, true);
+        }
+
+        /**
+         * Answers one incoming delivery.
+         *
+         * <p>{@code settled} is the difference between the two settlement modes. Saying settled ends
+         * the delivery here and now, and the broker forgets it. Saying unsettled keeps the delivery
+         * open until the sender gives it up, which is what leaves something for a resend to be
+         * recognised against -- and is the only reason a sender ever gets a second chance.
+         */
+        private void settle(long deliveryId, boolean presettled, Object state, boolean settled) {
             if (presettled) {
                 return;
             }
             send(channel, new Performative.Disposition(Boolean.TRUE, UInt.of(deliveryId),
-                    UInt.of(deliveryId), Boolean.TRUE, state, null));
+                    UInt.of(deliveryId), settled ? Boolean.TRUE : Boolean.FALSE, state, null));
         }
 
         /**
@@ -1365,6 +1527,36 @@ public final class AmqpConnection {
                 }
                 pump(null);
                 out.flush();
+                return;
+            }
+
+            // role=sender: the client is talking about deliveries it sent to this broker. In the
+            // default settlement mode there is nothing to say -- the broker settled on accepting --
+            // and this is where a two-phase sender gives up its claim.
+            if (!disposition.isSettled()) {
+                // Not a settlement, so nothing has changed. A sender restating an outcome for a
+                // delivery this broker already accepted has told it nothing new.
+                return;
+            }
+            long first = disposition.first() == null ? 0 : disposition.first().longValue();
+            long last = disposition.last() == null ? first : disposition.last().longValue();
+            int released = 0;
+            for (long id = first; id <= last; id++) {
+                for (LinkState link : links.values()) {
+                    DeliveryKey claim = link.awaitingSettlement.remove(id);
+                    if (claim != null) {
+                        // The sender will not ask about this delivery again, so the broker can stop
+                        // being able to answer -- which frees the tag for reuse and unpins the log.
+                        manager.settleDelivery(claim);
+                        released++;
+                        break;
+                    }
+                }
+            }
+            if (released > 0) {
+                int count = released;
+                LOG.fine(() -> "container '" + containerId + "' settled " + count
+                        + " claimed delivery/deliveries");
             }
         }
 
@@ -1470,6 +1662,33 @@ public final class AmqpConnection {
 
         /** The {@code state} off the delivery's first frame: which transaction it belongs to. */
         private Object partialState;
+
+        /** The tag off the delivery's first frame, which is what a resend is recognised by. */
+        private Binary partialTag;
+
+        /** Whether the first frame said this delivery is a resend of one already sent. */
+        private boolean partialResume;
+
+        /**
+         * Whether this link settles in two phases, which is the only mode a resend can be caught in.
+         *
+         * <p>In the default mode the broker settles an incoming delivery the moment it accepts it,
+         * which leaves nothing to recognise a resend by: the sender's claim and the broker's memory
+         * of it end in the same instant. {@code second} keeps the claim open until the sender gives
+         * it up, and that gap is the entire mechanism.
+         */
+        private boolean twoPhase;
+
+        /** Whether the claims reported on attach were more than one frame could hold. */
+        private boolean incompleteUnsettled;
+
+        /**
+         * Deliveries accepted on this link and not yet given up by the sender, by delivery id.
+         *
+         * <p>Only the id-to-key mapping is here; the claim itself is in the log, which is why it
+         * survives this object, this connection, and the broker.
+         */
+        private final Map<Long, DeliveryKey> awaitingSettlement = new LinkedHashMap<>();
 
         LinkState(long handle, String name, String queue, boolean clientIsReceiver,
                   boolean senderSettled) {

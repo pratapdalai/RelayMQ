@@ -10,6 +10,7 @@ import com.infymq.amqp.codec.ULong;
 import com.infymq.amqp.codec.UShort;
 import com.infymq.amqp.message.AmqpMessage;
 import com.infymq.core.QueueManager;
+import com.infymq.core.wal.DeliveryKey;
 import com.infymq.core.queue.Message;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
@@ -108,7 +109,16 @@ public final class AmqpMessageMapping {
                          Duration timeToLive) {
 
         public QueueManager.PutOptions putOptions(long txnId) {
-            return new QueueManager.PutOptions(priority, properties, timeToLive, txnId);
+            return putOptions(txnId, null);
+        }
+
+        /**
+         * @param deliveryKey the sender's own name for this delivery, when the link is one that can
+         *                    be resumed, so that a resend is recognised rather than stored twice;
+         *                    null on every other link.
+         */
+        public QueueManager.PutOptions putOptions(long txnId, DeliveryKey deliveryKey) {
+            return new QueueManager.PutOptions(priority, properties, timeToLive, txnId, deliveryKey);
         }
     }
 

@@ -449,6 +449,7 @@ public final class CommandHandler {
                 log.bytes(),
                 log.nextSequence(),
                 log.liveMessages(),
+                log.unsettledDeliveries(),
                 security.isEncrypted(),
                 security.authenticator().requiresCredentials());
     }

@@ -21,6 +21,9 @@ import java.time.Duration;
  * @param logBytes               disk the log currently occupies
  * @param nextLogSequence        the position the next log record will take
  * @param liveMessages           messages whose log records recovery would still have to read
+ * @param unsettledDeliveries    deliveries a sender has claimed and not yet given up. Each one
+ *                               pins the log record it was recorded in, so a figure that will not
+ *                               come down is the explanation for a prune that will not reclaim
  * @param encrypted              whether the connection is over TLS
  * @param authenticationRequired whether the broker requires credentials
  */
@@ -37,6 +40,7 @@ public record BrokerStatistics(
         long logBytes,
         long nextLogSequence,
         long liveMessages,
+        int unsettledDeliveries,
         boolean encrypted,
         boolean authenticationRequired) {
 

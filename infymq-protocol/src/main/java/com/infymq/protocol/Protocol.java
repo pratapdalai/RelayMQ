@@ -43,7 +43,7 @@ public final class Protocol {
      * Bumped for the same reason as version 4, and more pressingly — a replica pointed at a broker
      * that cannot replicate must find that out before it starts reporting itself as a replica.
      */
-    public static final int VERSION = 6;
+    public static final int VERSION = 7;
 
     /**
      * Largest number of records a replica may ask for in one fetch.
