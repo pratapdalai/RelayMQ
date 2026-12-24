@@ -82,13 +82,20 @@ public final class PasswordFileAuthenticator implements Authenticator {
     }
 
     /** Re-reads the file. The table in use is replaced only if the new file parses completely. */
-    public void reload() throws IOException {
+    @Override
+    public int reload() throws IOException {
         Map<String, Entry> reloaded = parse(file);
         if (reloaded.isEmpty()) {
             throw new IOException("user file " + file + " defines no users; keeping the current set");
         }
         users = reloaded;
         LOG.log(Level.INFO, "reloaded {0} user(s) from {1}", reloaded.size(), file);
+        return reloaded.size();
+    }
+
+    @Override
+    public boolean isReloadable() {
+        return true;
     }
 
     public int userCount() {

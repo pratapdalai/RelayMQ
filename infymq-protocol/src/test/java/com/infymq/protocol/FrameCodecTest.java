@@ -70,6 +70,11 @@ class FrameCodecTest {
         assertEquals(new Command.RollbackTransaction(7L), roundTrip(new Command.RollbackTransaction(7L)));
         assertEquals(new Command.QueueStats("ORDERS"), roundTrip(new Command.QueueStats("ORDERS")));
         assertEquals(new Command.Ping(), roundTrip(new Command.Ping()));
+        assertEquals(new Command.PurgeQueue("ORDERS"), roundTrip(new Command.PurgeQueue("ORDERS")));
+        assertEquals(new Command.DeleteQueue("ORDERS"), roundTrip(new Command.DeleteQueue("ORDERS")));
+        assertEquals(new Command.BrokerInfo(), roundTrip(new Command.BrokerInfo()));
+        assertEquals(new Command.PruneLog(), roundTrip(new Command.PruneLog()));
+        assertEquals(new Command.ReloadSecurity(), roundTrip(new Command.ReloadSecurity()));
     }
 
     @Test
@@ -99,6 +104,31 @@ class FrameCodecTest {
         assertEquals(new Response.Pong(), roundTrip(new Response.Pong()));
         assertEquals(new Response.Error(ErrorCode.UNKNOWN_QUEUE, "no such queue: X"),
                 roundTrip(new Response.Error(ErrorCode.UNKNOWN_QUEUE, "no such queue: X")));
+        assertEquals(new Response.Purged(1234L), roundTrip(new Response.Purged(1234L)));
+        assertEquals(new Response.Pruned(900L, 3, 4096L, 2, 8192L),
+                roundTrip(new Response.Pruned(900L, 3, 4096L, 2, 8192L)));
+    }
+
+    @Test
+    @DisplayName("broker information survives with every counter in the right place")
+    void roundTripsBrokerInfo() {
+        // Every number distinct, so a field read out of order shows up as a mismatch rather than
+        // passing by coincidence.
+        Response.BrokerInfo original = new Response.BrokerInfo(
+                "0.1.0-SNAPSHOT", 4, 123_456L, 7, 1_001L, 1_002L, 11, 13, 17,
+                1_003L, 1_004L, 1_005L, true, false);
+
+        assertEquals(original, roundTrip(original));
+    }
+
+    @Test
+    @DisplayName("a truncated broker info frame is refused, not read past its end")
+    void refusesTruncatedBrokerInfo() {
+        ByteBuf full = encodedResponse(new Response.BrokerInfo(
+                "0.1.0", 4, 1L, 1, 1L, 1L, 1, 1, 1, 1L, 1L, 1L, false, false));
+        ByteBuf cut = full.copy(0, full.readableBytes() - 6);
+
+        assertThrows(ProtocolException.class, () -> FrameCodec.decodeResponse(cut));
     }
 
     @Test

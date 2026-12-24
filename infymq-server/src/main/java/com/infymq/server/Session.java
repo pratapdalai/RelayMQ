@@ -150,6 +150,17 @@ public final class Session {
     }
 
     /** Every message this session still holds, as (queue, messageId) pairs. */
+    /**
+     * Drops every lease this session held on a queue, without returning the messages.
+     *
+     * <p>For a purge or a delete, where the messages themselves are gone: trying to hand them back
+     * afterwards would fail, and remembering leases on messages that no longer exist would have the
+     * session return them again when it disconnected.
+     */
+    public void forgetLeases(String queue) {
+        leasedByQueue.remove(queue);
+    }
+
     public List<Lease> leases() {
         List<Lease> all = new ArrayList<>();
         leasedByQueue.forEach((queue, ids) -> ids.forEach(id -> all.add(new Lease(queue, id))));

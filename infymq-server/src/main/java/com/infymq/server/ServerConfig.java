@@ -21,6 +21,10 @@ import java.time.Duration;
  * @param ioThreads          threads doing socket I/O; 0 lets Netty choose from the core count
  * @param brokerThreads      threads running queue manager work, which blocks on fsync
  * @param housekeepingPeriod how often lapsed leases are reclaimed and expired messages dropped
+ * @param prunePeriod        how often the log is pruned of records recovery no longer reads;
+ *                           {@link Duration#ZERO} turns automatic pruning off, leaving it to an
+ *                           administrator. Far longer than the housekeeping period, because a prune
+ *                           writes and deletes files rather than touching memory
  * @param maxFrameBytes      largest frame accepted from a client
  * @param maxGetWait         longest a consumer's Get may be held open; a client asking for more
  *                           is capped at this, so no client can park a request indefinitely
@@ -33,6 +37,7 @@ public record ServerConfig(
         int ioThreads,
         int brokerThreads,
         Duration housekeepingPeriod,
+        Duration prunePeriod,
         int maxFrameBytes,
         Duration maxGetWait,
         SecurityConfig security) {
@@ -40,6 +45,14 @@ public record ServerConfig(
     public static final String LOOPBACK = "127.0.0.1";
     public static final String ALL_INTERFACES = "0.0.0.0";
     public static final int DEFAULT_PORT = 7999;
+
+    /**
+     * How often an unattended broker prunes its log.
+     *
+     * <p>Hourly. Often enough that a busy broker's disk use stays bounded without anyone watching,
+     * rare enough that the writing and deleting it does is lost in the noise.
+     */
+    public static final Duration DEFAULT_PRUNE_PERIOD = Duration.ofHours(1);
 
     public ServerConfig {
         if (port < 0 || port > 65535) {
@@ -54,6 +67,11 @@ public record ServerConfig(
         if (housekeepingPeriod.isNegative() || housekeepingPeriod.isZero()) {
             throw new IllegalArgumentException(
                     "housekeeping period must be positive, got " + housekeepingPeriod);
+        }
+        if (prunePeriod.isNegative()) {
+            throw new IllegalArgumentException(
+                    "prune period must not be negative, got " + prunePeriod + "; use ZERO to "
+                            + "disable automatic pruning");
         }
         if (maxFrameBytes < 1024) {
             throw new IllegalArgumentException("maxFrameBytes is implausibly small: " + maxFrameBytes);
@@ -84,30 +102,34 @@ public record ServerConfig(
      */
     public static ServerConfig localhost() {
         return new ServerConfig(LOOPBACK, DEFAULT_PORT, 1, 0, 4,
-                Duration.ofSeconds(5), com.infymq.protocol.Protocol.MAX_FRAME_BYTES,
+                Duration.ofSeconds(5), DEFAULT_PRUNE_PERIOD,
+                com.infymq.protocol.Protocol.MAX_FRAME_BYTES,
                 Duration.ofSeconds(30), SecurityConfig.insecureDevelopment());
     }
 
     /** Loopback on an operating-system-chosen port, for tests. */
     public static ServerConfig ephemeral() {
+        // Automatic pruning off: a test that wants a prune calls for one, and a background prune
+        // firing mid-test would make its log assertions depend on timing.
         return new ServerConfig(LOOPBACK, 0, 1, 2, 2,
-                Duration.ofSeconds(1), com.infymq.protocol.Protocol.MAX_FRAME_BYTES,
+                Duration.ofSeconds(1), Duration.ZERO,
+                com.infymq.protocol.Protocol.MAX_FRAME_BYTES,
                 Duration.ofSeconds(30), SecurityConfig.insecureDevelopment());
     }
 
     public ServerConfig withPort(int port) {
         return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, maxFrameBytes, maxGetWait, security);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security);
     }
 
     public ServerConfig withSecurity(SecurityConfig security) {
         return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, maxFrameBytes, maxGetWait, security);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security);
     }
 
     public ServerConfig withBindAddress(String bindAddress) {
         return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, maxFrameBytes, maxGetWait, security);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security);
     }
 
     /**
@@ -117,7 +139,12 @@ public record ServerConfig(
      */
     public ServerConfig exposedOnAllInterfaces() {
         return new ServerConfig(ALL_INTERFACES, port, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, maxFrameBytes, maxGetWait, security);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security);
+    }
+
+    public ServerConfig withPrunePeriod(Duration prunePeriod) {
+        return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security);
     }
 
     public boolean isExposedBeyondLoopback() {

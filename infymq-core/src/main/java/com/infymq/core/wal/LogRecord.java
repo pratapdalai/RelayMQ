@@ -62,6 +62,31 @@ public sealed interface LogRecord {
     record TxnRollback(long txnId) implements LogRecord {
     }
 
+    /**
+     * Every message on a queue was discarded by an administrator.
+     *
+     * <p>One record, whatever the depth. The alternative — an acknowledgement per message — would
+     * make purging a deep queue cost as much as filling it did, and would be the slowest operation
+     * in the broker precisely when someone is reaching for it to recover from a flood.
+     *
+     * <p>Replay is ordered, so this needs no watermark: whatever was put before it is cleared, and
+     * whatever was put after it is not.
+     */
+    record QueuePurge(String queue) implements LogRecord {
+        @Override
+        public long txnId() {
+            return AUTOCOMMIT;
+        }
+    }
+
+    /** A queue and everything on it was removed. */
+    record QueueDelete(String queue) implements LogRecord {
+        @Override
+        public long txnId() {
+            return AUTOCOMMIT;
+        }
+    }
+
     /** A queue was created, along with the configuration it was created with. */
     record QueueDefine(
             String queue,

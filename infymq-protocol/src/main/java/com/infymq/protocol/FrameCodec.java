@@ -75,6 +75,11 @@ public final class FrameCodec {
             case Command.RollbackTransaction c -> out.writeLong(c.txnId());
             case Command.QueueStats c -> WireFormat.writeString(out, c.queue() == null ? "" : c.queue());
             case Command.Ping ignored -> { }
+            case Command.PurgeQueue c -> WireFormat.writeString(out, c.queue());
+            case Command.DeleteQueue c -> WireFormat.writeString(out, c.queue());
+            case Command.BrokerInfo ignored -> { }
+            case Command.PruneLog ignored -> { }
+            case Command.ReloadSecurity ignored -> { }
         }
         endFrame(out, lengthIndex);
     }
@@ -112,6 +117,30 @@ public final class FrameCodec {
                 }
             }
             case Response.Pong ignored -> { }
+            case Response.Purged r -> out.writeLong(r.messagesRemoved());
+            case Response.BrokerInfo r -> {
+                WireFormat.writeString(out, r.version());
+                out.writeInt(r.protocolVersion());
+                out.writeLong(r.uptimeMillis());
+                out.writeInt(r.queues());
+                out.writeLong(r.totalDepth());
+                out.writeLong(r.totalInFlight());
+                out.writeInt(r.openTransactions());
+                out.writeInt(r.parkedRequests());
+                out.writeInt(r.logSegments());
+                out.writeLong(r.logBytes());
+                out.writeLong(r.nextLogSequence());
+                out.writeLong(r.liveMessages());
+                WireFormat.writeBoolean(out, r.encrypted());
+                WireFormat.writeBoolean(out, r.authenticationRequired());
+            }
+            case Response.Pruned r -> {
+                out.writeLong(r.horizonSequence());
+                out.writeInt(r.segmentsRemoved());
+                out.writeLong(r.bytesReclaimed());
+                out.writeInt(r.segmentsRemaining());
+                out.writeLong(r.bytesRemaining());
+            }
             case Response.Error r -> {
                 out.writeInt(r.errorCode().wireValue());
                 WireFormat.writeString(out, r.message());
@@ -208,6 +237,13 @@ public final class FrameCodec {
             case Command.CODE_QUEUE_STATS ->
                     new Command.QueueStats(WireFormat.readString(in, "queueStats.queue"));
             case Command.CODE_PING -> new Command.Ping();
+            case Command.CODE_PURGE_QUEUE ->
+                    new Command.PurgeQueue(WireFormat.readString(in, "purgeQueue.queue"));
+            case Command.CODE_DELETE_QUEUE ->
+                    new Command.DeleteQueue(WireFormat.readString(in, "deleteQueue.queue"));
+            case Command.CODE_BROKER_INFO -> new Command.BrokerInfo();
+            case Command.CODE_PRUNE_LOG -> new Command.PruneLog();
+            case Command.CODE_RELOAD_SECURITY -> new Command.ReloadSecurity();
             default -> throw new ProtocolException("unknown command code 0x"
                     + Integer.toHexString(type & 0xFF));
         };
@@ -267,6 +303,23 @@ public final class FrameCodec {
                 yield new Response.Stats(queues);
             }
             case Response.CODE_PONG -> new Response.Pong();
+            case Response.CODE_PURGED -> {
+                WireFormat.require(in, Long.BYTES, "purged.messagesRemoved");
+                yield new Response.Purged(in.readLong());
+            }
+            case Response.CODE_BROKER_INFO -> {
+                String version = WireFormat.readString(in, "brokerInfo.version");
+                WireFormat.require(in, Integer.BYTES * 5 + Long.BYTES * 6 + 2, "brokerInfo.counters");
+                yield new Response.BrokerInfo(version, in.readInt(), in.readLong(), in.readInt(),
+                        in.readLong(), in.readLong(), in.readInt(), in.readInt(), in.readInt(),
+                        in.readLong(), in.readLong(), in.readLong(),
+                        WireFormat.readBoolean(in), WireFormat.readBoolean(in));
+            }
+            case Response.CODE_PRUNED -> {
+                WireFormat.require(in, Long.BYTES * 3 + Integer.BYTES * 2, "pruned.counters");
+                yield new Response.Pruned(in.readLong(), in.readInt(), in.readLong(),
+                        in.readInt(), in.readLong());
+            }
             case Response.CODE_ERROR -> {
                 WireFormat.require(in, Integer.BYTES, "error.code");
                 yield new Response.Error(ErrorCode.fromWireValue(in.readInt()),

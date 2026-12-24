@@ -1,5 +1,7 @@
 package com.infymq.server.security;
 
+import com.infymq.protocol.Protocol;
+
 import java.util.Objects;
 
 /**
@@ -10,6 +12,14 @@ import java.util.Objects;
  * anywhere but the end is <em>refused</em> rather than treated as a literal, because an operator who
  * writes {@code ORDERS.*.EU} meant something, and matching it literally would grant nothing while
  * looking like it granted something.
+ *
+ * <h2>Reserved targets</h2>
+ *
+ * <p>A wildcard never matches a name beginning with {@code $}. Those name the broker itself rather
+ * than a queue, and {@code admin:*} is written by an operator who means "every queue" — reading it
+ * as "and also permission to prune the log and reload the user file" would grant more than was
+ * asked for, which is the one direction a permission system must never err in. Control of the
+ * broker has to be granted by naming {@link Protocol#BROKER_TARGET} outright.
  */
 public record QueuePattern(String text, String prefix, boolean matchesEverything) {
 
@@ -41,6 +51,10 @@ public record QueuePattern(String text, String prefix, boolean matchesEverything
     }
 
     public boolean matches(String queue) {
+        if (queue.startsWith(Protocol.RESERVED_PREFIX)) {
+            // A reserved target is matched only by writing it out in full.
+            return text.equals(queue);
+        }
         if (matchesEverything) {
             return true;
         }

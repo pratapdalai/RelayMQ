@@ -1,6 +1,8 @@
 package com.infymq.core.wal;
 
 import java.io.IOException;
+import java.lang.System.Logger;
+import java.lang.System.Logger.Level;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -61,6 +63,8 @@ public final class WriteAheadLog implements AutoCloseable {
             return new Config(SyncPolicy.NEVER, 64L * 1024 * 1024, 0);
         }
     }
+
+    private static final Logger LOG = System.getLogger(WriteAheadLog.class.getName());
 
     private static final String SEGMENT_PREFIX = "log-";
     private static final String SEGMENT_SUFFIX = ".seg";
@@ -169,10 +173,129 @@ public final class WriteAheadLog implements AutoCloseable {
         }
     }
 
+    /**
+     * Deletes whole segments that end before {@code horizonSequence}.
+     *
+     * <p>The caller decides the horizon; this only knows how to carry it out. A segment goes only if
+     * <em>every</em> record in it is below the horizon, because a segment is the unit a log can drop
+     * without rewriting anything.
+     *
+     * <h2>The order, which is the whole safety argument</h2>
+     *
+     * <p>Oldest first, and each file is closed and deleted before the next is considered. Deleting
+     * a prefix of the log can therefore be interrupted at any point — by a crash, or by a failure to
+     * delete one file — and what is left is still a prefix of the log with no holes in it. Deleting
+     * out of order, or unlinking several at once, could leave a gap: recovery would replay what came
+     * after the gap as though nothing were missing, and silently resurrect acknowledged messages.
+     *
+     * <p>The active segment is never deleted, whatever the horizon, since it is the one being
+     * appended to.
+     *
+     * @param horizonSequence the lowest sequence number that must still be replayable
+     * @return what was removed
+     */
+    public synchronized PruneResult pruneBefore(long horizonSequence) throws IOException {
+        requireRecovered();
+        propagateFlusherFailure();
+
+        List<Path> segments = listSegments();
+        long activeBase = active.baseSequence();
+        int removed = 0;
+        long bytes = 0;
+
+        for (Path path : segments) {
+            long base = sequenceOf(path);
+            if (base == activeBase) {
+                break;
+            }
+            // The next segment's base is the sequence after this one's last record, so a segment is
+            // entirely below the horizon when the following segment starts at or below it.
+            long nextBase = nextBaseAfter(segments, base, activeBase);
+            if (nextBase > horizonSequence) {
+                break;
+            }
+            long size = Files.size(path);
+            Files.delete(path);
+            removed++;
+            bytes += size;
+        }
+
+        if (removed > 0) {
+            LOG.log(Level.INFO, "pruned {0} log segment(s), {1} byte(s), below sequence {2}",
+                    removed, bytes, horizonSequence);
+        }
+        return new PruneResult(removed, bytes);
+    }
+
+    /** What {@link #pruneBefore} removed. */
+    public record PruneResult(int segmentsRemoved, long bytesReclaimed) {
+
+        public boolean removedNothing() {
+            return segmentsRemoved == 0;
+        }
+    }
+
+    private static long nextBaseAfter(List<Path> segments, long base, long activeBase) {
+        long next = activeBase;
+        for (Path candidate : segments) {
+            long candidateBase = sequenceOf(candidate);
+            if (candidateBase > base && candidateBase < next) {
+                next = candidateBase;
+            }
+        }
+        return next;
+    }
+
+    /** How many segment files the log currently has, the active one included. */
+    public synchronized int segmentCount() throws IOException {
+        return listSegments().size();
+    }
+
+    /** How much disk the log is using, across every segment. */
+    public synchronized long totalBytes() throws IOException {
+        long total = 0;
+        for (Path path : listSegments()) {
+            total += Files.size(path);
+        }
+        return total;
+    }
+
+    /** The sequence the next appended record will be given. */
+    public synchronized long nextSequence() {
+        return nextSequence;
+    }
+
+    /**
+     * Closes the active segment and starts a new one.
+     *
+     * <p>Pruning can only drop whole segments, so a log that has written everything into one
+     * segment has nothing it can drop however much of that segment is dead. Rolling first gives the
+     * dead records a file of their own to be removed with.
+     */
+    public synchronized void roll() throws IOException {
+        requireRecovered();
+        propagateFlusherFailure();
+        if (active.isEmpty()) {
+            // Already at the start of an empty segment; rolling again would just leave a stray file.
+            return;
+        }
+        startNewSegment();
+    }
+
     private void rollIfFull() throws IOException {
         if (active.sizeBytes() < config.maxSegmentBytes()) {
             return;
         }
+        startNewSegment();
+    }
+
+    /**
+     * Forces and closes the active segment, then opens a fresh one at the current sequence.
+     *
+     * <p>Forced before it is closed so that the records in it are durable before anything stops
+     * writing to it: a segment nobody is appending to any more is also a segment nobody will force.
+     */
+    private void startNewSegment() throws IOException {
         active.force();
         active.close();
         active = LogSegment.createOrOpen(segmentPath(nextSequence), nextSequence);

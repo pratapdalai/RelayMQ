@@ -26,6 +26,9 @@ public sealed interface Response {
     byte CODE_TRANSACTION_BEGUN = (byte) 0x86;
     byte CODE_STATS = (byte) 0x87;
     byte CODE_PONG = (byte) 0x88;
+    byte CODE_PURGED = (byte) 0x89;
+    byte CODE_BROKER_INFO = (byte) 0x8A;
+    byte CODE_PRUNED = (byte) 0x8B;
     byte CODE_ERROR = (byte) 0x8F;
 
     byte code();
@@ -146,6 +149,61 @@ public sealed interface Response {
         @Override
         public byte code() {
             return CODE_PONG;
+        }
+    }
+
+    /**
+     * A purge or a delete finished, and this is how much went.
+     *
+     * <p>The count is reported rather than left to be inferred, because it is the only evidence the
+     * operator has of what a destructive command actually did: a purge that reports nothing removed
+     * is a useful answer, and silence is not.
+     */
+    record Purged(long messagesRemoved) implements Response {
+        @Override
+        public byte code() {
+            return CODE_PURGED;
+        }
+    }
+
+    /**
+     * What the broker is and what it is holding.
+     *
+     * <p>One response rather than several so that the numbers are consistent with each other: a
+     * depth and a log size read a moment apart would not add up, and an operator comparing them
+     * would be chasing a discrepancy the broker invented.
+     */
+    record BrokerInfo(
+            String version,
+            int protocolVersion,
+            long uptimeMillis,
+            int queues,
+            long totalDepth,
+            long totalInFlight,
+            int openTransactions,
+            int parkedRequests,
+            int logSegments,
+            long logBytes,
+            long nextLogSequence,
+            long liveMessages,
+            boolean encrypted,
+            boolean authenticationRequired) implements Response {
+        @Override
+        public byte code() {
+            return CODE_BROKER_INFO;
+        }
+    }
+
+    /** What a prune removed, and what the log looks like now. */
+    record Pruned(
+            long horizonSequence,
+            int segmentsRemoved,
+            long bytesReclaimed,
+            int segmentsRemaining,
+            long bytesRemaining) implements Response {
+        @Override
+        public byte code() {
+            return CODE_PRUNED;
         }
     }
 

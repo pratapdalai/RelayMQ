@@ -79,13 +79,26 @@ public final class InfyMqServer implements AutoCloseable {
     private final EventExecutorGroup brokerThreads;
     private final ScheduledExecutorService housekeeping;
 
+    private final long startedAtMillis = System.currentTimeMillis();
+
     private Channel serverChannel;
     private boolean closed;
+    private long lastPruneMillis = System.currentTimeMillis();
 
     private InfyMqServer(QueueManager manager, ServerConfig config) {
         this.manager = manager;
         this.config = config;
-        this.commands = new CommandHandler(manager, config.security());
+        this.commands = new CommandHandler(manager, config.security(), new BrokerMetrics() {
+            @Override
+            public long uptimeMillis() {
+                return System.currentTimeMillis() - startedAtMillis;
+            }
+
+            @Override
+            public int parkedRequests() {
+                return dispatcher == null ? 0 : dispatcher.parkedRequests();
+            }
+        });
         this.acceptors = new MultiThreadIoEventLoopGroup(
                 config.acceptorThreads(), NioIoHandler.newFactory());
         this.ioThreads = new MultiThreadIoEventLoopGroup(
@@ -178,6 +191,39 @@ public final class InfyMqServer implements AutoCloseable {
             }
         } catch (IOException | RuntimeException e) {
             LOG.log(Level.WARNING, "housekeeping pass failed; will try again next period", e);
+        }
+        pruneIfDue();
+    }
+
+    /**
+     * Prunes the log on its own, much slower, schedule.
+     *
+     * <p>On the housekeeping thread but not on the housekeeping period: returning lapsed leases has
+     * to happen often, and a prune writes and deletes files, so running one every few seconds would
+     * be busywork. Automatic because a broker nobody is watching must still bound its own disk use;
+     * an operator who wants one now has {@link com.infymq.protocol.Command.PruneLog}.
+     *
+     * <p>A failure is logged and dropped. Pruning is housekeeping: nothing a client was promised
+     * depends on it, and the next pass will try again.
+     */
+    private void pruneIfDue() {
+        long period = config.prunePeriod().toMillis();
+        if (period <= 0) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastPruneMillis < period) {
+            return;
+        }
+        lastPruneMillis = now;
+        try {
+            QueueManager.PruneReport report = manager.pruneLog();
+            if (!report.removedNothing()) {
+                LOG.info(() -> "log prune removed " + report.segmentsRemoved() + " segment(s), "
+                        + report.bytesReclaimed() + " byte(s)");
+            }
+        } catch (IOException | RuntimeException e) {
+            LOG.log(Level.WARNING, "log prune failed; will try again next period", e);
         }
     }
 

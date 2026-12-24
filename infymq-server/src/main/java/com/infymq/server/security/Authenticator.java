@@ -18,6 +18,24 @@ public interface Authenticator {
         return true;
     }
 
+    /** Whether there is a user store behind this that {@link #reload()} can re-read. */
+    default boolean isReloadable() {
+        return false;
+    }
+
+    /**
+     * Re-reads the user store.
+     *
+     * <p>So that revoking an account does not require a restart. Refused rather than silently doing
+     * nothing when there is no store to re-read, because an operator who ran a reload and was told
+     * it succeeded would believe a revocation had taken effect.
+     *
+     * @return how many users are now known
+     */
+    default int reload() throws java.io.IOException {
+        throw new IllegalStateException("there is no user store to reload: " + this);
+    }
+
     /**
      * Accepts every connection as {@link Principal#anonymous()}.
      *

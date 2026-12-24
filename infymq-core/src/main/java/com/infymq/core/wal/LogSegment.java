@@ -40,10 +40,16 @@ public final class LogSegment implements AutoCloseable {
 
     private static final byte[] MAGIC = {'I', 'N', 'F', 'Y', 'M', 'Q', 0, 0};
 
-    /** Receives each intact record during replay, in the order it was appended. */
+    /**
+     * Receives each intact record during replay, in the order it was appended.
+     *
+     * <p>The sequence number comes with it because recovery has to rebuild more than the queue
+     * contents: pruning needs to know which log position each surviving message came from, and that
+     * is only knowable while the log is being read.
+     */
     @FunctionalInterface
     public interface RecordVisitor {
-        void accept(LogRecord record) throws IOException;
+        void accept(long sequence, LogRecord record) throws IOException;
     }
 
     private final Path path;
@@ -152,7 +158,7 @@ public final class LogSegment implements AutoCloseable {
                 break;
             }
 
-            visitor.accept(RecordCodec.decode(bytes, 0, payloadLength));
+            visitor.accept(baseSequence + records, RecordCodec.decode(bytes, 0, payloadLength));
             records++;
             position += FRAME_PREFIX_BYTES + payloadLength;
         }
@@ -196,6 +202,11 @@ public final class LogSegment implements AutoCloseable {
 
     public long sizeBytes() {
         return writePosition;
+    }
+
+    /** Whether this segment holds no records: a header and nothing else. */
+    public boolean isEmpty() {
+        return writePosition == HEADER_BYTES;
     }
 
     public long baseSequence() {

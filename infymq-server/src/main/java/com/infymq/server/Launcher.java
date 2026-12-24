@@ -62,6 +62,7 @@ public final class Launcher {
         Path tlsClientAuthorities = null;
         TlsConfig.ClientCertificates clientCertificates = TlsConfig.ClientCertificates.NONE;
         boolean allowPasswordsOverPlaintext = false;
+        Duration prunePeriod = ServerConfig.DEFAULT_PRUNE_PERIOD;
 
         for (int i = 0; i < args.length; i++) {
             String flag = args[i];
@@ -81,6 +82,8 @@ public final class Launcher {
                 case "--tls-client-certificates" -> clientCertificates =
                         TlsConfig.ClientCertificates.valueOf(
                                 requireValue(args, ++i, flag).toUpperCase());
+                case "--prune-period" -> prunePeriod =
+                        parsePrunePeriod(requireValue(args, ++i, flag));
                 case "--insecure-allow-plaintext-passwords" -> allowPasswordsOverPlaintext = true;
                 case "--help", "-h" -> {
                     printUsage();
@@ -101,7 +104,8 @@ public final class Launcher {
                 tlsKeyPassword, clientCertificates, tlsClientAuthorities,
                 allowPasswordsOverPlaintext);
         ServerConfig serverConfig = new ServerConfig(bindAddress, port, 1, 0, 4,
-                Duration.ofSeconds(5), Protocol.MAX_FRAME_BYTES, Duration.ofSeconds(30), security);
+                Duration.ofSeconds(5), prunePeriod, Protocol.MAX_FRAME_BYTES,
+                Duration.ofSeconds(30), security);
 
         if (syncPolicy != SyncPolicy.ALWAYS) {
             System.err.println("WARNING: --sync " + syncPolicy
@@ -200,6 +204,32 @@ public final class Launcher {
         return security;
     }
 
+    /**
+     * Reads a prune period in minutes, or {@code off}.
+     *
+     * <p>Minutes rather than an ISO duration because this is a number an operator types, and
+     * {@code off} is spelled out rather than being written as {@code 0}: turning automatic disk
+     * reclamation off should look deliberate in a start-up script.
+     */
+    private static Duration parsePrunePeriod(String value) {
+        if (value.equalsIgnoreCase("off")) {
+            return Duration.ZERO;
+        }
+        long minutes;
+        try {
+            minutes = Long.parseLong(value.strip());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                    "--prune-period takes a number of minutes, or 'off', not '" + value + "'");
+        }
+        if (minutes <= 0) {
+            throw new IllegalArgumentException(
+                    "--prune-period must be a positive number of minutes; write 'off' to disable "
+                            + "automatic pruning, so that it reads as a decision");
+        }
+        return Duration.ofMinutes(minutes);
+    }
+
     private static void printUsage() {
         System.out.println("""
                 INFYMQ broker
@@ -208,6 +238,9 @@ public final class Launcher {
                   --port N        TCP port, 0 for any free port (default: 7999)
                   --bind ADDRESS  interface to bind (default: 127.0.0.1)
                   --sync POLICY   ALWAYS | INTERVAL | NEVER (default: ALWAYS)
+                  --prune-period MINUTES             how often to discard log records
+                                  recovery no longer reads, or 'off' (default: 60).
+                                  Pruning is what keeps the data directory bounded.
                   --help          this message
 
                 Security. --users and --policy go together; neither alone is a

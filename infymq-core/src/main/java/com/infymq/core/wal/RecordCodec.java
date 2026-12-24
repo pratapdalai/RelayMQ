@@ -29,6 +29,8 @@ public final class RecordCodec {
     static final byte TYPE_TXN_COMMIT = 4;
     static final byte TYPE_TXN_ROLLBACK = 5;
     static final byte TYPE_QUEUE_DEFINE = 6;
+    static final byte TYPE_QUEUE_PURGE = 7;
+    static final byte TYPE_QUEUE_DELETE = 8;
 
     private RecordCodec() {
     }
@@ -83,6 +85,14 @@ public final class RecordCodec {
                     writeString(out, r.deadLetterQueue());
                     out.writeLong(r.visibilityTimeoutMillis());
                 }
+                case LogRecord.QueuePurge r -> {
+                    out.writeByte(TYPE_QUEUE_PURGE);
+                    writeString(out, r.queue());
+                }
+                case LogRecord.QueueDelete r -> {
+                    out.writeByte(TYPE_QUEUE_DELETE);
+                    writeString(out, r.queue());
+                }
             }
         } catch (IOException e) {
             throw new UncheckedIOException("encoding a record to a byte array cannot fail", e);
@@ -102,6 +112,8 @@ public final class RecordCodec {
             case TYPE_TXN_ROLLBACK -> new LogRecord.TxnRollback(in.readLong());
             case TYPE_QUEUE_DEFINE ->
                     new LogRecord.QueueDefine(readString(in), in.readInt(), readString(in), in.readLong());
+            case TYPE_QUEUE_PURGE -> new LogRecord.QueuePurge(readString(in));
+            case TYPE_QUEUE_DELETE -> new LogRecord.QueueDelete(readString(in));
             default -> throw new CorruptLogException("unknown record type " + type);
         };
     }

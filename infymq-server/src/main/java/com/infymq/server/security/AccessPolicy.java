@@ -63,16 +63,28 @@ public final class AccessPolicy {
         }
     }
 
-    private final List<Rule> rules;
+    /**
+     * Swapped wholesale by {@link #reload()}, never edited in place.
+     *
+     * <p>Volatile and replaced as one reference so that a request checked during a reload sees
+     * either the old rule set or the new one. Mutating a shared list instead would let a request be
+     * judged against half of each, which is the one outcome a permission check must not have.
+     */
+    private volatile List<Rule> rules;
+
     private final boolean allowEverything;
 
-    private AccessPolicy(List<Rule> rules, boolean allowEverything) {
+    /** Where the rules came from, or null if they were built in code. */
+    private final Path source;
+
+    private AccessPolicy(List<Rule> rules, boolean allowEverything, Path source) {
         this.rules = List.copyOf(rules);
         this.allowEverything = allowEverything;
+        this.source = source;
     }
 
     public static AccessPolicy of(Collection<Rule> rules) {
-        return new AccessPolicy(new ArrayList<>(rules), false);
+        return new AccessPolicy(new ArrayList<>(rules), false, null);
     }
 
     /**
@@ -82,12 +94,12 @@ public final class AccessPolicy {
      * it is.
      */
     public static AccessPolicy allowEverything() {
-        return new AccessPolicy(List.of(), true);
+        return new AccessPolicy(List.of(), true, null);
     }
 
     /** Permits nothing. A broker with this policy accepts connections and refuses every request. */
     public static AccessPolicy denyEverything() {
-        return new AccessPolicy(List.of(), false);
+        return new AccessPolicy(List.of(), false, null);
     }
 
     public boolean isUnrestricted() {
@@ -123,6 +135,39 @@ public final class AccessPolicy {
      * permission that silently was not granted, or a restriction that silently was not applied.
      */
     public static AccessPolicy load(Path file) throws IOException {
+        List<Rule> rules = parse(file);
+        LOG.log(Level.INFO, "loaded {0} access rule(s) from {1}", rules.size(), file);
+        return new AccessPolicy(rules, false, file);
+    }
+
+    /** Whether there is a file behind this policy for {@link #reload()} to re-read. */
+    public boolean isReloadable() {
+        return source != null;
+    }
+
+    /**
+     * Re-reads the policy file, replacing the rules only if the whole file parses.
+     *
+     * <p>All-or-nothing on purpose, and the same bargain the user file makes: a half-applied policy
+     * is a broker enforcing rules nobody wrote. If the new file is wrong, the operator keeps the
+     * policy they had and an error saying what line to fix, which is strictly better than a broker
+     * that has forgotten some of its rules.
+     *
+     * @return how many rules are now in force
+     * @throws IllegalStateException if this policy was built in code and has no file
+     */
+    public int reload() throws IOException {
+        if (source == null) {
+            throw new IllegalStateException(
+                    "this policy was configured in code, so there is no file to reload: " + this);
+        }
+        List<Rule> reloaded = parse(source);
+        rules = List.copyOf(reloaded);
+        LOG.log(Level.INFO, "reloaded {0} access rule(s) from {1}", reloaded.size(), source);
+        return reloaded.size();
+    }
+
+    private static List<Rule> parse(Path file) throws IOException {
         List<String> lines = Files.readAllLines(file, StandardCharsets.UTF_8);
         List<Rule> rules = new ArrayList<>();
 
@@ -155,8 +200,7 @@ public final class AccessPolicy {
             throw new IOException(file + " defines no rules, so the broker would refuse every "
                     + "request; use an explicit rule rather than an empty file");
         }
-        LOG.log(Level.INFO, "loaded {0} access rule(s) from {1}", rules.size(), file);
-        return of(rules);
+        return rules;
     }
 
     /** A convenience for tests and for small brokers configured in code. */

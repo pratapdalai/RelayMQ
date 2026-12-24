@@ -14,6 +14,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -89,6 +90,35 @@ public final class QueueManager implements AutoCloseable {
             long highestMessageId) {
     }
 
+    /**
+     * What a prune removed, and what the log looks like afterwards.
+     *
+     * <p>{@code horizonSequence} is the position below which every record was provably redundant.
+     * Reporting it makes an unproductive prune diagnosable: a horizon stuck near zero means some
+     * very old message is still unacknowledged, and the report says so rather than leaving an
+     * operator to wonder why the directory never shrinks.
+     */
+    public record PruneReport(
+            long horizonSequence,
+            int segmentsRemoved,
+            long bytesReclaimed,
+            int segmentsRemaining,
+            long bytesRemaining) {
+
+        public boolean removedNothing() {
+            return segmentsRemoved == 0;
+        }
+    }
+
+    /** A point-in-time view of the log itself, for monitoring. */
+    public record LogStats(
+            int segments,
+            long bytes,
+            long nextSequence,
+            long liveMessages,
+            int openTransactions) {
+    }
+
     /** A point-in-time view of one queue, for monitoring. */
     public record QueueStats(
             String name,
@@ -147,6 +177,29 @@ public final class QueueManager implements AutoCloseable {
     private final TransactionManager transactions = new TransactionManager();
     private final Object lock = new Object();
 
+    /**
+     * Where each live message's {@code Put} record sits in the log.
+     *
+     * <p>This is what makes pruning possible. A segment may only be deleted once every record in it
+     * is redundant, and a {@code Put} stops being redundant-free the moment its message is still
+     * waiting to be delivered: the lowest entry here is the furthest back recovery would ever have
+     * to read. Message ids are unique across queues, so one map covers the whole manager.
+     *
+     * <p>Entries exist only for messages logged on persistent queues; a non-persistent queue writes
+     * nothing, so it pins nothing.
+     */
+    private final Map<Long, Long> putSequence = new HashMap<>();
+
+    /**
+     * Where each open transaction's first record sits in the log.
+     *
+     * <p>Tracked for the same reason, one step removed: a transaction's records are meaningless
+     * without each other, so pruning away the first half of an open transaction and keeping its
+     * commit record would replay as a commit of nothing. Cleared the moment the transaction
+     * resolves, because from then on its records stand or fall with the messages they describe.
+     */
+    private final Map<Long, Long> transactionFirstSequence = new HashMap<>();
+
     private long nextMessageId = 1;
     private RecoveryReport recoveryReport;
     private boolean closed;
@@ -189,30 +242,45 @@ public final class QueueManager implements AutoCloseable {
         // Records belonging to a transaction are held here until its fate is known. Anything still
         // buffered when the log ends belonged to a transaction that was open when the broker
         // stopped, and is discarded: no commit record means the client was never told it committed.
-        Map<Long, List<LogRecord>> uncommitted = new TreeMap<>();
+        Map<Long, List<Logged>> uncommitted = new TreeMap<>();
         long[] counters = new long[3]; // messages applied, dangling acks, highest message id
         long[] highestTxnId = {0};
 
-        long records = log.recover(record -> {
+        long records = log.recover((sequence, record) -> {
             if (record.txnId() > highestTxnId[0]) {
                 highestTxnId[0] = record.txnId();
             }
             switch (record) {
                 case LogRecord.QueueDefine define -> applyQueueDefine(define);
+                case LogRecord.QueuePurge purge -> {
+                    MessageQueue purged = queues.get(purge.queue());
+                    if (purged != null) {
+                        counters[0] -= purged.depth() + purged.inFlightCount();
+                        purged.clear().forEach(putSequence::remove);
+                    }
+                }
+                case LogRecord.QueueDelete delete -> {
+                    MessageQueue deleted = queues.remove(delete.queue());
+                    if (deleted != null) {
+                        counters[0] -= deleted.depth() + deleted.inFlightCount();
+                        deleted.clear().forEach(putSequence::remove);
+                    }
+                }
                 case LogRecord.TxnCommit commit -> {
-                    List<LogRecord> buffered = uncommitted.remove(commit.txnId());
+                    List<Logged> buffered = uncommitted.remove(commit.txnId());
                     if (buffered != null) {
-                        for (LogRecord buffer : buffered) {
-                            applyRecovered(buffer, counters);
+                        for (Logged buffer : buffered) {
+                            applyRecovered(buffer.sequence(), buffer.record(), counters);
                         }
                     }
                 }
                 case LogRecord.TxnRollback rollback -> uncommitted.remove(rollback.txnId());
                 default -> {
                     if (record.txnId() == LogRecord.AUTOCOMMIT) {
-                        applyRecovered(record, counters);
+                        applyRecovered(sequence, record, counters);
                     } else {
-                        uncommitted.computeIfAbsent(record.txnId(), id -> new ArrayList<>()).add(record);
+                        uncommitted.computeIfAbsent(record.txnId(), id -> new ArrayList<>())
+                                .add(new Logged(sequence, record));
                     }
                 }
             }
@@ -224,6 +292,19 @@ public final class QueueManager implements AutoCloseable {
                 uncommitted.size(), counters[1], counters[2]);
     }
 
+    /** A record together with where it was found, which is what pruning needs to know. */
+    private record Logged(long sequence, LogRecord record) {
+    }
+
+    /**
+     * Applies a define record, whether or not the queue is already there.
+     *
+     * <p>Replaying a define over an existing queue updates its settings instead of being ignored.
+     * That matters once the log has been pruned: pruning re-states every definition at the end of
+     * the log, so a define now routinely arrives <em>after</em> the puts it governs, by which point
+     * {@link #applyRecovered} has already conjured the queue with default settings. Ignoring the
+     * later define would quietly discard the real redelivery limit and dead letter target.
+     */
     private void applyQueueDefine(LogRecord.QueueDefine define) {
         QueueConfig config = new QueueConfig(
                 define.queue(),
@@ -231,10 +312,15 @@ public final class QueueManager implements AutoCloseable {
                 define.maxRedelivery(),
                 define.deadLetterQueue().isEmpty() ? null : define.deadLetterQueue(),
                 Duration.ofMillis(define.visibilityTimeoutMillis()));
-        queues.putIfAbsent(define.queue(), new MessageQueue(config));
+        MessageQueue existing = queues.get(define.queue());
+        if (existing == null) {
+            queues.put(define.queue(), new MessageQueue(config));
+        } else {
+            existing.reconfigure(config);
+        }
     }
 
-    private void applyRecovered(LogRecord record, long[] counters) {
+    private void applyRecovered(long sequence, LogRecord record, long[] counters) {
         switch (record) {
             case LogRecord.Put put -> {
                 MessageQueue queue = queues.get(put.queue());
@@ -246,6 +332,7 @@ public final class QueueManager implements AutoCloseable {
                     queues.put(put.queue(), queue);
                 }
                 queue.enqueue(toMessage(put));
+                putSequence.put(put.messageId(), sequence);
                 counters[0]++;
                 if (put.messageId() > counters[2]) {
                     counters[2] = put.messageId();
@@ -253,7 +340,11 @@ public final class QueueManager implements AutoCloseable {
             }
             case LogRecord.Ack ack -> {
                 MessageQueue queue = queues.get(ack.queue());
+                putSequence.remove(ack.messageId());
                 if (queue == null || !queue.remove(ack.messageId())) {
+                    // Expected after a prune, not a fault: an acknowledgement outlives the put it
+                    // cancels whenever the two landed in different segments and only the older one
+                    // fell below the horizon.
                     counters[1]++;
                 } else {
                     counters[0]--;
@@ -317,16 +408,79 @@ public final class QueueManager implements AutoCloseable {
 
     private MessageQueue createQueue(QueueConfig config) throws IOException {
         if (config.persistent()) {
-            log.append(new LogRecord.QueueDefine(
-                    config.name(),
-                    config.maxRedelivery(),
-                    config.hasDeadLetterQueue() ? config.deadLetterQueue() : "",
-                    config.visibilityTimeoutMillis()));
+            log.append(defineRecord(config));
             log.sync();
         }
         MessageQueue queue = new MessageQueue(config);
         queues.put(config.name(), queue);
         return queue;
+    }
+
+    private static LogRecord.QueueDefine defineRecord(QueueConfig config) {
+        return new LogRecord.QueueDefine(
+                config.name(),
+                config.maxRedelivery(),
+                config.hasDeadLetterQueue() ? config.deadLetterQueue() : "",
+                config.visibilityTimeoutMillis());
+    }
+
+    /**
+     * Discards every message on a queue, leaving the queue itself in place.
+     *
+     * <p>Destructive and not undoable: this is the operation an administrator reaches for when a
+     * queue has filled with messages nobody wants. The queue keeps its settings and its totals, so
+     * the statistics still show what passed through it.
+     *
+     * <p>Messages in flight are discarded too; see {@link MessageQueue#clear()} for why.
+     *
+     * @return how many messages were discarded
+     * @throws IllegalArgumentException if there is no such queue
+     */
+    public int purgeQueue(String name) throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            MessageQueue queue = requireQueue(name);
+            int depth = queue.depth() + queue.inFlightCount();
+            if (queue.config().persistent()) {
+                log.append(new LogRecord.QueuePurge(name));
+                log.sync();
+            }
+            queue.clear().forEach(putSequence::remove);
+            LOG.log(Level.INFO, () -> "purged " + depth + " message(s) from " + name);
+            return depth;
+        }
+    }
+
+    /**
+     * Removes a queue and everything on it.
+     *
+     * <p>Refused while a transaction is open, because a transaction may be holding messages on the
+     * queue about to vanish: resolving it afterwards would have to apply changes to a queue that no
+     * longer exists. Waiting for the transactions to finish is a far better answer than inventing a
+     * rule for what a commit against a deleted queue should mean.
+     *
+     * @return how many messages went with it
+     * @throws IllegalArgumentException if there is no such queue
+     * @throws IllegalStateException    if any transaction is open
+     */
+    public int deleteQueue(String name) throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            MessageQueue queue = requireQueue(name);
+            if (transactions.openCount() > 0) {
+                throw new IllegalStateException("cannot delete " + name + " while "
+                        + transactions.openCount() + " transaction(s) are open");
+            }
+            int depth = queue.depth() + queue.inFlightCount();
+            if (queue.config().persistent()) {
+                log.append(new LogRecord.QueueDelete(name));
+                log.sync();
+            }
+            queue.clear().forEach(putSequence::remove);
+            queues.remove(name);
+            LOG.log(Level.INFO, () -> "deleted queue " + name + " and " + depth + " message(s)");
+            return depth;
+        }
     }
 
     public Set<String> queueNames() {
@@ -389,16 +543,22 @@ public final class QueueManager implements AutoCloseable {
 
             if (options.txnId() == LogRecord.AUTOCOMMIT) {
                 if (queue.config().persistent()) {
-                    log.append(toPutRecord(LogRecord.AUTOCOMMIT, message));
+                    long sequence = log.append(toPutRecord(LogRecord.AUTOCOMMIT, message));
                     log.sync();
+                    putSequence.put(message.id(), sequence);
                 }
                 queue.enqueue(message);
                 fireActivity(queueName);
             } else {
                 Transaction transaction = transactions.require(options.txnId());
                 if (queue.config().persistent()) {
-                    log.append(toPutRecord(transaction.id(), message));
+                    long sequence = log.append(toPutRecord(transaction.id(), message));
                     transaction.markLogged();
+                    noteTransactionRecord(transaction.id(), sequence);
+                    // Pinned from the moment it is logged, not from the commit: until the
+                    // transaction resolves this record has to survive, because a commit that found
+                    // its put missing would commit nothing.
+                    putSequence.put(message.id(), sequence);
                 }
                 transaction.addPut(message);
             }
@@ -467,6 +627,7 @@ public final class QueueManager implements AutoCloseable {
                     log.sync();
                 }
                 queue.acknowledge(messageId);
+                putSequence.remove(messageId);
                 return true;
             }
 
@@ -475,8 +636,9 @@ public final class QueueManager implements AutoCloseable {
                 return false;
             }
             if (queue.config().persistent()) {
-                log.append(new LogRecord.Ack(transaction.id(), queueName, messageId));
+                long sequence = log.append(new LogRecord.Ack(transaction.id(), queueName, messageId));
                 transaction.markLogged();
+                noteTransactionRecord(transaction.id(), sequence);
             }
             transaction.addAck(queueName, messageId);
             return true;
@@ -539,10 +701,12 @@ public final class QueueManager implements AutoCloseable {
             }
             for (Transaction.PendingAck ack : transaction.pendingAcks()) {
                 queues.get(ack.queue()).acknowledge(ack.messageId());
+                putSequence.remove(ack.messageId());
             }
 
             transaction.markCommitted();
             transactions.release(txnId);
+            transactionFirstSequence.remove(txnId);
         }
     }
 
@@ -560,6 +724,11 @@ public final class QueueManager implements AutoCloseable {
                 log.sync();
             }
 
+            for (Message message : transaction.pendingPuts()) {
+                // Discarded, so its put record pins nothing. The record stays in the log until the
+                // segment goes, where replay will drop it for want of a commit.
+                putSequence.remove(message.id());
+            }
             for (Transaction.PendingAck ack : transaction.pendingAcks()) {
                 MessageQueue queue = queues.get(ack.queue());
                 if (queue.isInFlight(ack.messageId())) {
@@ -569,6 +738,7 @@ public final class QueueManager implements AutoCloseable {
 
             transaction.markRolledBack();
             transactions.release(txnId);
+            transactionFirstSequence.remove(txnId);
         }
     }
 
@@ -604,6 +774,95 @@ public final class QueueManager implements AutoCloseable {
         }
     }
 
+    /**
+     * Discards the parts of the log that recovery would no longer read, and reports what went.
+     *
+     * <p>A queue manager that is never pruned grows for as long as it runs, because the log records
+     * every acknowledgement as faithfully as every put. This is the operation that bounds it.
+     *
+     * <h2>What makes a record redundant</h2>
+     *
+     * <p>Replaying the log rebuilds the queues. A record can go only if replaying without it would
+     * rebuild exactly the same queues, which is true of every record below the <em>horizon</em>: the
+     * earliest log position that any live message or open transaction still depends on. Everything
+     * below it describes messages that have since been acknowledged, expired, or moved aside.
+     *
+     * <h2>Why the definitions are re-stated first</h2>
+     *
+     * <p>Queue settings are logged once, when the queue is created, so they sit at the very front of
+     * the log — exactly the region pruning wants to drop. Each prune therefore writes every
+     * persistent queue's definition again, above the horizon, before deleting anything. The cost is
+     * a handful of small records per prune; the alternative is a broker that forgets its dead letter
+     * targets the first time it tidies up.
+     *
+     * <h2>Interruption</h2>
+     *
+     * <p>Safe to lose power in the middle of. The definitions are forced before the first deletion,
+     * and {@link WriteAheadLog#pruneBefore} removes whole segments oldest-first, so whatever
+     * survives is still an unbroken run of the log with its definitions intact.
+     */
+    public PruneReport pruneLog() throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            long horizon = horizonSequence();
+
+            // Rolled first so the re-stated definitions begin a segment of their own. Appending them
+            // to the segment that is currently open would weld them to whatever redundant records it
+            // already holds, and pin that segment in place for as long as the definitions matter.
+            log.roll();
+            boolean restated = false;
+            for (MessageQueue queue : queues.values()) {
+                if (queue.config().persistent()) {
+                    log.append(defineRecord(queue.config()));
+                    restated = true;
+                }
+            }
+            if (restated) {
+                log.sync();
+            }
+
+            WriteAheadLog.PruneResult result = log.pruneBefore(horizon);
+            PruneReport report = new PruneReport(horizon, result.segmentsRemoved(),
+                    result.bytesReclaimed(), log.segmentCount(), log.totalBytes());
+            LOG.log(Level.INFO, () -> "pruned the log below sequence " + report.horizonSequence()
+                    + ": removed " + report.segmentsRemoved() + " segment(s), "
+                    + report.bytesReclaimed() + " byte(s); " + report.segmentsRemaining()
+                    + " segment(s) and " + report.bytesRemaining() + " byte(s) remain");
+            return report;
+        }
+    }
+
+    /**
+     * The earliest log position recovery would still have to read.
+     *
+     * <p>Computed by scanning every pin rather than kept incrementally on purpose: a stale minimum
+     * would delete a record something still needs, and pruning is rare enough that walking the live
+     * set costs nothing worth saving.
+     */
+    private long horizonSequence() {
+        // With nothing live, everything already written is redundant.
+        long horizon = log.nextSequence();
+        for (long sequence : putSequence.values()) {
+            horizon = Math.min(horizon, sequence);
+        }
+        for (long sequence : transactionFirstSequence.values()) {
+            horizon = Math.min(horizon, sequence);
+        }
+        return horizon;
+    }
+
+    private void noteTransactionRecord(long txnId, long sequence) {
+        transactionFirstSequence.putIfAbsent(txnId, sequence);
+    }
+
+    /** A point-in-time view of the log, for monitoring and for deciding when to prune. */
+    public LogStats logStats() throws IOException {
+        synchronized (lock) {
+            return new LogStats(log.segmentCount(), log.totalBytes(), log.nextSequence(),
+                    putSequence.size(), transactions.openCount());
+        }
+    }
+
     private int reclaimLapsedLeases(MessageQueue queue, long now) throws IOException {
         List<Long> lapsed = queue.lapsedLeaseIds(now);
         for (long messageId : lapsed) {
@@ -618,6 +877,7 @@ public final class QueueManager implements AutoCloseable {
                 log.append(new LogRecord.Ack(LogRecord.AUTOCOMMIT, queue.name(), message.id()));
                 log.sync();
             }
+            putSequence.remove(message.id());
         }
     }
 
@@ -662,7 +922,8 @@ public final class QueueManager implements AutoCloseable {
                 log.append(new LogRecord.Ack(LogRecord.AUTOCOMMIT, source.name(), message.id()));
                 log.sync();
             }
-            source.remove(message.id());
+            source.discard(message.id());
+            putSequence.remove(message.id());
             return;
         }
 
@@ -681,13 +942,16 @@ public final class QueueManager implements AutoCloseable {
             if (source.config().persistent()) {
                 log.append(new LogRecord.Ack(internalTxn, source.name(), message.id()));
             }
+            // The message keeps its id across the move, so this overwrites the pin rather than
+            // adding one: what has to survive now is the arrival on the dead letter queue.
+            putSequence.remove(message.id());
             if (dlq.config().persistent()) {
-                log.append(toPutRecord(internalTxn, dead));
+                putSequence.put(dead.id(), log.append(toPutRecord(internalTxn, dead)));
             }
             log.append(new LogRecord.TxnCommit(internalTxn));
             log.sync();
         }
-        source.remove(message.id());
+        source.discard(message.id());
         dlq.enqueue(dead);
         fireActivity(dlqName);
     }

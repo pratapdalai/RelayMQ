@@ -41,10 +41,17 @@ public final class CommandHandler {
 
     private final QueueManager manager;
     private final SecurityConfig security;
+    private final BrokerMetrics metrics;
 
-    public CommandHandler(QueueManager manager, SecurityConfig security) {
+    public CommandHandler(QueueManager manager, SecurityConfig security, BrokerMetrics metrics) {
         this.manager = manager;
         this.security = java.util.Objects.requireNonNull(security, "security");
+        this.metrics = java.util.Objects.requireNonNull(metrics, "metrics");
+    }
+
+    /** For tests and for a handler used without a listener in front of it. */
+    public CommandHandler(QueueManager manager, SecurityConfig security) {
+        this(manager, security, BrokerMetrics.standalone());
     }
 
     /**
@@ -59,8 +66,11 @@ public final class CommandHandler {
         private final String queue;
 
         NotAuthorizedException(Permission permission, String queue) {
-            super("not authorized to " + permission.wireName() + " on queue '" + queue + "'", null,
-                    false, false);
+            // "target" for a reserved name, because calling '$broker' a queue would send an
+            // operator looking for a queue to grant permission on, and there is not one.
+            super("not authorized to " + permission.wireName() + " on "
+                            + (isReserved(queue) ? "target '" : "queue '") + queue + "'",
+                    null, false, false);
             this.permission = permission;
             this.queue = queue;
         }
@@ -109,6 +119,11 @@ public final class CommandHandler {
                 case Command.RollbackTransaction c -> rollback(session, c);
                 case Command.QueueStats c -> queueStats(session, c);
                 case Command.Ping ignored -> new Response.Pong();
+                case Command.PurgeQueue c -> purgeQueue(session, c);
+                case Command.DeleteQueue c -> deleteQueue(session, c);
+                case Command.BrokerInfo ignored -> brokerInfo(session);
+                case Command.PruneLog ignored -> pruneLog(session);
+                case Command.ReloadSecurity ignored -> reloadSecurity(session);
             };
         } catch (NotAuthorizedException e) {
             return new Response.Error(ErrorCode.NOT_AUTHORIZED, e.getMessage());
@@ -116,7 +131,14 @@ public final class CommandHandler {
             // The queue manager uses this for an unknown queue and for an unknown transaction.
             return new Response.Error(classify(e), String.valueOf(e.getMessage()));
         } catch (IllegalStateException e) {
-            return new Response.Error(ErrorCode.QUEUE_EXISTS, String.valueOf(e.getMessage()));
+            String message = String.valueOf(e.getMessage());
+            // The queue manager reports both "that name is taken" and "not while a transaction is
+            // open" this way. They are different answers to the caller: the first means pick
+            // another name, the second means try again shortly.
+            ErrorCode code = message.contains("already exists")
+                    ? ErrorCode.QUEUE_EXISTS
+                    : ErrorCode.INVALID_ARGUMENT;
+            return new Response.Error(code, message);
         } catch (IOException e) {
             // The change was not made durable, so it did not happen. Said plainly, because a client
             // that retries a storage failure is doing the right thing.
@@ -194,6 +216,9 @@ public final class CommandHandler {
      * behalf — an injection path that the caller never needed permission on the target for.
      */
     private Response defineQueue(Session session, Command.DefineQueue c) throws IOException {
+        if (isReserved(c.queue())) {
+            return reservedName(c.queue());
+        }
         requirePermission(session, Permission.ADMIN, c.queue());
         if (c.deadLetterQueue() != null && !c.deadLetterQueue().isBlank()) {
             requirePermission(session, Permission.PUT, c.deadLetterQueue());
@@ -330,6 +355,124 @@ public final class CommandHandler {
                     stat.inFlight(), stat.totalEnqueued(), stat.totalAcknowledged()));
         }
         return new Response.Stats(depths);
+    }
+
+    /**
+     * Discards a queue's contents.
+     *
+     * <p>Needs {@link Permission#ADMIN}, not {@code CONSUME}. A consumer is trusted to take messages
+     * and deal with them; throwing the queue away is a different act, and an application granted
+     * consume rights so it can do its job should not be one bug away from emptying the queue.
+     */
+    private Response purgeQueue(Session session, Command.PurgeQueue c) throws IOException {
+        requirePermission(session, Permission.ADMIN, c.queue());
+        int removed = manager.purgeQueue(c.queue());
+        Audit.administered(session.sessionId(), session.principal(), "purge", c.queue(),
+                removed + " message(s)");
+        // The leases this session was holding on that queue are gone with the messages.
+        session.forgetLeases(c.queue());
+        return new Response.Purged(removed);
+    }
+
+    private Response deleteQueue(Session session, Command.DeleteQueue c) throws IOException {
+        requirePermission(session, Permission.ADMIN, c.queue());
+        int removed = manager.deleteQueue(c.queue());
+        Audit.administered(session.sessionId(), session.principal(), "delete", c.queue(),
+                removed + " message(s)");
+        session.forgetLeases(c.queue());
+        return new Response.Purged(removed);
+    }
+
+    /**
+     * Reports what the broker as a whole is doing.
+     *
+     * <p>Guarded by {@link Permission#BROWSE} on {@link Protocol#BROKER_TARGET} rather than being
+     * open to anyone connected. The totals say how much traffic the broker is carrying and how much
+     * of its log is live, which is more than a client with rights to one queue has any business
+     * knowing.
+     */
+    private Response brokerInfo(Session session) throws IOException {
+        requirePermission(session, Permission.BROWSE, Protocol.BROKER_TARGET);
+        List<QueueManager.QueueStats> stats = manager.allQueueStats();
+        long depth = 0;
+        long inFlight = 0;
+        for (QueueManager.QueueStats stat : stats) {
+            depth += stat.depth();
+            inFlight += stat.inFlight();
+        }
+        QueueManager.LogStats log = manager.logStats();
+        return new Response.BrokerInfo(
+                BrokerVersion.VERSION,
+                Protocol.VERSION,
+                metrics.uptimeMillis(),
+                stats.size(),
+                depth,
+                inFlight,
+                log.openTransactions(),
+                metrics.parkedRequests(),
+                log.segments(),
+                log.bytes(),
+                log.nextSequence(),
+                log.liveMessages(),
+                security.isEncrypted(),
+                security.authenticator().requiresCredentials());
+    }
+
+    private Response pruneLog(Session session) throws IOException {
+        requirePermission(session, Permission.ADMIN, Protocol.BROKER_TARGET);
+        QueueManager.PruneReport report = manager.pruneLog();
+        Audit.administered(session.sessionId(), session.principal(), "prune",
+                Protocol.BROKER_TARGET, report.segmentsRemoved() + " segment(s), "
+                        + report.bytesReclaimed() + " byte(s)");
+        return new Response.Pruned(report.horizonSequence(), report.segmentsRemoved(),
+                report.bytesReclaimed(), report.segmentsRemaining(), report.bytesRemaining());
+    }
+
+    /**
+     * Re-reads the user and policy files.
+     *
+     * <p>Sessions already open keep the principal they authenticated as; the new policy applies to
+     * every request from now on, theirs included. Re-authenticating live connections would mean
+     * disconnecting the clients of a broker whose operator was trying to change one line of a file.
+     */
+    private Response reloadSecurity(Session session) {
+        requirePermission(session, Permission.ADMIN, Protocol.BROKER_TARGET);
+        SecurityConfig.ReloadReport report;
+        try {
+            report = security.reload();
+        } catch (IOException e) {
+            // Not a storage failure: almost always a file the operator has just edited and got
+            // wrong, and the message names the file and the line. Reported as a bad argument so the
+            // answer reads as "fix this line", and logged as a warning rather than as a fault,
+            // because nothing broke — the policy that was in force still is.
+            LOG.log(Level.WARNING, "security reload refused: " + e.getMessage());
+            Audit.refused(session.sessionId(), session.remoteAddress(),
+                    "security reload failed: " + e.getMessage());
+            return new Response.Error(ErrorCode.INVALID_ARGUMENT,
+                    "the security files were not reloaded and what was in force still is: "
+                            + e.getMessage());
+        }
+        if (!report.reloadedAnything()) {
+            return new Response.Error(ErrorCode.INVALID_ARGUMENT,
+                    "this broker has no user or policy file to reload; its security is configured "
+                            + "in code and can only be changed by restarting it");
+        }
+        Audit.administered(session.sessionId(), session.principal(), "reload-security",
+                Protocol.BROKER_TARGET,
+                (report.users() < 0 ? "no user file" : report.users() + " user(s)")
+                        + ", " + (report.rules() < 0 ? "no policy file" : report.rules() + " rule(s)"));
+        return new Response.Ok();
+    }
+
+    /** Whether this name belongs to the broker rather than to a queue. */
+    private static boolean isReserved(String queue) {
+        return queue != null && queue.startsWith(Protocol.RESERVED_PREFIX);
+    }
+
+    private static Response reservedName(String queue) {
+        return new Response.Error(ErrorCode.INVALID_ARGUMENT,
+                "'" + queue + "' starts with '" + Protocol.RESERVED_PREFIX + "', which is reserved "
+                        + "for the broker's own targets and cannot be a queue name");
     }
 
     /**

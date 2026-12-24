@@ -47,6 +47,20 @@ public final class Audit {
                 permission.wireName(), queue);
     }
 
+    /**
+     * An administrative operation that succeeded.
+     *
+     * <p>Successes are logged here as well as refusals, because purging a queue or reloading the
+     * user file is exactly the kind of act that has to be attributable afterwards. A log that
+     * records only what was refused cannot answer "who emptied this queue".
+     */
+    public static void administered(String sessionId, Principal principal, String operation,
+                                    String target, String outcome) {
+        LOG.log(Level.INFO, "admin session={0} principal={1} operation={2} target={3} outcome={4}",
+                sessionId, principal == null ? "(none)" : principal.name(),
+                operation, target, outcome);
+    }
+
     public static void refused(String sessionId, String remote, String reason) {
         LOG.log(Level.WARNING, "refused session={0} remote={1} reason={2}",
                 sessionId, remote, reason);

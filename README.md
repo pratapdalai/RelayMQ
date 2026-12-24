@@ -2,10 +2,11 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 5** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 6** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
-without being rewritten — and TLS, authentication and per-queue authorization. There is no
-clustering or admin console yet; see [Roadmap](#roadmap). It is not wire-compatible with IBM MQ and
+without being rewritten — TLS, authentication and per-queue authorization, and an operations layer:
+an administration CLI, a control plane, and log pruning that bounds the data directory. There is no
+clustering or replication yet; see [Roadmap](#roadmap). It is not wire-compatible with IBM MQ and
 does not try to be.
 
 ## What it guarantees today
@@ -21,6 +22,8 @@ does not try to be.
 - **Nothing is permitted that was not granted.** A queue operation is refused unless a policy rule
   covers the caller's role, the queue and the operation. There are no deny rules to reason about and
   no ordering: the answer is yes only if something said yes.
+- **A bounded data directory.** The log is pruned of records recovery would no longer read, so disk
+  use follows the depth of the queues rather than the total traffic the broker has ever carried.
 
 It is at-least-once rather than exactly-once on purpose. A consumer can die between doing its work
 and acknowledging it, and no broker can tell that apart from dying before doing the work. Consumers
@@ -143,6 +146,10 @@ Response codes have the high bit set, so a captured frame is obviously a request
 | `CommitTransaction` / `RollbackTransaction` | `Ok` |
 | `QueueStats` | `Stats` |
 | `Ping` | `Pong` |
+| `PurgeQueue` / `DeleteQueue` | `Purged(messagesRemoved)` |
+| `BrokerInfo` | `BrokerInfo` |
+| `PruneLog` | `Pruned(horizon, segmentsRemoved, bytesReclaimed, …)` |
+| `ReloadSecurity` | `Ok`, or `Error(INVALID_ARGUMENT)` naming the file and line |
 
 Rules worth stating:
 
@@ -194,6 +201,8 @@ java -cp "infymq-server/target/classes:infymq-protocol/target/classes:infymq-cor
   --port N        TCP port, 0 for any free port (default: 7999)
   --bind ADDRESS  interface to bind (default: 127.0.0.1)
   --sync POLICY   ALWAYS | INTERVAL | NEVER (default: ALWAYS)
+  --prune-period MINUTES   how often to discard log records recovery no
+                  longer reads, or 'off' (default: 60)
 ```
 
 Every default is the one that cannot lose a message or expose a queue by accident. Binding beyond
@@ -499,6 +508,124 @@ WARNING auth failed session=69d758dd remote=/127.0.0.1:53891 reason=no such user
 WARNING denied session=2a04f0cc principal=warehouse permission=admin queue=ORDERS.EU
 ```
 
+## Operations
+
+### The administration CLI
+
+```bash
+java -cp "...:$(cat cp.txt)" com.infymq.client.admin.AdminCli \
+     --host broker.internal --port 7999 --user opsadmin \
+     --tls-trust ca.crt info
+```
+
+```
+info                     what the broker is and what it is holding
+queues                   every queue you may browse, with depths
+queue NAME               one queue in detail
+define NAME              create a queue
+purge NAME               discard every message on a queue
+delete NAME              remove a queue and its messages
+prune                    discard log records recovery no longer reads
+reload-security          re-read the user and policy files
+put QUEUE BODY           send a message, for a smoke test
+get QUEUE                look at the next message
+```
+
+Aligned tables by default; `--json` prints one object per command for scripts, so nobody has to
+parse a table with `awk` and have it break the next time a column is added. Exit status is `0` for
+success, `1` for a broker that refused or could not be reached, and `2` for a command line that
+could not be understood — a health check can therefore tell "the broker said no" from "you typed it
+wrong".
+
+There is deliberately **no `--password` flag**. A password on a command line is visible in the
+process table to every other user on the machine and is written verbatim into the shell's history,
+where it stays. `--user` prompts for it; `--password-stdin` reads it from a pipe, which is the form
+that composes with a secret store.
+
+`get` returns the message to the queue unless you pass `--ack`. Looking at a queue should not hide a
+message from its real consumer for a visibility timeout.
+
+### Broker-wide permissions
+
+Pruning the log and reloading the user file belong to no queue, but the policy language is written
+in queue names. They are granted against the reserved target `$broker`:
+
+```
+broker-admin:$broker:admin,browse
+queue-admin:*:admin,browse,put
+```
+
+A wildcard **never** matches a name beginning with `$`. An operator who writes `admin:*` means
+"every queue"; reading it as "and also permission to prune the log and re-read the user file" would
+grant more than was asked for, which is the one direction a permission system must not err in. For
+the same reason a queue may not be named with a leading `$`.
+
+Note that a role which creates queues needs `put` on the dead letter queues it names, as the second
+rule above has. That is the milestone 5 guard: without it, a caller allowed to administer `A.*`
+could point `A.ORDERS` at `PAYROLL` and have the broker write there on their behalf.
+
+Purging needs `admin`, not `consume`. A consumer is trusted to take messages and deal with them;
+throwing the queue away is a different act, and an application granted consume rights to do its job
+should not be one bug away from emptying the queue.
+
+### Log pruning
+
+The log records every acknowledgement as faithfully as every put, so a broker that is never pruned
+grows for as long as it runs. Pruning is what bounds it.
+
+A record can go only if replaying without it would rebuild exactly the same queues. That is true of
+every record below the **horizon**: the earliest log position any live message or open transaction
+still depends on. The queue manager tracks, for each live message, where its `Put` record sits, and
+for each open transaction, where its first record sits; the horizon is the lowest of those.
+
+Three properties make it safe to lose power in the middle of a prune:
+
+- **Whole segments only.** A segment is the unit a log can drop without rewriting anything.
+- **Oldest first, one at a time.** An interrupted prune leaves a prefix of the log with no holes in
+  it. Deleting out of order could leave a gap, and recovery would replay what came after the gap as
+  though nothing were missing — silently resurrecting acknowledged messages.
+- **Definitions re-stated first.** Queue settings are logged once, at creation, so they sit at the
+  very front of the log — exactly the region pruning wants to drop. Each prune writes every
+  persistent queue's definition again, above the horizon, and forces it, *before* deleting anything.
+  Replaying a define over an existing queue therefore updates its settings rather than being
+  ignored, because after a prune a define routinely arrives after the puts it governs.
+
+The cost is a handful of small records per prune. The alternative is a broker that forgets its dead
+letter targets the first time it tidies up.
+
+One consequence is visible in `RecoveryReport`: an acknowledgement can outlive the put it cancels,
+when the two landed in different segments and only the older one fell below the horizon. Those show
+up as dangling acks on the next recovery. They are expected after a prune, not a fault.
+
+The broker prunes hourly by default (`--prune-period`), because a broker nobody is watching must
+still bound its own disk. `prune` is for when the disk, rather than the timer, has become the
+pressing concern.
+
+### Purge and delete
+
+Both are one log record, whatever the depth. An acknowledgement per message would make purging a
+deep queue cost as much as filling it did, and would be the slowest operation in the broker
+precisely when someone is reaching for it to recover from a flood. Replay is ordered, so neither
+needs a watermark: what was put before the record is cleared, and what was put after it is not.
+
+A purge takes the in-flight messages too. A purged queue that still delivers would be a strange
+thing, and the consumer holding one gets the same answer it already gets for a lapsed lease.
+
+`delete` is **refused while any transaction is open**, because a transaction may be holding messages
+on the queue about to vanish. Waiting for it to finish is a far better answer than inventing a rule
+for what a commit against a deleted queue should mean. The refusal says so, and says to try again.
+
+### Reloading security
+
+`reload-security` re-reads the user file and the policy file. Each is all-or-nothing and the two are
+independent, so a broken policy file leaves the old policy in force rather than taking the users
+down with it. A file that no longer parses is refused with its name and line number, and the answer
+says that what was in force still is.
+
+Sessions already open keep the identity they authenticated as; the new policy governs their next
+request. Re-authenticating live connections would mean disconnecting the clients of a broker whose
+operator was trying to change one line of a file.
+
 ## Using the core directly
 
 ```java
@@ -531,7 +658,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 265 tests
+mvn test        # 318 tests
 mvn package
 ```
 
@@ -541,7 +668,7 @@ machine-specific and untracked.
 
 ## Tests
 
-265 tests, with the weight on the failure cases rather than the happy path. Every suite above
+318 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with.
@@ -552,6 +679,8 @@ written to agree with.
 | `LogSegmentTest` | framing, torn-tail truncation, zero-filled tails, mid-segment corruption, foreign files |
 | `QueueManagerTest` | put/get/acknowledge, priority and FIFO ordering, transaction visibility, expiry |
 | `RecoveryTest` | every test kills the broker with `stopAbruptly()` — no clean shutdown, nothing forced on the way out |
+| `LogPruningTest` | the only operation that destroys log records: every test prunes, kills the broker, reopens, and checks what comes back — a live message in the middle of the log, a dead letter target whose define record was dropped, a backout count, an open transaction pinning the log, a prefix-truncated log still readable |
+| `QueueAdministrationTest` | purge and delete across a kill, in-flight messages, a purge that must not reach forwards, delete refused during a transaction, a reused queue name honouring its *second* definition, and an empty queue reporting no outstanding work however the messages left it |
 | `RedeliveryTest` | lapsed leases, acknowledgement after a lapse, poison messages, dead-letter atomicity across a crash, arrival counts that a redelivery must not inflate |
 | `FrameCodecTest` | every command and response round-tripped, truncated frames, declared lengths that exceed the frame |
 | `CommandHandlerTest` | one command at a time, with no Netty in the way |
@@ -571,23 +700,29 @@ written to agree with.
 | `SecurityIntegrationTest` | authentication and authorization through a socket: the connection dropped after a refusal, `NOT_AUTHORIZED` before `UNKNOWN_QUEUE`, filtered listing, the dead-letter injection path, a transaction not widening permissions |
 | `TlsConnectionTest` | real certificates: a wrong authority refused, a hostname the certificate does not cover refused, plaintext refused by a TLS listener, mutual TLS, re-authentication on reconnect |
 | `JmsSecurityTest` | `createConnection(user, password)` end to end, `JMSSecurityException` for both kinds of refusal, a session surviving a refusal |
+| `ControlPlaneTest` | who may send an administrative command: a consumer that cannot purge, `admin:*` that does not grant `$broker`, a queue that cannot be named `$broker`, a refused purge changing nothing, and a policy reload taking effect on a live session |
+| `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise, a prune that removed nothing explaining why |
 
 The TLS tests use real certificates, generated per run by `TestCertificates` rather than committed:
 a checked-in certificate means a checked-in private key, which then lives in every clone, CI cache
 and backup of both — and it expires, which is a poor way to learn about it.
 
-`RecoveryTest` is the suite that matters most. A clean `close()` rolls transactions back and forces
-the log, so reopening after one proves very little; reopening after a kill proves the guarantee.
+`RecoveryTest` and `LogPruningTest` are the suites that matter most, and for the same reason. A
+clean `close()` rolls transactions back and forces the log, so reopening after one proves very
+little; reopening after a kill proves the guarantee. Pruning deserves the same treatment twice over,
+because everything else in the core is additive — a bug there costs disk, while a bug in pruning
+costs messages, and the loss would not surface until the next recovery, possibly months later, on
+the one restart that mattered.
 
 ## Roadmap
 
-Milestones 1 to 5 are complete: the durable core, the wire protocol and listener, the Java client,
-the Jakarta Messaging provider, and security. In dependency order, what is left:
+Milestones 1 to 6 are complete: the durable core, the wire protocol and listener, the Java client,
+the Jakarta Messaging provider, security, and operations. What is left:
 
-6. **Operations.** Admin CLI and a control-plane API over the queue statistics already collected;
-   log pruning once every message in a segment has been acknowledged.
 7. **Availability.** Replication and failover. This is the largest piece and is why the log was
-   built as an ordered, segmented, replayable sequence from the start.
+   built as an ordered, segmented, replayable sequence from the start. The horizon that pruning
+   computes is the same quantity a follower's acknowledged position will have to be folded into: a
+   leader must not prune past what a follower has yet to receive.
 
 ### Known limits
 
@@ -595,8 +730,13 @@ the Jakarta Messaging provider, and security. In dependency order, what is left:
   and to test against a single serialised writer. It is the first thing to break up for throughput,
   and the log's one-writer design anticipates group commit.
 - Every message is held in memory. Fine for queues that drain; it will not hold a deep backlog.
-  Needs a paged message store.
-- The log is never pruned, so the data directory grows without bound.
+  Needs a paged message store. Pruning bounds the *log*, not memory: a queue nobody drains still
+  pins both.
+- Pruning drops whole segments only, so a long-lived unacknowledged message pins every segment from
+  its own onwards, however much of what follows is redundant. Compaction — rewriting a segment
+  without its dead records — would fix that and is not done.
+- Queue statistics are rebuilt from the log, so `totalEnqueued` and `totalAcknowledged` reset across
+  a restart and shrink after a prune. They describe the current log, not the broker's lifetime.
 - An `IOException` from the log is treated as fatal by convention but not yet enforced — the queue
   manager should latch into a failed state and refuse further work.
 
@@ -612,15 +752,17 @@ Security, specifically:
   certificate's subject is the obvious next step and is not done.
 - **No revocation checking.** No CRL, no OCSP. A certificate withdrawn before it expires is still
   accepted until it does.
-- **The user and policy files are read once, at startup.** `PasswordFileAuthenticator.reload()`
-  exists and is tested, but nothing triggers it: adding a user means a restart. That belongs with the
-  admin interface in milestone 6.
 - **PBKDF2, not Argon2.** PBKDF2 is in the JDK; Argon2 is the better algorithm and would mean a
   dependency with native code. The encoded hash names its algorithm precisely so another can be
   added beside it without invalidating what is already written.
-- **Only refusals are audited, not successful operations.** An authentication and a denial are
-  recorded; a successful put is not. Reconstructing who wrote what is not possible from the audit log
-  alone.
+- **Successful data operations are not audited.** Authentications, denials and administrative
+  operations are recorded — purging a queue is exactly the kind of act that has to be attributable
+  afterwards — but a successful put is not. Reconstructing who wrote what is not possible from the
+  audit log alone.
+- **`reload-security` is authorized by the same policy it replaces.** A broker-admin can grant
+  themselves anything by editing the policy file and reloading it. That is inherent in letting the
+  files be reloaded at all, and is why the operation is audited and why `$broker` has to be granted
+  by name.
 - **Not independently reviewed.** There is no formal threat model and no third-party assessment. The
   reasoning behind each decision is written down above and in the code so that it can be argued with,
   which is not the same as it having been checked.

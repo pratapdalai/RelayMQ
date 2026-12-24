@@ -31,8 +31,29 @@ public final class Protocol {
      * existing command's payload rather than adding a new code, which is why it is a version bump:
      * a version 1 client is refused at the handshake with a clear reason, rather than having its
      * {@code Get} misread.
+     *
+     * <p>Version 4 added the control plane: purging and deleting queues, broker-wide statistics,
+     * log pruning, and reloading the security files. Those are new codes rather than changes to
+     * existing ones, so a version 3 client would still work; the version is bumped anyway, because
+     * an administrative tool needs to know whether the broker it is pointed at can answer at all,
+     * and finding out from an "unknown command" error partway through is worse than being told at
+     * the handshake.
      */
-    public static final int VERSION = 3;
+    public static final int VERSION = 4;
+
+    /**
+     * The target naming the broker itself, for permissions on broker-wide operations.
+     *
+     * <p>Operations such as pruning the log or reloading the security files belong to no queue, but
+     * the permission model is expressed in queue names, so they are granted against this reserved
+     * name instead. It begins with a character no real queue may use, and queue patterns do not
+     * match it: {@code admin:*} grants administration of every queue and <em>not</em> control of the
+     * broker, which has to be granted deliberately.
+     */
+    public static final String BROKER_TARGET = "$broker";
+
+    /** The prefix reserved for broker targets, which no queue name may begin with. */
+    public static final String RESERVED_PREFIX = "$";
 
     /** Bytes of frame header after the length prefix: type, flags, correlation id. */
     public static final int HEADER_BYTES = 6;

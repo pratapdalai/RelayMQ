@@ -1,5 +1,6 @@
 package com.infymq.server.security;
 
+import java.io.IOException;
 import java.util.Objects;
 
 /**
@@ -80,5 +81,31 @@ public record SecurityConfig(
     /** Whether this configuration protects anything at all; false for the development default. */
     public boolean isEnforcing() {
         return authenticator.requiresCredentials() || !policy.isUnrestricted();
+    }
+
+    /** What a reload found. {@code -1} for a part that has no file behind it. */
+    public record ReloadReport(int users, int rules) {
+
+        /** Whether anything at all was re-read. */
+        public boolean reloadedAnything() {
+            return users >= 0 || rules >= 0;
+        }
+    }
+
+    /**
+     * Re-reads whichever of the user file and the policy file exist.
+     *
+     * <p>The two are reloaded independently and each is all-or-nothing, so a broken policy file
+     * leaves the old policy in force rather than taking the users down with it. Both are reported,
+     * including which of them there was nothing to re-read, so the answer to "did my change take
+     * effect" is never inferred from silence.
+     *
+     * @throws IOException if a file exists but could not be read or parsed; what was already in
+     *                     force stays in force
+     */
+    public ReloadReport reload() throws IOException {
+        int users = authenticator.isReloadable() ? authenticator.reload() : -1;
+        int rules = policy.isReloadable() ? policy.reload() : -1;
+        return new ReloadReport(users, rules);
     }
 }

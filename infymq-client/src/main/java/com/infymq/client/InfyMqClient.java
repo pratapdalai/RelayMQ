@@ -689,6 +689,76 @@ public final class InfyMqClient implements AutoCloseable {
                 depth.inFlight(), depth.totalEnqueued(), depth.totalAcknowledged());
     }
 
+    /** What the broker reports about itself: its version, its totals, and its log. */
+    public BrokerStatistics brokerStatistics() {
+        Response.BrokerInfo info = expect(send(new Command.BrokerInfo()), Response.BrokerInfo.class);
+        return new BrokerStatistics(
+                info.version(),
+                info.protocolVersion(),
+                java.time.Duration.ofMillis(info.uptimeMillis()),
+                info.queues(),
+                info.totalDepth(),
+                info.totalInFlight(),
+                info.openTransactions(),
+                info.parkedRequests(),
+                info.logSegments(),
+                info.logBytes(),
+                info.nextLogSequence(),
+                info.liveMessages(),
+                info.encrypted(),
+                info.authenticationRequired());
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Administration
+    // ----------------------------------------------------------------------------------------
+
+    /**
+     * Discards every message on a queue, keeping the queue.
+     *
+     * <p>Not undoable, and not a tidy-up: this is the operation for a queue that has filled with
+     * messages nobody wants. Messages currently leased to consumers go too.
+     *
+     * @return how many messages were discarded
+     */
+    public long purgeQueue(String queue) {
+        return expect(send(new Command.PurgeQueue(queue)), Response.Purged.class).messagesRemoved();
+    }
+
+    /**
+     * Removes a queue and everything on it.
+     *
+     * @return how many messages went with it
+     * @throws BrokerException with {@link com.infymq.protocol.ErrorCode#INVALID_ARGUMENT} if any
+     *                         transaction is open on the broker, since one may be holding messages
+     *                         on the queue
+     */
+    public long deleteQueue(String queue) {
+        return expect(send(new Command.DeleteQueue(queue)), Response.Purged.class).messagesRemoved();
+    }
+
+    /**
+     * Asks the broker to discard the parts of its log that recovery no longer reads.
+     *
+     * <p>The broker also does this on its own timer. This is for when the disk, rather than the
+     * timer, has become the pressing concern.
+     */
+    public PruneResult pruneLog() {
+        Response.Pruned pruned = expect(send(new Command.PruneLog()), Response.Pruned.class);
+        return new PruneResult(pruned.horizonSequence(), pruned.segmentsRemoved(),
+                pruned.bytesReclaimed(), pruned.segmentsRemaining(), pruned.bytesRemaining());
+    }
+
+    /**
+     * Has the broker re-read its user and policy files.
+     *
+     * <p>Sessions already open keep the identity they authenticated as, and the new policy governs
+     * their next request. Nothing is disconnected.
+     */
+    public void reloadSecurity() {
+        expect(send(new Command.ReloadSecurity()), Response.Ok.class);
+    }
+
     /** Checks the broker is answering. */
     public void ping() {
         expect(send(new Command.Ping()), Response.Pong.class);

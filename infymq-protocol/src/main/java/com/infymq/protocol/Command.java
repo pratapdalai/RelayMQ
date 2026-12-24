@@ -24,6 +24,11 @@ public sealed interface Command {
     byte CODE_ROLLBACK_TRANSACTION = 0x09;
     byte CODE_QUEUE_STATS = 0x0A;
     byte CODE_PING = 0x0B;
+    byte CODE_PURGE_QUEUE = 0x0C;
+    byte CODE_DELETE_QUEUE = 0x0D;
+    byte CODE_BROKER_INFO = 0x0E;
+    byte CODE_PRUNE_LOG = 0x0F;
+    byte CODE_RELOAD_SECURITY = 0x10;
 
     /** Transaction id meaning "not part of a transaction", matching the log's convention. */
     long NO_TRANSACTION = 0L;
@@ -211,6 +216,62 @@ public sealed interface Command {
         @Override
         public byte code() {
             return CODE_PING;
+        }
+    }
+
+    /**
+     * Discards every message on a queue, keeping the queue.
+     *
+     * <p>Carries the queue name rather than relying on the session having selected one, so that a
+     * command this destructive cannot be made to apply to the wrong queue by a mistake about
+     * connection state.
+     */
+    record PurgeQueue(String queue) implements Command {
+        @Override
+        public byte code() {
+            return CODE_PURGE_QUEUE;
+        }
+    }
+
+    /** Removes a queue and everything on it. */
+    record DeleteQueue(String queue) implements Command {
+        @Override
+        public byte code() {
+            return CODE_DELETE_QUEUE;
+        }
+    }
+
+    /** Asks what the broker as a whole is doing: its version, its log, and its totals. */
+    record BrokerInfo() implements Command {
+        @Override
+        public byte code() {
+            return CODE_BROKER_INFO;
+        }
+    }
+
+    /**
+     * Asks the broker to discard the parts of its log that recovery no longer reads.
+     *
+     * <p>Exposed as a command because the operator, not the broker, knows when the disk cost of a
+     * long log has become the pressing problem. The broker prunes on its own timer as well.
+     */
+    record PruneLog() implements Command {
+        @Override
+        public byte code() {
+            return CODE_PRUNE_LOG;
+        }
+    }
+
+    /**
+     * Re-reads the user and policy files from disk.
+     *
+     * <p>So that revoking someone's access does not require a restart, which is the one time an
+     * operator least wants to drop every connection the broker is holding.
+     */
+    record ReloadSecurity() implements Command {
+        @Override
+        public byte code() {
+            return CODE_RELOAD_SECURITY;
         }
     }
 }

@@ -41,7 +41,7 @@ public final class MessageQueue {
             .comparingLong(Lease::expiresAt)
             .thenComparingLong(lease -> lease.message().id());
 
-    private final QueueConfig config;
+    private QueueConfig config;
     private final TreeSet<Message> ready = new TreeSet<>(DELIVERY_ORDER);
     private final Map<Long, Message> readyById = new HashMap<>();
     private final Map<Long, Lease> inFlight = new HashMap<>();
@@ -56,6 +56,26 @@ public final class MessageQueue {
 
     public QueueConfig config() {
         return config;
+    }
+
+    /**
+     * Replaces this queue's settings with another set for the same queue.
+     *
+     * <p>Only recovery needs this. A pruned log re-states its queue definitions at its end, so a
+     * define record can arrive after the messages that queue holds have already been replayed, by
+     * which point the queue exists with default settings and has to be corrected in place.
+     *
+     * <p>Correcting it in place is safe because settings are decisions the queue consults, not state
+     * it stores: nothing already enqueued has to move.
+     *
+     * @throws IllegalArgumentException if the replacement names a different queue
+     */
+    public void reconfigure(QueueConfig replacement) {
+        if (!replacement.name().equals(config.name())) {
+            throw new IllegalArgumentException(
+                    "cannot reconfigure " + config.name() + " with settings for " + replacement.name());
+        }
+        this.config = replacement;
     }
 
     public String name() {
@@ -181,6 +201,9 @@ public final class MessageQueue {
             if (message.isExpired(nowMillis)) {
                 ready.remove(message);
                 readyById.remove(message.id());
+                // Counted as handled: it has left the queue, so it is no longer outstanding work.
+                // See discard(long) for why the two counters have to stay reconcilable.
+                totalAcknowledged++;
                 expired.add(message);
             }
         }
@@ -208,6 +231,54 @@ public final class MessageQueue {
             return true;
         }
         return false;
+    }
+
+    /**
+     * Removes every message, in flight ones included, and reports their ids.
+     *
+     * <p>Messages already leased to a consumer go too. A purge is an administrator saying the
+     * contents are unwanted, and leaving the in-flight ones behind would mean a purged queue that
+     * still delivers: the consumer holding one would acknowledge it afterwards and find its lease
+     * gone, which is the same answer it already gets for a lapsed lease.
+     *
+     * <p>The acknowledgement counter advances by what was removed, so a purge reads as work that
+     * left the queue rather than as messages that silently evaporated.
+     *
+     * @return the ids of the messages removed, for the caller to stop tracking
+     */
+    public List<Long> clear() {
+        List<Long> removed = new ArrayList<>(readyById.size() + inFlight.size());
+        removed.addAll(readyById.keySet());
+        removed.addAll(inFlight.keySet());
+        ready.clear();
+        readyById.clear();
+        inFlight.clear();
+        leasesByExpiry.clear();
+        totalAcknowledged += removed.size();
+        return removed;
+    }
+
+    /**
+     * Removes a message because it has left this queue for good, counting it as handled.
+     *
+     * <p>The difference from {@link #remove(long)} is the counter, and the counter is the whole
+     * point. {@code remove} is the mechanical primitive that replay and re-seating use, where
+     * nothing has actually happened to the message; this is for a message whose time here is over —
+     * dead-lettered, or expired and dropped.
+     *
+     * <p>Without this distinction {@link #totalAcknowledged()} counts only the messages a consumer
+     * acknowledged, while {@link #totalEnqueued()} counts every arrival, so the difference between
+     * them — the figure an operator reads as "still outstanding" — never returns to zero on any
+     * queue that has ever dead-lettered or expired a message.
+     *
+     * @return true if the message was present
+     */
+    public boolean discard(long messageId) {
+        if (!remove(messageId)) {
+            return false;
+        }
+        totalAcknowledged++;
+        return true;
     }
 
     /** The ready message with this id, if it is ready rather than in flight or absent. */

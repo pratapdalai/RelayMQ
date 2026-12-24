@@ -38,7 +38,7 @@ class LogSegmentTest {
     private List<LogRecord> replayAll(Path path) throws IOException {
         List<LogRecord> records = new ArrayList<>();
         try (LogSegment segment = LogSegment.createOrOpen(path, 0)) {
-            segment.replay(records::add);
+            segment.replay((sequence, record) -> records.add(record));
         }
         return records;
     }
@@ -46,7 +46,7 @@ class LogSegmentTest {
     private Path writeThreeRecords() throws IOException {
         Path path = tempDir.resolve("seg.seg");
         try (LogSegment segment = LogSegment.createOrOpen(path, 0)) {
-            segment.replay(r -> { });
+            segment.replay((sequence, record) -> { });
             segment.append(RecordCodec.encode(put(1, "one")));
             segment.append(RecordCodec.encode(put(2, "two")));
             segment.append(RecordCodec.encode(put(3, "three")));
@@ -139,7 +139,7 @@ class LogSegmentTest {
         Path path = writeThreeRecords();
 
         try (LogSegment segment = LogSegment.createOrOpen(path, 0)) {
-            segment.replay(r -> { });
+            segment.replay((sequence, record) -> { });
             segment.append(RecordCodec.encode(put(4, "four")));
             segment.force();
         }
