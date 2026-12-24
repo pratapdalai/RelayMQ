@@ -1,0 +1,99 @@
+package com.infymq.server;
+
+import com.infymq.protocol.ErrorCode;
+import com.infymq.protocol.FrameCodec;
+import com.infymq.protocol.ProtocolException;
+import com.infymq.protocol.Response;
+import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.handler.codec.DecoderException;
+import io.netty.handler.codec.TooLongFrameException;
+
+import java.util.logging.Level;
+import java.util.logging.Logger;
+
+/**
+ * Serves one connection.
+ *
+ * <p>One instance per channel, because it owns that connection's {@link Session}. Commands on a
+ * channel are handled one at a time on a single executor thread, so the session needs no locking
+ * and a client's commands take effect in the order it sent them.
+ *
+ * <p>This handler runs on a broker executor rather than on an event loop; see {@link InfyMqServer}.
+ * Everything it calls blocks on disk.
+ */
+public final class BrokerChannelHandler extends SimpleChannelInboundHandler<FrameCodec.CommandEnvelope> {
+
+    private static final Logger LOG = Logger.getLogger(BrokerChannelHandler.class.getName());
+
+    /**
+     * Correlation id used when replying to a frame that could not be parsed, since its real one
+     * could not be read.
+     */
+    private static final int UNKNOWN_CORRELATION_ID = 0;
+
+    private final CommandHandler commands;
+    private final Session session = new Session();
+
+    public BrokerChannelHandler(CommandHandler commands) {
+        this.commands = commands;
+    }
+
+    @Override
+    protected void channelRead0(ChannelHandlerContext ctx, FrameCodec.CommandEnvelope envelope) {
+        Response response = commands.handle(session, envelope.command());
+        ctx.writeAndFlush(new FrameCodec.ResponseEnvelope(envelope.correlationId(), response));
+    }
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) {
+        commands.onDisconnect(session);
+        ctx.fireChannelInactive();
+    }
+
+    @Override
+    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+        // A client that sent something unparseable is told so and then disconnected. It cannot be
+        // kept on the connection: framing is lost, so nothing after this point can be trusted to be
+        // a frame boundary.
+        Throwable root = unwrap(cause);
+
+        ErrorCode code;
+        String message;
+        if (root instanceof ProtocolException protocolFailure) {
+            code = protocolFailure.code();
+            message = protocolFailure.getMessage();
+        } else if (root instanceof TooLongFrameException) {
+            code = ErrorCode.PROTOCOL_ERROR;
+            message = "frame exceeds this server's limit: " + root.getMessage();
+        } else {
+            code = ErrorCode.INTERNAL_ERROR;
+            message = "connection failed: " + cause;
+            LOG.log(Level.WARNING, "unexpected failure on session " + session.sessionId(), cause);
+        }
+
+        if (ctx.channel().isActive()) {
+            ctx.writeAndFlush(new FrameCodec.ResponseEnvelope(UNKNOWN_CORRELATION_ID,
+                            new Response.Error(code, message)))
+                    .addListener(ChannelFutureListener.CLOSE);
+        } else {
+            ctx.close();
+        }
+    }
+
+    /**
+     * Finds the real cause behind Netty's wrapping.
+     *
+     * <p>A decoder that throws has its exception wrapped in a {@link DecoderException}, so testing
+     * the thrown object directly would never match {@link ProtocolException} and every malformed
+     * frame would be reported as an internal error instead of as the protocol error it is.
+     */
+    private static Throwable unwrap(Throwable cause) {
+        Throwable current = cause;
+        while (current instanceof DecoderException && current.getCause() != null) {
+            current = current.getCause();
+        }
+        return current;
+    }
+}

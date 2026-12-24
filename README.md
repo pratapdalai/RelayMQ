@@ -25,7 +25,16 @@ needing exactly-once deduplicate on `Message.id()`, which is stable across redel
 ## Design
 
 ```
-                         QueueManager
+  client ──TCP──>  InfyMqServer            infymq-server
+                   acceptors / IO / broker pools
+                         |
+                   CommandFrameDecoder  ──  FrameCodec    infymq-protocol
+                   BrokerChannelHandler      Command/Response
+                         |
+                   CommandHandler + Session
+                         |
+                         v
+                      QueueManager                        infymq-core
              (one lock, log-before-apply, recovery)
                   |              |             |
          MessageQueue     TransactionManager   WriteAheadLog
@@ -34,6 +43,9 @@ needing exactly-once deduplicate on `Message.id()`, which is stable across redel
                                                LogSegment
                                         framing, CRC32C, torn tails
 ```
+
+Three modules, in dependency order: `infymq-core` knows nothing of the network, `infymq-protocol`
+knows nothing of the broker, and `infymq-server` joins them.
 
 **Everything durable is written and forced before it is visible.** In-memory state is never ahead
 of disk. Disk ahead of memory is fine and is exactly what recovery resolves.
@@ -81,6 +93,77 @@ buried default:
 | `ALWAYS`   | yes                  | yes                 | assured delivery; the only policy that honours the guarantee above |
 | `INTERVAL` | yes                  | bounded loss        | where producers can replay |
 | `NEVER`    | yes                  | no                  | tests and non-persistent queues |
+
+## Wire protocol
+
+A framed, versioned binary protocol of INFYMQ's own. Own protocol first so the format is ours to
+evolve; AMQP 1.0 comes later for interoperability.
+
+```
+frameLength    int32   bytes following this field, at most 16 MiB
+type           uint8   command or response code
+flags          uint8   reserved, must be zero
+correlationId  int32   client-assigned, echoed untouched
+payload        bytes   type-specific
+```
+
+The length prefix comes first so a reader can frame the stream without understanding anything else
+— which is what lets the version be negotiated *inside* the protocol rather than outside it.
+Response codes have the high bit set, so a captured frame is obviously a request or an answer.
+`correlationId` carries no meaning for the server; it exists so a client can pipeline.
+
+| Command | Answer |
+|---|---|
+| `Connect` | `Connected`, or `Error(UNSUPPORTED_VERSION)` |
+| `DefineQueue` | `Ok`, or `Error(QUEUE_EXISTS)` |
+| `Put` | `PutAccepted(messageId)` |
+| `Get` | `Delivered`, or `NoMessage` |
+| `Ack` / `Nack` | `Ok`, or `Error(LEASE_LAPSED)` |
+| `BeginTransaction` | `TransactionBegun(txnId)` |
+| `CommitTransaction` / `RollbackTransaction` | `Ok` |
+| `QueueStats` | `Stats` |
+| `Ping` | `Pong` |
+
+Rules worth stating:
+
+- **`Connect` comes first.** Anything before it is refused with `NOT_CONNECTED`.
+- **Transactions belong to a connection.** One client cannot commit, roll back or write to another's
+  transaction. An id belonging to another session and an id that never existed are answered
+  identically, so transaction ids cannot be probed for.
+- **A disconnect releases everything.** Open transactions are rolled back and leased messages are
+  returned at once, rather than after every lease has lapsed.
+- **A malformed frame is answered, then the connection closes.** Framing is lost after a protocol
+  error, so nothing after it can be trusted to be a frame boundary — but the client is told what was
+  wrong first, because a dropped connection is indistinguishable from a network fault.
+- **`NoMessage` is not an error.** An empty queue is a normal outcome.
+- **Every length is bounds-checked.** Each one is a number a client chose; a declared length longer
+  than the frame is refused before anything is allocated for it.
+
+### Threading
+
+Queue manager operations block on `fsync`, so the server runs three pools: acceptors, I/O threads
+that never touch the broker, and broker threads that are allowed to block. The broker pool pins each
+channel to one thread for its lifetime, so a client's commands take effect in the order it sent
+them. Throughput is bounded by the core's single lock, not by these pools.
+
+## Running the broker
+
+```bash
+mvn -q package
+java -cp "infymq-server/target/classes:infymq-protocol/target/classes:infymq-core/target/classes:$(cat cp.txt)" \
+     com.infymq.server.Launcher --data ./infymq-data --port 7999
+```
+
+```
+  --data DIR      data directory (default: ./infymq-data)
+  --port N        TCP port, 0 for any free port (default: 7999)
+  --bind ADDRESS  interface to bind (default: 127.0.0.1)
+  --sync POLICY   ALWAYS | INTERVAL | NEVER (default: ALWAYS)
+```
+
+Every default is the one that cannot lose a message or expose a queue by accident. **Binding beyond
+loopback exposes an unauthenticated broker** — there is no TLS, authentication or authorization yet,
+so that bind logs a warning and should wait for milestone 4.
 
 ## Using it
 
@@ -138,21 +221,19 @@ log, so reopening after one proves very little; reopening after a kill proves th
 
 ## Roadmap
 
-Milestone 1 is complete. In dependency order:
+Milestones 1 and 2 are complete. In dependency order:
 
-2. **Wire protocol and server.** A framed, versioned binary protocol of our own, and a Netty
-   listener over it. Own protocol first so the format is ours to evolve; AMQP 1.0 afterwards for
-   interoperability with existing tooling.
-3. **Client library.** A Java client over the protocol, then a JMS 3.0 provider on top of it, which
-   is what gets INFYMQ into existing enterprise applications.
-4. **Security.** TLS, authentication, and per-queue authorization. Needed before anything is
-   exposed off localhost.
+3. **Client library.** A Java client over the protocol — connection handling, reconnection,
+   pipelining — then a JMS 3.0 provider on top of it, which is what gets INFYMQ into existing
+   enterprise applications. The only client today is the blocking one in the server's tests.
+4. **Security.** TLS, authentication, and per-queue authorization. Needed before the broker is bound
+   anywhere but loopback, and the reason the default bind is what it is.
 5. **Operations.** Admin CLI and a control-plane API over the queue statistics already collected;
    log pruning once every message in a segment has been acknowledged.
 6. **Availability.** Replication and failover. This is the largest piece and is why the log was
    built as an ordered, segmented, replayable sequence from the start.
 
-### Known limits of this milestone
+### Known limits
 
 - One lock serialises every operation. Deliberate: the durability argument is much easier to make
   and to test against a single serialised writer. It is the first thing to break up for throughput,

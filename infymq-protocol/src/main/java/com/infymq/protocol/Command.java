@@ -1,0 +1,168 @@
+package com.infymq.protocol;
+
+import java.util.Arrays;
+import java.util.Map;
+import java.util.Objects;
+
+/**
+ * A request from a client.
+ *
+ * <p>Each variant maps to one queue manager operation. The wire codes are fixed: a new command gets
+ * a new code and an existing one is never renumbered or reused, so that a newer client talking to
+ * an older server fails with a clear "unknown command" rather than being misread as something else.
+ */
+public sealed interface Command {
+
+    byte CODE_CONNECT = 0x01;
+    byte CODE_DEFINE_QUEUE = 0x02;
+    byte CODE_PUT = 0x03;
+    byte CODE_GET = 0x04;
+    byte CODE_ACK = 0x05;
+    byte CODE_NACK = 0x06;
+    byte CODE_BEGIN_TRANSACTION = 0x07;
+    byte CODE_COMMIT_TRANSACTION = 0x08;
+    byte CODE_ROLLBACK_TRANSACTION = 0x09;
+    byte CODE_QUEUE_STATS = 0x0A;
+    byte CODE_PING = 0x0B;
+
+    /** Transaction id meaning "not part of a transaction", matching the log's convention. */
+    long NO_TRANSACTION = 0L;
+
+    /** This command's wire code. */
+    byte code();
+
+    /**
+     * Opens the session and agrees a protocol version. Must be the first command on a connection;
+     * anything else before it is refused with {@link ErrorCode#NOT_CONNECTED}.
+     */
+    record Connect(int protocolVersion, String clientId) implements Command {
+        @Override
+        public byte code() {
+            return CODE_CONNECT;
+        }
+    }
+
+    /** Creates a queue. */
+    record DefineQueue(
+            String queue,
+            boolean persistent,
+            int maxRedelivery,
+            String deadLetterQueue,
+            long visibilityTimeoutMillis) implements Command {
+        @Override
+        public byte code() {
+            return CODE_DEFINE_QUEUE;
+        }
+    }
+
+    /**
+     * Sends a message. Outside a transaction the server answers only once the message is durable;
+     * inside one it answers at once and the message appears on commit.
+     */
+    record Put(
+            String queue,
+            byte priority,
+            long timeToLiveMillis,
+            long txnId,
+            Map<String, String> properties,
+            byte[] body) implements Command {
+
+        public Put {
+            properties = Map.copyOf(properties);
+            body = body.clone();
+        }
+
+        @Override
+        public byte[] body() {
+            return body.clone();
+        }
+
+        @Override
+        public byte code() {
+            return CODE_PUT;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof Put p
+                    && priority == p.priority
+                    && timeToLiveMillis == p.timeToLiveMillis
+                    && txnId == p.txnId
+                    && queue.equals(p.queue)
+                    && properties.equals(p.properties)
+                    && Arrays.equals(body, p.body);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(queue, priority, timeToLiveMillis, txnId, properties,
+                    Arrays.hashCode(body));
+        }
+    }
+
+    /** Asks for the next message, leasing it to this client. */
+    record Get(String queue) implements Command {
+        @Override
+        public byte code() {
+            return CODE_GET;
+        }
+    }
+
+    /** Confirms a message is handled. */
+    record Ack(String queue, long messageId, long txnId) implements Command {
+        @Override
+        public byte code() {
+            return CODE_ACK;
+        }
+    }
+
+    /** Returns a message unhandled, for redelivery or dead-lettering. */
+    record Nack(String queue, long messageId) implements Command {
+        @Override
+        public byte code() {
+            return CODE_NACK;
+        }
+    }
+
+    /** Starts a transaction, owned by this session. */
+    record BeginTransaction() implements Command {
+        @Override
+        public byte code() {
+            return CODE_BEGIN_TRANSACTION;
+        }
+    }
+
+    record CommitTransaction(long txnId) implements Command {
+        @Override
+        public byte code() {
+            return CODE_COMMIT_TRANSACTION;
+        }
+    }
+
+    record RollbackTransaction(long txnId) implements Command {
+        @Override
+        public byte code() {
+            return CODE_ROLLBACK_TRANSACTION;
+        }
+    }
+
+    /** Asks for queue statistics; a blank name asks for every queue. */
+    record QueueStats(String queue) implements Command {
+        @Override
+        public byte code() {
+            return CODE_QUEUE_STATS;
+        }
+
+        public boolean isForAllQueues() {
+            return queue == null || queue.isBlank();
+        }
+    }
+
+    /** Checks the connection is alive and the broker is answering. */
+    record Ping() implements Command {
+        @Override
+        public byte code() {
+            return CODE_PING;
+        }
+    }
+}

@@ -1,0 +1,276 @@
+package com.infymq.protocol;
+
+import io.netty.buffer.ByteBuf;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Turns commands and responses into frames and back.
+ *
+ * <p>Both directions live here, and both the server and any client use this one class. A protocol
+ * whose two ends have separately written codecs drifts; sharing the codec means an encoding change
+ * cannot be made on one side alone.
+ *
+ * <p>The {@code encode} methods write a complete frame, length prefix included. The {@code decode}
+ * methods expect a single frame with the length prefix already stripped, which is what Netty's
+ * length-based framing hands over.
+ */
+public final class FrameCodec {
+
+    /** A command with the correlation id it arrived under. */
+    public record CommandEnvelope(int correlationId, Command command) {
+    }
+
+    /** A response with the correlation id of the command it answers. */
+    public record ResponseEnvelope(int correlationId, Response response) {
+    }
+
+    private FrameCodec() {
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Encoding
+    // ----------------------------------------------------------------------------------------
+
+    public static void encodeCommand(ByteBuf out, int correlationId, Command command) {
+        int lengthIndex = beginFrame(out, command.code(), correlationId);
+        switch (command) {
+            case Command.Connect c -> {
+                out.writeInt(c.protocolVersion());
+                WireFormat.writeString(out, c.clientId());
+            }
+            case Command.DefineQueue c -> {
+                WireFormat.writeString(out, c.queue());
+                WireFormat.writeBoolean(out, c.persistent());
+                out.writeInt(c.maxRedelivery());
+                WireFormat.writeString(out, c.deadLetterQueue() == null ? "" : c.deadLetterQueue());
+                out.writeLong(c.visibilityTimeoutMillis());
+            }
+            case Command.Put c -> {
+                WireFormat.writeString(out, c.queue());
+                out.writeByte(c.priority());
+                out.writeLong(c.timeToLiveMillis());
+                out.writeLong(c.txnId());
+                WireFormat.writeMap(out, c.properties());
+                WireFormat.writeBytes(out, c.body());
+            }
+            case Command.Get c -> WireFormat.writeString(out, c.queue());
+            case Command.Ack c -> {
+                WireFormat.writeString(out, c.queue());
+                out.writeLong(c.messageId());
+                out.writeLong(c.txnId());
+            }
+            case Command.Nack c -> {
+                WireFormat.writeString(out, c.queue());
+                out.writeLong(c.messageId());
+            }
+            case Command.BeginTransaction ignored -> { }
+            case Command.CommitTransaction c -> out.writeLong(c.txnId());
+            case Command.RollbackTransaction c -> out.writeLong(c.txnId());
+            case Command.QueueStats c -> WireFormat.writeString(out, c.queue() == null ? "" : c.queue());
+            case Command.Ping ignored -> { }
+        }
+        endFrame(out, lengthIndex);
+    }
+
+    public static void encodeResponse(ByteBuf out, int correlationId, Response response) {
+        int lengthIndex = beginFrame(out, response.code(), correlationId);
+        switch (response) {
+            case Response.Connected r -> {
+                out.writeInt(r.protocolVersion());
+                WireFormat.writeString(out, r.sessionId());
+            }
+            case Response.Ok ignored -> { }
+            case Response.PutAccepted r -> out.writeLong(r.messageId());
+            case Response.Delivered r -> {
+                out.writeLong(r.messageId());
+                WireFormat.writeString(out, r.queue());
+                out.writeByte(r.priority());
+                out.writeLong(r.enqueueTime());
+                out.writeLong(r.expiryTime());
+                out.writeInt(r.redeliveryCount());
+                WireFormat.writeMap(out, r.properties());
+                WireFormat.writeBytes(out, r.body());
+            }
+            case Response.NoMessage ignored -> { }
+            case Response.TransactionBegun r -> out.writeLong(r.txnId());
+            case Response.Stats r -> {
+                out.writeInt(r.queues().size());
+                for (Response.QueueDepth queue : r.queues()) {
+                    WireFormat.writeString(out, queue.queue());
+                    WireFormat.writeBoolean(out, queue.persistent());
+                    out.writeInt(queue.depth());
+                    out.writeInt(queue.inFlight());
+                    out.writeLong(queue.totalEnqueued());
+                    out.writeLong(queue.totalAcknowledged());
+                }
+            }
+            case Response.Pong ignored -> { }
+            case Response.Error r -> {
+                out.writeInt(r.errorCode().wireValue());
+                WireFormat.writeString(out, r.message());
+            }
+        }
+        endFrame(out, lengthIndex);
+    }
+
+    private static int beginFrame(ByteBuf out, byte type, int correlationId) {
+        int lengthIndex = out.writerIndex();
+        out.writeInt(0);
+        out.writeByte(type);
+        out.writeByte(0); // flags, reserved
+        out.writeInt(correlationId);
+        return lengthIndex;
+    }
+
+    private static void endFrame(ByteBuf out, int lengthIndex) {
+        int frameBytes = out.writerIndex() - lengthIndex - Protocol.LENGTH_FIELD_BYTES;
+        if (frameBytes > Protocol.MAX_FRAME_BYTES) {
+            throw new ProtocolException(ErrorCode.INVALID_ARGUMENT,
+                    "frame of " + frameBytes + " bytes exceeds the " + Protocol.MAX_FRAME_BYTES
+                            + " byte limit");
+        }
+        out.setInt(lengthIndex, frameBytes);
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Decoding
+    // ----------------------------------------------------------------------------------------
+
+    /** Decodes one frame, length prefix already stripped. */
+    public static CommandEnvelope decodeCommand(ByteBuf in) {
+        WireFormat.require(in, Protocol.HEADER_BYTES, "frame header");
+        byte type = in.readByte();
+        readAndCheckFlags(in);
+        int correlationId = in.readInt();
+
+        Command command = switch (type) {
+            case Command.CODE_CONNECT -> {
+                WireFormat.require(in, Integer.BYTES, "connect.protocolVersion");
+                yield new Command.Connect(in.readInt(), WireFormat.readString(in, "connect.clientId"));
+            }
+            case Command.CODE_DEFINE_QUEUE -> {
+                String queue = WireFormat.readString(in, "defineQueue.queue");
+                WireFormat.require(in, 1 + Integer.BYTES, "defineQueue.flags");
+                boolean persistent = WireFormat.readBoolean(in);
+                int maxRedelivery = in.readInt();
+                String dlq = WireFormat.readString(in, "defineQueue.deadLetterQueue");
+                WireFormat.require(in, Long.BYTES, "defineQueue.visibilityTimeoutMillis");
+                yield new Command.DefineQueue(queue, persistent, maxRedelivery,
+                        dlq.isEmpty() ? null : dlq, in.readLong());
+            }
+            case Command.CODE_PUT -> {
+                String queue = WireFormat.readString(in, "put.queue");
+                WireFormat.require(in, 1 + Long.BYTES + Long.BYTES, "put.header");
+                byte priority = in.readByte();
+                long ttl = in.readLong();
+                long txnId = in.readLong();
+                Map<String, String> properties = WireFormat.readMap(in, "put.properties");
+                yield new Command.Put(queue, priority, ttl, txnId, properties,
+                        WireFormat.readBytes(in, "put.body", Protocol.MAX_BODY_BYTES));
+            }
+            case Command.CODE_GET -> new Command.Get(WireFormat.readString(in, "get.queue"));
+            case Command.CODE_ACK -> {
+                String queue = WireFormat.readString(in, "ack.queue");
+                WireFormat.require(in, Long.BYTES * 2, "ack.ids");
+                yield new Command.Ack(queue, in.readLong(), in.readLong());
+            }
+            case Command.CODE_NACK -> {
+                String queue = WireFormat.readString(in, "nack.queue");
+                WireFormat.require(in, Long.BYTES, "nack.messageId");
+                yield new Command.Nack(queue, in.readLong());
+            }
+            case Command.CODE_BEGIN_TRANSACTION -> new Command.BeginTransaction();
+            case Command.CODE_COMMIT_TRANSACTION -> {
+                WireFormat.require(in, Long.BYTES, "commit.txnId");
+                yield new Command.CommitTransaction(in.readLong());
+            }
+            case Command.CODE_ROLLBACK_TRANSACTION -> {
+                WireFormat.require(in, Long.BYTES, "rollback.txnId");
+                yield new Command.RollbackTransaction(in.readLong());
+            }
+            case Command.CODE_QUEUE_STATS ->
+                    new Command.QueueStats(WireFormat.readString(in, "queueStats.queue"));
+            case Command.CODE_PING -> new Command.Ping();
+            default -> throw new ProtocolException("unknown command code 0x"
+                    + Integer.toHexString(type & 0xFF));
+        };
+        return new CommandEnvelope(correlationId, command);
+    }
+
+    /** Decodes one frame, length prefix already stripped. */
+    public static ResponseEnvelope decodeResponse(ByteBuf in) {
+        WireFormat.require(in, Protocol.HEADER_BYTES, "frame header");
+        byte type = in.readByte();
+        readAndCheckFlags(in);
+        int correlationId = in.readInt();
+
+        Response response = switch (type) {
+            case Response.CODE_CONNECTED -> {
+                WireFormat.require(in, Integer.BYTES, "connected.protocolVersion");
+                yield new Response.Connected(in.readInt(),
+                        WireFormat.readString(in, "connected.sessionId"));
+            }
+            case Response.CODE_OK -> new Response.Ok();
+            case Response.CODE_PUT_ACCEPTED -> {
+                WireFormat.require(in, Long.BYTES, "putAccepted.messageId");
+                yield new Response.PutAccepted(in.readLong());
+            }
+            case Response.CODE_DELIVERED -> {
+                WireFormat.require(in, Long.BYTES, "delivered.messageId");
+                long messageId = in.readLong();
+                String queue = WireFormat.readString(in, "delivered.queue");
+                WireFormat.require(in, 1 + Long.BYTES * 2 + Integer.BYTES, "delivered.header");
+                byte priority = in.readByte();
+                long enqueueTime = in.readLong();
+                long expiryTime = in.readLong();
+                int redeliveryCount = in.readInt();
+                Map<String, String> properties = WireFormat.readMap(in, "delivered.properties");
+                yield new Response.Delivered(messageId, queue, priority, enqueueTime, expiryTime,
+                        redeliveryCount, properties,
+                        WireFormat.readBytes(in, "delivered.body", Protocol.MAX_BODY_BYTES));
+            }
+            case Response.CODE_NO_MESSAGE -> new Response.NoMessage();
+            case Response.CODE_TRANSACTION_BEGUN -> {
+                WireFormat.require(in, Long.BYTES, "transactionBegun.txnId");
+                yield new Response.TransactionBegun(in.readLong());
+            }
+            case Response.CODE_STATS -> {
+                WireFormat.require(in, Integer.BYTES, "stats.count");
+                int count = in.readInt();
+                if (count < 0) {
+                    throw new ProtocolException("stats.count: negative count " + count);
+                }
+                List<Response.QueueDepth> queues = new ArrayList<>(Math.min(count, 1024));
+                for (int i = 0; i < count; i++) {
+                    String queue = WireFormat.readString(in, "stats.queue");
+                    WireFormat.require(in, 1 + Integer.BYTES * 2 + Long.BYTES * 2, "stats.counters");
+                    queues.add(new Response.QueueDepth(queue, WireFormat.readBoolean(in),
+                            in.readInt(), in.readInt(), in.readLong(), in.readLong()));
+                }
+                yield new Response.Stats(queues);
+            }
+            case Response.CODE_PONG -> new Response.Pong();
+            case Response.CODE_ERROR -> {
+                WireFormat.require(in, Integer.BYTES, "error.code");
+                yield new Response.Error(ErrorCode.fromWireValue(in.readInt()),
+                        WireFormat.readString(in, "error.message"));
+            }
+            default -> throw new ProtocolException("unknown response code 0x"
+                    + Integer.toHexString(type & 0xFF));
+        };
+        return new ResponseEnvelope(correlationId, response);
+    }
+
+    private static void readAndCheckFlags(ByteBuf in) {
+        byte flags = in.readByte();
+        if (flags != 0) {
+            // Reserved in version 1. Refusing unknown flags now keeps the option of giving them
+            // meaning later without an older server misreading a frame that relies on them.
+            throw new ProtocolException("flags must be zero in protocol version "
+                    + Protocol.VERSION + ", got 0x" + Integer.toHexString(flags & 0xFF));
+        }
+    }
+}

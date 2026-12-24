@@ -1,0 +1,305 @@
+package com.infymq.server;
+
+import com.infymq.core.QueueManager;
+import com.infymq.core.wal.WriteAheadLog;
+import com.infymq.protocol.Command;
+import com.infymq.protocol.ErrorCode;
+import com.infymq.protocol.Protocol;
+import com.infymq.protocol.Response;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * What each command means, tested without a socket in sight.
+ *
+ * <p>Keeping command semantics separable from the network is the point of
+ * {@link CommandHandler} having no Netty types in it; these tests are the payoff.
+ */
+class CommandHandlerTest {
+
+    private static final String ORDERS = "ORDERS";
+
+    @TempDir
+    Path tempDir;
+
+    private TestClock clock;
+    private QueueManager manager;
+    private CommandHandler handler;
+    private Session session;
+
+    @BeforeEach
+    void setUp() throws IOException {
+        clock = TestClock.startingAt(1_700_000_000_000L);
+        manager = QueueManager.open(tempDir, WriteAheadLog.Config.durable(), clock);
+        handler = new CommandHandler(manager);
+        session = new Session();
+    }
+
+    @AfterEach
+    void tearDown() throws IOException {
+        manager.close();
+    }
+
+    private static byte[] bytes(String text) {
+        return text.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private void connectAndDefineOrders() {
+        handler.handle(session, new Command.Connect(Protocol.VERSION, "test"));
+        handler.handle(session, new Command.DefineQueue(ORDERS, true, 5, "ORDERS.DLQ", 30_000L));
+    }
+
+    private static ErrorCode errorCodeOf(Response response) {
+        return assertInstanceOf(Response.Error.class, response).errorCode();
+    }
+
+    @Test
+    @DisplayName("a command before Connect is refused")
+    void refusesCommandsBeforeConnect() {
+        assertEquals(ErrorCode.NOT_CONNECTED, errorCodeOf(handler.handle(session, new Command.Ping())));
+        assertEquals(ErrorCode.NOT_CONNECTED,
+                errorCodeOf(handler.handle(session, new Command.Get(ORDERS))));
+    }
+
+    @Test
+    @DisplayName("Connect agrees the protocol version and opens the session")
+    void connectOpensTheSession() {
+        Response response = handler.handle(session, new Command.Connect(Protocol.VERSION, "reporting"));
+
+        Response.Connected connected = assertInstanceOf(Response.Connected.class, response);
+        assertEquals(Protocol.VERSION, connected.protocolVersion());
+        assertEquals(session.sessionId(), connected.sessionId());
+        assertTrue(session.isConnected());
+        assertEquals("reporting", session.clientId());
+    }
+
+    @Test
+    @DisplayName("a client asking for another protocol version is told which one this server speaks")
+    void refusesUnsupportedProtocolVersion() {
+        Response response = handler.handle(session, new Command.Connect(Protocol.VERSION + 1, "future"));
+
+        assertEquals(ErrorCode.UNSUPPORTED_VERSION, errorCodeOf(response));
+        assertTrue(((Response.Error) response).message().contains(String.valueOf(Protocol.VERSION)));
+    }
+
+    @Test
+    @DisplayName("connecting twice on one session is a protocol error")
+    void refusesSecondConnect() {
+        handler.handle(session, new Command.Connect(Protocol.VERSION, "a"));
+
+        assertEquals(ErrorCode.PROTOCOL_ERROR,
+                errorCodeOf(handler.handle(session, new Command.Connect(Protocol.VERSION, "b"))));
+    }
+
+    @Test
+    @DisplayName("put, get and acknowledge work end to end through the handler")
+    void putGetAcknowledge() {
+        connectAndDefineOrders();
+
+        Response put = handler.handle(session,
+                new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of("k", "v"), bytes("order-1")));
+        long messageId = assertInstanceOf(Response.PutAccepted.class, put).messageId();
+
+        Response got = handler.handle(session, new Command.Get(ORDERS));
+        Response.Delivered delivered = assertInstanceOf(Response.Delivered.class, got);
+        assertEquals(messageId, delivered.messageId());
+        assertEquals("order-1", new String(delivered.body(), StandardCharsets.UTF_8));
+        assertEquals(Map.of("k", "v"), delivered.properties());
+        assertEquals(1, session.leaseCount(), "the session must be recorded as holding the message");
+
+        assertInstanceOf(Response.Ok.class,
+                handler.handle(session, new Command.Ack(ORDERS, messageId, 0L)));
+        assertEquals(0, session.leaseCount());
+    }
+
+    @Test
+    @DisplayName("an empty queue answers NoMessage, which is not an error")
+    void emptyQueueAnswersNoMessage() {
+        connectAndDefineOrders();
+
+        assertInstanceOf(Response.NoMessage.class, handler.handle(session, new Command.Get(ORDERS)));
+    }
+
+    @Test
+    @DisplayName("an unknown queue is reported as such")
+    void reportsUnknownQueue() {
+        handler.handle(session, new Command.Connect(Protocol.VERSION, "test"));
+
+        assertEquals(ErrorCode.UNKNOWN_QUEUE,
+                errorCodeOf(handler.handle(session, new Command.Get("NO.SUCH.QUEUE"))));
+        assertEquals(ErrorCode.UNKNOWN_QUEUE, errorCodeOf(handler.handle(session,
+                new Command.Put("NO.SUCH.QUEUE", (byte) 4, 0L, 0L, Map.of(), bytes("x")))));
+    }
+
+    @Test
+    @DisplayName("defining a queue that exists is reported as such")
+    void reportsDuplicateQueue() {
+        connectAndDefineOrders();
+
+        assertEquals(ErrorCode.QUEUE_EXISTS, errorCodeOf(handler.handle(session,
+                new Command.DefineQueue(ORDERS, true, 5, "ORDERS.DLQ", 30_000L))));
+    }
+
+    @Test
+    @DisplayName("acknowledging after the lease lapsed gets its own error code")
+    void reportsLapsedLease() throws IOException {
+        connectAndDefineOrders();
+        long messageId = ((Response.PutAccepted) handler.handle(session,
+                new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of(), bytes("slow")))).messageId();
+        handler.handle(session, new Command.Get(ORDERS));
+
+        clock.advance(Duration.ofSeconds(31));
+        // Reclaim through housekeeping rather than another Get: a Get would reclaim the lapsed
+        // lease and then hand the very same message back to this session, which would make the
+        // acknowledgement below legitimately valid and prove nothing.
+        manager.runHousekeeping();
+
+        Response response = handler.handle(session, new Command.Ack(ORDERS, messageId, 0L));
+
+        assertEquals(ErrorCode.LEASE_LAPSED, errorCodeOf(response));
+        assertTrue(((Response.Error) response).message().contains("redelivery"),
+                "the client needs to know the work will be redone: " + response);
+    }
+
+    @Test
+    @DisplayName("a transaction commits its puts as one unit")
+    void transactionCommits() {
+        connectAndDefineOrders();
+        long txnId = ((Response.TransactionBegun) handler.handle(session,
+                new Command.BeginTransaction())).txnId();
+
+        handler.handle(session, new Command.Put(ORDERS, (byte) 4, 0L, txnId, Map.of(), bytes("a")));
+        handler.handle(session, new Command.Put(ORDERS, (byte) 4, 0L, txnId, Map.of(), bytes("b")));
+
+        assertInstanceOf(Response.NoMessage.class, handler.handle(session, new Command.Get(ORDERS)),
+                "uncommitted puts must not be deliverable");
+
+        assertInstanceOf(Response.Ok.class,
+                handler.handle(session, new Command.CommitTransaction(txnId)));
+        assertInstanceOf(Response.Delivered.class, handler.handle(session, new Command.Get(ORDERS)));
+    }
+
+    @Test
+    @DisplayName("a rolled back transaction leaves nothing behind")
+    void transactionRollsBack() {
+        connectAndDefineOrders();
+        long txnId = ((Response.TransactionBegun) handler.handle(session,
+                new Command.BeginTransaction())).txnId();
+        handler.handle(session, new Command.Put(ORDERS, (byte) 4, 0L, txnId, Map.of(), bytes("doomed")));
+
+        assertInstanceOf(Response.Ok.class,
+                handler.handle(session, new Command.RollbackTransaction(txnId)));
+        assertInstanceOf(Response.NoMessage.class, handler.handle(session, new Command.Get(ORDERS)));
+    }
+
+    @Test
+    @DisplayName("one session cannot use, commit or roll back another session's transaction")
+    void sessionsCannotTouchEachOthersTransactions() {
+        connectAndDefineOrders();
+        long txnId = ((Response.TransactionBegun) handler.handle(session,
+                new Command.BeginTransaction())).txnId();
+
+        Session intruder = new Session();
+        handler.handle(intruder, new Command.Connect(Protocol.VERSION, "intruder"));
+
+        assertEquals(ErrorCode.UNKNOWN_TRANSACTION, errorCodeOf(handler.handle(intruder,
+                new Command.Put(ORDERS, (byte) 4, 0L, txnId, Map.of(), bytes("x")))));
+        assertEquals(ErrorCode.UNKNOWN_TRANSACTION,
+                errorCodeOf(handler.handle(intruder, new Command.CommitTransaction(txnId))));
+        assertEquals(ErrorCode.UNKNOWN_TRANSACTION,
+                errorCodeOf(handler.handle(intruder, new Command.RollbackTransaction(txnId))));
+    }
+
+    @Test
+    @DisplayName("an unknown transaction and another session's are answered identically")
+    void doesNotRevealWhetherAnotherSessionsTransactionExists() {
+        connectAndDefineOrders();
+        long realTxnId = ((Response.TransactionBegun) handler.handle(session,
+                new Command.BeginTransaction())).txnId();
+
+        Session intruder = new Session();
+        handler.handle(intruder, new Command.Connect(Protocol.VERSION, "intruder"));
+
+        Response forReal = handler.handle(intruder, new Command.CommitTransaction(realTxnId));
+        Response forFictional = handler.handle(intruder, new Command.CommitTransaction(999_999L));
+
+        assertEquals(errorCodeOf(forReal), errorCodeOf(forFictional),
+                "the error code must not reveal which transaction ids are in use");
+    }
+
+    @Test
+    @DisplayName("a disconnecting session rolls back its transaction and returns its messages")
+    void disconnectReleasesEverythingTheSessionHeld() {
+        connectAndDefineOrders();
+        handler.handle(session, new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of(), bytes("held")));
+        handler.handle(session, new Command.Get(ORDERS));
+        long txnId = ((Response.TransactionBegun) handler.handle(session,
+                new Command.BeginTransaction())).txnId();
+        handler.handle(session, new Command.Put(ORDERS, (byte) 4, 0L, txnId, Map.of(), bytes("pending")));
+
+        handler.onDisconnect(session);
+
+        // The transactional put is gone, and the leased message is available again.
+        Session next = new Session();
+        handler.handle(next, new Command.Connect(Protocol.VERSION, "next"));
+        Response.Delivered redelivered = assertInstanceOf(Response.Delivered.class,
+                handler.handle(next, new Command.Get(ORDERS)));
+        assertEquals("held", new String(redelivered.body(), StandardCharsets.UTF_8));
+        assertEquals(1, redelivered.redeliveryCount(),
+                "the consumer that vanished counts as one failed attempt");
+        assertInstanceOf(Response.NoMessage.class, handler.handle(next, new Command.Get(ORDERS)),
+                "the uncommitted transactional put must not have survived the disconnect");
+        assertEquals(0, manager.openTransactionCount());
+    }
+
+    @Test
+    @DisplayName("statistics are reported for one queue and for all of them")
+    void reportsStatistics() {
+        connectAndDefineOrders();
+        handler.handle(session, new Command.DefineQueue("SCRATCH", false, 5, null, 30_000L));
+        handler.handle(session, new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of(), bytes("x")));
+
+        Response.Stats one = assertInstanceOf(Response.Stats.class,
+                handler.handle(session, new Command.QueueStats(ORDERS)));
+        assertEquals(1, one.queues().size());
+        assertEquals(1, one.queues().get(0).depth());
+        assertTrue(one.queues().get(0).persistent());
+
+        Response.Stats all = assertInstanceOf(Response.Stats.class,
+                handler.handle(session, new Command.QueueStats("")));
+        assertTrue(all.queues().size() >= 2, "every queue should be listed, got " + all.queues());
+
+        assertEquals(ErrorCode.UNKNOWN_QUEUE,
+                errorCodeOf(handler.handle(session, new Command.QueueStats("NO.SUCH.QUEUE"))));
+    }
+
+    @Test
+    @DisplayName("ping is answered without touching storage")
+    void pingIsAnswered() {
+        handler.handle(session, new Command.Connect(Protocol.VERSION, "test"));
+
+        assertInstanceOf(Response.Pong.class, handler.handle(session, new Command.Ping()));
+    }
+
+    @Test
+    @DisplayName("each session gets its own identifier")
+    void sessionsAreDistinct() {
+        Session other = new Session();
+
+        assertNotEquals(session.sessionId(), other.sessionId());
+    }
+}

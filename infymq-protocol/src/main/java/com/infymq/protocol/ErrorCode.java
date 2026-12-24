@@ -1,0 +1,69 @@
+package com.infymq.protocol;
+
+/**
+ * Why a request failed.
+ *
+ * <p>Codes are part of the wire contract and are never renumbered; a new failure mode gets a new
+ * code. Clients are expected to switch on the code and use the accompanying text only for logging,
+ * which is why the text is free-form and the code is not.
+ */
+public enum ErrorCode {
+
+    /** The frame could not be parsed, or broke a rule of the protocol. */
+    PROTOCOL_ERROR(1),
+
+    /** The client asked for a protocol version this server does not speak. */
+    UNSUPPORTED_VERSION(2),
+
+    /** A request arrived before the connection was established with a {@code Connect}. */
+    NOT_CONNECTED(3),
+
+    /** No queue of that name exists. */
+    UNKNOWN_QUEUE(4),
+
+    /** A queue of that name already exists. */
+    QUEUE_EXISTS(5),
+
+    /** No open transaction with that id belongs to this session. */
+    UNKNOWN_TRANSACTION(6),
+
+    /** The request was well formed but its values were not acceptable. */
+    INVALID_ARGUMENT(7),
+
+    /** The broker failed while handling a valid request. */
+    INTERNAL_ERROR(8),
+
+    /** The broker could not make the change durable; the request did not take effect. */
+    STORAGE_FAILURE(9),
+
+    /**
+     * The lease had already lapsed, so the acknowledgement had no effect and the message has been
+     * handed to another consumer.
+     *
+     * <p>Its own code because the client's correct response is specific: the work it just finished
+     * will be done again by somebody else, which it may need to account for, and no amount of
+     * retrying this acknowledgement will change that.
+     */
+    LEASE_LAPSED(10);
+
+    private final int wireValue;
+
+    ErrorCode(int wireValue) {
+        this.wireValue = wireValue;
+    }
+
+    public int wireValue() {
+        return wireValue;
+    }
+
+    public static ErrorCode fromWireValue(int wireValue) {
+        for (ErrorCode code : values()) {
+            if (code.wireValue == wireValue) {
+                return code;
+            }
+        }
+        // An unknown code from a newer server is reported rather than guessed at, but must not stop
+        // the client from reading the rest of the stream.
+        return INTERNAL_ERROR;
+    }
+}
