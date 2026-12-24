@@ -1,0 +1,645 @@
+package com.infymq.client;
+
+import com.infymq.client.internal.ClientChannelHandler;
+import com.infymq.client.internal.CommandFrameEncoder;
+import com.infymq.client.internal.PendingRequests;
+import com.infymq.client.internal.ResponseFrameDecoder;
+import com.infymq.protocol.Command;
+import com.infymq.protocol.FrameCodec;
+import com.infymq.protocol.Protocol;
+import com.infymq.protocol.Response;
+import io.netty.bootstrap.Bootstrap;
+import io.netty.channel.Channel;
+import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelInitializer;
+import io.netty.channel.ChannelOption;
+import io.netty.channel.EventLoopGroup;
+import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.nio.NioIoHandler;
+import io.netty.channel.socket.SocketChannel;
+import io.netty.channel.socket.nio.NioSocketChannel;
+
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+
+/**
+ * A connection to an INFYMQ broker.
+ *
+ * <p>Thread safe, and meant to be shared. One client holds one TCP connection and pipelines over
+ * it, so a pool of clients is usually the wrong shape; a pool of threads sharing one client is the
+ * right one.
+ *
+ * <pre>{@code
+ * try (InfyMqClient client = InfyMqClient.connect(ClientConfig.of("localhost", 7999, "orders"))) {
+ *     client.defineQueue(QueueDefinition.persistent("ORDERS"));
+ *     client.put("ORDERS", "order-4711");
+ *
+ *     InfyMqMessage message = client.receive("ORDERS", Duration.ofSeconds(5)).orElseThrow();
+ *     process(message);
+ *     client.acknowledge(message);
+ * }
+ * }</pre>
+ *
+ * <h2>Reconnection restores the connection, not the session</h2>
+ *
+ * <p>When the connection drops, the broker immediately rolls back this session's open transactions
+ * and returns the messages it was holding. Reconnecting gets a <em>new</em> session, so a
+ * transaction or a received message from before the drop refers to work the broker has already
+ * undone.
+ *
+ * <p>Rather than let that pass silently, every connection is numbered, and using a stale
+ * transaction or message raises {@link SessionLostException}. The alternative — committing a
+ * transaction that no longer exists, or acknowledging a message another consumer is already working
+ * on — fails quietly, which is far worse.
+ */
+public final class InfyMqClient implements AutoCloseable {
+
+    private static final Logger LOG = Logger.getLogger(InfyMqClient.class.getName());
+
+    /** How often {@link #receive} asks again while waiting. */
+    private static final Duration POLL_MINIMUM = Duration.ofMillis(10);
+    private static final Duration POLL_MAXIMUM = Duration.ofMillis(250);
+
+    private final ClientConfig config;
+    private final EventLoopGroup group;
+    private final ScheduledExecutorService reconnector;
+    private final PendingRequests pending = new PendingRequests();
+    private final AtomicInteger correlationIds = new AtomicInteger(1);
+    private final AtomicLong sessionEpoch = new AtomicLong();
+    private final Object connectionLock = new Object();
+
+    private volatile Channel channel;
+    private volatile String sessionId;
+    private volatile boolean closed;
+    private volatile boolean reconnecting;
+
+    private InfyMqClient(ClientConfig config) {
+        this.config = config;
+        this.group = new MultiThreadIoEventLoopGroup(config.ioThreads(), NioIoHandler.newFactory());
+        this.reconnector = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "infymq-client-reconnect");
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
+    /**
+     * Connects and completes the handshake.
+     *
+     * <p>Returns only once the broker has agreed the protocol version, so a client handed back is
+     * one that is ready to use.
+     */
+    public static InfyMqClient connect(ClientConfig config) {
+        InfyMqClient client = new InfyMqClient(config);
+        try {
+            client.openConnection();
+        } catch (RuntimeException e) {
+            client.shutdownPools();
+            throw e;
+        }
+        return client;
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Connection
+    // ----------------------------------------------------------------------------------------
+
+    private void openConnection() {
+        Bootstrap bootstrap = new Bootstrap()
+                .group(group)
+                .channel(NioSocketChannel.class)
+                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, (int) config.connectTimeout().toMillis())
+                // A request/response protocol must not wait on Nagle's algorithm; that would add
+                // latency to every command.
+                .option(ChannelOption.TCP_NODELAY, true)
+                .option(ChannelOption.SO_KEEPALIVE, true)
+                .handler(new ChannelInitializer<SocketChannel>() {
+                    @Override
+                    protected void initChannel(SocketChannel socketChannel) {
+                        socketChannel.pipeline()
+                                .addLast("frameDecoder", new ResponseFrameDecoder())
+                                .addLast("frameEncoder", new CommandFrameEncoder())
+                                .addLast("client", new ClientChannelHandler(
+                                        pending, InfyMqClient.this::onDisconnect));
+                    }
+                });
+
+        ChannelFuture connectFuture = bootstrap.connect(config.host(), config.port());
+        if (!connectFuture.awaitUninterruptibly(config.connectTimeout().toMillis(), TimeUnit.MILLISECONDS)) {
+            connectFuture.cancel(true);
+            throw new ConnectionException("timed out connecting to " + config.host() + ":" + config.port()
+                    + " after " + config.connectTimeout());
+        }
+        if (!connectFuture.isSuccess()) {
+            throw new ConnectionException("could not connect to " + config.host() + ":" + config.port(),
+                    connectFuture.cause());
+        }
+
+        Channel newChannel = connectFuture.channel();
+        // The handshake goes over the new channel directly: the client is not "connected" until the
+        // broker has agreed a version, so it must not go through the normal send path, which waits
+        // for exactly that.
+        Response response = sendOn(newChannel, new Command.Connect(Protocol.VERSION, config.clientId()));
+        if (response instanceof Response.Error error) {
+            newChannel.close().awaitUninterruptibly();
+            throw new BrokerException(error.errorCode(), "handshake refused: " + error.message());
+        }
+        if (!(response instanceof Response.Connected connected)) {
+            newChannel.close().awaitUninterruptibly();
+            throw new ConnectionException("expected a handshake answer, got " + response);
+        }
+
+        synchronized (connectionLock) {
+            channel = newChannel;
+            sessionId = connected.sessionId();
+            sessionEpoch.incrementAndGet();
+            reconnecting = false;
+            connectionLock.notifyAll();
+        }
+        LOG.fine(() -> "connected to " + config.host() + ":" + config.port()
+                + " as session " + connected.sessionId());
+    }
+
+    private void onDisconnect(Throwable cause) {
+        synchronized (connectionLock) {
+            channel = null;
+            sessionId = null;
+        }
+        if (closed || !config.reconnectPolicy().enabled()) {
+            return;
+        }
+        synchronized (connectionLock) {
+            if (reconnecting) {
+                return;
+            }
+            reconnecting = true;
+        }
+        LOG.fine(() -> "connection lost (" + cause.getMessage() + "); reconnecting");
+        scheduleReconnect(1);
+    }
+
+    private void scheduleReconnect(int attempt) {
+        if (closed) {
+            return;
+        }
+        Duration backoff = config.reconnectPolicy().backoffFor(attempt);
+        reconnector.schedule(() -> {
+            if (closed) {
+                return;
+            }
+            try {
+                openConnection();
+                LOG.info(() -> "reconnected to " + config.host() + ":" + config.port()
+                        + " after " + attempt + " attempt(s)");
+            } catch (RuntimeException e) {
+                if (config.reconnectPolicy().shouldRetry(attempt)) {
+                    LOG.fine(() -> "reconnect attempt " + attempt + " failed: " + e.getMessage());
+                    scheduleReconnect(attempt + 1);
+                } else {
+                    LOG.log(Level.WARNING, "giving up reconnecting after " + attempt + " attempt(s)", e);
+                    synchronized (connectionLock) {
+                        reconnecting = false;
+                        connectionLock.notifyAll();
+                    }
+                }
+            }
+        }, backoff.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * The channel to send on, waiting for a reconnection in progress.
+     *
+     * <p>Waiting rather than failing at once is what makes a brief network blip invisible to a
+     * caller. Waiting forever would not be: the wait is bounded by the connect timeout, after which
+     * the caller is told plainly that there is no connection.
+     */
+    private Channel requireChannel() {
+        if (closed) {
+            throw new IllegalStateException("this client is closed");
+        }
+        Channel current = channel;
+        if (current != null && current.isActive()) {
+            return current;
+        }
+        if (!config.reconnectPolicy().enabled()) {
+            throw new ConnectionException("not connected to " + config.host() + ":" + config.port());
+        }
+
+        long deadline = System.nanoTime() + config.connectTimeout().toNanos();
+        synchronized (connectionLock) {
+            while (channel == null || !channel.isActive()) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0 || closed || !reconnecting) {
+                    break;
+                }
+                try {
+                    connectionLock.wait(Math.max(1, remaining / 1_000_000));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new ConnectionException("interrupted while waiting for a connection", e);
+                }
+            }
+            Channel reconnected = channel;
+            if (reconnected != null && reconnected.isActive()) {
+                return reconnected;
+            }
+        }
+        throw new ConnectionException("no connection to " + config.host() + ":" + config.port()
+                + " after waiting " + config.connectTimeout());
+    }
+
+    /** Whether there is a usable connection right now. */
+    public boolean isConnected() {
+        Channel current = channel;
+        return !closed && current != null && current.isActive();
+    }
+
+    /** The broker's id for the current session, if connected. */
+    public Optional<String> sessionId() {
+        return Optional.ofNullable(sessionId);
+    }
+
+    /**
+     * Which connection this client is on, counted from one and incremented by every reconnection.
+     *
+     * <p>Exposed so a caller can detect that a reconnection happened between two operations, rather
+     * than having to infer it from a {@link SessionLostException}.
+     */
+    public long sessionEpoch() {
+        return sessionEpoch.get();
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Sending
+    // ----------------------------------------------------------------------------------------
+
+    private int nextCorrelationId() {
+        // Never zero: the broker uses zero for errors about a frame it could not read, and those
+        // must not be mistaken for an answer to a real request.
+        return correlationIds.updateAndGet(id -> id == Integer.MAX_VALUE ? 1 : id + 1);
+    }
+
+    /**
+     * Sends a command and returns the answer without interpreting it.
+     *
+     * <p>The escape hatch: anything the typed methods do not cover, and the way to pipeline
+     * explicitly. An {@link Response.Error} is returned rather than thrown.
+     */
+    public CompletableFuture<Response> sendAsync(Command command) {
+        Channel target = requireChannel();
+        return sendAsyncOn(target, command);
+    }
+
+    private CompletableFuture<Response> sendAsyncOn(Channel target, Command command) {
+        int correlationId = nextCorrelationId();
+        CompletableFuture<Response> answer = pending.register(correlationId);
+        target.writeAndFlush(new FrameCodec.CommandEnvelope(correlationId, command))
+                .addListener(write -> {
+                    if (!write.isSuccess()) {
+                        pending.forget(correlationId);
+                        answer.completeExceptionally(new ConnectionException(
+                                "could not send " + command.getClass().getSimpleName(), write.cause()));
+                    }
+                });
+        return answer;
+    }
+
+    private Response sendOn(Channel target, Command command) {
+        int correlationId = nextCorrelationId();
+        CompletableFuture<Response> answer = pending.register(correlationId);
+        target.writeAndFlush(new FrameCodec.CommandEnvelope(correlationId, command))
+                .addListener(write -> {
+                    if (!write.isSuccess()) {
+                        pending.forget(correlationId);
+                        answer.completeExceptionally(new ConnectionException(
+                                "could not send " + command.getClass().getSimpleName(), write.cause()));
+                    }
+                });
+        return await(answer, correlationId, command);
+    }
+
+    private Response send(Command command) {
+        return sendOn(requireChannel(), command);
+    }
+
+    private Response await(CompletableFuture<Response> answer, int correlationId, Command command) {
+        try {
+            return answer.get(config.requestTimeout().toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            pending.forget(correlationId);
+            throw new RequestTimeoutException(command.getClass().getSimpleName()
+                    + " was not answered within " + config.requestTimeout()
+                    + "; it may or may not have been applied");
+        } catch (ExecutionException e) {
+            throw unwrap(e.getCause(), command);
+        } catch (InterruptedException e) {
+            pending.forget(correlationId);
+            Thread.currentThread().interrupt();
+            throw new InfyMqException("interrupted waiting for an answer to "
+                    + command.getClass().getSimpleName(), e);
+        }
+    }
+
+    private static RuntimeException unwrap(Throwable cause, Command command) {
+        if (cause instanceof InfyMqException alreadyOurs) {
+            return alreadyOurs;
+        }
+        return new ConnectionException("failed to send " + command.getClass().getSimpleName(), cause);
+    }
+
+    /** Returns the response if it is the expected type, and throws a typed exception otherwise. */
+    private static <T extends Response> T expect(Response response, Class<T> expected) {
+        if (expected.isInstance(response)) {
+            return expected.cast(response);
+        }
+        if (response instanceof Response.Error error) {
+            throw new BrokerException(error.errorCode(), error.message());
+        }
+        throw new InfyMqException("expected " + expected.getSimpleName() + " but the broker sent "
+                + response.getClass().getSimpleName());
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Queues
+    // ----------------------------------------------------------------------------------------
+
+    /**
+     * Creates a queue.
+     *
+     * @throws BrokerException with {@link com.infymq.protocol.ErrorCode#QUEUE_EXISTS} if it is
+     *                         already there
+     */
+    public void defineQueue(QueueDefinition definition) {
+        expect(send(new Command.DefineQueue(
+                definition.name(),
+                definition.persistent(),
+                definition.maxRedelivery(),
+                definition.deadLetterQueue(),
+                definition.visibilityTimeout().toMillis())), Response.Ok.class);
+    }
+
+    /**
+     * Creates a queue, and says nothing if it already exists.
+     *
+     * <p>For start-up code that wants the queue to be there and does not care who created it.
+     *
+     * @return true if this call created it
+     */
+    public boolean defineQueueIfAbsent(QueueDefinition definition) {
+        try {
+            defineQueue(definition);
+            return true;
+        } catch (BrokerException e) {
+            if (e.errorCode() == com.infymq.protocol.ErrorCode.QUEUE_EXISTS) {
+                return false;
+            }
+            throw e;
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Producing
+    // ----------------------------------------------------------------------------------------
+
+    /** Sends a UTF-8 string with default options. */
+    public long put(String queue, String body) {
+        return put(queue, body.getBytes(StandardCharsets.UTF_8), PutOptions.defaults());
+    }
+
+    /** Sends a message with default options. */
+    public long put(String queue, byte[] body) {
+        return put(queue, body, PutOptions.defaults());
+    }
+
+    /**
+     * Sends a message.
+     *
+     * <p>On a persistent queue this returns only once the broker has the message on stable storage.
+     *
+     * @return the broker-assigned message id
+     */
+    public long put(String queue, byte[] body, PutOptions options) {
+        return expect(send(toPutCommand(queue, body, options, Command.NO_TRANSACTION)),
+                Response.PutAccepted.class).messageId();
+    }
+
+    /**
+     * Sends a message without waiting for the broker to confirm it.
+     *
+     * <p>The way to pipeline a batch: send many, then wait on all the futures. Note that the future
+     * completing is still what makes the message durable — this defers the wait, it does not skip
+     * it.
+     *
+     * <p>A refusal arrives as a {@link BrokerException} wrapped by {@link CompletableFuture}'s own
+     * conventions: {@code CompletionException} from {@code join()} and {@code ExecutionException}
+     * from {@code get()}. That wrapping is the JDK's, not this library's, so a caller wanting the
+     * typed exception should unwrap the cause.
+     */
+    public CompletableFuture<Long> putAsync(String queue, byte[] body, PutOptions options) {
+        return sendAsync(toPutCommand(queue, body, options, Command.NO_TRANSACTION))
+                .thenApply(response -> expect(response, Response.PutAccepted.class).messageId());
+    }
+
+    static Command.Put toPutCommand(String queue, byte[] body, PutOptions options, long txnId) {
+        return new Command.Put(queue, (byte) options.priority(),
+                options.timeToLive().toMillis(), txnId, options.properties(), body);
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Consuming
+    // ----------------------------------------------------------------------------------------
+
+    /**
+     * Takes the next message, or returns empty at once if the queue has nothing ready.
+     *
+     * <p>The message is leased to this client until it is acknowledged or the lease lapses.
+     */
+    public Optional<InfyMqMessage> get(String queue) {
+        Response response = send(new Command.Get(queue));
+        if (response instanceof Response.NoMessage) {
+            return Optional.empty();
+        }
+        return Optional.of(toMessage(expect(response, Response.Delivered.class)));
+    }
+
+    /**
+     * Waits up to {@code timeout} for a message.
+     *
+     * <p>Implemented by asking repeatedly, backing off between attempts. The protocol has no
+     * long-poll yet, so this is honest about being a poll rather than pretending to be a
+     * subscription; when the broker grows a waiting {@code Get}, this method's contract will not
+     * change, only its cost.
+     */
+    public Optional<InfyMqMessage> receive(String queue, Duration timeout) {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        long waitMillis = POLL_MINIMUM.toMillis();
+
+        while (true) {
+            Optional<InfyMqMessage> message = get(queue);
+            if (message.isPresent()) {
+                return message;
+            }
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) {
+                return Optional.empty();
+            }
+            long sleepFor = Math.min(waitMillis, Math.max(1, remaining / 1_000_000));
+            try {
+                Thread.sleep(sleepFor);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return Optional.empty();
+            }
+            waitMillis = Math.min(POLL_MAXIMUM.toMillis(), waitMillis * 2);
+        }
+    }
+
+    /**
+     * Confirms a message is handled, so the broker may forget it.
+     *
+     * @throws SessionLostException if the client reconnected since the message arrived, in which
+     *                              case the broker has already returned it for redelivery
+     * @throws BrokerException      with {@link com.infymq.protocol.ErrorCode#LEASE_LAPSED} if the
+     *                              lease ran out and another consumer has the message
+     */
+    public void acknowledge(InfyMqMessage message) {
+        requireSameSession(message);
+        expect(send(new Command.Ack(message.queue(), message.id(), Command.NO_TRANSACTION)),
+                Response.Ok.class);
+    }
+
+    /** Gives a message back unhandled, for redelivery or dead-lettering. */
+    public void negativeAcknowledge(InfyMqMessage message) {
+        requireSameSession(message);
+        expect(send(new Command.Nack(message.queue(), message.id())), Response.Ok.class);
+    }
+
+    private void requireSameSession(InfyMqMessage message) {
+        long current = sessionEpoch.get();
+        if (message.sessionEpoch() != current) {
+            throw new SessionLostException("message " + message.id() + " on " + message.queue()
+                    + " arrived on an earlier connection (session " + message.sessionEpoch()
+                    + ", now " + current + "); the broker returned it for redelivery when that "
+                    + "connection dropped, so acknowledging it now would acknowledge nothing");
+        }
+    }
+
+    InfyMqMessage toMessage(Response.Delivered delivered) {
+        return new InfyMqMessage(delivered.messageId(), delivered.queue(), delivered.priority(),
+                delivered.enqueueTime(), delivered.expiryTime(), delivered.redeliveryCount(),
+                delivered.properties(), delivered.body(), sessionEpoch.get());
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Transactions
+    // ----------------------------------------------------------------------------------------
+
+    /**
+     * Begins a transaction, whose puts and acknowledgements take effect together or not at all.
+     *
+     * <p>The returned handle is {@link AutoCloseable} and rolls back if it is closed without being
+     * resolved, so a transaction cannot be left open by an early return or a thrown exception.
+     */
+    public ClientTransaction beginTransaction() {
+        Response.TransactionBegun begun = expect(send(new Command.BeginTransaction()),
+                Response.TransactionBegun.class);
+        return new ClientTransaction(this, begun.txnId(), sessionEpoch.get());
+    }
+
+    // Package-private hooks for ClientTransaction, so transaction state stays in one place.
+
+    Response sendForTransaction(Command command) {
+        return send(command);
+    }
+
+    static <T extends Response> T expectFor(Response response, Class<T> expected) {
+        return expect(response, expected);
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Monitoring
+    // ----------------------------------------------------------------------------------------
+
+    /** Statistics for every queue the broker knows about. */
+    public List<QueueStatistics> queueStatistics() {
+        Response.Stats stats = expect(send(new Command.QueueStats("")), Response.Stats.class);
+        List<QueueStatistics> result = new ArrayList<>(stats.queues().size());
+        for (Response.QueueDepth depth : stats.queues()) {
+            result.add(toStatistics(depth));
+        }
+        return List.copyOf(result);
+    }
+
+    /** Statistics for one queue. */
+    public QueueStatistics queueStatistics(String queue) {
+        Response.Stats stats = expect(send(new Command.QueueStats(queue)), Response.Stats.class);
+        if (stats.queues().isEmpty()) {
+            throw new InfyMqException("the broker reported no statistics for queue " + queue);
+        }
+        return toStatistics(stats.queues().get(0));
+    }
+
+    private static QueueStatistics toStatistics(Response.QueueDepth depth) {
+        return new QueueStatistics(depth.queue(), depth.persistent(), depth.depth(),
+                depth.inFlight(), depth.totalEnqueued(), depth.totalAcknowledged());
+    }
+
+    /** Checks the broker is answering. */
+    public void ping() {
+        expect(send(new Command.Ping()), Response.Pong.class);
+    }
+
+    /** How many requests have been sent but not yet answered. */
+    public int outstandingRequests() {
+        return pending.outstanding();
+    }
+
+    // ----------------------------------------------------------------------------------------
+
+    /**
+     * Closes the connection.
+     *
+     * <p>Anything still outstanding fails rather than hanging, and any open transaction is rolled
+     * back by the broker when it sees the connection go.
+     */
+    @Override
+    public void close() {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        synchronized (connectionLock) {
+            connectionLock.notifyAll();
+        }
+        Channel current = channel;
+        if (current != null) {
+            current.close().awaitUninterruptibly(2, TimeUnit.SECONDS);
+        }
+        pending.failAll(new ConnectionException("the client was closed"));
+        shutdownPools();
+    }
+
+    private void shutdownPools() {
+        reconnector.shutdownNow();
+        group.shutdownGracefully(0, 2, TimeUnit.SECONDS);
+    }
+
+    @Override
+    public String toString() {
+        return "InfyMqClient[" + config.host() + ":" + config.port()
+                + ", connected=" + isConnected() + ", session=" + sessionEpoch.get() + "]";
+    }
+}

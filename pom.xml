@@ -16,6 +16,7 @@
     <module>infymq-core</module>
     <module>infymq-protocol</module>
     <module>infymq-server</module>
+    <module>infymq-client</module>
   </modules>
 
   <properties>
@@ -42,6 +43,11 @@
       <dependency>
         <groupId>com.infymq</groupId>
         <artifactId>infymq-protocol</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>com.infymq</groupId>
+        <artifactId>infymq-server</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>

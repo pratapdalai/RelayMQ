@@ -25,7 +25,14 @@ needing exactly-once deduplicate on `Message.id()`, which is stable across redel
 ## Design
 
 ```
-  client ──TCP──>  InfyMqServer            infymq-server
+  application
+       |
+  InfyMqClient / ClientTransaction                         infymq-client
+  reconnection, correlation, session epoch
+       |
+      TCP
+       v
+                   InfyMqServer            infymq-server
                    acceptors / IO / broker pools
                          |
                    CommandFrameDecoder  ──  FrameCodec    infymq-protocol
@@ -165,7 +172,82 @@ Every default is the one that cannot lose a message or expose a queue by acciden
 loopback exposes an unauthenticated broker** — there is no TLS, authentication or authorization yet,
 so that bind logs a warning and should wait for milestone 4.
 
-## Using it
+## Using the client
+
+```java
+ClientConfig config = ClientConfig.of("localhost", 7999, "orders-service");
+
+try (InfyMqClient client = InfyMqClient.connect(config)) {
+    client.defineQueueIfAbsent(QueueDefinition.persistent("ORDERS"));
+
+    // Durable on return.
+    client.put("ORDERS", "order-4711");
+
+    // Wait up to five seconds for work.
+    InfyMqMessage order = client.receive("ORDERS", Duration.ofSeconds(5)).orElseThrow();
+    process(order);
+    client.acknowledge(order);
+
+    // Consume one message and produce another as a single atomic step.
+    try (ClientTransaction txn = client.beginTransaction()) {
+        InfyMqMessage next = client.get("ORDERS").orElseThrow();
+        txn.acknowledge(next);
+        txn.put("SHIPPING", shipmentFor(next));
+        txn.commit();
+    }
+}
+```
+
+One client holds one connection and pipelines over it, and is safe to share between threads. A pool
+of threads sharing one client is the right shape; a pool of clients usually is not.
+
+`ClientTransaction` is `AutoCloseable` and **rolls back when closed unresolved**, so an early return
+or a thrown exception cannot strand messages. Committing has to be said explicitly — which is the
+right way round, since forgetting to commit loses work that was never promised, while forgetting to
+roll back hides messages from every other consumer.
+
+### Reconnection restores the connection, not the session
+
+This is the part worth reading before using the client in anger. When a connection drops, the broker
+**immediately** rolls back that session's open transactions and returns the messages it was holding.
+Reconnecting gets a *new* session, so a transaction or a received message from before the drop refers
+to work the broker has already undone.
+
+The client numbers every connection and refuses to pretend otherwise:
+
+```
+refused  stale ack: message 3 on ORDERS arrived on an earlier connection (session 1, now 2);
+         the broker returned it for redelivery when that connection dropped, so acknowledging
+         it now would acknowledge nothing
+```
+
+The alternative — committing a transaction that no longer exists, or acknowledging a message another
+consumer is already working on — fails silently, which is far worse than a `SessionLostException`.
+
+### What a failed `put` does not tell you
+
+If `put` throws `ConnectionException` or `RequestTimeoutException`, the message **may or may not**
+have been stored. The connection broke between sending and reading the answer, and nothing on the
+client can tell which side of the broker's `fsync` that happened on.
+
+A blind retry risks a duplicate; giving up risks losing the message. There is no third option without
+an idempotency key the broker can deduplicate on, which the protocol does not yet carry. Until it
+does, a producer that can tolerate neither should use a transaction: a commit that was not
+acknowledged was not applied.
+
+### Exceptions
+
+Unchecked, and typed so a caller can branch without reading messages. JMS made these checked, and the
+result in practice is a great deal of code that catches and swallows.
+
+| Type | Means |
+|---|---|
+| `BrokerException` | The broker understood and refused. Carries the wire `ErrorCode`. |
+| `ConnectionException` | The transport failed, or there was no connection. |
+| `RequestTimeoutException` | The broker did not answer in time. |
+| `SessionLostException` | A reconnection invalidated this transaction or message. |
+
+## Using the core directly
 
 ```java
 try (QueueManager manager = QueueManager.open(Path.of("data/qm1"))) {
@@ -189,7 +271,8 @@ try (QueueManager manager = QueueManager.open(Path.of("data/qm1"))) {
 ```
 
 Call `runHousekeeping()` on a timer to reclaim lapsed leases and drop expired messages. It takes
-the clock as a constructor argument so tests drive expiry exactly instead of sleeping.
+the clock as a constructor argument so tests drive expiry exactly instead of sleeping. Embedding the
+core like this skips the protocol entirely; most applications want `infymq-client` instead.
 
 ## Building
 
@@ -221,16 +304,16 @@ log, so reopening after one proves very little; reopening after a kill proves th
 
 ## Roadmap
 
-Milestones 1 and 2 are complete. In dependency order:
+Milestones 1 to 3 are complete. In dependency order:
 
-3. **Client library.** A Java client over the protocol — connection handling, reconnection,
-   pipelining — then a JMS 3.0 provider on top of it, which is what gets INFYMQ into existing
-   enterprise applications. The only client today is the blocking one in the server's tests.
-4. **Security.** TLS, authentication, and per-queue authorization. Needed before the broker is bound
+4. **JMS 3.0 provider.** `ConnectionFactory`, `Session`, `MessageProducer` and `MessageConsumer` over
+   `infymq-client`, which is what gets INFYMQ into existing enterprise applications without them
+   rewriting anything. Wants a long-polling `Get` first, so `MessageConsumer.receive()` is not a spin.
+5. **Security.** TLS, authentication, and per-queue authorization. Needed before the broker is bound
    anywhere but loopback, and the reason the default bind is what it is.
-5. **Operations.** Admin CLI and a control-plane API over the queue statistics already collected;
+6. **Operations.** Admin CLI and a control-plane API over the queue statistics already collected;
    log pruning once every message in a segment has been acknowledged.
-6. **Availability.** Replication and failover. This is the largest piece and is why the log was
+7. **Availability.** Replication and failover. This is the largest piece and is why the log was
    built as an ordered, segmented, replayable sequence from the start.
 
 ### Known limits
