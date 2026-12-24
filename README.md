@@ -2,10 +2,11 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 4** it has a durable core, a binary wire protocol with a Netty listener, a Java
-client, and a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
-without being rewritten. There is no security, clustering or admin console yet; see
-[Roadmap](#roadmap). It is not wire-compatible with IBM MQ and does not try to be.
+Through **milestone 5** it has a durable core, a binary wire protocol with a Netty listener, a Java
+client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
+without being rewritten — and TLS, authentication and per-queue authorization. There is no
+clustering or admin console yet; see [Roadmap](#roadmap). It is not wire-compatible with IBM MQ and
+does not try to be.
 
 ## What it guarantees today
 
@@ -17,6 +18,9 @@ without being rewritten. There is no security, clustering or admin console yet; 
   not at all, across a crash as well as in normal running.
 - **Bounded poison messages.** A message that repeatedly fails is moved to a dead letter queue
   rather than retried forever, and its backout count is not reset by a restart.
+- **Nothing is permitted that was not granted.** A queue operation is refused unless a policy rule
+  covers the caller's role, the queue and the operation. There are no deny rules to reason about and
+  no ordering: the answer is yes only if something said yes.
 
 It is at-least-once rather than exactly-once on purpose. A consumer can die between doing its work
 and acknowledging it, and no broker can tell that apart from dying before doing the work. Consumers
@@ -32,17 +36,22 @@ needing exactly-once deduplicate on `Message.id()`, which is stable across redel
        |
   InfyMqClient / ClientTransaction                         infymq-client
   reconnection, correlation, session epoch
+  SslContext: trust, hostname verification
        |
-      TCP
+      TLS over TCP
        v
                    InfyMqServer            infymq-server
                    acceptors / IO / broker pools
                          |
+                   SslHandler                              (first in the pipeline)
+                         |
                    CommandFrameDecoder  ──  FrameCodec    infymq-protocol
-                   BrokerChannelHandler      Command/Response
+                   BrokerChannelHandler      Command/Response/Credentials
                          |
-                   CommandHandler + Session
-                         |
+                   CommandHandler + Session(principal)
+                         |         |
+                         |    Authenticator + AccessPolicy  server.security
+                         |    PBKDF2 user file, role rules
                          v
                       QueueManager                        infymq-core
              (one lock, log-before-apply, recovery)
@@ -125,7 +134,7 @@ Response codes have the high bit set, so a captured frame is obviously a request
 
 | Command | Answer |
 |---|---|
-| `Connect` | `Connected`, or `Error(UNSUPPORTED_VERSION)` |
+| `Connect(version, clientId, credentials)` | `Connected`, or `Error(UNSUPPORTED_VERSION / AUTHENTICATION_FAILED / TLS_REQUIRED)` |
 | `DefineQueue` | `Ok`, or `Error(QUEUE_EXISTS)` |
 | `Put` | `PutAccepted(messageId)` |
 | `Get(queue, waitMillis)` | `Delivered`, or `NoMessage` once the wait runs out |
@@ -137,7 +146,16 @@ Response codes have the high bit set, so a captured frame is obviously a request
 
 Rules worth stating:
 
-- **`Connect` comes first.** Anything before it is refused with `NOT_CONNECTED`.
+- **`Connect` comes first, and carries the credentials.** Anything before it is refused with
+  `NOT_CONNECTED`. The credentials travel in the first command rather than in a handshake of their
+  own, so there is no window in which a connection exists with no identity attached to it.
+- **A refused handshake is answered, then dropped.** The client is told why — a dropped connection
+  is indistinguishable from a network fault, and a client that cannot tell them apart retries
+  forever — and then the connection closes, which makes each guess cost a TCP connection and a TLS
+  handshake.
+- **Every queue operation is authorized before the queue is looked up.** `NOT_AUTHORIZED` is
+  returned without checking whether the queue exists, so the difference between it and
+  `UNKNOWN_QUEUE` cannot be used as a directory of the broker's queues.
 - **Transactions belong to a connection.** One client cannot commit, roll back or write to another's
   transaction. An id belonging to another session and an id that never existed are answered
   identically, so transaction ids cannot be probed for.
@@ -178,11 +196,18 @@ java -cp "infymq-server/target/classes:infymq-protocol/target/classes:infymq-cor
   --sync POLICY   ALWAYS | INTERVAL | NEVER (default: ALWAYS)
 ```
 
-Every default is the one that cannot lose a message or expose a queue by accident. **Binding beyond
-loopback exposes an unauthenticated broker** — there is no TLS, authentication or authorization yet,
-so that bind logs a warning and should wait for milestone 5.
+Every default is the one that cannot lose a message or expose a queue by accident. Binding beyond
+loopback is **refused** unless `--users` and `--policy` are given; see [Security](#security) for the
+flags and for the other configurations the broker will not start with.
 
 ## Using the client
+
+```java
+// Against a secured broker.
+ClientConfig config = ClientConfig.of("broker.internal", 7999, "orders-service")
+        .withTls(ClientTlsConfig.trusting(Path.of("ca.crt")))   // or .systemTrust()
+        .withCredentials("warehouse", password);                 // char[], wiped by the caller
+```
 
 ```java
 ClientConfig config = ClientConfig.of("localhost", 7999, "orders-service");
@@ -257,6 +282,11 @@ result in practice is a great deal of code that catches and swallows.
 | `RequestTimeoutException` | The broker did not answer in time. |
 | `SessionLostException` | A reconnection invalidated this transaction or message. |
 
+A security refusal arrives as a `BrokerException` carrying `AUTHENTICATION_FAILED`, `NOT_AUTHORIZED`
+or `TLS_REQUIRED`. A reconnection re-authenticates: the credentials are sent again and checked again,
+rather than the old session being resumed on trust, which is why `ClientConfig` keeps them for the
+life of the client rather than for one handshake.
+
 ## Using JMS
 
 `infymq-jms` is a Jakarta Messaging 3.1 provider, so an application written against `jakarta.jms`
@@ -282,6 +312,21 @@ try (Connection connection = factory.createConnection()) {
 A queue has to exist before JMS can use it; JMS has no way to create one, so define queues with
 `infymq-client` or the broker's own configuration first.
 
+Against a secured broker, `createConnection(userName, password)` works as the specification intends,
+and a factory can carry credentials for every connection it makes:
+
+```java
+ConnectionFactory factory = new InfyMqConnectionFactory("broker.internal", 7999)
+        .withTls(ClientTlsConfig.trusting(Path.of("ca.crt")))
+        .withCredentials("warehouse", password);
+```
+
+A refusal arrives as `JMSSecurityException` with the error code `INFYMQ-SECURITY`, whether it was the
+credentials or the policy that refused — so an application can tell "you may not" from "that did not
+work" without reading the message. The specification hands passwords over as a `String`, which is in
+the string pool before the provider is called and cannot be taken back out;
+`withCredentials(String, char[])` avoids that and is the better way to configure a factory.
+
 ### What is supported
 
 Point-to-point queues, `TextMessage` and `BytesMessage`, priority, time to live, transacted
@@ -304,7 +349,6 @@ silently ignored, because an application that is told nothing assumes it got wha
 | Temporary destinations | The broker has no queue whose life is tied to a connection. |
 | `JMSContext` | The simplified API hides when an acknowledgement is sent, which is the thing worth seeing. |
 | Asynchronous send, delivery delay | The broker makes a message available as soon as it is logged, and this provider sends on the caller's thread. |
-| `createConnection(user, password)` | The broker does not authenticate yet. Accepting credentials and not checking them would let an application believe its queues were protected. |
 
 ### Delivery mode against a per-queue store
 
@@ -333,6 +377,127 @@ broker's contract and this provider does not hide it.
 An indefinite `receive()` is made of bounded waits of five seconds, so that `close()` can bring a
 blocked receive back — the broker cannot cancel a request it has already parked. Closing therefore
 returns a blocked `receive()` within five seconds at worst.
+
+## Security
+
+Off by default and loopback-only, because a broker that is unauthenticated *and* reachable is the
+combination that matters; either alone is defensible. Turning it on means two files and a
+certificate.
+
+```bash
+# One line per user. The file never holds a password, only a PBKDF2 hash of one.
+java -cp infymq-server.jar com.infymq.server.security.PasswordTool warehouse producer,consumer \
+    >> users.txt
+
+cat > policy.txt <<'RULES'
+# role : queue pattern : permissions
+producer:ORDERS.*:put
+consumer:ORDERS.*:consume,browse
+operator:ORDERS.*:admin,put,consume,browse
+auditor:ORDERS.*:browse
+RULES
+
+java -cp infymq-server.jar com.infymq.server.Launcher \
+    --bind 0.0.0.0 \
+    --users users.txt --policy policy.txt \
+    --tls-cert server.crt --tls-key server.key
+```
+
+### Authentication
+
+A user name and a password, checked against PBKDF2-HMAC-SHA256 with a per-user salt and a cost
+stored alongside each hash. The stored cost is what verification uses, so raising the default does
+not invalidate the users already in the file.
+
+A password file is a file, and files get copied. Everything here assumes it will one day be in the
+wrong hands, so the only question is what a guess costs the person holding it: about a tenth of a
+second, rather than the microsecond a plain SHA-256 would cost. Two users who chose the same password
+do not look the same in the file, so one cracked entry does not reveal the others.
+
+Three things the broker does that are easy to leave out:
+
+- **An unknown user costs the same as a wrong password.** A missing user is still verified, against a
+  hash of a random password generated at startup. Returning early would make unknown users
+  measurably faster to refuse, which enumerates user names without guessing a single password.
+- **The client is told less than the log is.** `AUTHENTICATION_FAILED` says only "authentication
+  failed", identically for an unknown user, a wrong password and a mechanism the broker will not
+  honour. The audit log records which it actually was, because that is what an operator needs and
+  what an attacker must not have.
+- **A password is never printed.** A broker logs the commands it handles, and a record's generated
+  `toString` prints every field it has — so `Credentials.Password.toString()` is written by hand and
+  redacts. That is the usual route by which passwords reach a log file, and
+  `CredentialsTest.passwordIsNeverPrinted` is what holds it shut.
+
+### Authorization
+
+Four permissions — `put`, `consume`, `browse`, `admin` — granted to roles over queue patterns.
+`consume` is one permission rather than three because `get`, `ack` and `nack` are one operation split
+across round trips; a caller who could get but not acknowledge could only hold messages until their
+leases lapsed, which is a denial of service wearing a permission's clothes.
+
+Patterns are an exact name, a trailing `*`, or `*` for everything. A `*` anywhere else is **refused**
+rather than matched literally: somebody who writes `ORDERS.*.EU` meant something by it, and matching
+it literally would grant nothing while looking like it granted something.
+
+There are no deny rules. A request is allowed exactly when some rule covers the caller's role, the
+queue and the operation, so "who can read ORDERS?" is answered by reading the lines that mention it
+rather than by simulating an evaluation order.
+
+Two decisions worth stating:
+
+- **Listing queues is filtered, not refused.** `queueStatistics()` with no name returns the queues the
+  caller may browse. Refusing it outright would make a narrowly permitted client unusable; what it
+  must never do is name a queue the caller has no business knowing exists.
+- **A dead letter queue needs `put` on the target.** Otherwise a caller who may administer `ORDERS.*`
+  could point `ORDERS.ANYTHING` at `PAYROLL` and have the broker deliver into it on their behalf —
+  an injection path that never required permission on the target.
+
+### TLS
+
+PEM certificate and key, TLS 1.3 and 1.2 only. The protocol list is set explicitly rather than
+inherited from the JVM, so running the broker on an older or differently configured JVM cannot
+quietly re-enable something nobody chose. A failure to set up TLS is fatal at startup: a broker that
+bound without the encryption it was configured for would be serving plaintext on the port its clients
+believe is encrypted.
+
+**The client verifies the hostname, and that is not Netty's default.** An `SslContext` built for a
+client checks that the certificate chains to a trusted authority and, by default, nothing about
+*which* server it belongs to — so any certificate from any trusted authority satisfies it.
+`InfyMqClient` sets the endpoint identification algorithm by hand for that reason.
+`ClientTlsConfig.insecurelySkippingHostnameVerification()` exists for certificates issued to an
+address rather than a name, and says what it costs in its own name.
+
+Client certificates are supported (`none`, `optional`, `required`) and need `--tls-client-ca`.
+Requiring them without naming an authority is refused: Netty would fall back to the JVM's public
+trust store, and a certificate from *any* public authority would then be accepted as a client of this
+broker — worse than not asking for one, because it looks like an extra check.
+
+### The configurations the broker refuses to start with
+
+Each of these is a combination that would leave a process looking healthy to its monitoring and
+unusable, or insecure, in practice. All are reported as a sentence, not a stack trace.
+
+| Configuration | Why |
+|---|---|
+| Binding beyond loopback with no authentication and an unrestricted policy | Anyone who can route to the port could read and write every queue. Previously a warning; a warning in a log is not a decision anybody made. |
+| Requiring passwords with no TLS, without `--insecure-allow-plaintext-passwords` | Every connection would be refused at the first command, so the alternative is a broker that looks fine and serves nobody. |
+| `--users` without `--policy` | Authenticates everyone and then permits none of them anything. |
+| `--policy` without `--users` | Rules about roles that nothing can ever hold. |
+| Client certificates without `--tls-client-ca` | See above: the public trust store would decide. |
+
+### The audit log
+
+Under its own logger name, `com.infymq.audit`, so it can be routed somewhere with a different
+retention from ordinary operational noise. It records authentications, authentication failures with
+the broker's own specific reason, authorization denials, and refused handshakes. It never takes a
+credential.
+
+```
+INFO    auth ok session=2a04f0cc remote=/127.0.0.1:53892 principal=warehouse roles=[producer, consumer] tls=true
+WARNING auth failed session=c2739ad7 remote=/127.0.0.1:53889 reason=wrong password for user 'warehouse'
+WARNING auth failed session=69d758dd remote=/127.0.0.1:53891 reason=no such user 'mallory'
+WARNING denied session=2a04f0cc principal=warehouse permission=admin queue=ORDERS.EU
+```
 
 ## Using the core directly
 
@@ -366,7 +531,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 196 tests
+mvn test        # 265 tests
 mvn package
 ```
 
@@ -376,7 +541,7 @@ machine-specific and untracked.
 
 ## Tests
 
-196 tests, with the weight on the failure cases rather than the happy path. Every suite above
+265 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with.
@@ -399,17 +564,26 @@ written to agree with.
 | `JmsMessagingTest` | round trips, the headers the provider owns, read-only received messages, the durability refusal, foreign messages, every refusal carrying a reason |
 | `JmsAcknowledgementTest` | *when* the acknowledgement actually reaches the broker, in each mode — the tests most likely to catch a provider that looks right |
 | `JmsListenerTest` | asynchronous delivery, a listener that throws, `start()`/`stop()` gating, closing a blocked receive |
+| `CredentialsTest` | credentials on the wire, an unknown mechanism, an absurd declared length — and that a password is never printed by a command's `toString` |
+| `PasswordHashTest` | salting, the stored cost being honoured after the default changes, a lowered cost refused, every shape of malformed entry failing closed |
+| `AccessPolicyTest` | deny by default, prefix bounds (`SHIP.*` must not reach `SHIPPING`), ambiguous patterns refused, the reserved system principal |
+| `PasswordFileAuthenticatorTest` | an unknown user and a wrong password refused in identical words, reserved names, duplicate users, all-or-nothing reload |
+| `SecurityIntegrationTest` | authentication and authorization through a socket: the connection dropped after a refusal, `NOT_AUTHORIZED` before `UNKNOWN_QUEUE`, filtered listing, the dead-letter injection path, a transaction not widening permissions |
+| `TlsConnectionTest` | real certificates: a wrong authority refused, a hostname the certificate does not cover refused, plaintext refused by a TLS listener, mutual TLS, re-authentication on reconnect |
+| `JmsSecurityTest` | `createConnection(user, password)` end to end, `JMSSecurityException` for both kinds of refusal, a session surviving a refusal |
+
+The TLS tests use real certificates, generated per run by `TestCertificates` rather than committed:
+a checked-in certificate means a checked-in private key, which then lives in every clone, CI cache
+and backup of both — and it expires, which is a poor way to learn about it.
 
 `RecoveryTest` is the suite that matters most. A clean `close()` rolls transactions back and forces
 the log, so reopening after one proves very little; reopening after a kill proves the guarantee.
 
 ## Roadmap
 
-Milestones 1 to 4 are complete: the durable core, the wire protocol and listener, the Java client,
-and the Jakarta Messaging provider. In dependency order, what is left:
+Milestones 1 to 5 are complete: the durable core, the wire protocol and listener, the Java client,
+the Jakarta Messaging provider, and security. In dependency order, what is left:
 
-5. **Security.** TLS, authentication, and per-queue authorization. Needed before the broker is bound
-   anywhere but loopback, and the reason the default bind is what it is.
 6. **Operations.** Admin CLI and a control-plane API over the queue statistics already collected;
    log pruning once every message in a segment has been acknowledged.
 7. **Availability.** Replication and failover. This is the largest piece and is why the log was
@@ -425,6 +599,31 @@ and the Jakarta Messaging provider. In dependency order, what is left:
 - The log is never pruned, so the data directory grows without bound.
 - An `IOException` from the log is treated as fatal by convention but not yet enforced — the queue
   manager should latch into a failed state and refuse further work.
+
+Security, specifically:
+
+- **No rate limiting and no account lockout.** A refused handshake is dropped, so each guess costs a
+  TCP connection and a TLS handshake, and each verification costs the broker a PBKDF2 derivation. But
+  nothing stops an attacker making many attempts, and nothing stops those attempts from being the
+  broker's whole workload. Put it behind something that counts.
+- **A client certificate authenticates the channel, not the user.** With `--tls-client-certificates
+  required` a client must hold a certificate from the configured authority, but the certificate does
+  not map to a principal: a password is still needed for that. Deriving the principal from the
+  certificate's subject is the obvious next step and is not done.
+- **No revocation checking.** No CRL, no OCSP. A certificate withdrawn before it expires is still
+  accepted until it does.
+- **The user and policy files are read once, at startup.** `PasswordFileAuthenticator.reload()`
+  exists and is tested, but nothing triggers it: adding a user means a restart. That belongs with the
+  admin interface in milestone 6.
+- **PBKDF2, not Argon2.** PBKDF2 is in the JDK; Argon2 is the better algorithm and would mean a
+  dependency with native code. The encoded hash names its algorithm precisely so another can be
+  added beside it without invalidating what is already written.
+- **Only refusals are audited, not successful operations.** An authentication and a denial are
+  recorded; a successful put is not. Reconstructing who wrote what is not possible from the audit log
+  alone.
+- **Not independently reviewed.** There is no formal threat model and no third-party assessment. The
+  reasoning behind each decision is written down above and in the code so that it can be argued with,
+  which is not the same as it having been checked.
 - A JMS queue must be defined before it can be used; the JMS API cannot create one.
 - A JMS consumer sees a message redelivered if it holds it past the queue's visibility timeout. The
   provider cannot extend a lease, because the protocol has no command to extend one.

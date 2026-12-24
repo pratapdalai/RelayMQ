@@ -52,6 +52,23 @@
         <artifactId>infymq-server</artifactId>
         <version>${project.version}</version>
       </dependency>
+      <!-- The server's test jar carries the certificate helper, so the TLS tests in every
+           module build their certificates the same way instead of each inventing one. -->
+      <dependency>
+        <groupId>com.infymq</groupId>
+        <artifactId>infymq-server</artifactId>
+        <version>${project.version}</version>
+        <type>test-jar</type>
+        <scope>test</scope>
+      </dependency>
+      <!-- Netty's own pure-Java test PKI: real certificates, generated per test run, so no
+           private key is ever committed to this repository. Test scope only. -->
+      <dependency>
+        <groupId>io.netty</groupId>
+        <artifactId>netty-pkitesting</artifactId>
+        <version>${netty.version}</version>
+        <scope>test</scope>
+      </dependency>
       <dependency>
         <groupId>com.infymq</groupId>
         <artifactId>infymq-client</artifactId>

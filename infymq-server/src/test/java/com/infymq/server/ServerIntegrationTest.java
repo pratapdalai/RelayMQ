@@ -97,7 +97,7 @@ class ServerIntegrationTest {
     @DisplayName("a client completes the handshake and is given a session id")
     void handshakeSucceeds() throws IOException {
         try (TestClient client = TestClient.open(server.bindAddress(), server.port())) {
-            Response response = client.send(new Command.Connect(Protocol.VERSION, "integration-test"));
+            Response response = client.send(Command.Connect.anonymous(Protocol.VERSION, "integration-test"));
 
             Response.Connected connected = assertInstanceOf(Response.Connected.class, response);
             assertEquals(Protocol.VERSION, connected.protocolVersion());
@@ -121,7 +121,7 @@ class ServerIntegrationTest {
     @DisplayName("a client asking for an unsupported protocol version is told so")
     void refusesUnsupportedVersion() throws IOException {
         try (TestClient client = TestClient.open(server.bindAddress(), server.port())) {
-            Response response = client.send(new Command.Connect(99, "from-the-future"));
+            Response response = client.send(Command.Connect.anonymous(99, "from-the-future"));
 
             assertEquals(ErrorCode.UNSUPPORTED_VERSION,
                     assertInstanceOf(Response.Error.class, response).errorCode());
@@ -435,9 +435,9 @@ class ServerIntegrationTest {
         try (TestClient first = TestClient.open(server.bindAddress(), server.port());
              TestClient second = TestClient.open(server.bindAddress(), server.port())) {
             String firstId = ((Response.Connected) first.send(
-                    new Command.Connect(Protocol.VERSION, "a"))).sessionId();
+                    Command.Connect.anonymous(Protocol.VERSION, "a"))).sessionId();
             String secondId = ((Response.Connected) second.send(
-                    new Command.Connect(Protocol.VERSION, "b"))).sessionId();
+                    Command.Connect.anonymous(Protocol.VERSION, "b"))).sessionId();
 
             assertNotEquals(firstId, secondId);
         }

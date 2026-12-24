@@ -34,10 +34,14 @@ public final class BrokerChannelHandler extends SimpleChannelInboundHandler<Fram
     private static final int UNKNOWN_CORRELATION_ID = 0;
 
     private final CommandDispatcher dispatcher;
-    private final Session session = new Session();
+    private final Session session;
 
-    public BrokerChannelHandler(CommandDispatcher dispatcher) {
+    public BrokerChannelHandler(CommandDispatcher dispatcher, boolean encrypted,
+                                String remoteAddress) {
         this.dispatcher = dispatcher;
+        // Encryption is read off the pipeline, never from anything the client sends: a client that
+        // could assert it was encrypted could ask the broker to accept its password in the clear.
+        this.session = new Session(encrypted, remoteAddress);
     }
 
     @Override
@@ -51,9 +55,26 @@ public final class BrokerChannelHandler extends SimpleChannelInboundHandler<Fram
                             : new Response.Error(ErrorCode.INTERNAL_ERROR, String.valueOf(failure));
                     if (ctx.channel().isActive()) {
                         ctx.writeAndFlush(
-                                new FrameCodec.ResponseEnvelope(envelope.correlationId(), toSend));
+                                new FrameCodec.ResponseEnvelope(envelope.correlationId(), toSend))
+                                .addListener(written -> closeIfRefused(ctx, toSend));
                     }
                 });
+    }
+
+    /**
+     * Drops the connection after a refused handshake, once the refusal has been written.
+     *
+     * <p>The client is told why first — a dropped connection is indistinguishable from a network
+     * fault, and a client that cannot tell the two apart will retry forever. Then the connection
+     * goes, which is what makes guessing passwords expensive: each attempt costs a TCP connection
+     * and, where TLS is configured, a handshake.
+     */
+    private static void closeIfRefused(ChannelHandlerContext ctx, Response response) {
+        if (response instanceof Response.Error error
+                && (error.errorCode() == ErrorCode.AUTHENTICATION_FAILED
+                        || error.errorCode() == ErrorCode.TLS_REQUIRED)) {
+            ctx.close();
+        }
     }
 
     @Override

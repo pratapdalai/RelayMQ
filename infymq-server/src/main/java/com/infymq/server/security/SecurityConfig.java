@@ -1,0 +1,84 @@
+package com.infymq.server.security;
+
+import java.util.Objects;
+
+/**
+ * How the broker decides who may connect and what they may do.
+ *
+ * <h2>The combination this refuses to start with</h2>
+ *
+ * <p>Requiring credentials, with no TLS, and without the operator having said in so many words that
+ * plaintext passwords are acceptable, is refused at startup. Every connection to such a broker would
+ * fail at the first command, so the alternative is a process that looks healthy to its monitoring
+ * and is unusable by its clients. The two ways out are both deliberate: configure TLS, or pass the
+ * flag whose name says what it costs.
+ */
+public record SecurityConfig(
+        Authenticator authenticator,
+        AccessPolicy policy,
+        TlsConfig tls,
+        boolean allowPasswordsOverPlaintext) {
+
+    public SecurityConfig {
+        Objects.requireNonNull(authenticator, "authenticator");
+        Objects.requireNonNull(policy, "policy");
+
+        if (authenticator.requiresCredentials() && tls == null && !allowPasswordsOverPlaintext) {
+            throw new IllegalArgumentException(
+                    "this broker requires credentials but has no TLS, so every password would "
+                            + "cross the network in the clear and every connection would be "
+                            + "refused. Configure TLS, or set allowPasswordsOverPlaintext if the "
+                            + "network between clients and broker is already protected.");
+        }
+        if (tls != null) {
+            tls.requireUsable();
+        }
+    }
+
+    /**
+     * No authentication and no authorization.
+     *
+     * <p>What the tests and a local development broker use. Named so that it is obvious in a
+     * configuration dump and cannot be arrived at by leaving something out.
+     */
+    public static SecurityConfig insecureDevelopment() {
+        return new SecurityConfig(
+                Authenticator.allowAnonymous(), AccessPolicy.allowEverything(), null, false);
+    }
+
+    /** Authentication and authorization, over TLS. */
+    public static SecurityConfig of(Authenticator authenticator, AccessPolicy policy, TlsConfig tls) {
+        return new SecurityConfig(authenticator, policy, tls, false);
+    }
+
+    public SecurityConfig withTls(TlsConfig tls) {
+        return new SecurityConfig(authenticator, policy, tls, allowPasswordsOverPlaintext);
+    }
+
+    public SecurityConfig withPolicy(AccessPolicy policy) {
+        return new SecurityConfig(authenticator, policy, tls, allowPasswordsOverPlaintext);
+    }
+
+    public SecurityConfig withAuthenticator(Authenticator authenticator) {
+        return new SecurityConfig(authenticator, policy, tls, allowPasswordsOverPlaintext);
+    }
+
+    /**
+     * Accepts passwords on an unencrypted connection.
+     *
+     * <p>Only reasonable where something else already encrypts the path, such as a service mesh or a
+     * VPN. On an open network this hands every password to anything that can see the traffic.
+     */
+    public SecurityConfig allowingPasswordsOverPlaintext() {
+        return new SecurityConfig(authenticator, policy, tls, true);
+    }
+
+    public boolean isEncrypted() {
+        return tls != null;
+    }
+
+    /** Whether this configuration protects anything at all; false for the development default. */
+    public boolean isEnforcing() {
+        return authenticator.requiresCredentials() || !policy.isUnrestricted();
+    }
+}

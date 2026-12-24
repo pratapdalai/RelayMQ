@@ -32,7 +32,7 @@ public final class Protocol {
      * a version 1 client is refused at the handshake with a clear reason, rather than having its
      * {@code Get} misread.
      */
-    public static final int VERSION = 2;
+    public static final int VERSION = 3;
 
     /** Bytes of frame header after the length prefix: type, flags, correlation id. */
     public static final int HEADER_BYTES = 6;

@@ -40,6 +40,7 @@ public final class FrameCodec {
             case Command.Connect c -> {
                 out.writeInt(c.protocolVersion());
                 WireFormat.writeString(out, c.clientId());
+                encodeCredentials(out, c.credentials());
             }
             case Command.DefineQueue c -> {
                 WireFormat.writeString(out, c.queue());
@@ -152,7 +153,9 @@ public final class FrameCodec {
         Command command = switch (type) {
             case Command.CODE_CONNECT -> {
                 WireFormat.require(in, Integer.BYTES, "connect.protocolVersion");
-                yield new Command.Connect(in.readInt(), WireFormat.readString(in, "connect.clientId"));
+                int version = in.readInt();
+                String clientId = WireFormat.readString(in, "connect.clientId");
+                yield new Command.Connect(version, clientId, decodeCredentials(in));
             }
             case Command.CODE_DEFINE_QUEUE -> {
                 String queue = WireFormat.readString(in, "defineQueue.queue");
@@ -274,6 +277,51 @@ public final class FrameCodec {
         };
         return new ResponseEnvelope(correlationId, response);
     }
+
+    /**
+     * Writes the mechanism and whatever it needs.
+     *
+     * <p>The mechanism byte comes first so a reader knows how much to expect before it reads any of
+     * it, and so a broker can refuse a mechanism without parsing a credential it will not use.
+     */
+    private static void encodeCredentials(ByteBuf out, Credentials credentials) {
+        out.writeByte(credentials.mechanism());
+        switch (credentials) {
+            case Credentials.Anonymous ignored -> { }
+            case Credentials.Password password -> {
+                WireFormat.writeString(out, password.username());
+                byte[] secret = password.passwordBytes();
+                try {
+                    WireFormat.writeBytes(out, secret);
+                } finally {
+                    // The frame now holds the only copy that has to exist.
+                    java.util.Arrays.fill(secret, (byte) 0);
+                }
+            }
+        }
+    }
+
+    private static Credentials decodeCredentials(ByteBuf in) {
+        WireFormat.require(in, 1, "connect.mechanism");
+        byte mechanism = in.readByte();
+        return switch (mechanism) {
+            case Credentials.MECHANISM_ANONYMOUS -> Credentials.anonymous();
+            case Credentials.MECHANISM_PASSWORD -> {
+                String username = WireFormat.readString(in, "connect.username");
+                byte[] secret = WireFormat.readBytes(in, "connect.password", MAX_PASSWORD_BYTES);
+                // fromBytes wipes the array it is given.
+                yield Credentials.Password.fromBytes(username, secret);
+            }
+            default -> throw new ProtocolException(
+                    "unknown authentication mechanism " + (mechanism & 0xFF));
+        };
+    }
+
+    /**
+     * A password longer than this is refused before anything is allocated for it. Generous for a
+     * passphrase and far below anything worth using as a way to make the broker allocate.
+     */
+    private static final int MAX_PASSWORD_BYTES = 4096;
 
     private static void readAndCheckFlags(ByteBuf in) {
         byte flags = in.readByte();

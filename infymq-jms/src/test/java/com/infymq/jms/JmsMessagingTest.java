@@ -293,11 +293,15 @@ class JmsMessagingTest extends JmsTestBase {
     }
 
     @Test
-    @DisplayName("credentials are refused rather than quietly ignored")
-    void credentialsAreRefused() {
+    @DisplayName("a password is refused on an unencrypted connection")
+    void passwordNeedsEncryption() {
+        // The test broker is plaintext, which is the configuration in which sending a password
+        // would hand it to anything on the path. The broker refuses rather than verify a credential
+        // it has just helped leak.
         JMSSecurityException refusal = assertThrows(JMSSecurityException.class,
                 () -> factory.createConnection("admin", "secret"));
-        assertTrue(refusal.getMessage().contains("does not authenticate"), refusal.getMessage());
+        assertTrue(refusal.getMessage().contains("unencrypted connection"), refusal.getMessage());
+        assertEquals(JmsSupport.CODE_SECURITY, refusal.getErrorCode());
     }
 
     @Test

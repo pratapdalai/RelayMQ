@@ -1,6 +1,8 @@
 package com.infymq.jms;
 
 import com.infymq.client.ClientConfig;
+import com.infymq.client.ClientTlsConfig;
+import com.infymq.protocol.Credentials;
 import jakarta.jms.Connection;
 import jakarta.jms.ConnectionFactory;
 import jakarta.jms.JMSContext;
@@ -33,17 +35,22 @@ public final class InfyMqConnectionFactory implements ConnectionFactory, QueueCo
     private final int port;
     private final String clientId;
     private final Duration requestTimeout;
+    private final Credentials credentials;
+    private final ClientTlsConfig tls;
 
     public InfyMqConnectionFactory(String host, int port) {
-        this(host, port, "infymq-jms", Duration.ofSeconds(30));
+        this(host, port, "infymq-jms", Duration.ofSeconds(30), Credentials.anonymous(), null);
     }
 
     private InfyMqConnectionFactory(String host, int port, String clientId,
-                                    Duration requestTimeout) {
+                                    Duration requestTimeout, Credentials credentials,
+                                    ClientTlsConfig tls) {
         this.host = Objects.requireNonNull(host, "host");
         this.port = port;
         this.clientId = Objects.requireNonNull(clientId, "clientId");
         this.requestTimeout = Objects.requireNonNull(requestTimeout, "requestTimeout");
+        this.credentials = Objects.requireNonNull(credentials, "credentials");
+        this.tls = tls;
         if (port < 1 || port > 65535) {
             throw new IllegalArgumentException("port must be 1..65535, got " + port);
         }
@@ -51,53 +58,84 @@ public final class InfyMqConnectionFactory implements ConnectionFactory, QueueCo
 
     /** The name this factory's connections give the broker, which the broker logs. */
     public InfyMqConnectionFactory withClientId(String clientId) {
-        return new InfyMqConnectionFactory(host, port, clientId, requestTimeout);
+        return new InfyMqConnectionFactory(host, port, clientId, requestTimeout, credentials, tls);
     }
 
     /** How long a single broker request may take before it is given up on. */
     public InfyMqConnectionFactory withRequestTimeout(Duration requestTimeout) {
-        return new InfyMqConnectionFactory(host, port, clientId, requestTimeout);
+        return new InfyMqConnectionFactory(host, port, clientId, requestTimeout, credentials, tls);
+    }
+
+    /**
+     * Credentials for every connection this factory makes.
+     *
+     * <p>The usual way to configure a factory that an application looks up and then calls
+     * {@code createConnection()} on, rather than passing credentials at each call.
+     */
+    public InfyMqConnectionFactory withCredentials(String userName, char[] password) {
+        return new InfyMqConnectionFactory(host, port, clientId, requestTimeout,
+                Credentials.password(userName, password), tls);
+    }
+
+    /**
+     * Encrypts every connection this factory makes.
+     *
+     * <p>Worth setting before {@link #withCredentials}: a broker will refuse a password on an
+     * unencrypted connection rather than accept one it has helped leak.
+     */
+    public InfyMqConnectionFactory withTls(ClientTlsConfig tls) {
+        return new InfyMqConnectionFactory(host, port, clientId, requestTimeout, credentials, tls);
     }
 
     @Override
     public Connection createConnection() throws JMSException {
-        return open();
+        return open(credentials);
     }
 
     @Override
     public QueueConnection createQueueConnection() throws JMSException {
-        return open();
+        return open(credentials);
     }
 
-    /**
-     * Refused: this broker has no authentication yet.
-     *
-     * <p>Accepting a user name and password and then not checking them would let an application
-     * believe its queues were protected when anyone who can reach the port can read them. Until the
-     * broker authenticates, saying so is the only safe answer.
-     */
     @Override
     public Connection createConnection(String userName, String password) throws JMSException {
-        throw credentialsRefused();
+        return open(credentialsFrom(userName, password));
     }
 
     @Override
     public QueueConnection createQueueConnection(String userName, String password)
             throws JMSException {
-        throw credentialsRefused();
+        return open(credentialsFrom(userName, password));
     }
 
-    private static jakarta.jms.JMSSecurityException credentialsRefused() {
-        return new jakarta.jms.JMSSecurityException(
-                "this broker does not authenticate yet, so a user name and password cannot be "
-                        + "verified; use createConnection() and restrict access at the network "
-                        + "level until authentication is added",
-                JmsSupport.CODE_UNSUPPORTED);
+    /**
+     * Turns the specification's {@code String} password into credentials.
+     *
+     * <p>The interface hands over a {@code String}, so the password is already in the string pool
+     * before this is called and there is nothing here that can take it back out. The password is
+     * copied into a {@code char[]} all the same, so that everything downstream of this point can
+     * wipe its own copy; {@link #withCredentials(String, char[])} avoids the problem entirely and is
+     * the better way to configure a factory.
+     */
+    private static Credentials credentialsFrom(String userName, String password) {
+        if (userName == null) {
+            return Credentials.anonymous();
+        }
+        char[] characters = password == null ? new char[0] : password.toCharArray();
+        try {
+            return Credentials.password(userName, characters);
+        } finally {
+            java.util.Arrays.fill(characters, '\0');
+        }
     }
 
-    private InfyMqConnection open() throws JMSException {
+    private InfyMqConnection open(Credentials withCredentials) throws JMSException {
         ClientConfig config = ClientConfig.of(host, port, clientId)
-                .withRequestTimeout(requestTimeout);
+                .withRequestTimeout(requestTimeout)
+                .withCredentials(withCredentials);
+        if (tls != null) {
+            config = config.withTls(tls);
+        }
         return new InfyMqConnection(config);
     }
 
@@ -132,6 +170,7 @@ public final class InfyMqConnectionFactory implements ConnectionFactory, QueueCo
 
     @Override
     public String toString() {
-        return "InfyMqConnectionFactory[" + host + ":" + port + ", clientId=" + clientId + "]";
+        return "InfyMqConnectionFactory[" + host + ":" + port + ", clientId=" + clientId
+                + ", auth=" + credentials + ", tls=" + (tls == null ? "none" : "on") + "]";
     }
 }

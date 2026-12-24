@@ -57,10 +57,16 @@ final class CommandDispatcher implements AutoCloseable {
      *
      * <p>The message is in flight to nobody, and {@code Nack} identifies it by queue and id rather
      * than by who holds it, so this needs no identity beyond being connected.
+     *
+     * <p>It connects as {@link com.infymq.server.security.Principal#system()}, because the broker is
+     * finishing work it started: a consumer's timeout raced an arriving message, and the message has
+     * to go back whatever that consumer was permitted. Making this subject to the consumer's own
+     * permissions would mean a narrowly permitted client could drop a message by timing out.
      */
     private static Session sessionlessReturn() {
         Session session = new Session();
-        session.markConnected("infymq-internal-return");
+        session.markConnected("infymq-internal-return",
+                com.infymq.server.security.Principal.system());
         return session;
     }
 

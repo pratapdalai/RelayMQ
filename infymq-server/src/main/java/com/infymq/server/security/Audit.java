@@ -1,0 +1,54 @@
+package com.infymq.server.security;
+
+import java.lang.System.Logger;
+import java.lang.System.Logger.Level;
+
+/**
+ * The security log.
+ *
+ * <p>Separate from the broker's own logging and under its own logger name, so that it can be routed
+ * somewhere with a different retention from ordinary operational noise. Someone investigating an
+ * incident wants these lines and not the other ten thousand.
+ *
+ * <p>Nothing here ever takes a credential. The only way a password reaches a log is if something
+ * logs a {@code Connect} command, which is why its {@code toString} redacts.
+ */
+public final class Audit {
+
+    public static final String LOGGER_NAME = "com.infymq.audit";
+
+    private static final Logger LOG = System.getLogger(LOGGER_NAME);
+
+    private Audit() {
+    }
+
+    public static void authenticated(String sessionId, String remote, Principal principal,
+                                    boolean encrypted) {
+        LOG.log(Level.INFO, "auth ok session={0} remote={1} principal={2} roles={3} tls={4}",
+                sessionId, remote, principal.name(), principal.roles(), encrypted);
+    }
+
+    /**
+     * A failed attempt, with the broker's own reason.
+     *
+     * <p>The reason recorded here is the specific one — unknown user, wrong password — which the
+     * client is never told. Knowing which it was is exactly what an operator needs and exactly what
+     * an attacker must not have.
+     */
+    public static void authenticationFailed(String sessionId, String remote, String reason) {
+        LOG.log(Level.WARNING, "auth failed session={0} remote={1} reason={2}",
+                sessionId, remote, reason);
+    }
+
+    public static void denied(String sessionId, Principal principal, Permission permission,
+                              String queue) {
+        LOG.log(Level.WARNING, "denied session={0} principal={1} permission={2} queue={3}",
+                sessionId, principal == null ? "(none)" : principal.name(),
+                permission.wireName(), queue);
+    }
+
+    public static void refused(String sessionId, String remote, String reason) {
+        LOG.log(Level.WARNING, "refused session={0} remote={1} reason={2}",
+                sessionId, remote, reason);
+    }
+}

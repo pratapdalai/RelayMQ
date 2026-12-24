@@ -1,5 +1,7 @@
 package com.infymq.client;
 
+import com.infymq.protocol.Credentials;
+
 import java.time.Duration;
 import java.util.Objects;
 
@@ -22,7 +24,9 @@ public record ClientConfig(
         Duration connectTimeout,
         Duration requestTimeout,
         ReconnectPolicy reconnectPolicy,
-        int ioThreads) {
+        int ioThreads,
+        Credentials credentials,
+        ClientTlsConfig tls) {
 
     public ClientConfig {
         Objects.requireNonNull(host, "host");
@@ -40,32 +44,63 @@ public record ClientConfig(
         if (ioThreads < 1) {
             throw new IllegalArgumentException("need at least one I/O thread");
         }
+        Objects.requireNonNull(credentials, "credentials");
     }
 
     /** A client with the usual timeouts and reconnection behaviour. */
     public static ClientConfig of(String host, int port, String clientId) {
         return new ClientConfig(host, port, clientId,
                 Duration.ofSeconds(10), Duration.ofSeconds(30),
-                ReconnectPolicy.defaultPolicy(), 1);
+                ReconnectPolicy.defaultPolicy(), 1, Credentials.anonymous(), null);
+    }
+
+    /**
+     * Authenticates with a user name and password.
+     *
+     * <p>The password is copied, and the copy lives as long as this configuration does, because a
+     * reconnection has to send it again. A client that reconnects cannot hold credentials only for
+     * the length of one handshake.
+     */
+    public ClientConfig withCredentials(String username, char[] password) {
+        return withCredentials(Credentials.password(username, password));
+    }
+
+    public ClientConfig withCredentials(Credentials credentials) {
+        return new ClientConfig(host, port, clientId, connectTimeout, requestTimeout,
+                reconnectPolicy, ioThreads, credentials, tls);
+    }
+
+    /** Encrypts the connection. Without this the connection is plaintext. */
+    public ClientConfig withTls(ClientTlsConfig tls) {
+        return new ClientConfig(host, port, clientId, connectTimeout, requestTimeout,
+                reconnectPolicy, ioThreads, credentials, tls);
+    }
+
+    public boolean isEncrypted() {
+        return tls != null;
     }
 
     public ClientConfig withRequestTimeout(Duration requestTimeout) {
         return new ClientConfig(host, port, clientId, connectTimeout, requestTimeout,
-                reconnectPolicy, ioThreads);
+                reconnectPolicy, ioThreads, credentials, tls);
     }
 
     public ClientConfig withReconnectPolicy(ReconnectPolicy reconnectPolicy) {
         return new ClientConfig(host, port, clientId, connectTimeout, requestTimeout,
-                reconnectPolicy, ioThreads);
+                reconnectPolicy, ioThreads, credentials, tls);
     }
 
     public ClientConfig withConnectTimeout(Duration connectTimeout) {
         return new ClientConfig(host, port, clientId, connectTimeout, requestTimeout,
-                reconnectPolicy, ioThreads);
+                reconnectPolicy, ioThreads, credentials, tls);
     }
 
     @Override
     public String toString() {
-        return "ClientConfig[" + host + ":" + port + " as " + clientId + "]";
+        // The credentials' own toString redacts the password; naming the mechanism is useful and
+        // safe, and seeing whether TLS is on is exactly what someone reading this wants to know.
+        return "ClientConfig[" + host + ":" + port + " as " + clientId
+                + ", auth=" + credentials
+                + ", tls=" + (tls == null ? "none" : tls) + "]";
     }
 }

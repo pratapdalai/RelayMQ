@@ -35,7 +35,27 @@ public sealed interface Command {
      * Opens the session and agrees a protocol version. Must be the first command on a connection;
      * anything else before it is refused with {@link ErrorCode#NOT_CONNECTED}.
      */
-    record Connect(int protocolVersion, String clientId) implements Command {
+    /**
+     * Opens a session and says who is asking.
+     *
+     * <p>The credentials travel in the first command rather than in a separate handshake, so there
+     * is no window in which a connection exists but has no identity attached to it.
+     *
+     * <p>The generated {@code toString} is safe to log: it delegates to
+     * {@link Credentials.Password#toString()}, which redacts the password.
+     */
+    record Connect(int protocolVersion, String clientId, Credentials credentials)
+            implements Command {
+
+        public Connect {
+            java.util.Objects.requireNonNull(credentials, "credentials");
+        }
+
+        /** Connects with no credentials, for a broker configured to allow that. */
+        public static Connect anonymous(int protocolVersion, String clientId) {
+            return new Connect(protocolVersion, clientId, Credentials.anonymous());
+        }
+
         @Override
         public byte code() {
             return CODE_CONNECT;

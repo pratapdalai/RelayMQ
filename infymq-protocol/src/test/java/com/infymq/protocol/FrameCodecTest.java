@@ -58,8 +58,8 @@ class FrameCodecTest {
     @Test
     @DisplayName("every command survives a round trip")
     void roundTripsEveryCommand() {
-        assertEquals(new Command.Connect(1, "reporting-service"),
-                roundTrip(new Command.Connect(1, "reporting-service")));
+        assertEquals(Command.Connect.anonymous(1, "reporting-service"),
+                roundTrip(Command.Connect.anonymous(1, "reporting-service")));
         assertEquals(new Command.DefineQueue("ORDERS", true, 5, "ORDERS.DLQ", 30_000L),
                 roundTrip(new Command.DefineQueue("ORDERS", true, 5, "ORDERS.DLQ", 30_000L)));
         assertEquals(Command.Get.immediate("ORDERS"), roundTrip(Command.Get.immediate("ORDERS")));

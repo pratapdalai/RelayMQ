@@ -1,5 +1,7 @@
 package com.infymq.server;
 
+import com.infymq.server.security.SecurityConfig;
+
 import java.time.Duration;
 
 /**
@@ -7,10 +9,11 @@ import java.time.Duration;
  *
  * <h2>Why the default binds to loopback</h2>
  *
- * <p>There is no authentication yet — that is a later milestone — so a listener reachable from the
- * network would accept commands from anyone who could route to it. The default is therefore
- * {@code 127.0.0.1}, and exposing the broker is something an operator has to ask for explicitly
- * rather than something they get by forgetting to configure it.
+ * <p>The default {@link SecurityConfig} authenticates nobody and permits everything, which is right
+ * for a development broker and only because it is also loopback-only: unauthenticated and reachable
+ * is the combination that matters, and either one alone is defensible. The constructor therefore
+ * refuses a bind address beyond loopback unless the security configuration actually enforces
+ * something, so the two cannot drift apart by someone forgetting to set the second.
  *
  * @param bindAddress        interface to listen on
  * @param port               TCP port; 0 asks the operating system for a free one, which tests use
@@ -21,6 +24,7 @@ import java.time.Duration;
  * @param maxFrameBytes      largest frame accepted from a client
  * @param maxGetWait         longest a consumer's Get may be held open; a client asking for more
  *                           is capped at this, so no client can park a request indefinitely
+ * @param security           who may connect and what they may do; see {@link SecurityConfig}
  */
 public record ServerConfig(
         String bindAddress,
@@ -30,7 +34,8 @@ public record ServerConfig(
         int brokerThreads,
         Duration housekeepingPeriod,
         int maxFrameBytes,
-        Duration maxGetWait) {
+        Duration maxGetWait,
+        SecurityConfig security) {
 
     public static final String LOOPBACK = "127.0.0.1";
     public static final String ALL_INTERFACES = "0.0.0.0";
@@ -56,34 +61,63 @@ public record ServerConfig(
         if (maxGetWait.isNegative() || maxGetWait.isZero()) {
             throw new IllegalArgumentException("maxGetWait must be positive, got " + maxGetWait);
         }
+        java.util.Objects.requireNonNull(security, "security");
+
+        if (!LOOPBACK.equals(bindAddress) && !"localhost".equals(bindAddress)
+                && !security.isEnforcing()) {
+            // Refused rather than warned. A warning in a log is not a decision anybody made, and
+            // the thing being exposed here is every queue on the broker to everyone who can route
+            // to the port. Binding wide is fine; binding wide with nothing checking is not.
+            throw new IllegalArgumentException(
+                    "refusing to bind to " + bindAddress + " with no authentication and an "
+                            + "unrestricted policy: anyone who could reach this port would be able "
+                            + "to read and write every queue. Configure a SecurityConfig with an "
+                            + "authenticator and a policy, or bind to " + LOOPBACK + ".");
+        }
     }
 
-    /** Loopback on the default port. */
+    /**
+     * Loopback on the default port, with no authentication.
+     *
+     * <p>Loopback and unauthenticated go together: the one makes the other defensible. Moving this
+     * off loopback without configuring security is refused by the constructor.
+     */
     public static ServerConfig localhost() {
         return new ServerConfig(LOOPBACK, DEFAULT_PORT, 1, 0, 4,
                 Duration.ofSeconds(5), com.infymq.protocol.Protocol.MAX_FRAME_BYTES,
-                Duration.ofSeconds(30));
+                Duration.ofSeconds(30), SecurityConfig.insecureDevelopment());
     }
 
     /** Loopback on an operating-system-chosen port, for tests. */
     public static ServerConfig ephemeral() {
         return new ServerConfig(LOOPBACK, 0, 1, 2, 2,
                 Duration.ofSeconds(1), com.infymq.protocol.Protocol.MAX_FRAME_BYTES,
-                Duration.ofSeconds(30));
+                Duration.ofSeconds(30), SecurityConfig.insecureDevelopment());
     }
 
     public ServerConfig withPort(int port) {
         return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, maxFrameBytes, maxGetWait);
+                housekeepingPeriod, maxFrameBytes, maxGetWait, security);
+    }
+
+    public ServerConfig withSecurity(SecurityConfig security) {
+        return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
+                housekeepingPeriod, maxFrameBytes, maxGetWait, security);
+    }
+
+    public ServerConfig withBindAddress(String bindAddress) {
+        return new ServerConfig(bindAddress, port, acceptorThreads, ioThreads, brokerThreads,
+                housekeepingPeriod, maxFrameBytes, maxGetWait, security);
     }
 
     /**
-     * Binds to every interface. Named so that it reads as a decision at the call site, because
-     * until authentication exists this exposes an unauthenticated broker to the network.
+     * Binds to every interface. Named so that it reads as a decision at the call site.
+     *
+     * <p>Refused unless {@link #security()} actually enforces something; see the constructor.
      */
     public ServerConfig exposedOnAllInterfaces() {
         return new ServerConfig(ALL_INTERFACES, port, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, maxFrameBytes, maxGetWait);
+                housekeepingPeriod, maxFrameBytes, maxGetWait, security);
     }
 
     public boolean isExposedBeyondLoopback() {

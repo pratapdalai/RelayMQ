@@ -11,8 +11,13 @@ import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
+import io.netty.handler.ssl.ClientAuth;
+import io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import io.netty.util.concurrent.EventExecutorGroup;
+
+import com.infymq.server.security.TlsConfig;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -49,8 +54,16 @@ import java.util.logging.Logger;
  *
  * <h2>Security</h2>
  *
- * <p>There is none yet: no TLS, no authentication, no authorization. The default binds to loopback
- * for that reason, and binding further logs a warning.
+ * <p>TLS, authentication and authorization all come from the {@link ServerConfig#security()}
+ * configuration. The TLS context is built once here and the {@code SslHandler} goes first in the
+ * pipeline, so everything after it sees decrypted bytes and the session's encryption state is read
+ * off the channel rather than from anything a client claims. A TLS setup that fails is fatal: a
+ * broker that bound without the encryption it was configured for would be serving plaintext on the
+ * port its clients believe is encrypted.
+ *
+ * <p>The default configuration authenticates nobody and permits everything, which is why the default
+ * also binds to loopback; {@link ServerConfig} refuses to combine an unenforced policy with a
+ * routable address.
  */
 public final class InfyMqServer implements AutoCloseable {
 
@@ -72,7 +85,7 @@ public final class InfyMqServer implements AutoCloseable {
     private InfyMqServer(QueueManager manager, ServerConfig config) {
         this.manager = manager;
         this.config = config;
-        this.commands = new CommandHandler(manager);
+        this.commands = new CommandHandler(manager, config.security());
         this.acceptors = new MultiThreadIoEventLoopGroup(
                 config.acceptorThreads(), NioIoHandler.newFactory());
         this.ioThreads = new MultiThreadIoEventLoopGroup(
@@ -109,11 +122,12 @@ public final class InfyMqServer implements AutoCloseable {
     }
 
     private void bind() throws InterruptedException {
-        if (config.isExposedBeyondLoopback()) {
+        if (!config.security().isEnforcing()) {
             LOG.warning(() -> "binding to " + config.bindAddress()
-                    + ": this build has no authentication, so anyone who can reach this port can "
-                    + "read and write every queue");
+                    + " with no authentication and an unrestricted policy: anyone who can reach "
+                    + "this port can read and write every queue");
         }
+        SslContext tls = buildTlsContext();
 
         ServerBootstrap bootstrap = new ServerBootstrap()
                 .group(acceptors, ioThreads)
@@ -127,12 +141,19 @@ public final class InfyMqServer implements AutoCloseable {
                 .childHandler(new ChannelInitializer<SocketChannel>() {
                     @Override
                     protected void initChannel(SocketChannel channel) {
+                        if (tls != null) {
+                            // First in the pipeline: everything after it sees decrypted bytes, and
+                            // nothing before it can read what a client sent.
+                            channel.pipeline().addLast("tls",
+                                    tls.newHandler(channel.alloc()));
+                        }
                         channel.pipeline()
                                 .addLast("frameDecoder", new CommandFrameDecoder(config.maxFrameBytes()))
                                 .addLast("frameEncoder", new ResponseFrameEncoder())
                                 // On the broker pool, not the I/O pool: this one blocks on disk.
                                 .addLast(brokerThreads, "broker",
-                                        new BrokerChannelHandler(dispatcher));
+                                        new BrokerChannelHandler(dispatcher, tls != null,
+                                                String.valueOf(channel.remoteAddress())));
                     }
                 });
 
@@ -157,6 +178,49 @@ public final class InfyMqServer implements AutoCloseable {
             }
         } catch (IOException | RuntimeException e) {
             LOG.log(Level.WARNING, "housekeeping pass failed; will try again next period", e);
+        }
+    }
+
+    /**
+     * Builds the TLS context, or returns null for a plaintext listener.
+     *
+     * <p>Built once and shared by every connection: it holds the parsed certificate and key, and
+     * re-reading them per connection would be both slow and a way for a half-written certificate
+     * file to be picked up.
+     *
+     * <p>The protocol list is set explicitly rather than inherited from the JVM, so that running
+     * this broker on an older or differently configured JVM cannot quietly re-enable a protocol
+     * version nobody chose.
+     */
+    private SslContext buildTlsContext() {
+        TlsConfig tls = config.security().tls();
+        if (tls == null) {
+            return null;
+        }
+        try {
+            SslContextBuilder builder = SslContextBuilder
+                    .forServer(tls.certificateChain().toFile(), tls.privateKey().toFile(),
+                            tls.privateKeyPassword())
+                    .protocols(TlsConfig.PROTOCOLS.toArray(String[]::new))
+                    .clientAuth(switch (tls.clientCertificates()) {
+                        case NONE -> ClientAuth.NONE;
+                        case OPTIONAL -> ClientAuth.OPTIONAL;
+                        case REQUIRED -> ClientAuth.REQUIRE;
+                    });
+            if (tls.clientCertificateAuthorities() != null) {
+                // Only this authority's client certificates are accepted. Left unset, Netty would
+                // use the JVM's default trust store and let any publicly issued certificate in.
+                builder.trustManager(tls.clientCertificateAuthorities().toFile());
+            }
+            SslContext context = builder.build();
+            LOG.info(() -> "TLS enabled: " + TlsConfig.PROTOCOLS
+                    + ", client certificates " + tls.clientCertificates());
+            return context;
+        } catch (Exception e) {
+            // Fatal on purpose. A broker that bound without the TLS it was configured for would be
+            // serving plaintext on the port its clients believe is encrypted.
+            throw new IllegalStateException(
+                    "could not set up TLS from " + tls + "; refusing to bind unencrypted", e);
         }
     }
 

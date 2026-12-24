@@ -28,6 +28,7 @@ final class JmsSupport {
     static final String CODE_BROKER_REFUSED = "INFYMQ-REFUSED";
     static final String CODE_DURABILITY = "INFYMQ-DURABILITY";
     static final String CODE_UNSUPPORTED = "INFYMQ-UNSUPPORTED";
+    static final String CODE_SECURITY = "INFYMQ-SECURITY";
     static final String CODE_INTERNAL = "INFYMQ-INTERNAL";
 
     private JmsSupport() {
@@ -36,8 +37,11 @@ final class JmsSupport {
     /** Wraps one of this library's failures as the JMS exception that matches it. */
     static JMSException toJmsException(InfyMqException cause) {
         JMSException failure = switch (cause) {
-            case BrokerException broker -> new JMSException(broker.getMessage(),
-                    broker.isUnknownQueue() ? CODE_BROKER_REFUSED : CODE_BROKER_REFUSED);
+            // A security refusal gets the type the specification has for it, so an application can
+            // tell "you may not" from "that did not work" without reading the message.
+            case BrokerException broker when isSecurityRefusal(broker) ->
+                    new jakarta.jms.JMSSecurityException(broker.getMessage(), CODE_SECURITY);
+            case BrokerException broker -> new JMSException(broker.getMessage(), CODE_BROKER_REFUSED);
             case ConnectionException ignored -> new JMSException(cause.getMessage(), CODE_CONNECTION_FAILED);
             case RequestTimeoutException ignored -> new JMSException(cause.getMessage(), CODE_TIMEOUT);
             case SessionLostException ignored -> new JMSException(cause.getMessage(), CODE_SESSION_LOST);
@@ -46,6 +50,12 @@ final class JmsSupport {
         failure.setLinkedException(cause);
         failure.initCause(cause);
         return failure;
+    }
+
+    private static boolean isSecurityRefusal(BrokerException broker) {
+        return broker.errorCode() == com.infymq.protocol.ErrorCode.AUTHENTICATION_FAILED
+                || broker.errorCode() == com.infymq.protocol.ErrorCode.NOT_AUTHORIZED
+                || broker.errorCode() == com.infymq.protocol.ErrorCode.TLS_REQUIRED;
     }
 
     /** Wraps anything else that escaped. */

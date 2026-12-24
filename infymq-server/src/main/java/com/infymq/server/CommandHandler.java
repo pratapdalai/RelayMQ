@@ -6,7 +6,13 @@ import com.infymq.core.queue.QueueConfig;
 import com.infymq.protocol.Command;
 import com.infymq.protocol.ErrorCode;
 import com.infymq.protocol.Protocol;
+import com.infymq.protocol.Credentials;
 import com.infymq.protocol.Response;
+import com.infymq.server.security.AuthenticationException;
+import com.infymq.server.security.Audit;
+import com.infymq.server.security.Permission;
+import com.infymq.server.security.Principal;
+import com.infymq.server.security.SecurityConfig;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -34,9 +40,45 @@ public final class CommandHandler {
     private static final Logger LOG = Logger.getLogger(CommandHandler.class.getName());
 
     private final QueueManager manager;
+    private final SecurityConfig security;
 
-    public CommandHandler(QueueManager manager) {
+    public CommandHandler(QueueManager manager, SecurityConfig security) {
         this.manager = manager;
+        this.security = java.util.Objects.requireNonNull(security, "security");
+    }
+
+    /**
+     * Thrown by {@link #requirePermission} and turned into {@link ErrorCode#NOT_AUTHORIZED}.
+     *
+     * <p>An exception rather than a returned flag, so that a check cannot be made and then its
+     * result ignored. Forgetting to check at all is still possible; forgetting to act on a check is
+     * not.
+     */
+    private static final class NotAuthorizedException extends RuntimeException {
+        private final Permission permission;
+        private final String queue;
+
+        NotAuthorizedException(Permission permission, String queue) {
+            super("not authorized to " + permission.wireName() + " on queue '" + queue + "'", null,
+                    false, false);
+            this.permission = permission;
+            this.queue = queue;
+        }
+    }
+
+    /**
+     * Refuses unless the policy permits this operation on this queue.
+     *
+     * <p>Always called <em>before</em> the queue is looked up. A caller who is refused must be
+     * refused identically whether the queue exists or not, or the difference between
+     * {@code NOT_AUTHORIZED} and {@code UNKNOWN_QUEUE} becomes a way to find out which queues are
+     * there.
+     */
+    private void requirePermission(Session session, Permission permission, String queue) {
+        if (!security.policy().isAllowed(session.principal(), permission, queue)) {
+            Audit.denied(session.sessionId(), session.principal(), permission, queue);
+            throw new NotAuthorizedException(permission, queue);
+        }
     }
 
     /**
@@ -57,7 +99,7 @@ public final class CommandHandler {
             }
             return switch (command) {
                 case Command.Connect ignored -> throw new IllegalStateException("handled above");
-                case Command.DefineQueue c -> defineQueue(c);
+                case Command.DefineQueue c -> defineQueue(session, c);
                 case Command.Put c -> put(session, c);
                 case Command.Get c -> get(session, c);
                 case Command.Ack c -> acknowledge(session, c);
@@ -65,9 +107,11 @@ public final class CommandHandler {
                 case Command.BeginTransaction ignored -> beginTransaction(session);
                 case Command.CommitTransaction c -> commit(session, c);
                 case Command.RollbackTransaction c -> rollback(session, c);
-                case Command.QueueStats c -> queueStats(c);
+                case Command.QueueStats c -> queueStats(session, c);
                 case Command.Ping ignored -> new Response.Pong();
             };
+        } catch (NotAuthorizedException e) {
+            return new Response.Error(ErrorCode.NOT_AUTHORIZED, e.getMessage());
         } catch (IllegalArgumentException e) {
             // The queue manager uses this for an unknown queue and for an unknown transaction.
             return new Response.Error(classify(e), String.valueOf(e.getMessage()));
@@ -96,6 +140,14 @@ public final class CommandHandler {
         return ErrorCode.INVALID_ARGUMENT;
     }
 
+    /**
+     * Opens a session, if the credentials are good.
+     *
+     * <p>Three refusals, in this order: a version this server does not speak, a password on an
+     * unencrypted connection, and credentials that do not check out. The second comes before the
+     * third on purpose — verifying a password that has already crossed the network in the clear
+     * would confirm to anyone listening that the one they just read is the right one.
+     */
     private Response connect(Session session, Command.Connect connect) {
         if (connect.protocolVersion() != Protocol.VERSION) {
             return new Response.Error(ErrorCode.UNSUPPORTED_VERSION,
@@ -105,12 +157,47 @@ public final class CommandHandler {
         if (session.isConnected()) {
             return new Response.Error(ErrorCode.PROTOCOL_ERROR, "this session is already connected");
         }
-        session.markConnected(connect.clientId());
-        LOG.info(() -> "session " + session.sessionId() + " connected as " + session.clientId());
+
+        if (connect.credentials() instanceof Credentials.Password
+                && !session.isEncrypted()
+                && !security.allowPasswordsOverPlaintext()) {
+            Audit.refused(session.sessionId(), session.remoteAddress(),
+                    "password offered on an unencrypted connection");
+            return new Response.Error(ErrorCode.TLS_REQUIRED,
+                    "this broker will not accept a password on an unencrypted connection; "
+                            + "connect with TLS");
+        }
+
+        Principal principal;
+        try {
+            principal = security.authenticator().authenticate(connect.credentials());
+        } catch (AuthenticationException e) {
+            // The specific reason goes to the audit log; the client gets the general one.
+            Audit.authenticationFailed(session.sessionId(), session.remoteAddress(), e.getMessage());
+            return new Response.Error(ErrorCode.AUTHENTICATION_FAILED, e.clientMessage());
+        }
+
+        session.markConnected(connect.clientId(), principal);
+        Audit.authenticated(session.sessionId(), session.remoteAddress(), principal,
+                session.isEncrypted());
+        LOG.info(() -> "session " + session.sessionId() + " connected as " + session.clientId()
+                + " (principal " + principal.name() + ")");
         return new Response.Connected(Protocol.VERSION, session.sessionId());
     }
 
-    private Response defineQueue(Command.DefineQueue c) throws IOException {
+    /**
+     * Creates a queue.
+     *
+     * <p>Also needs {@link Permission#PUT} on the dead letter queue, when one is named. Without
+     * that check, a caller allowed to administer {@code A.*} could point {@code A.ORDERS} at
+     * {@code PAYROLL} as its dead letter queue and have the broker write messages there on their
+     * behalf — an injection path that the caller never needed permission on the target for.
+     */
+    private Response defineQueue(Session session, Command.DefineQueue c) throws IOException {
+        requirePermission(session, Permission.ADMIN, c.queue());
+        if (c.deadLetterQueue() != null && !c.deadLetterQueue().isBlank()) {
+            requirePermission(session, Permission.PUT, c.deadLetterQueue());
+        }
         manager.defineQueue(new QueueConfig(
                 c.queue(),
                 c.persistent(),
@@ -121,6 +208,7 @@ public final class CommandHandler {
     }
 
     private Response put(Session session, Command.Put c) throws IOException {
+        requirePermission(session, Permission.PUT, c.queue());
         if (c.txnId() != Command.NO_TRANSACTION && !session.ownsTransaction(c.txnId())) {
             return notYourTransaction(c.txnId());
         }
@@ -138,6 +226,7 @@ public final class CommandHandler {
     }
 
     private Response get(Session session, Command.Get c) throws IOException {
+        requirePermission(session, Permission.CONSUME, c.queue());
         Optional<Message> message = manager.get(c.queue());
         if (message.isEmpty()) {
             return new Response.NoMessage();
@@ -156,6 +245,7 @@ public final class CommandHandler {
     }
 
     private Response acknowledge(Session session, Command.Ack c) throws IOException {
+        requirePermission(session, Permission.CONSUME, c.queue());
         if (c.txnId() != Command.NO_TRANSACTION && !session.ownsTransaction(c.txnId())) {
             return notYourTransaction(c.txnId());
         }
@@ -176,6 +266,7 @@ public final class CommandHandler {
     }
 
     private Response negativeAcknowledge(Session session, Command.Nack c) throws IOException {
+        requirePermission(session, Permission.CONSUME, c.queue());
         boolean applied = manager.negativeAcknowledge(c.queue(), c.messageId());
         session.removeLease(c.queue(), c.messageId());
         if (!applied) {
@@ -210,9 +301,24 @@ public final class CommandHandler {
         return new Response.Ok();
     }
 
-    private Response queueStats(Command.QueueStats c) {
+    /**
+     * Reports one queue's statistics, or every queue the caller may see.
+     *
+     * <p>Asking about one queue without permission is refused. Asking about all of them is
+     * <em>filtered</em>, not refused: "show me what I can see" is a reasonable request from a caller
+     * with narrow permissions, and answering it with an error would make a restricted client
+     * unusable. What it must never do is name a queue the caller has no business knowing exists,
+     * which is why the filter is on the same permission as the single-queue form.
+     */
+    private Response queueStats(Session session, Command.QueueStats c) {
+        if (!c.isForAllQueues()) {
+            requirePermission(session, Permission.BROWSE, c.queue());
+        }
         List<QueueManager.QueueStats> stats = c.isForAllQueues()
-                ? manager.allQueueStats()
+                ? manager.allQueueStats().stream()
+                        .filter(stat -> security.policy()
+                                .isAllowed(session.principal(), Permission.BROWSE, stat.name()))
+                        .toList()
                 : manager.queueStats(c.queue()).map(List::of).orElse(List.of());
 
         if (!c.isForAllQueues() && stats.isEmpty()) {

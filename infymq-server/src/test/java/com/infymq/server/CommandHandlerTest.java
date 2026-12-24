@@ -3,6 +3,7 @@ package com.infymq.server;
 import com.infymq.core.QueueManager;
 import com.infymq.core.wal.WriteAheadLog;
 import com.infymq.protocol.Command;
+import com.infymq.server.security.SecurityConfig;
 import com.infymq.protocol.ErrorCode;
 import com.infymq.protocol.Protocol;
 import com.infymq.protocol.Response;
@@ -45,7 +46,7 @@ class CommandHandlerTest {
     void setUp() throws IOException {
         clock = TestClock.startingAt(1_700_000_000_000L);
         manager = QueueManager.open(tempDir, WriteAheadLog.Config.durable(), clock);
-        handler = new CommandHandler(manager);
+        handler = new CommandHandler(manager, SecurityConfig.insecureDevelopment());
         session = new Session();
     }
 
@@ -59,7 +60,7 @@ class CommandHandlerTest {
     }
 
     private void connectAndDefineOrders() {
-        handler.handle(session, new Command.Connect(Protocol.VERSION, "test"));
+        handler.handle(session, Command.Connect.anonymous(Protocol.VERSION, "test"));
         handler.handle(session, new Command.DefineQueue(ORDERS, true, 5, "ORDERS.DLQ", 30_000L));
     }
 
@@ -78,7 +79,7 @@ class CommandHandlerTest {
     @Test
     @DisplayName("Connect agrees the protocol version and opens the session")
     void connectOpensTheSession() {
-        Response response = handler.handle(session, new Command.Connect(Protocol.VERSION, "reporting"));
+        Response response = handler.handle(session, Command.Connect.anonymous(Protocol.VERSION, "reporting"));
 
         Response.Connected connected = assertInstanceOf(Response.Connected.class, response);
         assertEquals(Protocol.VERSION, connected.protocolVersion());
@@ -90,7 +91,7 @@ class CommandHandlerTest {
     @Test
     @DisplayName("a client asking for another protocol version is told which one this server speaks")
     void refusesUnsupportedProtocolVersion() {
-        Response response = handler.handle(session, new Command.Connect(Protocol.VERSION + 1, "future"));
+        Response response = handler.handle(session, Command.Connect.anonymous(Protocol.VERSION + 1, "future"));
 
         assertEquals(ErrorCode.UNSUPPORTED_VERSION, errorCodeOf(response));
         assertTrue(((Response.Error) response).message().contains(String.valueOf(Protocol.VERSION)));
@@ -99,10 +100,10 @@ class CommandHandlerTest {
     @Test
     @DisplayName("connecting twice on one session is a protocol error")
     void refusesSecondConnect() {
-        handler.handle(session, new Command.Connect(Protocol.VERSION, "a"));
+        handler.handle(session, Command.Connect.anonymous(Protocol.VERSION, "a"));
 
         assertEquals(ErrorCode.PROTOCOL_ERROR,
-                errorCodeOf(handler.handle(session, new Command.Connect(Protocol.VERSION, "b"))));
+                errorCodeOf(handler.handle(session, Command.Connect.anonymous(Protocol.VERSION, "b"))));
     }
 
     @Test
@@ -137,7 +138,7 @@ class CommandHandlerTest {
     @Test
     @DisplayName("an unknown queue is reported as such")
     void reportsUnknownQueue() {
-        handler.handle(session, new Command.Connect(Protocol.VERSION, "test"));
+        handler.handle(session, Command.Connect.anonymous(Protocol.VERSION, "test"));
 
         assertEquals(ErrorCode.UNKNOWN_QUEUE,
                 errorCodeOf(handler.handle(session, Command.Get.immediate("NO.SUCH.QUEUE"))));
@@ -214,7 +215,7 @@ class CommandHandlerTest {
                 new Command.BeginTransaction())).txnId();
 
         Session intruder = new Session();
-        handler.handle(intruder, new Command.Connect(Protocol.VERSION, "intruder"));
+        handler.handle(intruder, Command.Connect.anonymous(Protocol.VERSION, "intruder"));
 
         assertEquals(ErrorCode.UNKNOWN_TRANSACTION, errorCodeOf(handler.handle(intruder,
                 new Command.Put(ORDERS, (byte) 4, 0L, txnId, Map.of(), bytes("x")))));
@@ -232,7 +233,7 @@ class CommandHandlerTest {
                 new Command.BeginTransaction())).txnId();
 
         Session intruder = new Session();
-        handler.handle(intruder, new Command.Connect(Protocol.VERSION, "intruder"));
+        handler.handle(intruder, Command.Connect.anonymous(Protocol.VERSION, "intruder"));
 
         Response forReal = handler.handle(intruder, new Command.CommitTransaction(realTxnId));
         Response forFictional = handler.handle(intruder, new Command.CommitTransaction(999_999L));
@@ -255,7 +256,7 @@ class CommandHandlerTest {
 
         // The transactional put is gone, and the leased message is available again.
         Session next = new Session();
-        handler.handle(next, new Command.Connect(Protocol.VERSION, "next"));
+        handler.handle(next, Command.Connect.anonymous(Protocol.VERSION, "next"));
         Response.Delivered redelivered = assertInstanceOf(Response.Delivered.class,
                 handler.handle(next, Command.Get.immediate(ORDERS)));
         assertEquals("held", new String(redelivered.body(), StandardCharsets.UTF_8));
@@ -290,7 +291,7 @@ class CommandHandlerTest {
     @Test
     @DisplayName("ping is answered without touching storage")
     void pingIsAnswered() {
-        handler.handle(session, new Command.Connect(Protocol.VERSION, "test"));
+        handler.handle(session, Command.Connect.anonymous(Protocol.VERSION, "test"));
 
         assertInstanceOf(Response.Pong.class, handler.handle(session, new Command.Ping()));
     }

@@ -18,6 +18,12 @@ import io.netty.channel.MultiThreadIoEventLoopGroup;
 import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
+import io.netty.handler.ssl.SslContext;
+import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.handler.ssl.SslHandler;
+
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLParameters;
 
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -76,6 +82,7 @@ public final class InfyMqClient implements AutoCloseable {
     private static final Duration WAIT_HEADROOM = Duration.ofSeconds(2);
 
     private final ClientConfig config;
+    private final SslContext tlsContext;
     private final EventLoopGroup group;
     private final ScheduledExecutorService reconnector;
     private final PendingRequests pending = new PendingRequests();
@@ -90,6 +97,7 @@ public final class InfyMqClient implements AutoCloseable {
 
     private InfyMqClient(ClientConfig config) {
         this.config = config;
+        this.tlsContext = buildTlsContext(config);
         this.group = new MultiThreadIoEventLoopGroup(config.ioThreads(), NioIoHandler.newFactory());
         this.reconnector = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "infymq-client-reconnect");
@@ -131,6 +139,9 @@ public final class InfyMqClient implements AutoCloseable {
                 .handler(new ChannelInitializer<SocketChannel>() {
                     @Override
                     protected void initChannel(SocketChannel socketChannel) {
+                        if (config.tls() != null) {
+                            socketChannel.pipeline().addLast("tls", newTlsHandler(socketChannel));
+                        }
                         socketChannel.pipeline()
                                 .addLast("frameDecoder", new ResponseFrameDecoder())
                                 .addLast("frameEncoder", new CommandFrameEncoder())
@@ -154,7 +165,8 @@ public final class InfyMqClient implements AutoCloseable {
         // The handshake goes over the new channel directly: the client is not "connected" until the
         // broker has agreed a version, so it must not go through the normal send path, which waits
         // for exactly that.
-        Response response = sendOn(newChannel, new Command.Connect(Protocol.VERSION, config.clientId()));
+        Response response = sendOn(newChannel,
+                new Command.Connect(Protocol.VERSION, config.clientId(), config.credentials()));
         if (response instanceof Response.Error error) {
             newChannel.close().awaitUninterruptibly();
             throw new BrokerException(error.errorCode(), "handshake refused: " + error.message());
@@ -264,6 +276,58 @@ public final class InfyMqClient implements AutoCloseable {
     }
 
     /** Whether there is a usable connection right now. */
+    /**
+     * Builds the TLS context once, or returns null for a plaintext client.
+     *
+     * <p>Built from the configuration rather than per connection, so a reconnection does not re-read
+     * and re-parse the certificates.
+     */
+    private static SslContext buildTlsContext(ClientConfig config) {
+        ClientTlsConfig tls = config.tls();
+        if (tls == null) {
+            return null;
+        }
+        try {
+            SslContextBuilder builder = SslContextBuilder.forClient()
+                    .protocols(ClientTlsConfig.PROTOCOLS.toArray(String[]::new));
+            if (tls.trustCertificates() != null) {
+                builder.trustManager(tls.trustCertificates().toFile());
+            }
+            if (tls.hasClientCertificate()) {
+                builder.keyManager(tls.clientCertificateChain().toFile(),
+                        tls.clientPrivateKey().toFile(), tls.clientPrivateKeyPassword());
+            }
+            if (!tls.verifyHostname()) {
+                LOG.warning(() -> "hostname verification is off for " + config.host() + ":"
+                        + config.port() + ": the connection is encrypted but the broker's identity "
+                        + "is not checked, so any trusted certificate can take its place");
+            }
+            return builder.build();
+        } catch (Exception e) {
+            throw new ConnectionException(
+                    "could not set up TLS from " + tls + "; refusing to connect unencrypted", e);
+        }
+    }
+
+    /**
+     * An SSL handler that actually checks it is talking to this broker.
+     *
+     * <p>The endpoint identification algorithm is set by hand. Netty's client context does not set
+     * it, so without this line the handshake would accept any certificate signed by a trusted
+     * authority, for any host at all — the certificate would be valid and would belong to someone
+     * else. The host and port are passed to {@code newEngine} so the name is available both for
+     * that check and for SNI.
+     */
+    private SslHandler newTlsHandler(SocketChannel channel) {
+        SSLEngine engine = tlsContext.newEngine(channel.alloc(), config.host(), config.port());
+        if (config.tls().verifyHostname()) {
+            SSLParameters parameters = engine.getSSLParameters();
+            parameters.setEndpointIdentificationAlgorithm("HTTPS");
+            engine.setSSLParameters(parameters);
+        }
+        return new SslHandler(engine);
+    }
+
     public boolean isConnected() {
         Channel current = channel;
         return !closed && current != null && current.isActive();

@@ -269,7 +269,7 @@ class LongPollTest {
     @DisplayName("a protocol version 1 client is refused, since its Get has no wait")
     void refusesTheOlderProtocolVersion() throws Exception {
         try (TestClient client = TestClient.open(server.bindAddress(), server.port())) {
-            Response response = client.send(new Command.Connect(1, "old-client"));
+            Response response = client.send(Command.Connect.anonymous(1, "old-client"));
 
             Response.Error error = assertInstanceOf(Response.Error.class, response);
             assertTrue(error.message().contains(String.valueOf(Protocol.VERSION)),

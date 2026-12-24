@@ -1,5 +1,7 @@
 package com.infymq.server;
 
+import com.infymq.server.security.Principal;
+
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -19,6 +21,10 @@ import java.util.UUID;
  *
  * <p>Confined to one thread. Each connection's commands are handled on a single executor thread,
  * so this needs no synchronisation of its own.
+ *
+ * <p>The principal is set once, by a successful {@code Connect}, and never replaced. A session
+ * whose identity could change partway would mean an authorization decision made at one moment
+ * could be relied upon at another.
  */
 public final class Session {
 
@@ -27,24 +33,71 @@ public final class Session {
     private final Map<String, Set<Long>> leasedByQueue = new LinkedHashMap<>();
     private final Map<Long, List<Lease>> acknowledgedInTransaction = new LinkedHashMap<>();
 
+    private final boolean encrypted;
+    private final String remoteAddress;
+
     private boolean connected;
     private String clientId = "(unidentified)";
+    private Principal principal;
+
+    /** A session on a connection whose encryption and origin are not known; for tests. */
+    public Session() {
+        this(false, "(unknown)");
+    }
+
+    /**
+     * @param encrypted     whether this connection is carried over TLS. Decided by the pipeline, not
+     *                      by anything the client says, because a client could otherwise claim it.
+     * @param remoteAddress where the connection came from, for the audit log
+     */
+    public Session(boolean encrypted, String remoteAddress) {
+        this.encrypted = encrypted;
+        this.remoteAddress = remoteAddress == null ? "(unknown)" : remoteAddress;
+    }
 
     public String sessionId() {
         return sessionId;
+    }
+
+    /** Whether this connection is encrypted. Taken from the channel, never from the client. */
+    public boolean isEncrypted() {
+        return encrypted;
+    }
+
+    public String remoteAddress() {
+        return remoteAddress;
     }
 
     public boolean isConnected() {
         return connected;
     }
 
-    public void markConnected(String clientId) {
+    public void markConnected(String clientId, Principal principal) {
+        if (connected) {
+            throw new IllegalStateException("this session is already connected");
+        }
         this.connected = true;
         this.clientId = clientId == null || clientId.isBlank() ? "(unnamed)" : clientId;
+        this.principal = java.util.Objects.requireNonNull(principal, "principal");
     }
 
     public String clientId() {
         return clientId;
+    }
+
+    /**
+     * Who this session belongs to.
+     *
+     * @throws IllegalStateException if the session has not connected. Returning null here would let
+     *                               a missing identity be mistaken for an authorized one at a call
+     *                               site that forgot to check.
+     */
+    public Principal principal() {
+        if (principal == null) {
+            throw new IllegalStateException(
+                    "session " + sessionId + " has no principal; it has not authenticated");
+        }
+        return principal;
     }
 
     public void addTransaction(long txnId) {
@@ -113,6 +166,8 @@ public final class Session {
     @Override
     public String toString() {
         return "Session[" + sessionId + ", client=" + clientId
+                + ", principal=" + (principal == null ? "(none)" : principal.name())
+                + ", tls=" + encrypted
                 + ", transactions=" + openTransactions.size() + ", leases=" + leaseCount() + "]";
     }
 }

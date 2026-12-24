@@ -11,3 +11,14 @@ data/
 .idea/
 *.iml
 .vscode/
+
+# Keys, certificates and user files. The tests generate certificates into a temporary
+# directory and nothing here needs committing; this is a net for the ones made by hand
+# while following the Security section of the README.
+*.key
+*.crt
+*.pem
+*.p12
+*.jks
+users.txt
+policy.txt

@@ -48,7 +48,7 @@ final class TestClient implements AutoCloseable {
     /** Opens a socket and completes the handshake, which is what most tests want. */
     static TestClient openAndConnect(String host, int port, String clientId) throws IOException {
         TestClient client = TestClient.open(host, port);
-        Response response = client.send(new Command.Connect(Protocol.VERSION, clientId));
+        Response response = client.send(Command.Connect.anonymous(Protocol.VERSION, clientId));
         if (!(response instanceof Response.Connected)) {
             client.close();
             throw new IOException("handshake refused: " + response);

@@ -44,7 +44,33 @@ public enum ErrorCode {
      * will be done again by somebody else, which it may need to account for, and no amount of
      * retrying this acknowledgement will change that.
      */
-    LEASE_LAPSED(10);
+    LEASE_LAPSED(10),
+
+    /**
+     * The credentials were not accepted.
+     *
+     * <p>One code for every way authentication can fail: an unknown user, a wrong password and a
+     * mechanism the broker will not honour are answered identically, because telling them apart
+     * would let an attacker enumerate user names without ever guessing a password.
+     */
+    AUTHENTICATION_FAILED(11),
+
+    /**
+     * The caller is known, but is not permitted this operation on this queue.
+     *
+     * <p>Returned before the broker looks at whether the queue exists, so that a caller who is not
+     * permitted a queue cannot use the difference between this and {@link #UNKNOWN_QUEUE} to
+     * discover which queues are there.
+     */
+    NOT_AUTHORIZED(12),
+
+    /**
+     * The operation needs an encrypted connection and this one is not.
+     *
+     * <p>A password sent over a plaintext socket is readable by anything on the path, so the broker
+     * refuses it rather than accept a credential it has just helped leak.
+     */
+    TLS_REQUIRED(13);
 
     private final int wireValue;
 
