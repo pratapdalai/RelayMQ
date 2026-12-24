@@ -373,6 +373,23 @@ public final class WriteAheadLog implements AutoCloseable {
      * @return what was removed
      */
     public synchronized PruneResult pruneBefore(long horizonSequence) throws IOException {
+        return pruneBefore(horizonSequence, oldest -> { });
+    }
+
+    /**
+     * Prunes, telling {@code beforeDeleting} the sequence the log will begin at.
+     *
+     * <p>The hook runs after the decision and before the first deletion, which is the only moment at
+     * which both facts are available: what will survive, and what the records about to be deleted
+     * said. The caller uses it to write down the epoch covering the new oldest record, because the
+     * records that would otherwise have said are the ones being deleted. Running it afterwards would
+     * leave a window in which a crash loses that answer for good.
+     *
+     * <p>If the hook throws, nothing is deleted. That is the right way round: a prune that did not
+     * happen costs disk, and a prune whose floor was never written costs a replica.
+     */
+    public synchronized PruneResult pruneBefore(long horizonSequence,
+                                                PruneHook beforeDeleting) throws IOException {
         requireRecovered();
         propagateFlusherFailure();
 
@@ -381,6 +398,7 @@ public final class WriteAheadLog implements AutoCloseable {
         int removed = 0;
         long bytes = 0;
 
+        List<Path> doomed = new ArrayList<>();
         for (Path path : segments) {
             long base = sequenceOf(path);
             if (base == activeBase) {
@@ -392,10 +410,18 @@ public final class WriteAheadLog implements AutoCloseable {
             if (nextBase > horizonSequence) {
                 break;
             }
-            long size = Files.size(path);
-            Files.delete(path);
-            removed++;
-            bytes += size;
+            doomed.add(path);
+        }
+
+        if (!doomed.isEmpty()) {
+            Path firstSurvivor = segments.get(doomed.size());
+            beforeDeleting.aboutToPruneTo(sequenceOf(firstSurvivor));
+            for (Path path : doomed) {
+                long size = Files.size(path);
+                Files.delete(path);
+                removed++;
+                bytes += size;
+            }
         }
 
         if (removed > 0) {
@@ -450,6 +476,12 @@ public final class WriteAheadLog implements AutoCloseable {
      * to start here rather than at zero: reading from zero would return the oldest records that do
      * exist while the caller counted them as the ones that do not.
      */
+    /** Told the sequence a prune is about to leave the log beginning at. */
+    @FunctionalInterface
+    public interface PruneHook {
+        void aboutToPruneTo(long newOldestSequence) throws IOException;
+    }
+
     public synchronized long oldestSequence() throws IOException {
         List<Path> segments = listSegments();
         return segments.isEmpty() ? 0 : sequenceOf(segments.get(0));

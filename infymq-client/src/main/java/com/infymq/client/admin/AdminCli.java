@@ -242,8 +242,12 @@ public final class AdminCli {
         if (options.json()) {
             out.println(Json.object(
                     "role", Json.string(state.role()),
+                    "state", Json.string(state.state()),
                     "epoch", Json.number(state.epoch()),
+                    "lastEpoch", Json.number(state.lastEpoch()),
                     "leaderId", Json.string(state.leaderId()),
+                    "votedFor", Json.string(state.votedFor()),
+                    "clusterSize", Json.number(state.clusterSize()),
                     "nextSequence", Json.number(state.nextSequence()),
                     "acceptingWrites", Json.bool(state.acceptingWrites()),
                     "minimumReplicas", Json.number(state.minimumReplicas()),
@@ -263,9 +267,15 @@ public final class AdminCli {
 
         Table summary = new Table("FIELD", "VALUE");
         summary.row("role", state.role());
+        summary.row("state", state.state());
         summary.row("epoch", Long.toString(state.epoch()));
+        summary.row("log ends at", Long.toString(state.nextSequence())
+                + " (epoch " + state.lastEpoch() + ")");
         summary.row("leader", state.leaderId().isBlank() ? "(unknown)" : state.leaderId());
-        summary.row("log ends at", Long.toString(state.nextSequence()));
+        if (state.electsItsLeader()) {
+            summary.row("cluster", state.clusterSize() + " brokers, majority of " + state.quorum());
+            summary.row("voted for", state.votedFor().isBlank() ? "(nobody)" : state.votedFor());
+        }
         summary.row("minimum replicas", Integer.toString(state.minimumReplicas()));
         summary.row("accepting writes", state.acceptingWrites() ? "yes" : "no");
         summary.print(out);

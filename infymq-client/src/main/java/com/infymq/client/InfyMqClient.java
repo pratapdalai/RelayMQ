@@ -781,7 +781,8 @@ public final class InfyMqClient implements AutoCloseable {
                     position.caughtUp()));
         }
         return new ReplicationStatus(state.role(), state.epoch(), state.leaderId(),
-                state.nextSequence(), state.acceptingWrites(), state.minimumReplicas(), replicas);
+                state.nextSequence(), state.acceptingWrites(), state.minimumReplicas(),
+                state.state(), state.votedFor(), state.clusterSize(), state.lastEpoch(), replicas);
     }
 
     /**

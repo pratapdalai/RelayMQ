@@ -67,12 +67,19 @@ final class ReplicationLink implements AutoCloseable {
      */
     static ReplicationLink connect(ReplicationConfig config, int connectTimeoutMillis,
                                    int readTimeoutMillis) throws IOException {
+        return connect(config, config.leaderHost(), config.leaderPort(), connectTimeoutMillis,
+                readTimeoutMillis);
+    }
+
+    /** Connects to a named broker, which in a cluster is any peer rather than a fixed leader. */
+    static ReplicationLink connect(ReplicationConfig config, String host, int port,
+                                   int connectTimeoutMillis, int readTimeoutMillis)
+            throws IOException {
         Socket socket = config.isLeaderTlsConfigured()
                 ? tlsSocket(config)
                 : new Socket();
         try {
-            socket.connect(new InetSocketAddress(config.leaderHost(), config.leaderPort()),
-                    connectTimeoutMillis);
+            socket.connect(new InetSocketAddress(host, port), connectTimeoutMillis);
             socket.setSoTimeout(readTimeoutMillis);
             socket.setTcpNoDelay(true);
             if (socket instanceof SSLSocket tls) {
@@ -151,10 +158,24 @@ final class ReplicationLink implements AutoCloseable {
         }
     }
 
-    /** Asks the leader for records, and returns whatever it says. */
-    Response fetch(long fromSequence, int maxRecords, long waitMillis) throws IOException {
+    /**
+     * Asks the leader for records, and returns whatever it says.
+     *
+     * <p>{@code lastEpoch} is the epoch this replica holds at {@code fromSequence - 1}. The leader
+     * ships nothing until it agrees, which is what stops a replica splicing a superseded leadership's
+     * records onto the end of a log that has moved on.
+     */
+    Response fetch(long fromSequence, long lastEpoch, int maxRecords, long waitMillis)
+            throws IOException {
         return exchange(new Command.FetchRecords(
-                config.brokerId(), fromSequence, maxRecords, waitMillis));
+                config.brokerId(), fromSequence, lastEpoch, maxRecords, waitMillis));
+    }
+
+    /** Asks this peer for its vote. */
+    Response requestVote(long epoch, long lastSequence, long lastEpoch, boolean preVote)
+            throws IOException {
+        return exchange(new Command.RequestVote(
+                config.brokerId(), epoch, lastSequence, lastEpoch, preVote));
     }
 
     private Response exchange(Command command) throws IOException {

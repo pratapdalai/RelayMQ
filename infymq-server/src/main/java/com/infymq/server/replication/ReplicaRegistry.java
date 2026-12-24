@@ -92,6 +92,18 @@ public final class ReplicaRegistry {
         releaseSatisfiedWaiters();
     }
 
+    /**
+     * Forgets every replica's position.
+     *
+     * <p>Called by a broker that has just taken leadership. Positions learned while following a
+     * different leader say nothing about what this one has sent, and counting them would make a
+     * write look replicated on the strength of records somebody else shipped.
+     */
+    public void forgetAll() {
+        replicas.clear();
+        releaseSatisfiedWaiters();
+    }
+
     /** Forgets a replica, so a decommissioned one stops counting towards a quorum. */
     public void forget(String replicaId) {
         replicas.remove(replicaId);

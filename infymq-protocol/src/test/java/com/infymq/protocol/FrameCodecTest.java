@@ -76,10 +76,14 @@ class FrameCodecTest {
         assertEquals(new Command.BrokerInfo(), roundTrip(new Command.BrokerInfo()));
         assertEquals(new Command.PruneLog(), roundTrip(new Command.PruneLog()));
         assertEquals(new Command.ReloadSecurity(), roundTrip(new Command.ReloadSecurity()));
-        assertEquals(new Command.FetchRecords("replica-2", 4096L, 64, 5000L),
-                roundTrip(new Command.FetchRecords("replica-2", 4096L, 64, 5000L)));
+        assertEquals(new Command.FetchRecords("replica-2", 4096L, 3L, 64, 5000L),
+                roundTrip(new Command.FetchRecords("replica-2", 4096L, 3L, 64, 5000L)));
         assertEquals(new Command.Promote(true), roundTrip(new Command.Promote(true)));
         assertEquals(new Command.ReplicationStatus(), roundTrip(new Command.ReplicationStatus()));
+        assertEquals(new Command.RequestVote("broker-b", 7L, 4096L, 6L, false),
+                roundTrip(new Command.RequestVote("broker-b", 7L, 4096L, 6L, false)));
+        assertEquals(new Command.RequestVote("broker-c", 1L, 0L, 0L, true),
+                roundTrip(new Command.RequestVote("broker-c", 1L, 0L, 0L, true)));
     }
 
     @Test
@@ -164,7 +168,7 @@ class FrameCodecTest {
     @DisplayName("replication status survives a round trip with its replicas")
     void roundTripsReplicationStatus() {
         Response.Replication original = new Response.Replication(
-                "leader", 4L, "broker-a", 9001L, true, 1, List.of(
+                "leader", 4L, "broker-a", 9001L, true, 1, "leader", "broker-a", 3, 4L, List.of(
                         new Response.ReplicaPosition("broker-b", 9001L, 12L, true),
                         new Response.ReplicaPosition("broker-c", 8500L, 4000L, false)));
 
@@ -175,7 +179,7 @@ class FrameCodecTest {
     @DisplayName("a fetch asking for absurdly many records is clamped, not obeyed")
     void fetchCountsAreClamped() {
         Command.FetchRecords greedy =
-                new Command.FetchRecords("replica", 0L, Integer.MAX_VALUE, 0L);
+                new Command.FetchRecords("replica", 0L, 0L, Integer.MAX_VALUE, 0L);
 
         Command.FetchRecords decoded = (Command.FetchRecords) roundTrip(greedy);
 

@@ -2,13 +2,13 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 7** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 8** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
-administration CLI, a control plane, and log pruning that bounds the data directory), and
-single-leader replication with explicit failover. It does not elect a leader; promotion is an
-operator's command, for the reason in [Availability](#availability). It is not wire-compatible with
-IBM MQ and does not try to be.
+administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
+replication, and **automatic failover**: a cluster of brokers elects its own leader by consensus, and
+elects another when that one dies. Explicit promotion is still there for the deployments that want a
+fencing agent to decide instead. It is not wire-compatible with IBM MQ and does not try to be.
 
 ## What it guarantees today
 
@@ -29,6 +29,10 @@ IBM MQ and does not try to be.
   acknowledged only once the required number of replicas have the record on their own disks. A
   replica's log is byte-identical to its leader's, so promoting one gives a broker that recovers to
   the same state the leader was in.
+- **An acknowledged write survives the loss of the leader.** In a cluster, a write is acknowledged
+  only once a majority holds it, and only a broker holding everything a majority holds can be
+  elected. The two rules together mean the new leader has every record the old one acknowledged —
+  no operator and no fencing agent in the path.
 
 It is at-least-once rather than exactly-once on purpose. A consumer can die between doing its work
 and acknowledging it, and no broker can tell that apart from dying before doing the work. Consumers
@@ -155,9 +159,10 @@ Response codes have the high bit set, so a captured frame is obviously a request
 | `BrokerInfo` | `BrokerInfo` |
 | `PruneLog` | `Pruned(horizon, segmentsRemoved, bytesReclaimed, …)` |
 | `ReloadSecurity` | `Ok`, or `Error(INVALID_ARGUMENT)` naming the file and line |
-| `FetchRecords(replicaId, fromSequence, …)` | `Records(epoch, fromSequence, leaderNextSequence, records)`, or `Error(NOT_LEADER)` |
+| `FetchRecords(replicaId, fromSequence, lastEpoch, …)` | `Records(epoch, fromSequence, leaderNextSequence, records)`, `LogMismatch(epoch, resumeFromSequence, leaderNextSequence)`, or `Error(NOT_LEADER)` |
+| `RequestVote(candidateId, epoch, lastSequence, lastEpoch, preVote)` | `Vote(epoch, granted, voterId, reason)` |
 | `Promote(force)` | `Promoted(epoch, nextSequence)`, or `Error(INVALID_ARGUMENT)` saying how far behind it is |
-| `ReplicationStatus` | `Replication(role, epoch, leaderId, …, replicas)` |
+| `ReplicationStatus` | `Replication(role, state, epoch, lastEpoch, leaderId, votedFor, clusterSize, …, replicas)` |
 
 Rules worth stating:
 
@@ -186,6 +191,11 @@ Rules worth stating:
   the same message. A consumer that gives up and a message that arrives can still race; the server
   hands such a message straight back for redelivery rather than dropping it. `waitMillis = 0` is the
   immediate form, which is what `receiveNoWait()` needs.
+- **A fetch states the epoch of the record below it, and the answer may disagree.** `lastEpoch` is
+  what makes the consistency check a check: two logs of the same length can hold different records
+  once more than one broker can win a leadership, so length alone cannot establish agreement. A
+  leader that disagrees answers `LogMismatch` with the sequence to resume from, rather than shipping
+  records that would be filed under the wrong history.
 - **Every length is bounds-checked.** Each one is a number a client chose; a declared length longer
   than the frame is refused before anything is allocated for it.
 
@@ -222,11 +232,19 @@ java -cp "infymq-server/target/classes:infymq-protocol/target/classes:infymq-cor
   --prune-period MINUTES   how often to discard log records recovery no
                   longer reads, or 'off' (default: 60)
 
-  --role ROLE     leader | follower; see Availability
   --broker-id ID  this broker's name, as replicas are counted by
+  --peer ID@HOST:PORT       a member of the cluster, repeated once per
+                  member including this one; the brokers then elect
+                  their own leader
+  --election-timeout SECONDS  how long without hearing from a leader
+                  before standing for election (default: 3)
+
+  --role ROLE     leader | follower, for a fixed assignment instead of
+                  an election; see Availability
   --leader HOST:PORT        the leader to follow
   --minimum-replicas N      replicas a write must reach before it is
-                  acknowledged (leader only)
+                  acknowledged (leader only; in a cluster this is the
+                  election majority and is not configurable)
   --replica-user NAME       the account this replica uses
   --replica-password-stdin  its password, read from standard input
   --leader-trust FILE       the CA that issued the leader's certificate
@@ -554,7 +572,8 @@ purge NAME               discard every message on a queue
 delete NAME              remove a queue and its messages
 prune                    discard log records recovery no longer reads
 reload-security          re-read the user and policy files
-replication              this broker's role and how its replicas keep up
+replication              this broker's role, who it thinks leads, and
+                         how its replicas keep up
 promote                  make this broker the leader of a new epoch
 put QUEUE BODY           send a message, for a smoke test
 get QUEUE                look at the next message
@@ -602,7 +621,7 @@ should not be one bug away from emptying the queue.
 |---|---|
 | `prune`, `reload-security`, `promote` | `admin` on `$broker` |
 | `info`, `replication` | `browse` on `$broker` — an operator deciding whether to promote has to read the positions first, and a monitoring account that can read and change nothing is the right account to be scraping them |
-| `FetchRecords` | `replicate` on `$broker`, which `admin` does **not** imply |
+| `FetchRecords`, `RequestVote` | `replicate` on `$broker`, which `admin` does **not** imply |
 
 ### Log pruning
 
@@ -676,39 +695,51 @@ operator was trying to change one line of a file.
 
 ## Availability
 
-Two brokers: one **leader**, which serves clients and ships its log, and one or more **followers**,
-which fetch that log and serve nobody until an operator promotes one.
+A **cluster** of brokers: one leads, the rest follow it, and when the leader dies the survivors
+elect another without anybody being woken up. Every member is given the same list of members,
+including itself — that list is what each of them counts a majority against.
 
 ```bash
-# The leader. --minimum-replicas 1 makes it wait for a replica before acknowledging a write.
-java -cp ... com.infymq.server.Launcher \
-  --data /var/lib/infymq/qm1 --port 7999 \
-  --users users.txt --policy policy.txt \
-  --role leader --broker-id leader-1 --minimum-replicas 1
-
-# The follower. It authenticates to the leader like any other client.
+# The same three flags on all three brokers, only --broker-id differing.
 echo "$REPLICA_PASSWORD" | java -cp ... com.infymq.server.Launcher \
-  --data /var/lib/infymq/qm2 --port 7999 \
-  --users users.txt --policy policy.txt \
-  --role follower --broker-id replica-1 --leader leader.example:7999 \
+  --data /var/lib/infymq/qm1 --port 7999 \
+  --users users.txt --policy policy.txt --tls-certificate cert.pem --tls-key key.pem \
+  --peer broker-1@mq1.example:7999 \
+  --peer broker-2@mq2.example:7999 \
+  --peer broker-3@mq3.example:7999 \
+  --broker-id broker-1 \
   --replica-user replica --replica-password-stdin --leader-trust ca.pem
+```
+
+```
+cluster: 'broker-1' of 3 (broker-1@mq1.example:7999, broker-2@mq2.example:7999,
+         broker-3@mq3.example:7999); a write must reach 2, and an election needs the same
 ```
 
 ```
 $ infymq-admin --user operator replication
 FIELD             VALUE
-----------------  --------
+----------------  ------------------------
 role              leader
-epoch             1
-leader            leader-1
-log ends at       22
+state             leader
+epoch             2
+log ends at       33 (epoch 2)
+leader            broker-2
+cluster           3 brokers, majority of 2
+voted for         broker-2
 minimum replicas  1
 accepting writes  yes
 
-REPLICA    ACKNOWLEDGED  BEHIND  LAST CONTACT  CAUGHT UP
----------  ------------  ------  ------------  ---------
-replica-1  22            0       0s            yes
+REPLICA   ACKNOWLEDGED  BEHIND  LAST CONTACT  CAUGHT UP
+--------  ------------  ------  ------------  ---------
+broker-1  33            0       0s            yes
+broker-3  33            0       1s            yes
 ```
+
+The roles can also be **assigned** instead of elected, with `--role leader` / `--role follower
+--leader HOST:PORT`, which is milestone 7's arrangement and is still supported: see
+[Promotion by hand](#promotion-by-hand) for when that is the one you want. Everything in the three
+sections that follow is common to both.
 
 ### Shipping the log, not the state
 
@@ -785,7 +816,85 @@ wait for a network round trip would double the cost of consuming for a guarantee
 Queue definitions are not held either: a replica cannot receive a message without having received
 the definition that precedes it in the log, so definitions catch up on their own.
 
-### Failover is explicit
+In a cluster the write concern is **not a knob**. It is the same majority an election needs — two of
+three, three of five — and `--minimum-replicas` is refused alongside `--peer`. Those two numbers have
+to be the same one. A write acknowledged by fewer brokers than an election requires can be lost by an
+election that was entitled to proceed without them, and that is precisely the failure automatic
+failover exists to rule out. Leaving it configurable would mean letting an operator set the two
+numbers so that they contradict each other, with the broker then promising a durability it could not
+deliver.
+
+### Electing a leader
+
+Election is Raft's, over the fetch protocol that was already there. A broker that has not heard from
+a leader for its election timeout stands for the next epoch; brokers vote at most once per epoch; a
+candidate that collects a majority leads. Three rules carry the whole guarantee:
+
+- **A voter grants at most one vote per epoch, and remembers that it did across a crash.** The vote
+  is written to a small `consensus` file in the data directory and forced before the answer is sent.
+  Without that, a broker could vote, be restarted, and vote again in the same epoch — two candidates
+  would each count a majority and both would lead.
+- **A vote is granted only to a candidate at least as up to date as the voter.** Up-to-dateness is
+  the last record's epoch first and its sequence only as a tiebreak, never the sequence alone: a
+  longer log can be the *wrong* log, holding records an abandoned leadership wrote and nobody
+  acknowledged. This is the rule that makes the result safe — a majority must grant the vote, every
+  acknowledged write is on a majority, so the two sets intersect in at least one broker, and that
+  broker will not vote for a candidate missing the write.
+- **A majority is a majority of the configured membership**, not of the brokers currently reachable.
+  Counting the reachable ones would let a partition of two in a cluster of five elect a leader.
+
+Which is why membership is **static**. Every member is configured with the same list and so computes
+the same majority; a broker whose list differs computes a different one, and two different majorities
+can both be satisfied at once. Changing the membership of a running cluster safely takes joint
+consensus, and joint consensus is a second mechanism as subtle as the first. It is not here. Adding a
+broker means stopping the cluster, giving everybody the new list, and starting it again.
+
+**The fetch is the heartbeat.** There is no `AppendEntries`, no separate keepalive and no second
+clock. A follower that fetches successfully — even when the answer is an empty batch, parked and
+released by a timeout — has just heard from its leader by definition. One mechanism means there is
+nothing for a second one to disagree with: a liveness signal that said the leader was up while the
+replication stream was stalled would be worse than no signal, because it is the stream that matters.
+
+**A new leader announces nothing.** It does not have to: a broker that granted its vote starts
+fetching from the candidate it voted for, and if that candidate lost, the refusal it gets back is
+`NOT_LEADER` naming the broker that won. The same refusal does the same job for clients. Leader
+discovery falls out of the two paths that already existed, rather than being a third one that can be
+missed or arrive late.
+
+**A pre-vote comes first.** Before touching its durable state a candidate asks the others whether
+they *would* vote for it at the next epoch. A broker partitioned away from the cluster otherwise
+spends that time standing for election, climbing an epoch each round; when it rejoins, its epoch is
+the highest anybody has seen, and the sitting leader — which did nothing wrong — is forced to stand
+down and the cluster to hold an election it did not need. A pre-vote is not recorded by the voter and
+binds nobody, so a candidate that cannot win does not disturb a cluster that is working.
+
+**A leader that loses a majority stops.** It already stops *acknowledging* — the write concern sees
+to that, and that is the part that matters for safety. After twice the election timeout with no
+majority in contact it also stands itself down and goes back to following, so that it starts
+answering `NOT_LEADER` and naming whoever won instead of accepting connections it cannot serve. That
+second step is for client redirection, not for correctness.
+
+**Pruning and the epoch floor.** Dating a record needs the `EpochBegin` record above it, and pruning
+deletes exactly that region of the log. So one `(sequence, epoch)` pair — the epoch of the oldest
+surviving record — is forced to the `consensus` file before the first segment of a prune is deleted,
+and if that write fails nothing is deleted. It is Raft's `lastIncludedTerm` under another name, and
+it is the only thing besides the vote that the log cannot reconstruct.
+
+Replication is pull-based, so the two durable pieces of non-replicated state are all there is:
+
+```
+$ cat qm1/consensus
+epoch=2
+votedFor=broker-2
+epochFloorSequence=0
+epochFloorEpoch=0
+```
+
+### Promotion by hand
+
+A cluster needs no operator, but `--role leader` / `--role follower` is still there for a deployment
+that wants its own fencing agent to decide — IBM MQ's own RDQM is arranged that way, with Pacemaker
+choosing who runs and MQ replicating. In that mode nobody elects anybody and failover is a command:
 
 ```
 $ infymq-admin --port 7992 --user operator promote
@@ -793,11 +902,6 @@ this broker now leads epoch 2; its log ends at 25
 note: make sure the previous leader is stopped or cannot be reached by clients.
       Two brokers that both lead will both accept writes.
 ```
-
-**This broker never elects anybody.** Automatic election means consensus, and a subtly wrong
-consensus implementation is worse than none: it fails in the one case it exists for, and it fails
-quietly. IBM MQ's own RDQM works the same way round — Pacemaker decides who runs, MQ replicates —
-and so does this, with the operator or whatever they put in front of it in Pacemaker's place.
 
 Promotion is refused unless the follower holds everything its leader had, because promoting one that
 is behind discards records that were acknowledged to clients. `--force` accepts that loss and says
@@ -808,17 +912,36 @@ so the choice is made rather than stumbled into.
 What a promotion does to work in progress is what recovery does, for the same reasons: transactions
 the old leader left open are dropped, since no commit record means no client was told it committed;
 messages that were in flight come back as ready, since a lease is consumer state and was never
-logged, so they are redelivered, which is what at-least-once promises.
+logged, so they are redelivered, which is what at-least-once promises. An election does exactly the
+same thing, by the same code.
+
+`promote` still works on a member of a cluster, and is still audited, but it is rarely the right
+instrument: the cluster was about to do it anyway, and a forced promotion is the one way to lose an
+acknowledged write in a configuration designed not to.
 
 ### What this is not
 
-**Split brain is not prevented.** Nothing stops an operator promoting a second broker while the first
-is still running, and nothing in the broker would detect it: both would accept writes, both logs
-would grow, and the two could not be reconciled afterwards. The leader lease bounds the window in
-which a *partitioned* leader keeps acknowledging writes — it stops as soon as its replicas fall out
-of contact — but it does not make that window zero, and it does nothing about a leader that is
-running and reachable. Fence the old leader before promoting its successor. Doing better than this
-requires consensus, which is the next milestone and is named as such rather than approximated here.
+**A cluster is safe against one failure at a time, not against a divided operator.** Two brokers
+given different peer lists compute different majorities and can both be elected; a broker started
+with `--role leader` beside a cluster that has elected one is a second leader by construction, and
+`promote --force` on a member will discard whatever the elected leader has that the promoted one does
+not. The consensus protects against brokers dying, not against being configured into contradiction.
+Give every member the same list, and let the cluster promote.
+
+**An election is not instant.** A failover costs the election timeout plus a round of votes — a few
+seconds with the default of three — and during it there is no leader, so writes are refused with
+`NOT_LEADER`. A client that retries sees a pause; a client that treats one refusal as fatal sees an
+outage. Lowering the timeout buys a faster failover at the price of elections nobody needed.
+
+**A newly elected leader cannot acknowledge writes immediately.** Replica positions are not durable,
+so a fresh leader counts nobody until each follower has fetched from it once, and until then the
+write concern refuses. Winning an election and being able to serve a write are a second or two
+apart.
+
+**There are no snapshots.** A broker whose log has been pruned past what a replica needs cannot ship
+it the gap, and the replica has to be reseeded from a copy of a data directory. That is a worse
+answer than Raft's, which sends a snapshot; it is honest about it rather than shipping records that
+would be filed under the wrong sequences.
 
 ## Using the core directly
 
@@ -852,7 +975,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 353 tests
+mvn test        # 363 tests
 mvn package
 ```
 
@@ -862,7 +985,7 @@ machine-specific and untracked.
 
 ## Tests
 
-353 tests, with the weight on the failure cases rather than the happy path. Every suite above
+363 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with.
@@ -898,6 +1021,7 @@ written to agree with.
 | `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise, a prune that removed nothing explaining why |
 | `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, a follower refusing every client operation |
 | `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, pruned records refused with instructions, a parked fetch woken by a write, and a write concern satisfied on a broker with **one** broker thread |
+| `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch |
 
 The TLS tests use real certificates, generated per run by `TestCertificates` rather than committed:
 a checked-in certificate means a checked-in private key, which then lives in every clone, CI cache
@@ -912,19 +1036,21 @@ the one restart that mattered.
 
 ## Roadmap
 
-Milestones 1 to 7 are complete: the durable core, the wire protocol and listener, the Java client,
-the Jakarta Messaging provider, security, operations, and single-leader replication with explicit
-failover. What is left:
+Milestones 1 to 8 are complete: the durable core, the wire protocol and listener, the Java client,
+the Jakarta Messaging provider, security, operations, single-leader replication, and leader election
+by consensus. Election is Raft's, which fitted because the log was already the shape Raft wants — an
+ordered, replayable sequence with a leader, epochs and a replicated prefix — so milestone 8 added the
+three things it lacked (a durable vote, agreement checked by epoch rather than by length, and the
+epoch of any record) rather than a second replication mechanism beside the first. What is left:
 
-8. **Automatic failover.** Leader election by consensus — Raft, most likely, since its log is the
-   shape this one already has: an ordered, replayable sequence with a leader, epochs and a
-   replicated prefix. That overlap is why milestone 7 built fencing, divergence repair and quorum
-   accounting before election rather than after; what is missing is the part that decides, and
-   deciding is the part that must not be approximated. Until then, promotion is a command and split
-   brain is prevented by whatever fences the old leader.
 9. **Throughput.** Breaking up the single lock, group commit, and a paged message store, so a deep
    backlog is bounded by disk rather than by heap.
 10. **AMQP 1.0**, for clients that are not ours.
+
+Dynamic membership — adding or removing a broker without stopping the cluster — sits outside that
+list on purpose. It needs joint consensus, which is a second decision procedure as subtle as the
+first, and the cost of getting it wrong is the same cost: two majorities satisfied at once. A
+restart is a poor answer but it is a correct one.
 
 ### Known limits
 
@@ -944,9 +1070,25 @@ failover. What is left:
 
 Availability, specifically:
 
-- **Split brain is not prevented**, only made deliberate. See
-  [What this is not](#what-this-is-not). This is the single largest gap and the reason milestone 8
-  exists.
+- **Membership is static.** Every member needs the same peer list, and changing it means stopping
+  the cluster. Joint consensus is what would fix this; see [Roadmap](#roadmap) for why it is not
+  approximated.
+- **Split brain is prevented between brokers, not against configuration.** A cluster that elects
+  cannot produce two leaders by itself, but inconsistent peer lists, a `--role leader` beside a
+  cluster, or `promote --force` on a member still can. See
+  [What this is not](#what-this-is-not).
+- **An election takes seconds, and during it there is no leader.** Writes are refused with
+  `NOT_LEADER` until one is chosen. A client has to retry; nothing is queued on its behalf.
+- **There are no snapshots and no reseeding.** A replica that falls behind the leader's oldest
+  surviving record must be reseeded by copying a data directory by hand. Raft sends a snapshot;
+  this does not.
+- **Nothing in the broker may interrupt a thread that writes to the log.** A Java `FileChannel` is
+  interruptible, so interrupting a thread inside a channel operation closes that channel
+  permanently — and the next `force()` then fails with `ClosedChannelException`, which during a
+  shutdown means the log is not flushed. Both background threads (consensus and housekeeping) are
+  stopped by a flag and a monitor and joined, never by `interrupt()` or `shutdownNow()`. Any new
+  background thread has to follow the same rule; it cost three failures in five stress runs to find
+  the first time.
 - **A follower does not prune**, so its disk use is bounded only by its leader's, and a leader does
   not fold its replicas' positions into the prune horizon. A replica that falls behind the leader's
   oldest surviving record has to be reseeded from a copy of the data directory; the broker says so
@@ -954,8 +1096,10 @@ Availability, specifically:
 - **A replica is only ever one hop from the leader.** There is no chained or cascading replication,
   so every replica's fetches land on the leader.
 - **Promotion does not demote the old leader**, because it cannot reach it — that is usually why it
-  is being promoted. Restarting the old broker with `--role follower` is what stands it down, and
-  until then it still believes it leads.
+  is being promoted. In a cluster this resolves itself: the old leader stands down on seeing a higher
+  epoch, or when it has had no majority in contact for twice the election timeout. With fixed roles,
+  restarting it with `--role follower` is what stands it down, and until then it still believes it
+  leads.
 - **A replica's position is remembered only while the broker runs.** A leader restarted with its
   replicas attached counts nobody until each has fetched once, so its first writes are refused under
   a write concern. Correct, but it reads as an outage for a second or two.

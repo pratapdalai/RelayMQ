@@ -4,7 +4,9 @@ import com.infymq.core.ReplicationRole;
 
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
+import java.util.logging.Logger;
 
 /**
  * How this broker takes part in replication, if it does at all.
@@ -41,6 +43,12 @@ import java.util.Objects;
  * @param leaderTrustCertificates PEM of the authority that issued the leader's certificate, or null
  *                              for an unencrypted link
  * @param verifyLeaderHostname  whether the leader's certificate must name the host it is reached at
+ * @param peers                 every broker in the cluster, this one included, when automatic
+ *                              failover is configured; empty for a fixed-role deployment
+ * @param electionTimeout       how long a follower goes without hearing from its leader before it
+ *                              stands for election. Randomised per attempt, so two followers that
+ *                              lost the same leader do not both stand at the same instant and split
+ *                              the vote forever
  */
 public record ReplicationConfig(
         ReplicationRole role,
@@ -55,7 +63,47 @@ public record ReplicationConfig(
         String replicaUser,
         char[] replicaPassword,
         Path leaderTrustCertificates,
-        boolean verifyLeaderHostname) {
+        boolean verifyLeaderHostname,
+        List<Peer> peers,
+        Duration electionTimeout) {
+
+    private static final Logger LOG = Logger.getLogger(ReplicationConfig.class.getName());
+
+    /**
+     * One broker in the cluster: the name it is counted by, and where to reach it.
+     *
+     * <p>The id is the same string the broker is configured with as its own {@code brokerId}, and is
+     * what a vote and a replica position are recorded against. Two brokers sharing one would be
+     * counted as one, so a write could look replicated to two machines having reached one.
+     */
+    public record Peer(String id, String host, int port) {
+
+        public Peer {
+            Objects.requireNonNull(id, "id");
+            Objects.requireNonNull(host, "host");
+            if (id.isBlank()) {
+                throw new IllegalArgumentException("a peer needs an id");
+            }
+            if (port < 1 || port > 65535) {
+                throw new IllegalArgumentException("peer " + id + " has no usable port: " + port);
+            }
+        }
+
+        @Override
+        public String toString() {
+            return id + "@" + host + ":" + port;
+        }
+    }
+
+    /**
+     * The default election timeout.
+     *
+     * <p>Several times the fetch wait, so a follower whose leader is healthy but idle — which answers
+     * an empty fetch every {@link #DEFAULT_FETCH_WAIT} — is never mistaken for a follower whose
+     * leader is gone. An election timeout shorter than the interval at which contact is proved would
+     * produce a cluster that unseats a perfectly good leader on a quiet afternoon.
+     */
+    public static final Duration DEFAULT_ELECTION_TIMEOUT = Duration.ofSeconds(3);
 
     /** The default lease: three missed fetch rounds is enough to call contact lost. */
     public static final Duration DEFAULT_LEASE_TIMEOUT = Duration.ofSeconds(10);
@@ -66,6 +114,12 @@ public record ReplicationConfig(
 
     public ReplicationConfig {
         Objects.requireNonNull(role, "role");
+        peers = peers == null ? List.of() : List.copyOf(peers);
+        Objects.requireNonNull(electionTimeout, "electionTimeout");
+        if (electionTimeout.isNegative() || electionTimeout.isZero()) {
+            throw new IllegalArgumentException(
+                    "the election timeout must be positive, got " + electionTimeout);
+        }
         Objects.requireNonNull(brokerId, "brokerId");
         if (brokerId.isBlank()) {
             throw new IllegalArgumentException("brokerId must not be blank: a replica's position is "
@@ -83,10 +137,13 @@ public record ReplicationConfig(
             throw new IllegalArgumentException(
                     "fetchBatchRecords must be at least one, got " + fetchBatchRecords);
         }
-        if (role == ReplicationRole.FOLLOWER) {
+        // A cluster member starts as a follower with no leader configured, because which broker
+        // leads is the thing it is about to find out. Only a fixed-role follower is told.
+        if (role == ReplicationRole.FOLLOWER && peers.isEmpty()) {
             if (leaderHost == null || leaderHost.isBlank()) {
                 throw new IllegalArgumentException(
-                        "a follower needs a leader to follow; set the leader's host");
+                        "a follower needs a leader to follow; set the leader's host, or give a peer "
+                                + "list and let the cluster elect one");
             }
             if (leaderPort < 1 || leaderPort > 65535) {
                 throw new IllegalArgumentException(
@@ -111,21 +168,62 @@ public record ReplicationConfig(
     public static ReplicationConfig standalone() {
         return new ReplicationConfig(ReplicationRole.LEADER, "standalone", null, 0, 0,
                 DEFAULT_LEASE_TIMEOUT, DEFAULT_FETCH_WAIT, DEFAULT_BATCH_RECORDS,
-                DEFAULT_RETRY_DELAY, null, null, null, true);
+                DEFAULT_RETRY_DELAY, null, null, null, true, List.of(),
+                DEFAULT_ELECTION_TIMEOUT);
     }
 
     /** A leader that serves replicas and acknowledges writes on its own disk alone. */
     public static ReplicationConfig leader(String brokerId) {
         return new ReplicationConfig(ReplicationRole.LEADER, brokerId, null, 0, 0,
                 DEFAULT_LEASE_TIMEOUT, DEFAULT_FETCH_WAIT, DEFAULT_BATCH_RECORDS,
-                DEFAULT_RETRY_DELAY, null, null, null, true);
+                DEFAULT_RETRY_DELAY, null, null, null, true, List.of(),
+                DEFAULT_ELECTION_TIMEOUT);
     }
 
     /** A follower of the broker at this address. */
     public static ReplicationConfig follower(String brokerId, String leaderHost, int leaderPort) {
         return new ReplicationConfig(ReplicationRole.FOLLOWER, brokerId, leaderHost, leaderPort, 0,
                 DEFAULT_LEASE_TIMEOUT, DEFAULT_FETCH_WAIT, DEFAULT_BATCH_RECORDS,
-                DEFAULT_RETRY_DELAY, null, null, null, true);
+                DEFAULT_RETRY_DELAY, null, null, null, true, List.of(),
+                DEFAULT_ELECTION_TIMEOUT);
+    }
+
+    /**
+     * A member of a cluster that elects its own leader.
+     *
+     * <p>Starts as a follower, as every broker in such a cluster does: nobody begins with authority,
+     * and the first election decides. {@code peers} must include this broker, so that every member
+     * computes the same cluster size and therefore the same majority — a member that left itself out
+     * would want one vote fewer than the others and could declare itself leader on a minority.
+     *
+     * <p>The write concern follows from the cluster size and is not separately configurable: a write
+     * must reach a majority, because a majority is what an election needs, and the two numbers have
+     * to be the same one for a leader to be guaranteed to hold every acknowledged record.
+     */
+    public static ReplicationConfig cluster(String brokerId, List<Peer> peers) {
+        List<Peer> members = List.copyOf(peers);
+        if (members.stream().noneMatch(peer -> peer.id().equals(brokerId))) {
+            throw new IllegalArgumentException("the peer list must include this broker, '" + brokerId
+                    + "', or this broker would compute a different majority from the rest of the "
+                    + "cluster; got " + members);
+        }
+        if (members.size() != members.stream().map(Peer::id).distinct().count()) {
+            throw new IllegalArgumentException(
+                    "two brokers in the cluster share an id, which would count them as one: " + members);
+        }
+        if (members.size() % 2 == 0) {
+            // Not refused: four brokers tolerate one failure, which is a real configuration. Said
+            // out loud because an operator who added a fourth expecting more fault tolerance than
+            // three gave them has bought none.
+            LOG.warning(() -> "a cluster of " + members.size() + " tolerates "
+                    + (members.size() - (members.size() / 2 + 1))
+                    + " failure(s) — the same as a cluster of " + (members.size() - 1)
+                    + ", with one more machine to keep running; an odd size is the one worth having");
+        }
+        return new ReplicationConfig(ReplicationRole.FOLLOWER, brokerId, null, 0,
+                members.size() / 2 + 1 - 1,
+                DEFAULT_LEASE_TIMEOUT, DEFAULT_FETCH_WAIT, DEFAULT_BATCH_RECORDS,
+                DEFAULT_RETRY_DELAY, null, null, null, true, members, DEFAULT_ELECTION_TIMEOUT);
     }
 
     /**
@@ -138,45 +236,75 @@ public record ReplicationConfig(
     public ReplicationConfig withMinimumReplicas(int minimumReplicas) {
         return new ReplicationConfig(role, brokerId, leaderHost, leaderPort, minimumReplicas,
                 replicaLeaseTimeout, fetchWait, fetchBatchRecords, retryDelay, replicaUser,
-                replicaPassword, leaderTrustCertificates, verifyLeaderHostname);
+                replicaPassword, leaderTrustCertificates, verifyLeaderHostname, peers,
+                electionTimeout);
     }
 
     public ReplicationConfig withCredentials(String user, char[] password) {
         return new ReplicationConfig(role, brokerId, leaderHost, leaderPort, minimumReplicas,
                 replicaLeaseTimeout, fetchWait, fetchBatchRecords, retryDelay, user,
                 password == null ? null : password.clone(), leaderTrustCertificates,
-                verifyLeaderHostname);
+                verifyLeaderHostname, peers, electionTimeout);
     }
 
     public ReplicationConfig withLeaderTrust(Path certificatesPem) {
         return new ReplicationConfig(role, brokerId, leaderHost, leaderPort, minimumReplicas,
                 replicaLeaseTimeout, fetchWait, fetchBatchRecords, retryDelay, replicaUser,
-                replicaPassword, certificatesPem, verifyLeaderHostname);
+                replicaPassword, certificatesPem, verifyLeaderHostname, peers, electionTimeout);
     }
 
     public ReplicationConfig withLeaseTimeout(Duration replicaLeaseTimeout) {
         return new ReplicationConfig(role, brokerId, leaderHost, leaderPort, minimumReplicas,
                 replicaLeaseTimeout, fetchWait, fetchBatchRecords, retryDelay, replicaUser,
-                replicaPassword, leaderTrustCertificates, verifyLeaderHostname);
+                replicaPassword, leaderTrustCertificates, verifyLeaderHostname, peers,
+                electionTimeout);
     }
 
     public ReplicationConfig withFetchWait(Duration fetchWait) {
         return new ReplicationConfig(role, brokerId, leaderHost, leaderPort, minimumReplicas,
                 replicaLeaseTimeout, fetchWait, fetchBatchRecords, retryDelay, replicaUser,
-                replicaPassword, leaderTrustCertificates, verifyLeaderHostname);
+                replicaPassword, leaderTrustCertificates, verifyLeaderHostname, peers,
+                electionTimeout);
     }
 
     public ReplicationConfig withRetryDelay(Duration retryDelay) {
         return new ReplicationConfig(role, brokerId, leaderHost, leaderPort, minimumReplicas,
                 replicaLeaseTimeout, fetchWait, fetchBatchRecords, retryDelay, replicaUser,
-                replicaPassword, leaderTrustCertificates, verifyLeaderHostname);
+                replicaPassword, leaderTrustCertificates, verifyLeaderHostname, peers,
+                electionTimeout);
     }
 
     /** Accepts a leader certificate whose name does not match the host, which defeats most of TLS. */
     public ReplicationConfig insecurelySkippingLeaderHostnameVerification() {
         return new ReplicationConfig(role, brokerId, leaderHost, leaderPort, minimumReplicas,
                 replicaLeaseTimeout, fetchWait, fetchBatchRecords, retryDelay, replicaUser,
-                replicaPassword, leaderTrustCertificates, false);
+                replicaPassword, leaderTrustCertificates, false, peers, electionTimeout);
+    }
+
+    public ReplicationConfig withElectionTimeout(Duration electionTimeout) {
+        return new ReplicationConfig(role, brokerId, leaderHost, leaderPort, minimumReplicas,
+                replicaLeaseTimeout, fetchWait, fetchBatchRecords, retryDelay, replicaUser,
+                replicaPassword, leaderTrustCertificates, verifyLeaderHostname, peers,
+                electionTimeout);
+    }
+
+    /** Whether this broker elects its own leader rather than being told which role to take. */
+    public boolean electsItsLeader() {
+        return !peers.isEmpty();
+    }
+
+    /** How many votes a candidate needs, its own included. */
+    public int quorum() {
+        return peers.size() / 2 + 1;
+    }
+
+    /** Every broker in the cluster but this one. */
+    public List<Peer> otherPeers() {
+        return peers.stream().filter(peer -> !peer.id().equals(brokerId)).toList();
+    }
+
+    public java.util.Optional<Peer> peer(String id) {
+        return peers.stream().filter(peer -> peer.id().equals(id)).findFirst();
     }
 
     /** Whether this broker replicates at all, as either end of a link. */

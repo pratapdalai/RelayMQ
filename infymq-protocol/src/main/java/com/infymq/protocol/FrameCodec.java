@@ -83,8 +83,16 @@ public final class FrameCodec {
             case Command.FetchRecords c -> {
                 WireFormat.writeString(out, c.replicaId());
                 out.writeLong(c.fromSequence());
+                out.writeLong(c.lastEpoch());
                 out.writeInt(c.maxRecords());
                 out.writeLong(c.waitMillis());
+            }
+            case Command.RequestVote c -> {
+                WireFormat.writeString(out, c.candidateId());
+                out.writeLong(c.epoch());
+                out.writeLong(c.lastSequence());
+                out.writeLong(c.lastEpoch());
+                WireFormat.writeBoolean(out, c.preVote());
             }
             case Command.Promote c -> WireFormat.writeBoolean(out, c.force());
             case Command.ReplicationStatus ignored -> { }
@@ -162,6 +170,17 @@ public final class FrameCodec {
                 out.writeLong(r.epoch());
                 out.writeLong(r.nextSequence());
             }
+            case Response.Vote r -> {
+                out.writeLong(r.epoch());
+                WireFormat.writeBoolean(out, r.granted());
+                WireFormat.writeString(out, r.voterId());
+                WireFormat.writeString(out, r.reason());
+            }
+            case Response.LogMismatch r -> {
+                out.writeLong(r.epoch());
+                out.writeLong(r.resumeFromSequence());
+                out.writeLong(r.leaderNextSequence());
+            }
             case Response.Replication r -> {
                 WireFormat.writeString(out, r.role());
                 out.writeLong(r.epoch());
@@ -169,6 +188,10 @@ public final class FrameCodec {
                 out.writeLong(r.nextSequence());
                 WireFormat.writeBoolean(out, r.acceptingWrites());
                 out.writeInt(r.minimumReplicas());
+                WireFormat.writeString(out, r.state());
+                WireFormat.writeString(out, r.votedFor());
+                out.writeInt(r.clusterSize());
+                out.writeLong(r.lastEpoch());
                 out.writeInt(r.replicas().size());
                 for (Response.ReplicaPosition replica : r.replicas()) {
                     WireFormat.writeString(out, replica.replicaId());
@@ -282,17 +305,30 @@ public final class FrameCodec {
             case Command.CODE_RELOAD_SECURITY -> new Command.ReloadSecurity();
             case Command.CODE_FETCH_RECORDS -> {
                 String replicaId = WireFormat.readString(in, "fetchRecords.replicaId");
-                WireFormat.require(in, Long.BYTES * 2 + Integer.BYTES, "fetchRecords.position");
+                WireFormat.require(in, Long.BYTES * 3 + Integer.BYTES, "fetchRecords.position");
                 long fromSequence = in.readLong();
+                long lastEpoch = in.readLong();
                 int maxRecords = in.readInt();
                 long waitMillis = in.readLong();
-                if (fromSequence < 0 || waitMillis < 0) {
-                    throw new ProtocolException("fetchRecords: negative sequence or wait");
+                if (fromSequence < 0 || lastEpoch < 0 || waitMillis < 0) {
+                    throw new ProtocolException("fetchRecords: negative sequence, epoch or wait");
                 }
                 // Clamped rather than refused: a replica asking for more than the cap is not
                 // misbehaving, and the leader deciding how much to send is the leader's business.
-                yield new Command.FetchRecords(replicaId, fromSequence,
+                yield new Command.FetchRecords(replicaId, fromSequence, lastEpoch,
                         Math.min(Math.max(maxRecords, 1), Protocol.MAX_FETCH_RECORDS), waitMillis);
+            }
+            case Command.CODE_REQUEST_VOTE -> {
+                String candidateId = WireFormat.readString(in, "requestVote.candidateId");
+                WireFormat.require(in, Long.BYTES * 3 + 1, "requestVote.position");
+                long epoch = in.readLong();
+                long lastSequence = in.readLong();
+                long lastEpoch = in.readLong();
+                boolean preVote = WireFormat.readBoolean(in);
+                if (epoch <= 0 || lastSequence < 0 || lastEpoch < 0) {
+                    throw new ProtocolException("requestVote: implausible epoch or position");
+                }
+                yield new Command.RequestVote(candidateId, epoch, lastSequence, lastEpoch, preVote);
             }
             case Command.CODE_PROMOTE -> {
                 WireFormat.require(in, 1, "promote.force");
@@ -399,10 +435,15 @@ public final class FrameCodec {
                 WireFormat.require(in, Long.BYTES, "replication.epoch");
                 long epoch = in.readLong();
                 String leaderId = WireFormat.readString(in, "replication.leaderId");
-                WireFormat.require(in, Long.BYTES + 1 + Integer.BYTES * 2, "replication.counters");
+                WireFormat.require(in, Long.BYTES + 1 + Integer.BYTES, "replication.counters");
                 long nextSequence = in.readLong();
                 boolean acceptingWrites = WireFormat.readBoolean(in);
                 int minimumReplicas = in.readInt();
+                String state = WireFormat.readString(in, "replication.state");
+                String votedFor = WireFormat.readString(in, "replication.votedFor");
+                WireFormat.require(in, Integer.BYTES * 2 + Long.BYTES, "replication.cluster");
+                int clusterSize = in.readInt();
+                long lastEpoch = in.readLong();
                 int count = in.readInt();
                 if (count < 0) {
                     throw new ProtocolException("replication.replicas: negative count " + count);
@@ -415,7 +456,20 @@ public final class FrameCodec {
                             in.readLong(), WireFormat.readBoolean(in)));
                 }
                 yield new Response.Replication(role, epoch, leaderId, nextSequence,
-                        acceptingWrites, minimumReplicas, replicas);
+                        acceptingWrites, minimumReplicas, state, votedFor, clusterSize, lastEpoch,
+                        replicas);
+            }
+            case Response.CODE_VOTE -> {
+                WireFormat.require(in, Long.BYTES + 1, "vote.epoch");
+                long epoch = in.readLong();
+                boolean granted = WireFormat.readBoolean(in);
+                yield new Response.Vote(epoch, granted,
+                        WireFormat.readString(in, "vote.voterId"),
+                        WireFormat.readString(in, "vote.reason"));
+            }
+            case Response.CODE_LOG_MISMATCH -> {
+                WireFormat.require(in, Long.BYTES * 3, "logMismatch");
+                yield new Response.LogMismatch(in.readLong(), in.readLong(), in.readLong());
             }
             case Response.CODE_ERROR -> {
                 WireFormat.require(in, Integer.BYTES, "error.code");

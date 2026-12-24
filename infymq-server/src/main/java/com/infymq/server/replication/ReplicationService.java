@@ -2,6 +2,7 @@ package com.infymq.server.replication;
 
 import com.infymq.core.QueueManager;
 import com.infymq.core.ReplicationRole;
+import com.infymq.protocol.Command;
 import com.infymq.protocol.Response;
 
 import java.io.IOException;
@@ -62,7 +63,7 @@ public final class ReplicationService implements AutoCloseable {
     /** Fetches waiting for the log to grow. Guarded by {@link #logGrew}. */
     private final java.util.Set<Runnable> fetchWaiters = new java.util.LinkedHashSet<>();
 
-    private volatile FollowerLoop follower;
+    private volatile ConsensusNode node;
     private volatile boolean started;
 
     public ReplicationService(ReplicationConfig config, QueueManager manager, int parkedFetchLimit) {
@@ -124,6 +125,21 @@ public final class ReplicationService implements AutoCloseable {
         if (!config.isReplicating()) {
             return;
         }
+        if (config.electsItsLeader()) {
+            // Nobody starts with authority in a cluster that elects: the first election decides, and
+            // a broker that assumed leadership on start-up would be a second leader every time one
+            // was restarted.
+            if (manager.role() == ReplicationRole.LEADER) {
+                manager.demote("");
+            }
+            ConsensusNode consensus = new ConsensusNode(config, manager, registry);
+            this.node = consensus;
+            consensus.start();
+            LOG.info(() -> "broker " + config.brokerId() + " joined a cluster of "
+                    + config.peers().size() + "; a write must reach " + config.quorum()
+                    + " of them, this broker included");
+            return;
+        }
         if (config.isFollower()) {
             if (manager.role() == ReplicationRole.LEADER) {
                 // A broker started as a follower whose data directory was last written by a leader:
@@ -131,14 +147,34 @@ public final class ReplicationService implements AutoCloseable {
                 // safe to overwrite from the leader's.
                 manager.demote(config.leaderHost() + ":" + config.leaderPort());
             }
-            FollowerLoop loop = new FollowerLoop(config, manager);
-            this.follower = loop;
-            loop.start();
+            ConsensusNode follower = new ConsensusNode(config, manager, registry);
+            this.node = follower;
+            follower.start();
         } else {
             long epoch = manager.beginEpoch(config.brokerId());
             LOG.info(() -> "broker " + config.brokerId() + " leads epoch " + epoch
                     + ", requiring " + config.minimumReplicas() + " replica(s) per write");
         }
+    }
+
+    /**
+     * Answers another broker's request for this one's vote.
+     *
+     * <p>A broker with no cluster configured refuses: it was never told who else is in the cluster,
+     * so it cannot know whether the asker belongs to one, and a vote from a broker that is not a
+     * member is a vote that corrupts the arithmetic every other member is doing.
+     */
+    public Response.Vote vote(Command.RequestVote request) throws IOException {
+        ConsensusNode consensus = node;
+        if (consensus == null || !config.electsItsLeader()) {
+            return new Response.Vote(manager.epoch(), false, config.brokerId(),
+                    "this broker is not a member of a cluster that elects its leader");
+        }
+        if (config.peer(request.candidateId()).isEmpty()) {
+            return new Response.Vote(manager.epoch(), false, config.brokerId(),
+                    "'" + request.candidateId() + "' is not a member of this broker's cluster");
+        }
+        return consensus.vote(request);
     }
 
     /**
@@ -239,17 +275,35 @@ public final class ReplicationService implements AutoCloseable {
     /** This broker's replication state, for the {@code replication} command. */
     public Response.Replication status() {
         QueueManager.ReplicationState state = manager.replicationState();
+        ConsensusNode consensus = node;
         boolean leader = state.role() == ReplicationRole.LEADER;
         List<Response.ReplicaPosition> replicas = leader
                 ? registry.positions(state.nextSequence())
                 : followerPosition();
+        String consensusState;
+        if (!config.electsItsLeader()) {
+            consensusState = config.isReplicating() ? "fixed" : "standalone";
+        } else if (consensus == null) {
+            consensusState = "starting";
+        } else {
+            consensusState = consensus.state().name().toLowerCase(java.util.Locale.ROOT);
+        }
+        String believedLeader = leader
+                ? config.brokerId()
+                : (consensus == null || consensus.believedLeader().isEmpty()
+                        ? state.leaderId()
+                        : consensus.believedLeader());
         return new Response.Replication(
                 state.role().name().toLowerCase(java.util.Locale.ROOT),
                 state.epoch(),
-                leader ? config.brokerId() : state.leaderId(),
+                believedLeader,
                 state.nextSequence(),
                 leader && registry.acceptingWrites(),
                 registry.minimumReplicas(),
+                consensusState,
+                manager.votedFor(),
+                config.peers().size(),
+                manager.lastEpoch(),
                 replicas);
     }
 
@@ -261,7 +315,7 @@ public final class ReplicationService implements AutoCloseable {
      * operator deciding whether to promote needs to see.
      */
     private List<Response.ReplicaPosition> followerPosition() {
-        FollowerLoop loop = follower;
+        ConsensusNode loop = node;
         if (loop == null) {
             return List.of();
         }
@@ -287,7 +341,7 @@ public final class ReplicationService implements AutoCloseable {
         if (manager.role() == ReplicationRole.LEADER) {
             return PromotionResult.refused("this broker already leads epoch " + manager.epoch());
         }
-        FollowerLoop loop = follower;
+        ConsensusNode loop = node;
         long observed = loop == null ? -1 : loop.observedLeaderNextSequence();
         long here = manager.nextSequence();
 
@@ -307,14 +361,19 @@ public final class ReplicationService implements AutoCloseable {
             }
         }
 
-        // Stopped before the log is written to, so the loop cannot apply one more batch from the old
-        // leader after this broker has begun its own epoch.
-        if (loop != null) {
-            loop.close();
-            follower = null;
-        }
         long lost = observed > here ? observed - here : 0;
+        if (loop != null && !config.electsItsLeader()) {
+            // In a fixed-role deployment the loop is stopped outright: nothing is going to tell this
+            // broker to follow anybody again. In a cluster it keeps running, because it is the thing
+            // that will notice if a later epoch appears and stand this broker down.
+            loop.close();
+            node = null;
+        }
         long epoch = manager.promote(config.brokerId());
+        registry.forgetAll();
+        if (loop != null && config.electsItsLeader()) {
+            loop.assumedLeadership();
+        }
         if (lost > 0) {
             LOG.warning(() -> "forced promotion discarded " + lost
                     + " record(s) the old leader had acknowledged");
@@ -347,10 +406,10 @@ public final class ReplicationService implements AutoCloseable {
 
     @Override
     public void close() {
-        FollowerLoop loop = follower;
-        if (loop != null) {
-            loop.close();
-            follower = null;
+        ConsensusNode consensus = node;
+        if (consensus != null) {
+            consensus.close();
+            node = null;
         }
     }
 }

@@ -1,0 +1,776 @@
+package com.infymq.server.replication;
+
+import com.infymq.core.QueueManager;
+import com.infymq.core.ReplicationRole;
+import com.infymq.core.StaleEpochException;
+import com.infymq.core.wal.DivergedBeyondRepairException;
+import com.infymq.protocol.Command;
+import com.infymq.protocol.ErrorCode;
+import com.infymq.protocol.Response;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Random;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+
+/**
+ * One thread that decides what this broker is: a follower, a candidate, or the leader.
+ *
+ * <h2>Raft, asked rather than told</h2>
+ *
+ * <p>This is Raft's leader election over INFYMQ's pull-based replication. The three rules that make
+ * it safe are Raft's, unchanged, because they are the parts that cannot be approximated:
+ *
+ * <ol>
+ *   <li><b>One vote per epoch, written down before it is given.</b> A broker that forgot a vote in a
+ *       crash could give a second one in the same epoch, and two candidates could each collect a
+ *       majority. {@link com.infymq.core.ConsensusState} is what remembers.</li>
+ *   <li><b>A vote only for a log at least as up to date as the voter's.</b> A record is acknowledged
+ *       only once a majority holds it; a candidate needs a majority to win; two majorities of the
+ *       same cluster always share a member. So any candidate that can win has asked somebody holding
+ *       every acknowledged record, and this rule stops that broker voting for a candidate missing
+ *       one. That is the whole argument for why automatic failover does not lose data.</li>
+ *   <li><b>Agreement on the log before anything is shipped.</b> A replica states the epoch it holds
+ *       below the position it wants; the leader ships nothing until that matches. Comparing lengths
+ *       was enough while only an operator could promote; it is not enough now, because two logs of
+ *       the same length written under different leaderships are different logs.</li>
+ * </ol>
+ *
+ * <p>What differs from Raft as usually written is the direction of the messages. There is no
+ * {@code AppendEntries}: a follower fetches, exactly as it did before elections existed, and a
+ * successful fetch — even one that returns nothing — <em>is</em> the heartbeat. A follower that has
+ * not had an answer within the election timeout is a follower whose leader is gone, and the same
+ * request serves both purposes, so there is no second liveness mechanism that could disagree with
+ * the first.
+ *
+ * <h2>How a broker finds the leader</h2>
+ *
+ * <p>Nobody is told who won. A broker that granted its vote to a candidate starts fetching from that
+ * candidate: if it won, that is the right place, and if it did not, the fetch comes back
+ * {@code NOT_LEADER} naming whoever did. A broker that was down during the election asks peers in
+ * turn and the first answer redirects it. One round trip, and no announcement to get lost.
+ */
+final class ConsensusNode implements AutoCloseable {
+
+    private static final Logger LOG = Logger.getLogger(ConsensusNode.class.getName());
+
+    private static final int CONNECT_TIMEOUT_MILLIS = 2_000;
+
+    /** Enough to outlast a parked fetch and the round trip, so a healthy wait is not a timeout. */
+    private static final long READ_TIMEOUT_MARGIN_MILLIS = 5_000;
+
+    /** What this broker is doing, which is finer-grained than its {@link ReplicationRole}. */
+    enum State {
+        FOLLOWER, CANDIDATE, LEADER
+    }
+
+    private final ReplicationConfig config;
+    private final QueueManager manager;
+    private final ReplicaRegistry registry;
+    private final Thread thread;
+    private final Random random = new Random();
+
+    /** Serialises voting against the loop's own epoch changes; see {@link #vote}. */
+    private final Object electionLock = new Object();
+
+    /**
+     * Woken when this node is stopping, so a wait ends promptly without an interrupt.
+     *
+     * <p>This thread must <b>never</b> be interrupted. It writes to the log, and a Java
+     * {@link java.nio.channels.FileChannel} is interruptible: interrupting a thread inside a channel
+     * operation closes the channel, for good, and the broker's log with it. A stress run of the
+     * election tests found this within five attempts — a broker that failed to close cleanly because
+     * its own shutdown had destroyed the log it was trying to force. So shutdown sets a flag, closes
+     * the socket the thread is actually blocked on, and wakes this.
+     */
+    private final Object shutdown = new Object();
+
+    private volatile boolean running = true;
+    private volatile State state = State.FOLLOWER;
+    private volatile String believedLeader = "";
+    private volatile long lastLeaderContactMillis;
+    private volatile long observedLeaderNextSequence = -1;
+    private volatile String lastError = "";
+    private volatile ReplicationLink current;
+    private volatile long elections;
+    private volatile long recordsApplied;
+
+    /** Round-robin starting point when no leader is believed in, so peers are not all tried first. */
+    private int nextPeerToTry;
+
+    ConsensusNode(ReplicationConfig config, QueueManager manager, ReplicaRegistry registry) {
+        this.config = config;
+        this.manager = manager;
+        this.registry = registry;
+        this.thread = new Thread(this::run, "infymq-consensus-" + config.brokerId());
+        this.thread.setDaemon(true);
+        // Not zero: a broker that has only just started has not heard from a leader, but giving it a
+        // full timeout before it stands means a cluster starting together holds one election rather
+        // than each member standing the instant it comes up.
+        this.lastLeaderContactMillis = System.currentTimeMillis();
+    }
+
+    void start() {
+        if (config.role() == ReplicationRole.LEADER && !config.electsItsLeader()) {
+            state = State.LEADER;
+        }
+        thread.start();
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // What the rest of the broker asks
+    // ----------------------------------------------------------------------------------------
+
+    State state() {
+        return state;
+    }
+
+    String believedLeader() {
+        return believedLeader;
+    }
+
+    boolean isConnected() {
+        return current != null;
+    }
+
+    String lastError() {
+        return lastError;
+    }
+
+    long elections() {
+        return elections;
+    }
+
+    long recordsApplied() {
+        return recordsApplied;
+    }
+
+    /** Where the leader's log ended when this broker last heard, or -1 if it never has. */
+    long observedLeaderNextSequence() {
+        return observedLeaderNextSequence;
+    }
+
+    /** Tells the loop this broker has taken leadership some other way, such as a manual promotion. */
+    void assumedLeadership() {
+        state = State.LEADER;
+        noteContact(config.brokerId());
+        closeLink();
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Voting
+    // ----------------------------------------------------------------------------------------
+
+    /**
+     * Answers another broker's request for this one's vote.
+     *
+     * <p>Runs on a broker thread, not this node's own, so everything it touches is under
+     * {@link #electionLock}. The vote is written to disk before the answer goes out; the ordering is
+     * the point, and reversing it would make the promise forgettable.
+     */
+    Response.Vote vote(Command.RequestVote request) throws IOException {
+        synchronized (electionLock) {
+            long myEpoch = manager.epoch();
+
+            if (request.epoch() < myEpoch) {
+                return refuse(myEpoch, "epoch " + request.epoch() + " is behind this broker's "
+                        + myEpoch);
+            }
+
+            QueueManager.LogPosition mine = manager.logPosition();
+            QueueManager.LogPosition theirs =
+                    new QueueManager.LogPosition(request.lastSequence(), request.lastEpoch());
+            if (!theirs.isAtLeastAsUpToDateAs(mine)) {
+                // The rule the whole guarantee rests on. A candidate behind this broker would, if it
+                // won, discard records this broker holds — records a client may have been told were
+                // safe.
+                return refuse(myEpoch, "its log ends at " + request.lastSequence() + " in epoch "
+                        + request.lastEpoch() + ", behind this broker's " + mine.nextSequence()
+                        + " in epoch " + mine.lastEpoch());
+            }
+
+            if (request.preVote()) {
+                // A pre-vote binds nobody: nothing is written and no epoch moves. It is refused by a
+                // broker that still has a leader, which is what stops a broker cut off from the
+                // cluster raising its epoch on every timeout and then unseating a healthy leader the
+                // moment it reconnects.
+                if (hasLeaderContact()) {
+                    return refuse(myEpoch, "this broker heard from leader '" + believedLeader
+                            + "' " + sinceContactMillis() + "ms ago");
+                }
+                // The answer carries this broker's own epoch, which is what tells a candidate it is
+                // behind; the log line names the epoch being contested, which is what a person
+                // reading it wants to know.
+                LOG.info(() -> "pre-vote granted to '" + request.candidateId() + "' for epoch "
+                        + request.epoch());
+                return new Response.Vote(myEpoch, true, config.brokerId(), "");
+            }
+
+            if (request.epoch() > myEpoch) {
+                // Durable before anything is done about it, and it clears any earlier vote: a vote
+                // binds its own epoch and only its own.
+                manager.observeEpoch(request.epoch(), "");
+                stepDown("epoch " + request.epoch() + " was offered by " + request.candidateId());
+                myEpoch = manager.epoch();
+            }
+
+            String already = manager.votedFor();
+            if (!already.isEmpty() && !already.equals(request.candidateId())) {
+                return refuse(myEpoch, "already voted for '" + already + "' in epoch " + myEpoch);
+            }
+
+            manager.recordVote(request.epoch(), request.candidateId());
+            // Granting a vote counts as contact. Without this a broker that has just helped elect
+            // somebody would time out and stand against them before they had finished winning.
+            noteContact(request.candidateId());
+            return grant(manager.epoch(), request.candidateId());
+        }
+    }
+
+    private Response.Vote grant(long epoch, String candidate) {
+        LOG.info(() -> "vote granted to '" + candidate + "' in epoch " + epoch);
+        return new Response.Vote(epoch, true, config.brokerId(), "");
+    }
+
+    private Response.Vote refuse(long epoch, String reason) {
+        LOG.fine(() -> "vote refused: " + reason);
+        return new Response.Vote(epoch, false, config.brokerId(), reason);
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // The loop
+    // ----------------------------------------------------------------------------------------
+
+    private void run() {
+        while (running) {
+            try {
+                switch (state) {
+                    case FOLLOWER -> follow();
+                    case CANDIDATE -> standForElection();
+                    case LEADER -> lead();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (RuntimeException | IOException e) {
+                lastError = String.valueOf(e.getMessage());
+                LOG.log(Level.WARNING, "the consensus loop failed and will retry", e);
+                sleepQuietly(config.retryDelay().toMillis());
+            }
+        }
+        LOG.info(() -> "broker " + config.brokerId() + " has stopped taking part in consensus");
+    }
+
+    /** Finds a leader, follows it, and stands for election if it goes quiet. */
+    private void follow() throws IOException, InterruptedException {
+        ReplicationConfig.Peer target = nextTarget();
+        if (target == null) {
+            // Nowhere to fetch from: a fixed-role follower with no leader configured, which is a
+            // configuration error already refused at start-up, or a cluster of one.
+            sleepQuietly(config.retryDelay().toMillis());
+            return;
+        }
+
+        try (ReplicationLink link = ReplicationLink.connect(config, target.host(), target.port(),
+                CONNECT_TIMEOUT_MILLIS, readTimeoutMillis())) {
+            current = link;
+            lastError = "";
+            LOG.info(() -> "fetching from " + target + " as replica " + config.brokerId());
+            fetchUntilLost(link, target);
+        } catch (IOException e) {
+            lastError = target + ": " + e.getMessage();
+            LOG.log(Level.FINE, () -> "could not fetch from " + target + ": " + e.getMessage());
+        } finally {
+            current = null;
+        }
+
+        if (!running || state != State.FOLLOWER) {
+            return;
+        }
+        if (config.electsItsLeader() && !hasLeaderContact()) {
+            state = State.CANDIDATE;
+            return;
+        }
+        sleepQuietly(config.retryDelay().toMillis());
+    }
+
+    /** Fetches on one connection until it stops being usable or this broker stops following. */
+    private void fetchUntilLost(ReplicationLink link, ReplicationConfig.Peer target)
+            throws IOException {
+        while (running && state == State.FOLLOWER) {
+            QueueManager.LogPosition position = manager.logPosition();
+            Response response = link.fetch(position.nextSequence(), position.lastEpoch(),
+                    config.fetchBatchRecords(), config.fetchWait().toMillis());
+
+            switch (response) {
+                case Response.Records records -> {
+                    noteContact(target.id());
+                    noteLeaderServing(target);
+                    observedLeaderNextSequence = records.leaderNextSequence();
+                    if (!records.records().isEmpty() && !apply(records)) {
+                        return;
+                    }
+                }
+                case Response.LogMismatch mismatch -> {
+                    noteContact(target.id());
+                    noteLeaderServing(target);
+                    observedLeaderNextSequence = mismatch.leaderNextSequence();
+                    if (!repair(mismatch, position.nextSequence())) {
+                        return;
+                    }
+                }
+                case Response.Error error -> {
+                    if (!handleFetchRefusal(error, target)) {
+                        return;
+                    }
+                }
+                default -> throw new IOException("the leader answered a fetch with "
+                        + response.getClass().getSimpleName());
+            }
+        }
+    }
+
+    /** @return true to keep fetching on this connection */
+    private boolean handleFetchRefusal(Response.Error error, ReplicationConfig.Peer target) {
+        lastError = error.errorCode() + ": " + error.message();
+        if (ReplicationLink.isPermanent(error.errorCode())) {
+            running = false;
+            LOG.log(Level.SEVERE, () -> "this broker is not permitted to replicate from " + target
+                    + ": " + error.errorCode() + ": " + error.message()
+                    + "; fix the configuration and restart it");
+            return false;
+        }
+        if (error.errorCode() == ErrorCode.NOT_LEADER) {
+            // The answer names the leader when the broker knows one, which is how a member that was
+            // down during an election finds its way without anybody announcing anything.
+            String named = leaderNamedIn(error.message());
+            if (!named.isEmpty() && !named.equals(target.id())) {
+                believedLeader = named;
+                LOG.info(() -> target.id() + " is not the leader; '" + named + "' is");
+            } else if (named.isEmpty()) {
+                believedLeader = "";
+            }
+            return false;
+        }
+        LOG.log(Level.WARNING, () -> "fetch from " + target + " refused: " + error.errorCode()
+                + ": " + error.message());
+        return false;
+    }
+
+    /** @return true to keep fetching on this connection */
+    private boolean apply(Response.Records records) {
+        try {
+            manager.applyReplicated(records.epoch(), records.fromSequence(), records.records());
+            recordsApplied += records.records().size();
+            return true;
+        } catch (StaleEpochException e) {
+            // This broker holds a later epoch than the broker it is fetching from, so it is talking
+            // to a leadership that has been superseded. Stop and look for the current one.
+            lastError = e.getMessage();
+            LOG.warning(() -> "refusing records from epoch " + e.offeredEpoch()
+                    + " while holding epoch " + e.currentEpoch() + "; looking for the current leader");
+            believedLeader = "";
+            return false;
+        } catch (IllegalStateException e) {
+            // Promoted underneath the loop. A leader does not follow.
+            lastError = String.valueOf(e.getMessage());
+            return false;
+        } catch (IOException e) {
+            lastError = String.valueOf(e.getMessage());
+            LOG.log(Level.SEVERE, "could not make replicated records durable", e);
+            return false;
+        }
+    }
+
+    /**
+     * Discards the records the leader says this broker should not have.
+     *
+     * <p>Safe because of the vote restriction and nothing else: the leader holds every acknowledged
+     * record, so anything this broker holds that the leader does not was never acknowledged to
+     * anybody. Without the up-to-dateness rule on votes this truncation would be data loss; with it,
+     * it is the repair.
+     *
+     * @return true to keep fetching on this connection
+     */
+    private boolean repair(Response.LogMismatch mismatch, long wasAt) {
+        if (mismatch.resumeFromSequence() < 0) {
+            lastError = "the leader cannot say what epoch its oldest records belong to";
+            LOG.severe(() -> "the leader cannot verify agreement at sequence " + wasAt
+                    + "; reseed this broker from a copy of the leader's data directory");
+            return false;
+        }
+        LOG.warning(() -> "the leader disagrees with this log below " + wasAt
+                + "; discarding back to " + mismatch.resumeFromSequence());
+        try {
+            long removed = manager.repairDivergence(mismatch.resumeFromSequence());
+            LOG.warning(() -> "discarded " + removed + " record(s) that no leader had");
+            return true;
+        } catch (DivergedBeyondRepairException e) {
+            lastError = "diverged beyond repair: " + e.getMessage();
+            LOG.log(Level.SEVERE, () -> "this broker has diverged below its own oldest record: "
+                    + e.getMessage() + "; reseed it from a copy of the leader's data directory");
+            running = false;
+            return false;
+        } catch (IOException | IllegalStateException e) {
+            lastError = String.valueOf(e.getMessage());
+            return false;
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Standing for election
+    // ----------------------------------------------------------------------------------------
+
+    /**
+     * Runs one election, then becomes the leader or goes back to following.
+     *
+     * <p>Two rounds. The pre-vote asks whether this broker <em>could</em> win without raising
+     * anybody's epoch; only if it could does the real round happen. The delay before standing is
+     * randomised, so two followers that lost the same leader do not stand at the same instant, split
+     * the vote, and repeat that forever.
+     */
+    private void standForElection() throws InterruptedException {
+        long settle = randomisedTimeoutMillis() - config.electionTimeout().toMillis();
+        if (settle > 0) {
+            pause(settle);
+        }
+        if (!running || state != State.CANDIDATE) {
+            return;
+        }
+        if (hasLeaderContact()) {
+            // A leader turned up while this broker was waiting its turn.
+            state = State.FOLLOWER;
+            return;
+        }
+
+        QueueManager.LogPosition position = manager.logPosition();
+        long contested = manager.epoch() + 1;
+
+        if (!canvass(contested, position, true)) {
+            LOG.fine(() -> "pre-vote for epoch " + contested + " did not find a majority");
+            state = State.FOLLOWER;
+            noteAttempt();
+            return;
+        }
+
+        try {
+            // Only now does anything become durable, and the first vote recorded is this broker's
+            // own: a candidate votes for itself, and must not be able to vote for anybody else in
+            // the epoch it is contesting.
+            manager.recordVote(contested, config.brokerId());
+        } catch (IOException e) {
+            lastError = String.valueOf(e.getMessage());
+            LOG.log(Level.SEVERE, "could not record this broker's own vote; not standing", e);
+            state = State.FOLLOWER;
+            return;
+        }
+        elections++;
+
+        if (!canvass(contested, position, false)) {
+            LOG.info(() -> "lost the election for epoch " + contested);
+            state = State.FOLLOWER;
+            noteAttempt();
+            return;
+        }
+
+        try {
+            manager.assumeLeadership(contested, config.brokerId());
+            // Positions learned while following a different leader say nothing about what this one
+            // has sent, so every replica proves itself again before it counts towards a write.
+            registry.forgetAll();
+            // The contact clock starts now. It was last set while this broker was following somebody
+            // else, and a leader reads it as "when I last had a majority behind me" — so leaving it
+            // alone means a new leader stands itself down before its replicas have had a chance to
+            // fetch from it even once. The first three-broker run outside a test did exactly that.
+            noteContact(config.brokerId());
+            state = State.LEADER;
+            LOG.warning(() -> "elected leader of epoch " + contested + " by "
+                    + config.quorum() + " of " + config.peers().size());
+        } catch (IOException | IllegalStateException e) {
+            lastError = String.valueOf(e.getMessage());
+            LOG.log(Level.SEVERE, "won the election but could not take leadership", e);
+            state = State.FOLLOWER;
+        }
+    }
+
+    /**
+     * Asks every other peer for a vote, in parallel, and says whether a majority said yes.
+     *
+     * <p>In parallel because a peer that is down costs the connect timeout, and asking three peers
+     * in turn would make an election take as long as the slowest sum rather than the slowest one.
+     * This broker's own vote is counted without being asked.
+     */
+    private boolean canvass(long epoch, QueueManager.LogPosition position, boolean preVote) {
+        List<ReplicationConfig.Peer> others = config.otherPeers();
+        if (others.isEmpty()) {
+            return true;
+        }
+        int needed = config.quorum();
+        int granted = 1;
+
+        ExecutorService canvassers = Executors.newFixedThreadPool(others.size(), runnable -> {
+            Thread worker = new Thread(runnable, "infymq-canvass-" + config.brokerId());
+            worker.setDaemon(true);
+            return worker;
+        });
+        try {
+            List<Callable<Response>> asks = new ArrayList<>(others.size());
+            for (ReplicationConfig.Peer peer : others) {
+                asks.add(() -> {
+                    try (ReplicationLink link = ReplicationLink.connect(config, peer.host(),
+                            peer.port(), CONNECT_TIMEOUT_MILLIS,
+                            (int) config.electionTimeout().toMillis())) {
+                        return link.requestVote(epoch, position.nextSequence(),
+                                position.lastEpoch(), preVote);
+                    }
+                });
+            }
+            List<Future<Response>> answers =
+                    canvassers.invokeAll(asks, config.electionTimeout().toMillis(),
+                            TimeUnit.MILLISECONDS);
+            for (Future<Response> answer : answers) {
+                Response response = resultOf(answer);
+                if (response instanceof Response.Vote vote) {
+                    if (vote.granted()) {
+                        granted++;
+                    } else if (vote.epoch() > epoch) {
+                        // Somebody is further ahead than the epoch being contested. Stand down and
+                        // adopt it rather than keep asking; this election cannot be won.
+                        observeHigherEpoch(vote.epoch());
+                        return false;
+                    }
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        } finally {
+            canvassers.shutdownNow();
+        }
+
+        int total = granted;
+        LOG.fine(() -> (preVote ? "pre-vote" : "vote") + " for epoch " + epoch + ": " + total
+                + " of " + needed + " needed");
+        return granted >= needed;
+    }
+
+    private static Response resultOf(Future<Response> answer) {
+        if (answer.isCancelled()) {
+            return null;
+        }
+        try {
+            return answer.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        } catch (java.util.concurrent.ExecutionException e) {
+            // A peer that is down, refuses, or answers nonsense is a peer that did not vote. There
+            // is nothing else to do about it and nothing to log loudly: losing a peer is the case
+            // this whole mechanism exists for.
+            return null;
+        }
+    }
+
+    private void observeHigherEpoch(long epoch) {
+        try {
+            manager.observeEpoch(epoch, "");
+        } catch (IOException e) {
+            LOG.log(Level.SEVERE, "could not record a later epoch", e);
+        }
+        state = State.FOLLOWER;
+    }
+
+    private void noteAttempt() throws InterruptedException {
+        // A fresh randomised wait before the next attempt, so repeated split votes do not repeat in
+        // lockstep.
+        pause(randomisedTimeoutMillis());
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Leading
+    // ----------------------------------------------------------------------------------------
+
+    /**
+     * Watches this broker's own grip on the cluster.
+     *
+     * <p>A leader that cannot reach a majority has already stopped acknowledging writes — that is the
+     * write concern, and it is what makes a partitioned leader harmless. Standing down on top of that
+     * is not needed for safety; it is needed so that clients are told where to go. A broker that goes
+     * on claiming leadership after the cluster has moved on answers {@code NOT_LEADER} to nobody and
+     * names itself to everybody who asks.
+     */
+    private void lead() throws InterruptedException {
+        pause(Math.min(500, config.electionTimeout().toMillis() / 2));
+        if (!running || state != State.LEADER || !config.electsItsLeader()) {
+            return;
+        }
+        int needed = config.quorum() - 1;
+        if (needed <= 0 || registry.inContact() >= needed) {
+            noteContact(config.brokerId());
+            return;
+        }
+        if (sinceContactMillis() < config.electionTimeout().toMillis() * 2) {
+            return;
+        }
+        LOG.warning(() -> "standing down from epoch " + manager.epoch() + ": only "
+                + registry.inContact() + " of the " + needed
+                + " replica(s) a majority needs are in contact");
+        try {
+            manager.demote("");
+        } catch (IOException | IllegalStateException e) {
+            LOG.log(Level.SEVERE, "could not stand down cleanly", e);
+        }
+        believedLeader = "";
+        state = State.FOLLOWER;
+        noteContact(config.brokerId());
+    }
+
+    // ----------------------------------------------------------------------------------------
+
+    /** Where to fetch from next: the believed leader, or peers in turn until one redirects. */
+    private ReplicationConfig.Peer nextTarget() {
+        String believed = believedLeader;
+        if (!believed.isEmpty() && !believed.equals(config.brokerId())) {
+            var peer = config.peer(believed);
+            if (peer.isPresent()) {
+                return peer.get();
+            }
+        }
+        if (!config.electsItsLeader()) {
+            return config.leaderHost() == null
+                    ? null
+                    : new ReplicationConfig.Peer("leader", config.leaderHost(), config.leaderPort());
+        }
+        List<ReplicationConfig.Peer> others = config.otherPeers();
+        if (others.isEmpty()) {
+            return null;
+        }
+        return others.get(Math.floorMod(nextPeerToTry++, others.size()));
+    }
+
+    private void stepDown(String why) throws IOException {
+        if (state == State.LEADER && manager.role() == ReplicationRole.LEADER) {
+            LOG.warning(() -> "standing down from epoch " + manager.epoch() + ": " + why);
+            manager.demote("");
+        }
+        state = State.FOLLOWER;
+        closeLink();
+    }
+
+    /**
+     * Records that this broker is being served by {@code target}, so a refused client can be sent on.
+     *
+     * <p>Only in a cluster that elects. In a fixed-role deployment the peer is a synthetic entry
+     * standing for "the configured address" and its id is not a broker's name, so writing it down
+     * would replace the real leader's name — taken from the {@code EpochBegin} record, which is
+     * authoritative — with a placeholder. The first run of the full suite after this hint was added
+     * found exactly that.
+     */
+    private void noteLeaderServing(ReplicationConfig.Peer target) {
+        if (config.electsItsLeader()) {
+            manager.observeLeader(target.id());
+        }
+    }
+
+    private void noteContact(String leaderId) {
+        lastLeaderContactMillis = System.currentTimeMillis();
+        if (leaderId != null && !leaderId.isBlank()) {
+            believedLeader = leaderId;
+        }
+    }
+
+    private boolean hasLeaderContact() {
+        return sinceContactMillis() < config.electionTimeout().toMillis();
+    }
+
+    private long sinceContactMillis() {
+        return System.currentTimeMillis() - lastLeaderContactMillis;
+    }
+
+    /**
+     * The election timeout for one attempt, spread over a range.
+     *
+     * <p>Between one and two times the configured timeout. Without the spread, every follower that
+     * lost the same leader stands at the same moment, each votes for itself, nobody gets a majority,
+     * and the cluster repeats that until the randomness it does not have saves it.
+     */
+    private long randomisedTimeoutMillis() {
+        long base = config.electionTimeout().toMillis();
+        return base + random.nextLong(base);
+    }
+
+    private int readTimeoutMillis() {
+        return (int) (config.fetchWait().toMillis() + READ_TIMEOUT_MARGIN_MILLIS);
+    }
+
+    /** Who a {@code NOT_LEADER} refusal named, if it named anybody. */
+    private static String leaderNamedIn(String message) {
+        int start = message.indexOf("the leader is '");
+        if (start < 0) {
+            return "";
+        }
+        int from = start + "the leader is '".length();
+        int end = message.indexOf('\'', from);
+        return end < 0 ? "" : message.substring(from, end);
+    }
+
+    /** Waits, unless this node is stopping, in which case it returns at once. */
+    private void pause(long millis) throws InterruptedException {
+        synchronized (shutdown) {
+            if (!running) {
+                return;
+            }
+            shutdown.wait(millis);
+        }
+    }
+
+    private void sleepQuietly(long millis) {
+        try {
+            pause(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void closeLink() {
+        ReplicationLink link = current;
+        if (link != null) {
+            link.close();
+        }
+    }
+
+    /**
+     * Stops this node and waits for its thread to finish.
+     *
+     * <p>Deliberately without {@link Thread#interrupt()}: see {@link #shutdown}. The thread is
+     * blocked on either a socket read or a wait, and closing the socket ends the first while waking
+     * the monitor ends the second, so an interrupt would buy nothing and could cost the log.
+     *
+     * <p>Waits rather than abandoning the thread, because it may be in the middle of applying a
+     * batch, and whoever closes this is about to close the queue manager underneath it.
+     */
+    @Override
+    public void close() {
+        synchronized (shutdown) {
+            running = false;
+            shutdown.notifyAll();
+        }
+        closeLink();
+        try {
+            thread.join(10_000);
+            if (thread.isAlive()) {
+                LOG.severe("the consensus thread did not stop; not interrupting it, because that "
+                        + "would close the log's channel. Something is blocked.");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+}

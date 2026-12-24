@@ -33,6 +33,8 @@ public sealed interface Response {
     byte CODE_PROMOTED = (byte) 0x8D;
     byte CODE_REPLICATION = (byte) 0x8E;
     byte CODE_ERROR = (byte) 0x8F;
+    byte CODE_VOTE = (byte) 0x90;
+    byte CODE_LOG_MISMATCH = (byte) 0x91;
 
     byte code();
 
@@ -307,6 +309,13 @@ public sealed interface Response {
      *                         contact with the replicas it needs reports false while still being
      *                         the leader
      * @param minimumReplicas  how many replicas a write must reach before it is acknowledged
+     * @param state            what this broker is doing in the consensus sense: {@code follower},
+     *                         {@code candidate}, {@code leader}, or {@code standalone} where no
+     *                         cluster is configured
+     * @param votedFor         who this broker voted for in {@link #epoch}, or empty
+     * @param clusterSize      how many brokers are in the configured cluster, this one included
+     * @param lastEpoch        the epoch of this broker's last log record, which is what an election
+     *                         judges it on
      * @param replicas         the replicas this broker is serving, if it is the leader
      */
     record Replication(
@@ -316,15 +325,63 @@ public sealed interface Response {
             long nextSequence,
             boolean acceptingWrites,
             int minimumReplicas,
+            String state,
+            String votedFor,
+            int clusterSize,
+            long lastEpoch,
             List<ReplicaPosition> replicas) implements Response {
 
         public Replication {
             replicas = List.copyOf(replicas);
         }
 
+        /** How many votes a candidate needs to win, this broker's own included. */
+        public int quorum() {
+            return clusterSize / 2 + 1;
+        }
+
         @Override
         public byte code() {
             return CODE_REPLICATION;
+        }
+    }
+
+    /**
+     * An answer to {@link Command.RequestVote}.
+     *
+     * <p>Carries the voter's epoch whether or not the vote was granted, so a candidate that is behind
+     * learns it from the refusal and stands down instead of asking again.
+     *
+     * @param epoch   the epoch the voter holds
+     * @param granted whether the vote was given
+     * @param voterId who answered
+     * @param reason  why not, for the log; never the thing a candidate decides on
+     */
+    record Vote(long epoch, boolean granted, String voterId, String reason) implements Response {
+        @Override
+        public byte code() {
+            return CODE_VOTE;
+        }
+    }
+
+    /**
+     * The replica and the leader disagree about the log below the position asked for.
+     *
+     * <p>Not an error: a disagreement is an ordinary thing to discover after a leadership changes,
+     * and it carries the answer rather than only the complaint. {@code resumeFromSequence} is the
+     * first sequence of the epoch covering the disputed position — far enough back that the two logs
+     * could agree there, so a replica jumps to it in one step instead of walking back one record at a
+     * time.
+     *
+     * @param epoch              the leader's epoch
+     * @param resumeFromSequence where the replica should truncate to and resume from
+     * @param leaderNextSequence where the leader's own log ends
+     */
+    record LogMismatch(long epoch, long resumeFromSequence, long leaderNextSequence)
+            implements Response {
+        @Override
+        public byte code() {
+            return CODE_LOG_MISMATCH;
         }
     }
 

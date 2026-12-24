@@ -15,6 +15,15 @@ import java.util.List;
  *                        with the replicas its write concern requires reports {@code false} while
  *                        still being the leader, which is the state an operator most needs to see
  * @param minimumReplicas how many replicas a write must reach before it is acknowledged
+ * @param state           what this broker is doing in the consensus sense: {@code follower},
+ *                        {@code candidate} or {@code leader} in a cluster that elects, {@code fixed}
+ *                        where the roles are configured, {@code standalone} where there is no second
+ *                        broker
+ * @param votedFor        who this broker voted for in {@code epoch}, or empty
+ * @param clusterSize     how many brokers are in the cluster, this one included; 0 when none is
+ *                        configured
+ * @param lastEpoch       the epoch of this broker's last log record, which is what an election judges
+ *                        it on — a broker with a later one cannot be outvoted by a broker without it
  * @param replicas        the replicas a leader is serving; on a follower, that follower's own
  *                        position against the leader it last heard from
  */
@@ -25,6 +34,10 @@ public record ReplicationStatus(
         long nextSequence,
         boolean acceptingWrites,
         int minimumReplicas,
+        String state,
+        String votedFor,
+        int clusterSize,
+        long lastEpoch,
         List<Replica> replicas) {
 
     public ReplicationStatus {
@@ -50,6 +63,16 @@ public record ReplicationStatus(
 
     public boolean isLeader() {
         return "leader".equalsIgnoreCase(role);
+    }
+
+    /** Whether this broker is in a cluster that elects its own leader. */
+    public boolean electsItsLeader() {
+        return clusterSize > 0;
+    }
+
+    /** How many votes a candidate needs, its own included. */
+    public int quorum() {
+        return clusterSize / 2 + 1;
     }
 
     /** Whether every replica holds everything this broker does. */

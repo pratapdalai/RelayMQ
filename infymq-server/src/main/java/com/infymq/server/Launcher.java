@@ -72,6 +72,8 @@ public final class Launcher {
         String replicaUser = null;
         char[] replicaPassword = null;
         Path leaderTrust = null;
+        java.util.List<ReplicationConfig.Peer> peers = new java.util.ArrayList<>();
+        Duration electionTimeout = ReplicationConfig.DEFAULT_ELECTION_TIMEOUT;
 
         for (int i = 0; i < args.length; i++) {
             String flag = args[i];
@@ -101,6 +103,9 @@ public final class Launcher {
                 case "--replica-user" -> replicaUser = requireValue(args, ++i, flag);
                 case "--replica-password-stdin" -> replicaPassword = readPasswordFromStdin();
                 case "--leader-trust" -> leaderTrust = Path.of(requireValue(args, ++i, flag));
+                case "--peer" -> peers.add(parsePeer(requireValue(args, ++i, flag)));
+                case "--election-timeout" -> electionTimeout = Duration.ofMillis(
+                        Math.round(Double.parseDouble(requireValue(args, ++i, flag)) * 1000));
                 case "--insecure-allow-plaintext-passwords" -> allowPasswordsOverPlaintext = true;
                 case "--help", "-h" -> {
                     printUsage();
@@ -121,7 +126,7 @@ public final class Launcher {
                 tlsKeyPassword, clientCertificates, tlsClientAuthorities,
                 allowPasswordsOverPlaintext);
         ReplicationConfig replication = buildReplication(role, brokerId, leaderAddress,
-                minimumReplicas, replicaUser, replicaPassword, leaderTrust);
+                minimumReplicas, replicaUser, replicaPassword, leaderTrust, peers, electionTimeout);
         ServerConfig serverConfig = new ServerConfig(bindAddress, port, 1, 0, 4,
                 Duration.ofSeconds(5), prunePeriod, Protocol.MAX_FRAME_BYTES,
                 Duration.ofSeconds(30), security, replication);
@@ -159,7 +164,12 @@ public final class Launcher {
 
         System.out.println("INFYMQ listening on " + server.bindAddress() + ":" + server.port()
                 + " (protocol v" + Protocol.VERSION + ", sync=" + syncPolicy + ")");
-        if (replication.isReplicating()) {
+        if (replication.electsItsLeader()) {
+            System.out.println("cluster: '" + replication.brokerId() + "' of "
+                    + replication.peers().size() + " (" + replication.peers()
+                    + "); a write must reach " + replication.quorum()
+                    + ", and an election needs the same");
+        } else if (replication.isReplicating()) {
             System.out.println("replication: " + manager.role().name().toLowerCase()
                     + " '" + replication.brokerId() + "'"
                     + (replication.isFollower()
@@ -240,7 +250,51 @@ public final class Launcher {
      */
     private static ReplicationConfig buildReplication(
             String role, String brokerId, String leaderAddress, int minimumReplicas,
-            String replicaUser, char[] replicaPassword, Path leaderTrust) {
+            String replicaUser, char[] replicaPassword, Path leaderTrust,
+            java.util.List<ReplicationConfig.Peer> peers, Duration electionTimeout) {
+
+        if (!peers.isEmpty()) {
+            if (role != null) {
+                throw new IllegalArgumentException(
+                        "--role and --peer are different deployments. --peer elects a leader, so no "
+                                + "broker is given one; --role fixes the roles and leaves promotion "
+                                + "to an operator. Pick one.");
+            }
+            if (leaderAddress != null) {
+                throw new IllegalArgumentException(
+                        "--leader names a fixed leader and makes no sense with --peer, where the "
+                                + "cluster elects one");
+            }
+            if (minimumReplicas > 0) {
+                throw new IllegalArgumentException(
+                        "--minimum-replicas is not configurable with --peer: a write must reach a "
+                                + "majority, because a majority is what an election needs, and the "
+                                + "two have to be the same number");
+            }
+            if (brokerId == null || brokerId.isBlank()) {
+                throw new IllegalArgumentException(
+                        "--broker-id is required with --peer, and must be one of the peer ids: it is "
+                                + "how this broker's own vote and position are counted");
+            }
+            ReplicationConfig cluster = ReplicationConfig.cluster(brokerId, peers)
+                    .withElectionTimeout(electionTimeout);
+            if (replicaUser != null) {
+                if (replicaPassword == null) {
+                    throw new IllegalArgumentException(
+                            "--replica-user needs --replica-password-stdin");
+                }
+                cluster = cluster.withCredentials(replicaUser, replicaPassword);
+            } else if (replicaPassword != null) {
+                throw new IllegalArgumentException("--replica-password-stdin needs --replica-user");
+            }
+            if (leaderTrust != null) {
+                cluster = cluster.withLeaderTrust(leaderTrust);
+            } else if (replicaUser != null) {
+                System.err.println("WARNING: this broker authenticates to its peers without TLS, so "
+                        + "its password and every message it fetches cross the network in the clear");
+            }
+            return cluster;
+        }
 
         if (role == null) {
             if (leaderAddress != null || minimumReplicas > 0 || brokerId != null) {
@@ -313,6 +367,24 @@ public final class Launcher {
                     + "its password and every message it fetches cross the network in the clear");
         }
         return follower;
+    }
+
+    /** Reads {@code id@host:port}. */
+    private static ReplicationConfig.Peer parsePeer(String value) {
+        int at = value.indexOf('@');
+        int colon = value.lastIndexOf(':');
+        if (at < 1 || colon < at + 2 || colon == value.length() - 1) {
+            throw new IllegalArgumentException(
+                    "--peer takes ID@HOST:PORT, not '" + value + "'");
+        }
+        try {
+            return new ReplicationConfig.Peer(value.substring(0, at),
+                    value.substring(at + 1, colon),
+                    Integer.parseInt(value.substring(colon + 1)));
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("--peer takes ID@HOST:PORT, and '"
+                    + value.substring(colon + 1) + "' is not a port");
+        }
     }
 
     /**
@@ -389,9 +461,25 @@ public final class Launcher {
                                   accept passwords without TLS. Only where something
                                   else already encrypts the path.
 
-                Availability. A leader serves clients and ships its log; a follower
-                fetches that log and serves nobody until an operator promotes it.
-                Promotion is explicit: this broker never elects anybody.
+                Availability, electing. --peer, given once per broker including
+                this one, makes a cluster that elects its own leader and fails
+                over on its own. A write must reach a majority, which is the same
+                majority an election needs.
+
+                  --peer ID@HOST:PORT       every broker in the cluster, this one
+                                  included. Repeat the flag; give every member the
+                                  same list, or they would compute different
+                                  majorities.
+                  --broker-id ID  which of those peers this broker is
+                  --election-timeout SECONDS         how long a follower goes
+                                  without hearing from the leader before standing
+                                  for election (default: 3). Randomised per
+                                  attempt, so two followers do not split the vote
+                                  forever.
+
+                Availability, fixed. A leader serves clients and ships its log; a
+                follower fetches that log and serves nobody until an operator
+                promotes it. Nothing elects anybody.
 
                   --role ROLE     leader | follower
                   --broker-id ID  this broker's name, as replicas are counted by

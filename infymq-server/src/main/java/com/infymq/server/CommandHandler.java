@@ -136,6 +136,7 @@ public final class CommandHandler {
                 case Command.FetchRecords c -> fetchRecords(session, c);
                 case Command.Promote c -> promote(session, c);
                 case Command.ReplicationStatus ignored -> replicationStatus(session);
+                case Command.RequestVote c -> requestVote(session, c);
             };
         } catch (NotAuthorizedException e) {
             return new Response.Error(ErrorCode.NOT_AUTHORIZED, e.getMessage());
@@ -260,6 +261,10 @@ public final class CommandHandler {
                     "body of " + c.body().length + " bytes exceeds the limit of "
                             + Protocol.MAX_BODY_BYTES);
         }
+        // Leadership before write concern, and the order matters to the caller. A follower asked to
+        // write must answer NOT_LEADER, which tells a client to go somewhere else; answering
+        // NOT_REPLICATED instead would tell it to retry here, where it will be refused forever.
+        requireLeadership("accept a message");
         Response unreplicated = refuseIfUnreplicated();
         if (unreplicated != null) {
             return unreplicated;
@@ -337,6 +342,7 @@ public final class CommandHandler {
         if (!session.ownsTransaction(c.txnId())) {
             return notYourTransaction(c.txnId());
         }
+        requireLeadership("commit a transaction");
         Response unreplicated = refuseIfUnreplicated();
         if (unreplicated != null) {
             return unreplicated;
@@ -507,10 +513,7 @@ public final class CommandHandler {
      */
     private Response fetchRecords(Session session, Command.FetchRecords c) throws IOException {
         requirePermission(session, Permission.REPLICATE, Protocol.BROKER_TARGET);
-        QueueManager.ReplicationState state = manager.replicationState();
-        if (!state.role().isLeader()) {
-            throw new NotLeaderException("serve a replica", state.leaderId());
-        }
+        requireLeadership("serve a replica");
 
         long oldest = manager.oldestSequence();
         if (c.fromSequence() < oldest) {
@@ -521,6 +524,17 @@ public final class CommandHandler {
                             + " but this log now starts at " + oldest
                             + "; those records have been pruned and cannot be shipped. Reseed this "
                             + "replica from a copy of the leader's data directory.");
+        }
+
+        // The agreement check, before a single record is shipped. Two logs of the same length written
+        // under different leaderships are different logs, so the replica states the epoch it holds
+        // below the position it wants and nothing moves until that matches.
+        long resumeFrom = manager.reconcile(c.fromSequence(), c.lastEpoch());
+        if (resumeFrom != c.fromSequence()) {
+            // Its position is not counted towards any write: a replica that disagrees with this log
+            // does not hold what this log holds, whatever its sequence number says.
+            replication.registry().resetPosition(c.replicaId(), Math.max(0, resumeFrom));
+            return new Response.LogMismatch(manager.epoch(), resumeFrom, manager.nextSequence());
         }
 
         replication.recordFetch(c.replicaId(), c.fromSequence());
@@ -562,6 +576,24 @@ public final class CommandHandler {
     }
 
     /**
+     * Answers a request for this broker's vote.
+     *
+     * <p>Needs {@link Permission#REPLICATE} on {@link Protocol#BROKER_TARGET}, the same permission as
+     * fetching records, because a vote and a fetch are the two halves of the same job and are held by
+     * the same account. It is not {@code admin}: a broker voting is routine, and an account that can
+     * take part in elections should not thereby be able to purge a queue.
+     */
+    private Response requestVote(Session session, Command.RequestVote c) throws IOException {
+        requirePermission(session, Permission.REPLICATE, Protocol.BROKER_TARGET);
+        Response.Vote vote = replication.vote(c);
+        if (!vote.granted()) {
+            LOG.fine(() -> "refused '" + c.candidateId() + "' a vote in epoch " + c.epoch()
+                    + ": " + vote.reason());
+        }
+        return vote;
+    }
+
+    /**
      * Reports this broker's role and how its replicas are keeping up.
      *
      * <p>{@link Permission#BROWSE}, not {@code ADMIN}: an operator deciding whether to promote has to
@@ -571,6 +603,20 @@ public final class CommandHandler {
     private Response replicationStatus(Session session) {
         requirePermission(session, Permission.BROWSE, Protocol.BROKER_TARGET);
         return replication.status();
+    }
+
+    /**
+     * Refuses unless this broker leads, naming whoever does.
+     *
+     * <p>The queue manager makes the same check, and would throw the same exception; this exists so
+     * that it happens <em>before</em> the write-concern check, which otherwise answers a follower's
+     * client with the wrong one of the two refusals.
+     */
+    private void requireLeadership(String operation) {
+        QueueManager.ReplicationState state = manager.replicationState();
+        if (!state.role().isLeader()) {
+            throw new NotLeaderException(operation, state.leaderId());
+        }
     }
 
     /**

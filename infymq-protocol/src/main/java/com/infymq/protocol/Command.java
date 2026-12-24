@@ -32,6 +32,7 @@ public sealed interface Command {
     byte CODE_FETCH_RECORDS = 0x11;
     byte CODE_PROMOTE = 0x12;
     byte CODE_REPLICATION_STATUS = 0x13;
+    byte CODE_REQUEST_VOTE = 0x14;
 
     /** Transaction id meaning "not part of a transaction", matching the log's convention. */
     long NO_TRANSACTION = 0L;
@@ -278,18 +279,30 @@ public sealed interface Command {
      * a consumer's {@code Get}. Without it a caught-up replica would poll in a loop and the cost of
      * following would be paid continuously rather than when there is something to follow.
      *
+     * <p>{@code lastEpoch} is what makes this safe once more than one broker can win a leadership.
+     * It is the epoch of the record just below {@code fromSequence}, and the leader ships nothing
+     * until it agrees: two logs of the same length written under different leaderships are different
+     * logs, so a position alone says nothing about whether they match. This is Raft's consistency
+     * check, asked by the follower rather than asserted by the leader.
+     *
      * @param replicaId    stable name of the replica, so the leader can count it towards a quorum
      * @param fromSequence the first sequence wanted, and an acknowledgement of everything below it
+     * @param lastEpoch    the epoch the replica holds at {@code fromSequence - 1}, or 0 if its log
+     *                     is empty or it cannot say
      * @param maxRecords   the most records to return, capped at {@link Protocol#MAX_FETCH_RECORDS}
      * @param waitMillis   how long the leader may hold the request open when there is nothing new
      */
-    record FetchRecords(String replicaId, long fromSequence, int maxRecords, long waitMillis)
-            implements Command {
+    record FetchRecords(String replicaId, long fromSequence, long lastEpoch, int maxRecords,
+                        long waitMillis) implements Command {
 
         public FetchRecords {
             if (fromSequence < 0) {
                 throw new IllegalArgumentException(
                         "fromSequence must not be negative, got " + fromSequence);
+            }
+            if (lastEpoch < 0) {
+                throw new IllegalArgumentException(
+                        "lastEpoch must not be negative, got " + lastEpoch);
             }
             if (waitMillis < 0) {
                 throw new IllegalArgumentException(
@@ -316,6 +329,54 @@ public sealed interface Command {
         @Override
         public byte code() {
             return CODE_PROMOTE;
+        }
+    }
+
+    /**
+     * Asks for this broker's vote in an election.
+     *
+     * <h2>What a voter checks</h2>
+     *
+     * <p>Three things, and the third is the one that makes automatic failover safe: the epoch is not
+     * behind the voter's own, the voter has not already voted for somebody else in it, and the
+     * candidate's log is <em>at least as up to date</em> as the voter's — a later epoch at the end of
+     * the log wins outright, and at the same epoch the longer log wins.
+     *
+     * <p>That last rule is why an election cannot lose an acknowledged record. A record is
+     * acknowledged only once a majority holds it, and a candidate needs a majority to win; two
+     * majorities of the same cluster always share a member, so any candidate that can win has heard
+     * from somebody holding every acknowledged record, and the up-to-dateness rule stops that voter
+     * granting its vote to a candidate missing one.
+     *
+     * <h2>Pre-votes</h2>
+     *
+     * <p>A {@code preVote} asks "would you vote for me?" without anybody recording anything or moving
+     * epoch. A broker cut off from the cluster would otherwise raise its epoch on every election
+     * timeout and, on reconnecting, force a healthy leader to stand down for an election it then
+     * loses — disruption with no possible benefit. A pre-vote round costs one round trip and stops
+     * it, so a partitioned broker disturbs nobody until it can actually win.
+     *
+     * @param candidateId  who is asking
+     * @param epoch        the epoch being contested
+     * @param lastSequence one past the candidate's last log record
+     * @param lastEpoch    the epoch that record was written in
+     * @param preVote      true to ask without binding either side
+     */
+    record RequestVote(String candidateId, long epoch, long lastSequence, long lastEpoch,
+                       boolean preVote) implements Command {
+
+        public RequestVote {
+            if (epoch <= 0) {
+                throw new IllegalArgumentException("an election epoch is at least 1, got " + epoch);
+            }
+            if (lastSequence < 0 || lastEpoch < 0) {
+                throw new IllegalArgumentException("a log position is not negative");
+            }
+        }
+
+        @Override
+        public byte code() {
+            return CODE_REQUEST_VOTE;
         }
     }
 

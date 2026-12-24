@@ -331,7 +331,19 @@ public final class InfyMqServer implements AutoCloseable {
         // Release parked requests before the scheduler goes, or they would wait out their timeouts
         // against a scheduler that will never run them.
         dispatcher.close();
-        housekeeping.shutdownNow();
+        // shutdown, not shutdownNow. The housekeeping thread prunes, which writes to the log, and a
+        // FileChannel is interruptible: interrupting a thread inside a channel operation closes the
+        // channel for good. Cancelling the schedule and waiting for a pass in flight costs a moment;
+        // interrupting one costs the log.
+        housekeeping.shutdown();
+        try {
+            if (!housekeeping.awaitTermination(10, TimeUnit.SECONDS)) {
+                LOG.severe("a housekeeping pass did not finish; not interrupting it, because that "
+                        + "would close the log's channel");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
         if (serverChannel != null) {
             serverChannel.close().syncUninterruptibly();
         }
