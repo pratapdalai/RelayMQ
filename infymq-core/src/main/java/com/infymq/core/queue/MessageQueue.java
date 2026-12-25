@@ -68,6 +68,16 @@ public final class MessageQueue {
     private long totalEnqueued;
     private long totalAcknowledged;
 
+    /**
+     * How many of the in-flight leases are suspended.
+     *
+     * <p>Kept rather than counted on demand, because the figure is read by every statistics request
+     * and the queue manager reads it under the lock the whole broker shares. Counting a few thousand
+     * leases there is work done while nothing else can put or get. Every write to {@link #inFlight}
+     * goes through {@link #lease} or {@link #unlease} so this cannot drift.
+     */
+    private int suspended;
+
     public MessageQueue(QueueConfig config) {
         this.config = config;
     }
@@ -150,9 +160,7 @@ public final class MessageQueue {
             return Optional.empty();
         }
         readyById.remove(next.id());
-        Lease lease = new Lease(next, nowMillis + leaseMillis);
-        inFlight.put(next.id(), lease);
-        leasesByExpiry.add(lease);
+        lease(new Lease(next, nowMillis + leaseMillis));
         return Optional.of(next);
     }
 
@@ -163,11 +171,9 @@ public final class MessageQueue {
      *         another consumer, in which case this acknowledgement must not take effect
      */
     public boolean acknowledge(long messageId) {
-        Lease lease = inFlight.remove(messageId);
-        if (lease == null) {
+        if (unlease(messageId) == null) {
             return false;
         }
-        leasesByExpiry.remove(lease);
         totalAcknowledged++;
         return true;
     }
@@ -179,12 +185,8 @@ public final class MessageQueue {
      * @return the message as it was delivered, or empty if its lease had already lapsed
      */
     public Optional<Message> takeInFlight(long messageId) {
-        Lease lease = inFlight.remove(messageId);
-        if (lease == null) {
-            return Optional.empty();
-        }
-        leasesByExpiry.remove(lease);
-        return Optional.of(lease.message());
+        Lease lease = unlease(messageId);
+        return lease == null ? Optional.empty() : Optional.of(lease.message());
     }
 
     /**
@@ -202,10 +204,8 @@ public final class MessageQueue {
         if (lease == null) {
             return false;
         }
-        leasesByExpiry.remove(lease);
-        Lease held = new Lease(lease.message(), untilMillis, true);
-        inFlight.put(messageId, held);
-        leasesByExpiry.add(held);
+        unlease(messageId);
+        lease(new Lease(lease.message(), untilMillis, true));
         return true;
     }
 
@@ -219,10 +219,9 @@ public final class MessageQueue {
         if (lease == null || !lease.suspended()) {
             return Optional.empty();
         }
-        leasesByExpiry.remove(lease);
+        unlease(messageId);
         Lease revived = new Lease(lease.message(), nowMillis + leaseMillis, false);
-        inFlight.put(messageId, revived);
-        leasesByExpiry.add(revived);
+        lease(revived);
         return Optional.of(revived.message());
     }
 
@@ -234,13 +233,33 @@ public final class MessageQueue {
 
     /** Messages being held for links that have gone. */
     public int suspendedCount() {
-        int held = 0;
-        for (Lease lease : inFlight.values()) {
-            if (lease.suspended()) {
-                held++;
-            }
+        return suspended;
+    }
+
+    /** Puts a lease in flight, keeping the suspended count in step. */
+    private void lease(Lease lease) {
+        inFlight.put(lease.message().id(), lease);
+        leasesByExpiry.add(lease);
+        if (lease.suspended()) {
+            suspended++;
         }
-        return held;
+    }
+
+    /**
+     * Takes a lease out of flight, keeping the suspended count in step.
+     *
+     * @return the lease that was there, or null if the message was not in flight
+     */
+    private Lease unlease(long messageId) {
+        Lease lease = inFlight.remove(messageId);
+        if (lease == null) {
+            return null;
+        }
+        leasesByExpiry.remove(lease);
+        if (lease.suspended()) {
+            suspended--;
+        }
+        return lease;
     }
 
     /**
@@ -299,12 +318,7 @@ public final class MessageQueue {
             ready.remove(readyMessage);
             return true;
         }
-        Lease lease = inFlight.remove(messageId);
-        if (lease != null) {
-            leasesByExpiry.remove(lease);
-            return true;
-        }
-        return false;
+        return unlease(messageId) != null;
     }
 
     /**
@@ -328,6 +342,7 @@ public final class MessageQueue {
         readyById.clear();
         inFlight.clear();
         leasesByExpiry.clear();
+        suspended = 0;
         totalAcknowledged += removed.size();
         return removed;
     }

@@ -237,6 +237,52 @@ class HeldDeliveryTest {
     }
 
     @Test
+    @DisplayName("the held count is right however a held delivery leaves")
+    void theHeldCountFollowsEveryExit() throws IOException {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(queue());
+
+            // The count is kept rather than recounted on demand, because it is read under the lock
+            // the whole broker shares. A kept count can drift where a scan cannot, so every way a
+            // held delivery can stop being one is exercised here.
+            long acknowledged = hold(manager, "a");
+            long released = hold(manager, "b");
+            long backedOut = hold(manager, "c");
+            long resumed = hold(manager, "d");
+            assertEquals(4, manager.heldDeliveryCount());
+
+            manager.acknowledge(ORDERS, acknowledged);
+            assertEquals(3, manager.heldDeliveryCount());
+            manager.release(ORDERS, released);
+            assertEquals(2, manager.heldDeliveryCount());
+            manager.negativeAcknowledge(ORDERS, backedOut);
+            assertEquals(1, manager.heldDeliveryCount());
+            manager.resumeDelivery(ORDERS, resumed);
+            assertEquals(0, manager.heldDeliveryCount());
+
+            // And a purge, which takes the in-flight ones too.
+            long purged = hold(manager, "e");
+            assertEquals(1, manager.heldDeliveryCount());
+            manager.purgeQueue(ORDERS);
+            assertEquals(0, manager.heldDeliveryCount(),
+                    "a purged queue holds nothing, message " + purged + " included");
+
+            // A hold taken out after all that still counts, which it would not if the figure had
+            // drifted below zero on the way.
+            hold(manager, "f");
+            assertEquals(1, manager.heldDeliveryCount());
+        }
+    }
+
+    /** Puts one message, takes it, and holds it; returns its id. */
+    private long hold(QueueManager manager, String body) throws IOException {
+        manager.put(ORDERS, bytes(body));
+        long id = manager.get(ORDERS).orElseThrow().id();
+        assertTrue(manager.holdDelivery(ORDERS, id, Duration.ofMinutes(5)));
+        return id;
+    }
+
+    @Test
     @DisplayName("holding is counted per broker, across every queue")
     void heldDeliveriesAreCountedEverywhere() throws IOException {
         try (QueueManager manager = open()) {
