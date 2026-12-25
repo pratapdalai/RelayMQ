@@ -23,10 +23,14 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.UnaryOperator;
 import java.util.logging.Level;
@@ -792,6 +796,150 @@ public final class QueueManager implements AutoCloseable {
      * @return the broker-assigned message id
      */
     public long put(String queueName, byte[] body, PutOptions options) throws IOException {
+        PendingPut pending = beginPut(queueName, body, options);
+        if (pending.settled()) {
+            return pending.messageId();
+        }
+        // The fsync, with the lock released. Every producer behind this one is appending meanwhile
+        // and one force covers them all; see the class javadoc.
+        try {
+            log.syncThrough(pending.sequence());
+        } catch (IOException | RuntimeException e) {
+            abortPut(pending);
+            throw e;
+        }
+        completePut(pending);
+        return pending.messageId();
+    }
+
+    /**
+     * Accepts a message without holding this thread while its record is forced.
+     *
+     * <p>The same put, split at the disk. {@link #put} appends the record, waits for the force, and
+     * then applies the message in memory; this appends the record, registers to be told when the
+     * force lands, and returns. The apply runs later, on {@code applyOn}. Nothing about the
+     * guarantee changes: the message becomes visible to consumers only once its record is durable,
+     * which is the same line in the same order, crossed by a different thread.
+     *
+     * <p>Why it exists: a put that waits holds a broker thread for the whole of its force, so the
+     * number of writes in flight is the size of the broker pool rather than the number of clients
+     * writing. A broker with sixteen threads could have sixteen puts at the disk and no more,
+     * however many producers were connected.
+     *
+     * <p>The returned future completes with the message id, or fails with the reason the write could
+     * not be confirmed. A failure means the record may still be on the disk -- a failed put has
+     * always meant "it may or may not have happened" -- but this broker will not hand out a message
+     * it could not confirm, so in memory it did not happen.
+     *
+     * <p>{@code applyOn} must not be an executor whose threads can be blocked by this queue manager,
+     * and it must still be running: a task that never runs is a message never applied and a producer
+     * never answered. The work it is given is short and takes no disk.
+     *
+     * @param applyOn where the in-memory apply runs once the record is durable
+     */
+    public CompletableFuture<Long> putAsync(String queueName, byte[] body, PutOptions options,
+                                            Executor applyOn) {
+        Objects.requireNonNull(applyOn, "applyOn");
+        PendingPut pending;
+        try {
+            pending = beginPut(queueName, body, options);
+        } catch (IOException | RuntimeException e) {
+            // Nothing was appended, or the append itself failed; either way there is no waiter to
+            // register and no apply to schedule.
+            return CompletableFuture.failedFuture(e);
+        }
+        if (pending.settled()) {
+            return CompletableFuture.completedFuture(pending.messageId());
+        }
+
+        if (log.isDurable(pending.sequence())) {
+            // Nothing to wait for: a force has already covered this record, or the operator's policy
+            // does not force on the write path. Applied on this thread, because handing a finished
+            // put to another one would add a thread hand-off to the case that had no wait in it --
+            // and under load, with one force covering many records, this is the common case.
+            completePut(pending);
+            return CompletableFuture.completedFuture(pending.messageId());
+        }
+
+        CompletableFuture<Long> answer = new CompletableFuture<>();
+        log.awaitDurable(pending.sequence(), failure -> settle(pending, failure, answer, applyOn));
+        return answer;
+    }
+
+    /**
+     * Finishes a {@link #putAsync} once the log has said whether its record is on the disk.
+     *
+     * <p>Runs on whoever called back -- the committer, or the producer itself when the record was
+     * already durable -- and does no more than hand the apply to {@code applyOn}, because the
+     * committer must not be made to wait for this queue manager's lock.
+     *
+     * <p>If {@code applyOn} will not take the task, the put is undone here instead. A rejected task
+     * is a message that would stay pinned in memory and a producer that would never be answered, and
+     * since the counter it holds is what {@link #close} waits on, the shutdown that rejected the
+     * task would then never finish.
+     */
+    private void settle(PendingPut pending, Throwable failure, CompletableFuture<Long> answer,
+                        Executor applyOn) {
+        Runnable task = () -> {
+            if (failure != null) {
+                abortPut(pending);
+                answer.completeExceptionally(failure);
+                return;
+            }
+            try {
+                completePut(pending);
+                answer.complete(pending.messageId());
+            } catch (RuntimeException e) {
+                // completePut takes the lock and touches memory only, so this is not a disk
+                // failure; it is still answered rather than dropped, because a producer waiting on
+                // a future nobody completes waits for ever.
+                answer.completeExceptionally(e);
+            }
+        };
+        try {
+            applyOn.execute(task);
+        } catch (RejectedExecutionException e) {
+            abortPut(pending);
+            answer.completeExceptionally(new IOException(
+                    "this broker is shutting down and cannot confirm the message it has written; "
+                            + "the record may be on the disk, so a retry may duplicate it", e));
+        }
+    }
+
+    /**
+     * A put that has been logged but not yet applied in memory.
+     *
+     * <p>{@code settled} marks one that needs no force and is already finished: a transactional put,
+     * whose durability is its commit's business, a message on a non-persistent queue, and a resend
+     * answered from the unsettled index. For those the id is the whole answer.
+     *
+     * @param messageId the id the caller is owed
+     * @param sequence  the log record that must be durable before the message may be delivered
+     * @param message   the message as it will be enqueued, its body already paged out to the log
+     * @param logged    the queue object the record was written for, compared on apply by identity
+     * @param queueName the queue's name, for the activity notification
+     * @param deliveryKey the sender's claim on this delivery, or null
+     */
+    private record PendingPut(long messageId, long sequence, Message message, MessageQueue logged,
+                              String queueName, DeliveryKey deliveryKey) {
+
+        static PendingPut settled(long messageId) {
+            return new PendingPut(messageId, -1, null, null, null, null);
+        }
+
+        boolean settled() {
+            return logged == null;
+        }
+    }
+
+    /**
+     * Does everything a put does before its record has to be on the disk.
+     *
+     * <p>Under the lock throughout, and the lock is what makes the id, the log record and the pin
+     * agree. Returns a {@link PendingPut} describing what is left to do.
+     */
+    private PendingPut beginPut(String queueName, byte[] body, PutOptions options)
+            throws IOException {
         Message message;
         MessageQueue logged;
         long sequence;
@@ -808,7 +956,7 @@ public final class QueueManager implements AutoCloseable {
                     // acceptance it would have got the first time, and no second message exists.
                     LOG.fine(() -> "delivery " + options.deliveryKey() + " was already stored as "
                             + "message " + already.messageId() + "; not storing it again");
-                    return already.messageId();
+                    return PendingPut.settled(already.messageId());
                 }
                 if (unsettled.size() >= maxUnsettledDeliveries) {
                     // Each entry pins its put record against pruning, so an unbounded index is an
@@ -864,7 +1012,7 @@ public final class QueueManager implements AutoCloseable {
                             .put(options.deliveryKey(),
                                     new Unsettled(message.id(), queueName, pinned));
                 }
-                return message.id();
+                return PendingPut.settled(message.id());
             }
 
             if (!queue.config().persistent()) {
@@ -877,7 +1025,7 @@ public final class QueueManager implements AutoCloseable {
                     unsettled.put(options.deliveryKey(), new Unsettled(message.id(), queueName, -1));
                 }
                 fireActivity(queueName);
-                return message.id();
+                return PendingPut.settled(message.id());
             }
 
             WriteAheadLog.Location written =
@@ -892,44 +1040,101 @@ public final class QueueManager implements AutoCloseable {
             logged = queue;
             logWritesInFlight++;
         }
+        return new PendingPut(message.id(), sequence, message, logged, queueName,
+                options.deliveryKey());
+    }
 
-        // The fsync, with the lock released. Every producer behind this one is appending meanwhile
-        // and one force covers them all; see the class javadoc.
-        try {
-            log.syncThrough(sequence);
-        } catch (IOException | RuntimeException e) {
-            synchronized (lock) {
-                // The record may well be on the disk all the same, in which case recovery will
-                // deliver this message after all. That is at-least-once, and a failed put has always
-                // meant "it may or may not have happened" -- but this broker will not hand out a
-                // message it could not confirm, so in memory it did not happen.
-                unpin(message.id());
-                finishLogWrite();
-            }
-            throw e;
-        }
-
+    /**
+     * Applies a put whose record is now on the disk.
+     *
+     * <p>Runs on whichever thread was told the record is durable: the producer itself for
+     * {@link #put}, or an apply thread for {@link #putAsync}. Which thread it is changes nothing --
+     * the queue orders by priority, then arrival time, then id, so the order applies land in is not
+     * the order messages come out.
+     */
+    private void completePut(PendingPut pending) {
         synchronized (lock) {
             try {
-                if (queues.get(queueName) == logged) {
-                    logged.enqueue(message);
-                    if (options.deliveryKey() != null) {
-                        unsettled.put(options.deliveryKey(),
-                                new Unsettled(message.id(), queueName, sequence));
+                if (queues.get(pending.queueName()) == pending.logged()) {
+                    pending.logged().enqueue(pending.message());
+                    if (pending.deliveryKey() != null) {
+                        unsettled.put(pending.deliveryKey(),
+                                new Unsettled(pending.messageId(), pending.queueName(),
+                                        pending.sequence()));
                     }
-                    fireActivity(queueName);
+                    fireActivity(pending.queueName());
                 } else {
-                    // Deleted, and possibly redefined under the same name, while the record was being
-                    // forced. Replay sees the delete record after the put and ends with the message
-                    // gone, so this ends the same way: a queue that merely shares a name is not the
-                    // queue this message was accepted for.
-                    unpin(message.id());
+                    // Deleted, and possibly redefined under the same name, between this record being
+                    // written and this apply. Replay would see the delete record after the put and
+                    // end with the message gone, so this ends the same way: a queue that merely
+                    // shares a name is not the queue this message was accepted for.
+                    //
+                    // Defence in depth, and no test can reach it: purge, delete and close all call
+                    // awaitAppliedLog first, which holds them until logWritesInFlight falls to zero,
+                    // so none of them can run inside this window -- PutContinuationTest pins that
+                    // waiting. The branch stays because the guarantee it protects is the expensive
+                    // kind to get wrong, and because a future operation that forgets the guard would
+                    // otherwise leave a message on a queue that replay says does not exist.
+                    unpin(pending.messageId());
                 }
             } finally {
                 finishLogWrite();
             }
         }
-        return message.id();
+    }
+
+    /**
+     * Undoes a put whose record could not be confirmed.
+     *
+     * <p>The record may well be on the disk all the same, in which case recovery will deliver this
+     * message after all. That is at-least-once, and a failed put has always meant "it may or may not
+     * have happened" -- but this broker will not hand out a message it could not confirm, so in
+     * memory it did not happen.
+     */
+    private void abortPut(PendingPut pending) {
+        synchronized (lock) {
+            unpin(pending.messageId());
+            finishLogWrite();
+        }
+    }
+
+    /**
+     * Waits, for at most {@code timeout}, until no write is part-way between its record and its
+     * apply. Returns whether it got there.
+     *
+     * <p>For a broker shutting down. A put written through {@link #putAsync} applies on a thread
+     * from somebody else's pool, so a shutdown that stops that pool first leaves records on the disk
+     * whose messages were never put on a queue: recovery produces them, while their producers were
+     * told the broker could not confirm them. Draining first makes those acknowledgements true.
+     *
+     * <p>Bounded, because a disk that has stopped answering must not stop a shutdown, and a caller
+     * that times out is better off saying so than hanging.
+     */
+    public boolean awaitWritesApplied(java.time.Duration timeout) {
+        long deadline = System.nanoTime() + timeout.toNanos();
+        boolean interrupted = false;
+        try {
+            synchronized (lock) {
+                while (logWritesInFlight > 0) {
+                    long leftMillis = (deadline - System.nanoTime()) / 1_000_000;
+                    if (leftMillis <= 0) {
+                        return false;
+                    }
+                    try {
+                        lock.wait(leftMillis);
+                    } catch (InterruptedException e) {
+                        // Swallowed and re-asserted, as in awaitAppliedLog: this thread may be inside
+                        // a log operation, and a Java FileChannel is interruptible.
+                        interrupted = true;
+                    }
+                }
+                return true;
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     /**

@@ -25,6 +25,7 @@ import com.infymq.server.replication.ReplicationService;
 import com.infymq.server.security.TlsConfig;
 
 import java.io.IOException;
+import java.time.Duration;
 import java.util.List;
 import java.net.InetSocketAddress;
 import java.util.concurrent.Executors;
@@ -452,6 +453,16 @@ public final class InfyMqServer implements AutoCloseable {
         }
         if (serverChannel != null) {
             serverChannel.close().syncUninterruptibly();
+        }
+        // Last, and before the pools: a put writes its record and then applies the message on a
+        // broker thread, so a pool stopped underneath one leaves a record on the disk whose message
+        // never reached a queue -- and a producer told the write could not be confirmed, for a
+        // message recovery will produce. The listeners are already shut, so nothing new can arrive;
+        // this is only the work already accepted. Bounded, because a disk that has stopped answering
+        // must not stop a shutdown.
+        if (!manager.awaitWritesApplied(Duration.ofSeconds(5))) {
+            LOG.warning("some writes were still being made durable at shutdown; their producers "
+                    + "have not been told they were accepted, and recovery may produce them");
         }
         shutdownPools();
         LOG.info("INFYMQ listener stopped");

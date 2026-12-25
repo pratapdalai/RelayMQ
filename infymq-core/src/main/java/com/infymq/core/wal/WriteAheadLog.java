@@ -8,11 +8,14 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.NavigableMap;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 
 /**
@@ -68,6 +71,9 @@ public final class WriteAheadLog implements AutoCloseable {
 
     private static final Logger LOG = System.getLogger(WriteAheadLog.class.getName());
 
+    /** How long {@link #close} waits for the committer to finish its last force. */
+    private static final long COMMITTER_STOP_MILLIS = 5_000;
+
     private static final String SEGMENT_PREFIX = "log-";
     private static final String SEGMENT_SUFFIX = ".seg";
 
@@ -121,6 +127,43 @@ public final class WriteAheadLog implements AutoCloseable {
      */
     private boolean forcing;
 
+    /**
+     * Producers waiting to be told their record is on the disk, by the sequence each is waiting for.
+     *
+     * <p>The alternative to {@link #syncThrough}, which waits by blocking. A put that blocks holds
+     * a broker thread for the whole of its force, so write concurrency is the size of the broker
+     * pool rather than the number of clients; a put that registers here holds nothing, and is called
+     * back when the force that covers it lands. See {@link #awaitDurable}.
+     *
+     * <p>Guarded by {@link #waiterLock}, which is taken <em>after</em> {@link #forceLock} where both
+     * are needed, and never while holding the append monitor. Callbacks run with it released,
+     * because a callback that took it again -- by registering another wait, say -- would deadlock,
+     * and because what a callback does is the caller's business and may be slow.
+     */
+    private final NavigableMap<Long, List<Consumer<Throwable>>> durabilityWaiters = new TreeMap<>();
+
+    /** Guards {@link #durabilityWaiters} and {@link #committerRunning}; see the field above. */
+    private final Object waiterLock = new Object();
+
+    /**
+     * The thread that forces on behalf of registered waiters, or null when nothing registers.
+     *
+     * <p>It exists because a registered waiter has, by definition, no thread of its own at the disk:
+     * if every producer registered and returned, nobody would be left to force. It does not replace
+     * {@link #syncThrough} -- a blocking producer still forces for itself, and both paths serialise
+     * through {@link #forceLock}, so whichever arrives first forces and the other finds the work
+     * done. The committer calls {@code syncThrough} too, rather than forcing directly, so there is
+     * exactly one piece of code that decides when and what to force.
+     */
+    private Thread committer;
+
+    /**
+     * Cleared to stop {@link #committer}. It is stopped by this flag and a notify, never by an
+     * interrupt: a Java {@code FileChannel} is interruptible, and interrupting a thread inside a
+     * force would close the log's channel for good.
+     */
+    private boolean committerRunning;
+
     // Volatile because syncThrough reads both without the append monitor; see the ordering note
     // there for why it must read nextSequence before active, and never the other way round.
     private volatile LogSegment active;
@@ -154,7 +197,55 @@ public final class WriteAheadLog implements AutoCloseable {
             long period = config.flushIntervalMillis();
             flusher.scheduleAtFixedRate(log::flushQuietly, period, period, TimeUnit.MILLISECONDS);
         }
+        if (config.syncPolicy() == SyncPolicy.ALWAYS) {
+            // Only under ALWAYS: it is the only policy that forces on the write path, so under the
+            // others there is nothing for this thread to do and no reason to have it.
+            log.startCommitter();
+        }
         return log;
+    }
+
+    /** Starts the thread that forces for registered waiters; see {@link #committer}. */
+    private void startCommitter() {
+        synchronized (waiterLock) {
+            committerRunning = true;
+            committer = new Thread(this::commitLoop, "infymq-wal-commit");
+            committer.setDaemon(true);
+            committer.start();
+        }
+    }
+
+    /**
+     * Stops the committer and tells every waiter still registered that it cannot be confirmed.
+     *
+     * <p>By flag and notify, never by interrupt. The thread may be inside a force, and a Java
+     * {@code FileChannel} is interruptible: interrupting it there would close the log's channel and
+     * turn an orderly shutdown into a corrupt one. Joined with a bound rather than forever, so a
+     * force that will not come back cannot hang a shutdown.
+     */
+    private void stopCommitter() {
+        Thread thread;
+        synchronized (waiterLock) {
+            committerRunning = false;
+            waiterLock.notifyAll();
+            thread = committer;
+            committer = null;
+        }
+        if (thread != null && thread != Thread.currentThread()) {
+            try {
+                thread.join(COMMITTER_STOP_MILLIS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        // For a waiter that registered before this close and had not been released when the
+        // committer stopped. No test reaches it: a registered waiter is forced for within
+        // microseconds, and QueueManager.close drains its writes before closing the log, so in the
+        // ordinary path there is nothing here to fail. It is kept for the paths that do not drain --
+        // closeAbruptly, and a force that failed -- where the alternative is a producer whose future
+        // is never completed at all.
+        failAllWaiters(new IOException("the log was closed before this record could be confirmed "
+                + "durable; it may or may not be on the disk"));
     }
 
     /**
@@ -374,6 +465,174 @@ public final class WriteAheadLog implements AutoCloseable {
                 forcing = false;
                 forceLock.notifyAll();
             }
+        }
+    }
+
+    /**
+     * Asks to be told when the record at {@code sequence} is on stable storage, without waiting.
+     *
+     * <p>The non-blocking counterpart to {@link #syncThrough}. A producer calls this and returns its
+     * thread; {@code onSettled} is invoked later with {@code null} if the record is durable, or with
+     * the failure if the force did not succeed. Exactly one of those happens, exactly once.
+     *
+     * <p>The callback may run <em>on the calling thread, before this method returns</em>: that is
+     * what happens when the record is already durable, which under load is the common case and the
+     * whole point of group commit. A caller that cannot cope with being called back inline must say
+     * so by handing the work to an executor itself. The callback must not block: it runs either on
+     * the caller's thread or on the committer, and a committer stuck in a callback is a broker whose
+     * writes have stopped going to the disk.
+     *
+     * <p>Under any policy but {@link SyncPolicy#ALWAYS} this settles immediately, exactly as
+     * {@code syncThrough} returns immediately: the operator chose at start-up to let the background
+     * flusher or the operating system decide, and this method does not override that choice.
+     */
+    /**
+     * Whether the record at {@code sequence} needs no force before it may be acted on.
+     *
+     * <p>True when a force has already covered it -- under load, the common case -- and true under
+     * every policy but {@link SyncPolicy#ALWAYS}, which do not force on the write path at all. It
+     * lets a caller skip handing its work to another thread when there is nothing to wait for.
+     *
+     * <p>A false answer can be stale the instant it is given, which costs a registration that is
+     * then satisfied at once. A true answer cannot: records do not become undurable.
+     */
+    public boolean isDurable(long sequence) {
+        return config.syncPolicy() != SyncPolicy.ALWAYS || forcedBefore > sequence;
+    }
+
+    public void awaitDurable(long sequence, Consumer<Throwable> onSettled) {
+        Objects.requireNonNull(onSettled, "onSettled");
+        IOException failed = flusherFailure.get();
+        if (failed != null) {
+            onSettled.accept(failed);
+            return;
+        }
+        if (config.syncPolicy() != SyncPolicy.ALWAYS || forcedBefore > sequence) {
+            onSettled.accept(null);
+            return;
+        }
+
+        synchronized (waiterLock) {
+            if (!committerRunning) {
+                // Closed, or closing. Reported rather than registered: a waiter added now would
+                // never be called back, and a producer waiting forever is worse than one told no.
+                onSettled.accept(new IOException("the log is closed, so this record cannot be "
+                        + "confirmed durable; it may or may not be on the disk"));
+                return;
+            }
+            // Re-checked under the monitor, because a force may have landed since the
+            // unsynchronised read above. This is a saved force rather than a correctness check: a
+            // waiter registered just after the force that already covered it would be released by
+            // the committer's next pass anyway, having cost a force nobody needed. No test catches
+            // its removal, and none should -- the behaviour is identical and only the disk notices.
+            if (forcedBefore > sequence) {
+                onSettled.accept(null);
+                return;
+            }
+            durabilityWaiters.computeIfAbsent(sequence, ignored -> new ArrayList<>(4)).add(onSettled);
+            waiterLock.notifyAll();
+        }
+    }
+
+    /** How many producers are waiting to be told their record is durable. */
+    public int durabilityWaiterCount() {
+        synchronized (waiterLock) {
+            int count = 0;
+            for (List<Consumer<Throwable>> waiters : durabilityWaiters.values()) {
+                count += waiters.size();
+            }
+            return count;
+        }
+    }
+
+    /**
+     * Forces on behalf of registered waiters until the log is closed.
+     *
+     * <p>One force per pass, through the highest sequence anybody is waiting for, so a pass that
+     * takes a millisecond covers every record appended during it. The thread then releases what the
+     * force covered and looks again; records appended while it was at the disk are already waiting,
+     * so they go out in the next pass without anybody asking twice.
+     */
+    private void commitLoop() {
+        while (true) {
+            long target;
+            synchronized (waiterLock) {
+                while (committerRunning && durabilityWaiters.isEmpty()) {
+                    try {
+                        waiterLock.wait();
+                    } catch (InterruptedException e) {
+                        // Never interrupted on purpose; see the committerRunning field. Swallowed
+                        // rather than acted on, because this thread may be inside a force and
+                        // letting the interrupt stand would close the channel.
+                        Thread.interrupted();
+                    }
+                }
+                if (!committerRunning) {
+                    return;
+                }
+                target = durabilityWaiters.lastKey();
+            }
+
+            try {
+                syncThrough(target);
+                releaseDurable();
+            } catch (IOException | RuntimeException e) {
+                // The force failed, so what is on the disk is unknown. Every waiter is told, not
+                // just the ones this pass was aiming at: a producer that is not told cannot undo
+                // its write, and a message left pinned in memory that recovery will not produce is
+                // the one outcome worse than a refused put.
+                failAllWaiters(e);
+            }
+        }
+    }
+
+    /** Calls back every waiter the log has now forced past. */
+    private void releaseDurable() {
+        List<Consumer<Throwable>> settled = new ArrayList<>();
+        synchronized (waiterLock) {
+            long durableBefore = forcedBefore;
+            // headMap is exclusive of durableBefore, and forcedBefore is the first sequence NOT
+            // known to be on the disk, so this is exactly the set that is durable: a waiter for
+            // forcedBefore itself is still waiting.
+            NavigableMap<Long, List<Consumer<Throwable>>> covered =
+                    durabilityWaiters.headMap(durableBefore, false);
+            for (List<Consumer<Throwable>> waiters : covered.values()) {
+                settled.addAll(waiters);
+            }
+            covered.clear();
+        }
+        // Outside the monitor: a callback is the caller's code, and holding the lock across it
+        // would let it stall every other producer trying to register.
+        for (Consumer<Throwable> waiter : settled) {
+            notifyQuietly(waiter, null);
+        }
+    }
+
+    /** Tells every waiter the force failed, so each can undo its own write. */
+    private void failAllWaiters(Throwable failure) {
+        List<Consumer<Throwable>> settled = new ArrayList<>();
+        synchronized (waiterLock) {
+            for (List<Consumer<Throwable>> waiters : durabilityWaiters.values()) {
+                settled.addAll(waiters);
+            }
+            durabilityWaiters.clear();
+        }
+        for (Consumer<Throwable> waiter : settled) {
+            notifyQuietly(waiter, failure);
+        }
+    }
+
+    /**
+     * Calls one waiter back, absorbing anything it throws.
+     *
+     * <p>A callback that fails must not take the committer down with it, or one broken producer
+     * would stop every other producer's writes reaching the disk.
+     */
+    private void notifyQuietly(Consumer<Throwable> waiter, Throwable outcome) {
+        try {
+            waiter.accept(outcome);
+        } catch (RuntimeException | Error e) {
+            LOG.log(Level.ERROR, "a durability callback threw; the log is unaffected", e);
         }
     }
 
@@ -936,6 +1195,7 @@ public final class WriteAheadLog implements AutoCloseable {
      * lifecycle: use {@link #close()} to stop a log properly.
      */
     public synchronized void closeAbruptly() throws IOException {
+        stopCommitter();
         if (flusher != null) {
             flusher.shutdownNow();
         }
@@ -953,6 +1213,9 @@ public final class WriteAheadLog implements AutoCloseable {
 
     @Override
     public synchronized void close() throws IOException {
+        // Before the segment is touched, and before forceLock is taken: the committer must not be
+        // at the disk when the channel it is forcing goes away.
+        stopCommitter();
         if (flusher != null) {
             flusher.shutdownNow();
         }

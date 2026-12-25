@@ -18,6 +18,9 @@ import com.infymq.server.replication.ReplicationService;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.Executor;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
@@ -139,18 +142,39 @@ public final class CommandHandler {
                 case Command.ReplicationStatus ignored -> replicationStatus(session);
                 case Command.RequestVote c -> requestVote(session, c);
             };
-        } catch (NotAuthorizedException e) {
-            return new Response.Error(ErrorCode.NOT_AUTHORIZED, e.getMessage());
-        } catch (NotLeaderException e) {
-            // Caught before IllegalStateException, which it extends. Naming the leader turns a
-            // refusal into an instruction: a client that is told where the leader is can reconnect
-            // on its own instead of waiting for somebody to notice.
-            // The message already names the leader, or says it is unknown.
+        } catch (IOException | RuntimeException e) {
+            // Every checked and unchecked failure these commands raise, sorted into an answer by
+            // refusalFor. An Error is deliberately not caught: this broker does not try to carry on
+            // after one.
+            return refusalFor(command, e);
+        }
+    }
+
+    /**
+     * Turns whatever a command threw into the answer its client gets.
+     *
+     * <p>Shared by {@link #handle} and by {@link #putAsync}, whose failure arrives later and on
+     * another thread but means exactly the same things. One copy rather than two, because a second
+     * copy would drift: the order of these checks is part of the answer, and a client told
+     * {@code INTERNAL_ERROR} where it should have been told {@code NOT_LEADER} has been sent to retry
+     * a broker that will refuse it for ever.
+     */
+    private Response refusalFor(Command command, Throwable failure) {
+        // Before IllegalStateException, which it extends. Naming the leader turns a refusal into an
+        // instruction: a client that is told where the leader is can reconnect on its own instead of
+        // waiting for somebody to notice. The message already names the leader, or says it is
+        // unknown.
+        if (failure instanceof NotLeaderException e) {
             return new Response.Error(ErrorCode.NOT_LEADER, e.getMessage());
-        } catch (IllegalArgumentException e) {
+        }
+        if (failure instanceof NotAuthorizedException e) {
+            return new Response.Error(ErrorCode.NOT_AUTHORIZED, e.getMessage());
+        }
+        if (failure instanceof IllegalArgumentException e) {
             // The queue manager uses this for an unknown queue and for an unknown transaction.
             return new Response.Error(classify(e), String.valueOf(e.getMessage()));
-        } catch (IllegalStateException e) {
+        }
+        if (failure instanceof IllegalStateException e) {
             String message = String.valueOf(e.getMessage());
             // The queue manager reports both "that name is taken" and "not while a transaction is
             // open" this way. They are different answers to the caller: the first means pick
@@ -159,16 +183,16 @@ public final class CommandHandler {
                     ? ErrorCode.QUEUE_EXISTS
                     : ErrorCode.INVALID_ARGUMENT;
             return new Response.Error(code, message);
-        } catch (IOException e) {
+        }
+        if (failure instanceof IOException e) {
             // The change was not made durable, so it did not happen. Said plainly, because a client
             // that retries a storage failure is doing the right thing.
             LOG.log(Level.SEVERE, "storage failure handling " + command.getClass().getSimpleName(), e);
             return new Response.Error(ErrorCode.STORAGE_FAILURE,
                     "the broker could not make this durable: " + e.getMessage());
-        } catch (RuntimeException e) {
-            LOG.log(Level.SEVERE, "unexpected failure handling " + command, e);
-            return new Response.Error(ErrorCode.INTERNAL_ERROR, String.valueOf(e.getMessage()));
         }
+        LOG.log(Level.SEVERE, "unexpected failure handling " + command, failure);
+        return new Response.Error(ErrorCode.INTERNAL_ERROR, String.valueOf(failure.getMessage()));
     }
 
     private static ErrorCode classify(IllegalArgumentException e) {
@@ -254,6 +278,68 @@ public final class CommandHandler {
     }
 
     private Response put(Session session, Command.Put c) throws IOException {
+        Response refusal = refusePut(session, c);
+        if (refusal != null) {
+            return refusal;
+        }
+        return new Response.PutAccepted(manager.put(c.queue(), c.body(), putOptions(c)));
+    }
+
+    /**
+     * Accepts a message without holding this thread while its record is forced.
+     *
+     * <p>The one command that does not go through {@link #handle}, because it is the one whose cost
+     * is a disk force rather than a lookup. Every guard is the same and in the same order; what
+     * changes is that the answer arrives when the record is durable rather than this thread waiting
+     * for it. See {@link QueueManager#putAsync}.
+     *
+     * <p>The guards run on the calling thread on purpose. A refusal -- not permitted, not the
+     * leader, body too large -- is the client's answer immediately and has nothing to do with the
+     * disk, and deferring it would make a rejected put cost more than an accepted one.
+     *
+     * @param applyOn where the in-memory half of the put runs once the record is on the disk
+     */
+    CompletableFuture<Response> putAsync(Session session, Command.Put c, Executor applyOn) {
+        if (!session.isConnected()) {
+            // The same check handle makes, and it has to be made here too: this is the one command
+            // that does not go through handle, so without this a client could have a put evaluated
+            // -- and be told which queues it may not write to -- before it had authenticated at all.
+            return CompletableFuture.completedFuture(new Response.Error(ErrorCode.NOT_CONNECTED,
+                    "send Connect before any other command"));
+        }
+        Response refusal;
+        try {
+            refusal = refusePut(session, c);
+        } catch (IOException | RuntimeException e) {
+            return CompletableFuture.completedFuture(refusalFor(c, e));
+        }
+        if (refusal != null) {
+            return CompletableFuture.completedFuture(refusal);
+        }
+        return manager.putAsync(c.queue(), c.body(), putOptions(c), applyOn)
+                .handle((id, failure) -> failure == null
+                        ? new Response.PutAccepted(id)
+                        : refusalFor(c, unwrap(failure)));
+    }
+
+    /**
+     * Strips the {@link CompletionException} a future wraps a failure in.
+     *
+     * <p>Without this every asynchronous storage failure would be reported as an
+     * {@code INTERNAL_ERROR} carrying a wrapper's message, instead of the {@code STORAGE_FAILURE}
+     * that tells a client to retry.
+     */
+    private static Throwable unwrap(Throwable failure) {
+        return failure instanceof CompletionException && failure.getCause() != null
+                ? failure.getCause()
+                : failure;
+    }
+
+    /**
+     * Checks everything a put must satisfy before anything is written, or returns null if it may go
+     * ahead. Shared by the blocking and the continuation path so the two cannot drift apart.
+     */
+    private Response refusePut(Session session, Command.Put c) throws IOException {
         requirePermission(session, Permission.PUT, c.queue());
         if (c.txnId() != Command.NO_TRANSACTION && !session.ownsTransaction(c.txnId())) {
             return notYourTransaction(c.txnId());
@@ -267,19 +353,18 @@ public final class CommandHandler {
         // write must answer NOT_LEADER, which tells a client to go somewhere else; answering
         // NOT_REPLICATED instead would tell it to retry here, where it will be refused forever.
         requireLeadership("accept a message");
-        Response unreplicated = refuseIfUnreplicated();
-        if (unreplicated != null) {
-            return unreplicated;
-        }
-        QueueManager.PutOptions options = QueueManager.PutOptions.defaults()
+        return refuseIfUnreplicated();
+    }
+
+    private static QueueManager.PutOptions putOptions(Command.Put c) {
+        // The wait for replicas, when there is one, happens in the dispatcher: it must not block the
+        // thread this is running on. A transactional put is not acknowledged as durable here anyway;
+        // its commit is.
+        return QueueManager.PutOptions.defaults()
                 .withPriority(c.priority())
                 .withProperties(c.properties())
                 .withTimeToLive(Duration.ofMillis(Math.max(0, c.timeToLiveMillis())))
                 .inTransaction(c.txnId());
-        // The wait for replicas, when there is one, happens in the dispatcher: it must not block the
-        // thread this is running on. A transactional put is not acknowledged as durable here anyway;
-        // its commit is.
-        return new Response.PutAccepted(manager.put(c.queue(), c.body(), options));
     }
 
     private Response get(Session session, Command.Get c) throws IOException {

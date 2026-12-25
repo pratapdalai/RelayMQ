@@ -14,14 +14,17 @@ import java.util.concurrent.TimeUnit;
 /**
  * Routes a command either to an immediate answer or to a parked one.
  *
- * <p>Everything but a waiting {@code Get} and a waiting replica fetch is answered on the spot, so
- * this exists almost entirely to keep {@link CommandHandler} free of the asynchrony those two cases
- * need. That handler stays a plain command-in, response-out function, which is what makes it testable
- * without a socket or a clock.
+ * <p>Four commands are not answered on the spot: a waiting {@code Get}, a waiting replica fetch, a
+ * write that has to reach replicas, and a {@code Put}, which is answered when its record is on the
+ * disk. Everything else is a lookup, so this exists to keep {@link CommandHandler} free of the
+ * asynchrony those cases need. That handler stays a plain command-in, response-out function, which is
+ * what makes it testable without a socket or a clock.
  *
- * <p>Both waits are registrations rather than blocked threads. The broker pins each connection to one
- * of its threads for that connection's lifetime, so a request that waited by blocking would stall
- * every other connection pinned to the same thread.
+ * <p>Every wait is a registration rather than a blocked thread. The broker pins each connection to
+ * one of its threads for that connection's lifetime, so a request that waited by blocking would
+ * stall every other connection pinned to the same thread -- and in the case of a put, the number of
+ * writes the broker could have at the disk at once would be the size of its thread pool rather than
+ * the number of clients writing.
  */
 final class CommandDispatcher implements AutoCloseable {
 
@@ -58,6 +61,16 @@ final class CommandDispatcher implements AutoCloseable {
                 && session.isConnected()) {
             return fetchAndWait(session, fetch);
         }
+        if (command instanceof Command.Put put) {
+            // The one command whose cost is a disk force. It is written without holding this thread
+            // across that force; the wait for replicas, where there is one, is chained on to the
+            // answer rather than wrapped around it.
+            CompletableFuture<Response> written = commands.putAsync(session, put, workers);
+            if (replication.writeConcernApplies() && needsReplicas(put)) {
+                return written.thenCompose(response -> awaitReplicas(response, manager.nextSequence()));
+            }
+            return written;
+        }
         if (replication.writeConcernApplies() && needsReplicas(command)) {
             return writeAndWaitForReplicas(session, command);
         }
@@ -92,7 +105,19 @@ final class CommandDispatcher implements AutoCloseable {
         if (response instanceof Response.Error) {
             return CompletableFuture.completedFuture(response);
         }
-        long sequence = manager.nextSequence();
+        return awaitReplicas(response, manager.nextSequence());
+    }
+
+    /**
+     * Holds an answer the broker has already written until enough replicas hold it too.
+     *
+     * <p>Split out so that a put, which is written without blocking a thread, can chain this on
+     * instead of having it wrapped around a blocking write.
+     */
+    private CompletableFuture<Response> awaitReplicas(Response response, long sequence) {
+        if (response instanceof Response.Error) {
+            return CompletableFuture.completedFuture(response);
+        }
 
         CompletableFuture<Response> answer = new CompletableFuture<>();
         Runnable replicated = () -> answer.complete(response);

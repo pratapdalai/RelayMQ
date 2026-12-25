@@ -113,6 +113,15 @@ class LongPollTest {
             assertInstanceOf(Response.NoMessage.class, response);
             assertTrue(elapsedMillis >= 450, "it must actually wait, waited " + elapsedMillis + "ms");
             assertTrue(elapsedMillis < 5_000, "and not far longer, waited " + elapsedMillis + "ms");
+            // Waited for, not asserted on the spot, the same way the departing-consumer test below
+            // does it: the client has its answer by now, but the broker writes that answer before it
+            // finishes taking the registration back down, so reading the count immediately races
+            // with bookkeeping that has already been decided. The claim is that it does not *stay*
+            // parked.
+            long deadline = System.nanoTime() + 5_000_000_000L;
+            while (server.parkedRequests() > 0 && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
             assertEquals(0, server.parkedRequests(), "and must not stay parked afterwards");
         }
     }

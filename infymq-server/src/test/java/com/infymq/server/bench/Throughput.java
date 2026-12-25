@@ -50,6 +50,105 @@ public final class Throughput {
         // perfection is the lock.
         run("unsynced, 8 producers", SyncPolicy.NEVER, 8, messages, bodyBytes);
         System.out.println("-".repeat(78));
+
+        poolComparison(messages, bodyBytes);
+    }
+
+    /**
+     * What a put costs when the pool is the scarce thing.
+     *
+     * <p>The blocking put holds a thread for the whole of its force, so the number of writes it can
+     * have at the disk is the number of threads: four threads, four writes, however many producers
+     * are connected. {@link QueueManager#putAsync} holds no thread across the force, so the same
+     * four threads carry as many writes as the clients care to issue.
+     *
+     * <p>Both rows use a pool of {@value #POOL} threads, because that is the comparison: not "is
+     * asynchronous faster" but "does the pool still bound the writes".
+     */
+    private static void poolComparison(int messages, int bodyBytes) throws Exception {
+        System.out.printf("%nWrites in flight against a pool of %d threads%n", POOL);
+        System.out.println("=".repeat(78));
+        System.out.printf("%-26s %12s %8s %9s %9s %9s%n",
+                "CASE", "PUTS/SEC", "PER FSYNC", "MEAN ms", "p99 ms", "MAX ms");
+        System.out.println("-".repeat(78));
+        run("blocking, " + POOL + " threads", SyncPolicy.ALWAYS, POOL, messages, bodyBytes);
+        for (int inFlight : new int[] {POOL, 64, 1_024}) {
+            runAsync(inFlight, messages, bodyBytes);
+        }
+        System.out.println("-".repeat(78));
+        System.out.println("The blocking row cannot exceed " + POOL + " writes at the disk at once; the");
+        System.out.println("continuation rows have as many as the 'in flight' figure, on the same pool.");
+    }
+
+    /** The pool both halves of {@link #poolComparison} are held to. */
+    private static final int POOL = 4;
+
+    /**
+     * Issues puts through the continuation, keeping {@code inFlight} of them outstanding.
+     *
+     * <p>One thread issues and a pool of {@value #POOL} applies, which is how the broker is
+     * arranged: the thread that takes the command is not the thread that finishes the write.
+     */
+    private static void runAsync(int inFlight, int messages, int bodyBytes) throws Exception {
+        Path dir = Files.createTempDirectory("infymq-bench-async");
+        WriteAheadLog.Config config = new WriteAheadLog.Config(SyncPolicy.ALWAYS, 64L * 1024 * 1024, 1_000);
+        java.util.concurrent.ExecutorService applies = java.util.concurrent.Executors.newFixedThreadPool(POOL);
+        try (QueueManager manager = QueueManager.open(dir, config, Clock.systemUTC())) {
+            manager.defineQueue(QueueConfig.persistent("BENCH"));
+            byte[] body = new byte[bodyBytes];
+            for (int i = 0; i < WARMUP; i++) {
+                manager.put("BENCH", body);
+            }
+
+            long forcesBefore = manager.forceCount();
+            long[] latencies = new long[messages];
+            java.util.concurrent.Semaphore permits = new java.util.concurrent.Semaphore(inFlight);
+            CountDownLatch done = new CountDownLatch(messages);
+
+            long startedAt = System.nanoTime();
+            for (int i = 0; i < messages; i++) {
+                permits.acquire();
+                final int index = i;
+                long issued = System.nanoTime();
+                manager.putAsync("BENCH", body, QueueManager.PutOptions.defaults(), applies)
+                        .whenComplete((id, failure) -> {
+                            latencies[index] = System.nanoTime() - issued;
+                            permits.release();
+                            done.countDown();
+                            if (failure != null) {
+                                throw new RuntimeException(failure);
+                            }
+                        });
+            }
+            done.await();
+            long elapsedNanos = System.nanoTime() - startedAt;
+
+            report("continuation, " + inFlight + " in flight", latencies, elapsedNanos,
+                    manager.forceCount() - forcesBefore);
+        } finally {
+            applies.shutdownNow();
+            deleteTree(dir);
+        }
+    }
+
+    /** One row of the table. */
+    private static void report(String label, long[] latencies, long elapsedNanos, long forces) {
+        int messages = latencies.length;
+        long total = 0;
+        long[] sorted = new long[messages];
+        for (int i = 0; i < messages; i++) {
+            sorted[i] = latencies[i];
+            total += sorted[i];
+        }
+        java.util.Arrays.sort(sorted);
+        double seconds = elapsedNanos / 1e9;
+        System.out.printf("%-26s %12s %8s %9.3f %9.3f %9.3f%n",
+                label,
+                String.format("%,.0f", messages / seconds),
+                forces == 0 ? "-" : String.format("%.1f", messages / (double) forces),
+                total / (double) messages / 1e6,
+                sorted[(int) (messages * 0.99)] / 1e6,
+                sorted[messages - 1] / 1e6);
     }
 
     private static void run(String label, SyncPolicy policy, int producers, int messages, int bodyBytes)
