@@ -485,6 +485,14 @@ acknowledge mode becomes a policy for when that acknowledgement is sent:
 | `CLIENT_ACKNOWLEDGE` | On `Message.acknowledge()`, which settles every message the session has delivered — not just that one. |
 | `SESSION_TRANSACTED` | On `commit()`. `rollback()` returns the messages for redelivery with their backout counts advanced. |
 
+Closing a non-transacted session **releases** whatever it still held: the messages go back on their
+queues at once rather than waiting out a visibility timeout, and neither count moves. A consumer pool
+scaling down should not spend its messages' tolerance for poison on the way out. Two deliveries are
+left out of that, each for a reason. A transacted session's, because the rollback has already
+returned those messages and said why. And one a listener threw on, which is the clearest failure
+report the JMS API has — those are left to their leases, so that closing cannot quietly withdraw a
+failure the application already reported.
+
 In every mode the lease is the limit. An application that holds a message past the queue's
 visibility timeout will see it redelivered and its late acknowledgement refused; that is the
 broker's contract and this provider does not hide it.
@@ -1718,7 +1726,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 613 tests
+mvn test        # 616 tests
 mvn package
 ```
 
@@ -1745,7 +1753,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-613 tests, with the weight on the failure cases rather than the happy path. Every suite above
+616 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -1772,7 +1780,7 @@ written to agree with. Two suites go further and run somebody else's client agai
 | `ClientReconnectionTest` | a broker killed mid-flight: session epoch, refused stale work, held messages returned |
 | `ReconnectPolicyTest` | backoff arithmetic, including the bounds |
 | `JmsMessagingTest` | round trips, the headers the provider owns, read-only received messages, the durability refusal, foreign messages, every refusal carrying a reason |
-| `JmsAcknowledgementTest` | *when* the acknowledgement actually reaches the broker, in each mode — the tests most likely to catch a provider that looks right |
+| `JmsAcknowledgementTest` | *when* the acknowledgement actually reaches the broker, in each mode — the tests most likely to catch a provider that looks right — and what closing gives back: a held message released at once and unblamed, four restarts around a limit of one not dead-lettering anything, and a listener's failure left to its lease |
 | `JmsListenerTest` | asynchronous delivery, a listener that throws, `start()`/`stop()` gating, closing a blocked receive |
 | `CredentialsTest` | credentials on the wire, an unknown mechanism, an absurd declared length — and that a password is never printed by a command's `toString` |
 | `PasswordHashTest` | salting, the stored cost being honoured after the default changes, a lowered cost refused, every shape of malformed entry failing closed |

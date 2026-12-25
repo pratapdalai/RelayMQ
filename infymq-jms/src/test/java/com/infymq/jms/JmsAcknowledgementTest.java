@@ -1,5 +1,7 @@
 package com.infymq.jms;
 
+import com.infymq.client.InfyMqMessage;
+import com.infymq.client.QueueDefinition;
 import jakarta.jms.Connection;
 import jakarta.jms.IllegalStateException;
 import jakarta.jms.Message;
@@ -10,6 +12,9 @@ import jakarta.jms.Session;
 import jakarta.jms.TextMessage;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -110,6 +115,88 @@ class JmsAcknowledgementTest extends JmsTestBase {
             assertTrue(again.getJMSRedelivered(),
                     "a redelivered message must say so, or an application cannot detect a poison one");
         }
+    }
+
+    @Test
+    @DisplayName("closing a session hands back what it held, at once and unblamed")
+    void closingReleasesWhatTheSessionHeld() throws Exception {
+        // The default visibility timeout is far longer than this test, so a message that comes back
+        // came back because the close said so and not because a lease ran out.
+        definePersistent("closing");
+        Connection connection = startedConnection();
+        Session session = connection.createSession(Session.CLIENT_ACKNOWLEDGE);
+        Queue queue = session.createQueue("closing");
+        session.createProducer(queue).send(session.createTextMessage("unfinished"));
+        assertNotNull(session.createConsumer(queue).receive(5_000));
+        assertEquals(1, stats("closing").inFlight());
+
+        session.close();
+
+        awaitTrue("the message to come back", () -> stats("closing").depth() == 1);
+        assertEquals(0, stats("closing").inFlight());
+
+        InfyMqMessage back = admin.get("closing").orElseThrow();
+        assertEquals("unfinished", back.bodyAsString());
+        assertEquals(0, back.redeliveryCount(),
+                "closing a session is not a consumer reporting that a message is bad");
+        assertEquals(0, back.abandonedCount(),
+                "nor a delivery that vanished: the session said what it was doing");
+        admin.release(back);
+    }
+
+    @Test
+    @DisplayName("a consumer restarting does not walk its message to the dead letter queue")
+    void repeatedlyClosingDoesNotDeadLetter() throws Exception {
+        admin.defineQueue(QueueDefinition.persistent("restarting")
+                .withMaxRedelivery(1)
+                .withDeadLetterQueue("restarting.DLQ"));
+        definePersistent("restarting.DLQ");
+        Connection connection = startedConnection();
+        Queue queue;
+        try (Session setup = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            queue = setup.createQueue("restarting");
+            setup.createProducer(queue).send(setup.createTextMessage("keeps coming back"));
+        }
+
+        // Four times round a limit of one: every cycle takes the message and gives it back without
+        // ever saying it failed, which is what an application that keeps restarting looks like.
+        for (int cycle = 1; cycle <= 4; cycle++) {
+            Session session = connection.createSession(Session.CLIENT_ACKNOWLEDGE);
+            assertNotNull(session.createConsumer(queue).receive(5_000), "cycle " + cycle);
+            session.close();
+            int number = cycle;
+            awaitTrue("the message back on cycle " + number,
+                    () -> stats("restarting").depth() == 1);
+        }
+
+        assertEquals(0, stats("restarting.DLQ").depth(),
+                "four clean restarts must not look like four poison deliveries");
+    }
+
+    @Test
+    @DisplayName("closing does not release a message a listener already failed at")
+    void closingLeavesAListenerFailureAlone() throws Exception {
+        definePersistent("threw");
+        Connection connection = startedConnection();
+        Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+        Queue queue = session.createQueue("threw");
+        session.createProducer(queue).send(session.createTextMessage("poison"));
+
+        CountDownLatch thrown = new CountDownLatch(1);
+        session.createConsumer(queue).setMessageListener(message -> {
+            thrown.countDown();
+            throw new RuntimeException("this listener cannot handle it");
+        });
+        assertTrue(thrown.await(5, TimeUnit.SECONDS), "the listener should have been called");
+        awaitTrue("the failed message to still be held", () -> stats("threw").inFlight() == 1);
+
+        session.close();
+
+        // Left to its lease, exactly as before this provider learned to release: a listener that
+        // threw is the clearest failure report JMS has, and closing must not take it back.
+        assertEquals(1, stats("threw").inFlight(),
+                "a reported failure must not be turned into a release by closing the session");
+        assertEquals(0, stats("threw").depth());
     }
 
     @Test

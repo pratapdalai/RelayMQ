@@ -26,6 +26,8 @@ import jakarta.jms.Topic;
 import jakarta.jms.TopicSubscriber;
 
 import java.io.Serializable;
+import java.lang.System.Logger;
+import java.lang.System.Logger.Level;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -53,6 +55,22 @@ import java.util.List;
  * visibility timeout will see it redelivered, and its late acknowledgement refused. That is the
  * broker's contract, not something this provider can paper over.
  *
+ * <h2>What closing gives back</h2>
+ *
+ * <p>{@link #close()} releases whatever a non-transacted session still held: the messages go back
+ * on their queues immediately rather than waiting out a visibility timeout, and neither of their
+ * counts moves. A session closing is not a consumer reporting that a message is bad, and a
+ * consumer pool that scales down should not spend its messages' tolerance for poison on the way
+ * out. Two deliveries are deliberately left out of that:
+ *
+ * <ul>
+ *   <li>A transacted session's, because the rollback above has already returned the same messages
+ *       and has said why -- a rollback is a failure report, and advances the backout count.
+ *   <li>One a listener threw on, which is the clearest failure report the JMS API has. Those are
+ *       left to their leases, as they always have been, so that closing cannot quietly withdraw a
+ *       failure the application has already reported.
+ * </ul>
+ *
  * <h2>Threading</h2>
  *
  * <p>The specification restricts a session to one thread at a time, and this class does not lift
@@ -61,6 +79,8 @@ import java.util.List;
  */
 final class InfyMqSession implements Session, QueueSession {
 
+    private static final Logger LOG = System.getLogger(InfyMqSession.class.getName());
+
     private final InfyMqConnection connection;
     private final InfyMqClient client;
     private final boolean transacted;
@@ -68,6 +88,18 @@ final class InfyMqSession implements Session, QueueSession {
 
     private final Object lock = new Object();
     private final List<InfyMqMessage> delivered = new ArrayList<>();
+
+    /**
+     * Delivered messages a listener threw on, which {@link #close()} must not release.
+     *
+     * <p>A listener that throws is the clearest failure report the JMS API has, and the broker's
+     * backout count is what bounds it. Those messages are left to their leases exactly as before,
+     * so closing the session cannot turn a reported failure into a message nobody said anything
+     * about. Kept beside {@code delivered} rather than removed from it, because
+     * {@code Message.acknowledge()} on a CLIENT_ACKNOWLEDGE session acknowledges everything the
+     * session delivered, and the specification does not carve out the ones a listener failed on.
+     */
+    private final List<InfyMqMessage> listenerFailures = new ArrayList<>();
     private final List<InfyMqMessageProducer> producers = new ArrayList<>();
     private final List<InfyMqMessageConsumer> consumers = new ArrayList<>();
 
@@ -134,6 +166,7 @@ final class InfyMqSession implements Session, QueueSession {
             ClientTransaction open = transaction;
             transaction = null;
             delivered.clear();
+            listenerFailures.clear();
             JmsSupport.translating(open::commit);
         }
     }
@@ -182,6 +215,19 @@ final class InfyMqSession implements Session, QueueSession {
                 case Session.CLIENT_ACKNOWLEDGE -> delivered.add(wire);
                 default -> delivered.add(wire);
             }
+        }
+    }
+
+    /**
+     * Notes that a listener threw on a message, so closing does not release it.
+     *
+     * <p>Nothing is sent to the broker: the lease is left to lapse, which is what this provider has
+     * always done with a listener failure and what paces the retries of a message that keeps
+     * failing.
+     */
+    void onListenerFailure(InfyMqMessage wire) {
+        synchronized (lock) {
+            listenerFailures.add(wire);
         }
     }
 
@@ -386,8 +432,31 @@ final class InfyMqSession implements Session, QueueSession {
             }
         }
 
+        // Whatever the application still held, handed back without a word against it. Releasing
+        // rather than leaving the leases to lapse makes the messages available to another consumer
+        // at once instead of a visibility timeout later, and costs them neither count: a session
+        // closing is not a consumer reporting that a message is bad.
+        //
+        // A transacted session is left out, and that matters for more than tidiness. Its rollback
+        // just above has already returned the same messages and has said why, so a release could
+        // only arrive after they are back on the queue -- by which time another consumer may hold
+        // one, and the broker checks that a message is in flight rather than whose flight it is in.
+        // Releasing then would take a message away from a consumer that is working on it.
+        List<InfyMqMessage> toRelease;
         synchronized (lock) {
+            toRelease = transacted ? List.of() : List.copyOf(delivered);
+            toRelease = toRelease.stream().filter(wire -> !listenerFailures.contains(wire)).toList();
             delivered.clear();
+            listenerFailures.clear();
+        }
+        for (InfyMqMessage wire : toRelease) {
+            try {
+                client.release(wire);
+            } catch (RuntimeException e) {
+                // The connection may already be gone, in which case the broker returns the message
+                // for us. Closing must not fail over work the broker will redo either way.
+                LOG.log(Level.DEBUG, "releasing message {0} on close failed", wire.id(), e);
+            }
         }
         connection.forget(this);
 

@@ -253,7 +253,10 @@ final class InfyMqMessageConsumer implements MessageConsumer, QueueReceiver {
         try {
             current.onMessage(message);
         } catch (RuntimeException e) {
-            // The listener did not handle it, so leave the lease to lapse and be redelivered.
+            // The listener did not handle it, so leave the lease to lapse and be redelivered. Told
+            // to the session as well, so that closing the session does not release a message a
+            // listener has already reported failing at.
+            session.onListenerFailure(wire);
             LOG.log(Level.WARNING,
                     "message listener for queue {0} threw; message {1} will be redelivered",
                     queue, wire.id(), e);
