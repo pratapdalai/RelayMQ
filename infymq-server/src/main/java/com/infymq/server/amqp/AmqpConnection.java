@@ -1724,19 +1724,34 @@ public final class AmqpConnection {
                 return;
             }
             if (discharge.isFail()) {
-                // Still blocking, and deliberately so rather than by oversight. A rollback of a
-                // transaction that logged anything appends an abort record and forces it, so replay
-                // discards the transaction rather than inheriting whatever a prune left of it --
-                // which means this does hold the thread. The queue manager has no continuation for a
-                // rollback to use, and giving it one is its own piece of work; see the README's
-                // known limits. A rollback is also the path nobody is waiting on for throughput.
+                CompletableFuture<Void> rolledBack;
                 try {
-                    manager.rollback(open);
-                } catch (IllegalStateException e) {
+                    rolledBack = manager.rollbackAsync(open, self);
+                } catch (IllegalStateException | IllegalArgumentException e) {
                     reject(deliveryId, false, AmqpError.of(Transactions.ROLLBACK, e.getMessage()));
                     return;
                 }
-                settle(deliveryId, false, DeliveryState.ACCEPTED);
+                if (rolledBack.isDone() && !rolledBack.isCompletedExceptionally()) {
+                    // Nothing was written, so there is nothing to wait for: a transaction that only
+                    // read, or only touched non-persistent queues. Answered on this thread, with the
+                    // timing it always had.
+                    settle(deliveryId, false, DeliveryState.ACCEPTED);
+                    return;
+                }
+                noteWriteInFlight();
+                rolledBack.whenComplete((ignored, failure) -> continueOnOwnThread(() -> {
+                    if (failure != null) {
+                        // The abort record did not reach the disk. Said as a rollback rather than an
+                        // internal error because it is still true: a transaction whose abort record
+                        // was lost is discarded by replay anyway, so the client's transaction is as
+                        // rolled back as it asked to be. What may be wrong is the backout count on
+                        // the messages it handed back, and no client can do anything with that.
+                        LOG.log(Level.WARNING, "an AMQP rollback did not reach the disk; the "
+                                + "transaction is still discarded, but a returned message may be "
+                                + "tried once more than its limit allows", failure);
+                    }
+                    settle(deliveryId, false, DeliveryState.ACCEPTED);
+                }));
                 return;
             }
 
@@ -1770,7 +1785,13 @@ public final class AmqpConnection {
          * Rolls back every transaction still open on this session.
          *
          * <p>Failures are logged and dropped. This runs on the paths where something has already
-         * gone — a detach, an end, a dropped connection — and there is nobody left to tell.
+         * gone -- a detach, an end, a dropped connection -- and there is nobody left to tell.
+         *
+         * <p>Blocking on purpose, where a discharge that rolls back is not. Nobody is waiting for
+         * an answer here, so there is no latency to win; and the caller goes on to hand back this
+         * link's open deliveries, which are the very messages a rollback puts back. Deferring the
+         * rollback would let those two run in either order against the same in-flight messages. One
+         * thread held during a teardown is a cheap way not to have to reason about that.
          */
         private void rollbackEverything(String why) {
             if (transactions.isEmpty()) {

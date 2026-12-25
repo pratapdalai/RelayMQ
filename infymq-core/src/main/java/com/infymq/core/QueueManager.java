@@ -1888,36 +1888,129 @@ public final class QueueManager implements AutoCloseable {
      * redelivery, with their backout counts advanced.
      */
     public void rollback(long txnId) throws IOException {
+        PendingRollback pending = beginRollback(txnId);
+        if (pending.needsForce()) {
+            try {
+                log.syncThrough(pending.sequence());
+            } catch (IOException | RuntimeException e) {
+                abortLoggedWrite();
+                throw e;
+            }
+        }
+        completeRollback(pending);
+    }
+
+    /**
+     * Rolls back without holding this thread while the records are forced.
+     *
+     * <p>The last of the writes to be split at the disk, and the one whose force is paying for the
+     * least. The abort record itself needs no force at all: replay buffers an uncommitted
+     * transaction and drops it at the end of the log, so a crash that loses the record reaches the
+     * same state the record would have produced, and transaction ids are never reused, so no later
+     * commit can claim the buffer. What the force is really for is the <em>other</em> records a
+     * rollback writes -- one per message it hands back, advancing the backout count that decides
+     * when a message is poison. Lose those and a message gets one more attempt than its limit
+     * allows.
+     *
+     * <p>Which is why this is a batching change as much as a threading one. Each returned message
+     * used to force on its own, so rolling back a transaction of fifty cost fifty serial
+     * {@code fsync}s on the caller's thread. They are now appended in one pass with the abort record
+     * and forced once, and the in-memory half runs when that force lands.
+     *
+     * <p>A transaction that logged nothing and held nothing in flight is rolled back on the calling
+     * thread, with no record and no force.
+     *
+     * @param applyOn where the in-memory half runs once the records are durable
+     * @throws IllegalArgumentException if the transaction is unknown
+     */
+    public CompletableFuture<Void> rollbackAsync(long txnId, Executor applyOn) throws IOException {
+        Objects.requireNonNull(applyOn, "applyOn");
+        // Thrown rather than returned as a failed future, as on acknowledgeAsync and commitAsync.
+        PendingRollback pending = beginRollback(txnId);
+        if (!pending.needsForce()) {
+            completeRollback(pending);
+            return CompletableFuture.completedFuture(null);
+        }
+        return settleWhenDurable(pending.sequence(), () -> {
+            completeRollback(pending);
+            return (Void) null;
+        }, failure -> abortLoggedWrite(), applyOn);
+    }
+
+    /**
+     * A rollback whose records are in the log but whose effect has not happened in memory.
+     *
+     * <p>A sequence of -1 means nothing was written: the transaction logged no work and held nothing
+     * in flight, or everything it touched was on a non-persistent queue.
+     */
+    private record PendingRollback(long txnId, long sequence, List<PendingReturn> returns) {
+        boolean needsForce() {
+            return sequence >= 0;
+        }
+    }
+
+    /** Logs the abort record and every return it implies, applying none of them. */
+    private PendingRollback beginRollback(long txnId) throws IOException {
         synchronized (lock) {
             requireOpen();
             requireLeader("roll back a transaction");
             Transaction transaction = transactions.require(txnId);
 
+            long sequence = -1;
             if (transaction.hasLoggedWork()) {
-                log.append(new LogRecord.TxnRollback(txnId));
-                log.sync();
+                sequence = log.append(new LogRecord.TxnRollback(txnId));
             }
-
-            for (Message message : transaction.pendingPuts()) {
-                // Discarded, so its put record pins nothing. The record stays in the log until the
-                // segment goes, where replay will drop it for want of a commit.
-                unpin(message.id());
-            }
+            List<PendingReturn> returns = new ArrayList<>();
             for (Transaction.PendingAck ack : transaction.pendingAcks()) {
                 MessageQueue queue = queues.get(ack.queue());
-                if (queue.isInFlight(ack.messageId())) {
-                    returnForRedelivery(queue, ack.messageId());
+                // Null where applyCommitted also checks for it: the queue can have been deleted
+                // under the transaction, and a deleted queue has already handed its messages back.
+                if (queue != null && queue.isInFlight(ack.messageId())) {
+                    PendingReturn planned =
+                            planReturn(queue, ack.messageId(), Message::withOneMoreRedelivery);
+                    returns.add(planned);
+                    sequence = Math.max(sequence, planned.sequence());
                 }
             }
-
-            // The claims go with the messages. A sender resending after a rollback is sending
-            // something this broker does not have, and must be allowed to.
-            unsettledInTransaction.remove(txnId);
-
-            transaction.markRolledBack();
-            transactions.release(txnId);
-            transactionFirstSequence.remove(txnId);
+            if (sequence >= 0) {
+                logWritesInFlight++;
+            }
+            return new PendingRollback(txnId, sequence, returns);
         }
+    }
+
+    /** Applies a rolled-back transaction once its records are on the disk, or at once if it had none. */
+    private void completeRollback(PendingRollback pending) {
+        synchronized (lock) {
+            try {
+                applyRolledBack(pending);
+            } finally {
+                if (pending.needsForce()) {
+                    finishLogWrite();
+                }
+            }
+        }
+    }
+
+    /** Applies a rolled-back transaction in memory. Holds {@code lock}; its records are forced. */
+    private void applyRolledBack(PendingRollback pending) {
+        Transaction transaction = transactions.require(pending.txnId());
+        for (Message message : transaction.pendingPuts()) {
+            // Discarded, so its put record pins nothing. The record stays in the log until the
+            // segment goes, where replay will drop it for want of a commit.
+            unpin(message.id());
+        }
+        for (PendingReturn planned : pending.returns()) {
+            applyReturn(planned);
+        }
+
+        // The claims go with the messages. A sender resending after a rollback is sending
+        // something this broker does not have, and must be allowed to.
+        unsettledInTransaction.remove(pending.txnId());
+
+        transaction.markRolledBack();
+        transactions.release(pending.txnId());
+        transactionFirstSequence.remove(pending.txnId());
     }
 
     public int openTransactionCount() {
@@ -2147,6 +2240,58 @@ public final class QueueManager implements AutoCloseable {
      */
     private void returnToQueue(MessageQueue queue, long messageId, UnaryOperator<Message> advance)
             throws IOException {
+        PendingReturn planned = planReturn(queue, messageId, advance);
+        if (planned.sequence() >= 0) {
+            log.sync();
+        }
+        applyReturn(planned);
+    }
+
+    /**
+     * One message on its way back from a consumer: decided and logged, not yet moved in memory.
+     *
+     * <p>The split exists for {@link #rollbackAsync}. A rollback hands back every message its
+     * transaction had acknowledged, and each of those used to cost a force of its own -- a
+     * transaction of fifty rolled back serially through fifty {@code fsync}s. Planned this way they
+     * are appended in one pass and forced once, together with the abort record, and the in-memory
+     * half runs afterwards with nothing left to wait for.
+     *
+     * <p>Nothing here touches memory. That is the point: a force that fails must leave the broker
+     * exactly as it found it, and the only way to be sure of that is for the deciding half to decide
+     * and write and no more. The pins move in {@link #applyReturn} with the queues, late, even
+     * though they are bookkeeping about records already written.
+     *
+     * @param sequence the last record appended for this return, or -1 if it was not logged at all --
+     *                 a non-persistent queue has nothing to write and nothing to wait for
+     */
+    private sealed interface PendingReturn {
+        long sequence();
+
+        /** Back on its own queue, to be tried again. */
+        record Requeue(MessageQueue queue, long messageId, Message retried, long sequence)
+                implements PendingReturn {
+        }
+
+        /** Tried too often, and the queue is configured to throw it away rather than keep it. */
+        record Discard(MessageQueue queue, long messageId, long sequence) implements PendingReturn {
+        }
+
+        /**
+         * Tried too often, and moved.
+         *
+         * @param dead        the message as it will sit on the dead letter queue: a new location, no
+         *                    body, and the new queue's name on it
+         * @param newSequence the record the moved message is to be read back from, or -1 if the dead
+         *                    letter queue is not persistent and there is nothing to read back
+         */
+        record DeadLetter(MessageQueue source, MessageQueue target, long messageId, Message dead,
+                          long newSequence, long sequence) implements PendingReturn {
+        }
+    }
+
+    /** Decides what happens to a returned message and writes it down, without applying anything. */
+    private PendingReturn planReturn(MessageQueue queue, long messageId, UnaryOperator<Message> advance)
+            throws IOException {
         Message delivered = queue.peekInFlight(messageId)
                 .orElseThrow(() -> new IllegalStateException(
                         "message " + messageId + " is not in flight on " + queue.name()));
@@ -2154,19 +2299,49 @@ public final class QueueManager implements AutoCloseable {
 
         if (retried.redeliveryCount() > queue.config().maxRedelivery()
                 || retried.abandonedCount() > queue.config().maxAbandoned()) {
-            deadLetter(queue, retried);
-            return;
+            return planDeadLetter(queue, retried);
         }
 
+        long sequence = -1;
         if (queue.config().persistent()) {
-            log.append(new LogRecord.Redeliver(queue.name(), retried.id(),
+            sequence = log.append(new LogRecord.Redeliver(queue.name(), retried.id(),
                     retried.redeliveryCount(), retried.abandonedCount()));
-            log.sync();
         }
-        queue.takeInFlight(messageId);
-        // A redelivery is the same arrival again, not a new one, so the arrival count stands.
-        queue.requeue(retried);
-        fireActivity(queue.name());
+        return new PendingReturn.Requeue(queue, messageId, retried, sequence);
+    }
+
+    /** Moves a returned message in memory, its records already on the disk. */
+    private void applyReturn(PendingReturn planned) {
+        switch (planned) {
+            case PendingReturn.Requeue requeue -> {
+                if (requeue.queue().takeInFlight(requeue.messageId()).isEmpty()) {
+                    // Somebody got there first. Only reachable since rollbackAsync widened the gap
+                    // between deciding on a return and making it: a lease that lapses in that gap
+                    // puts the message back itself, and requeueing it again would duplicate it. The
+                    // record stays in the log and replay reaches the same place, because a
+                    // redelivery record only advances a count.
+                    return;
+                }
+                // A redelivery is the same arrival again, not a new one, so the arrival count stands.
+                requeue.queue().requeue(requeue.retried());
+                fireActivity(requeue.queue().name());
+            }
+            case PendingReturn.Discard discard -> {
+                discard.queue().discard(discard.messageId());
+                unpin(discard.messageId());
+            }
+            case PendingReturn.DeadLetter moved -> {
+                // The message keeps its id across the move, so this overwrites the pin rather than
+                // adding one: what has to survive now is the arrival on the dead letter queue.
+                unpin(moved.messageId());
+                if (moved.newSequence() >= 0) {
+                    putSequence.put(moved.dead().id(), moved.newSequence());
+                }
+                moved.source().discard(moved.messageId());
+                moved.target().enqueue(moved.dead());
+                fireActivity(moved.target().name());
+            }
+        }
     }
 
     /**
@@ -2175,21 +2350,24 @@ public final class QueueManager implements AutoCloseable {
      * <p>The removal and the arrival on the dead letter queue share one transaction in the log, so
      * recovery can never see the message on both queues or on neither.
      */
-    private void deadLetter(MessageQueue source, Message message) throws IOException {
+    private PendingReturn planDeadLetter(MessageQueue source, Message message) throws IOException {
         if (!source.config().hasDeadLetterQueue()) {
             // Configured to discard. Still logged, or recovery would resurrect it.
+            long sequence = -1;
             if (source.config().persistent()) {
-                log.append(new LogRecord.Ack(LogRecord.AUTOCOMMIT, source.name(), message.id()));
-                log.sync();
+                sequence = log.append(
+                        new LogRecord.Ack(LogRecord.AUTOCOMMIT, source.name(), message.id()));
             }
-            source.discard(message.id());
-            unpin(message.id());
-            return;
+            return new PendingReturn.Discard(source, message.id(), sequence);
         }
 
         String dlqName = source.config().deadLetterQueue();
         MessageQueue dlq = queues.get(dlqName);
         if (dlq == null) {
+            // Created here rather than in the applying half, because the records written below name
+            // this queue and must not name one that does not exist. It is the one piece of memory
+            // this half touches, and it is safe to leave behind if the force never lands: defining a
+            // queue is idempotent, and a crash either replays the definition or reaches this again.
             dlq = createQueue(new QueueConfig(dlqName, source.config().persistent(),
                     Integer.MAX_VALUE, null, QueueConfig.DEFAULT_VISIBILITY_TIMEOUT));
         }
@@ -2200,28 +2378,24 @@ public final class QueueManager implements AutoCloseable {
         // work. It is also the rarest, which is why it may pay for the read.
         Message dead = materialise(message).movedTo(dlqName);
         boolean logged = source.config().persistent() || dlq.config().persistent();
-
-        if (logged) {
-            long internalTxn = transactions.nextInternalId();
-            if (source.config().persistent()) {
-                log.append(new LogRecord.Ack(internalTxn, source.name(), message.id()));
-            }
-            // The message keeps its id across the move, so this overwrites the pin rather than
-            // adding one: what has to survive now is the arrival on the dead letter queue.
-            unpin(message.id());
-            if (dlq.config().persistent()) {
-                WriteAheadLog.Location written = log.appendLocating(toPutRecord(internalTxn, dead));
-                putSequence.put(dead.id(), written.sequence());
-                // Pointed at the new record, not the old one: the old put is being acknowledged
-                // away in this same transaction, and may be pruned the moment it is.
-                dead = dead.at(written).withoutBody();
-            }
-            log.append(new LogRecord.TxnCommit(internalTxn));
-            log.sync();
+        if (!logged) {
+            return new PendingReturn.DeadLetter(source, dlq, message.id(), dead, -1, -1);
         }
-        source.discard(message.id());
-        dlq.enqueue(dead);
-        fireActivity(dlqName);
+
+        long internalTxn = transactions.nextInternalId();
+        if (source.config().persistent()) {
+            log.append(new LogRecord.Ack(internalTxn, source.name(), message.id()));
+        }
+        long newSequence = -1;
+        if (dlq.config().persistent()) {
+            WriteAheadLog.Location written = log.appendLocating(toPutRecord(internalTxn, dead));
+            newSequence = written.sequence();
+            // Pointed at the new record, not the old one: the old put is being acknowledged
+            // away in this same transaction, and may be pruned the moment it is.
+            dead = dead.at(written).withoutBody();
+        }
+        long sequence = log.append(new LogRecord.TxnCommit(internalTxn));
+        return new PendingReturn.DeadLetter(source, dlq, message.id(), dead, newSequence, sequence);
     }
 
     // ----------------------------------------------------------------------------------------

@@ -87,6 +87,142 @@ public final class Throughput {
             runCommitAsync(inFlight, batches, bodyBytes);
         }
         System.out.println("-".repeat(78));
+
+        System.out.printf("%nRollbacks in flight against a pool of %d threads (%,d transactions of "
+                + "%d acknowledgements)%n", POOL, batches, TXN_SIZE);
+        System.out.println("=".repeat(78));
+        System.out.printf("%-26s %12s %8s %9s %9s %9s%n",
+                "CASE", "ROLLBACKS/SEC", "PER FSYNC", "MEAN ms", "p99 ms", "MAX ms");
+        System.out.println("-".repeat(78));
+        runRollbackBlocking(POOL, batches, bodyBytes);
+        for (int inFlight : new int[] {POOL, 64, 1_024}) {
+            runRollbackAsync(inFlight, batches, bodyBytes);
+        }
+        System.out.println("-".repeat(78));
+    }
+
+    /**
+     * Rolls back on {@code threads} threads, each waiting for its own force.
+     *
+     * <p>Read the {@code PER FSYNC} column here against {@code TXN_SIZE}, not against one. A
+     * rollback hands back every message its transaction had acknowledged and writes a record for
+     * each, and those records used to be forced one at a time -- so a transaction of ten cost eleven
+     * serial {@code fsync}s, and both of these rows would have sat near 0.09 records per force. They
+     * are now appended together and forced once, which is the batching half of {@code rollbackAsync}
+     * and is what both rows show before either of them shows anything about threads.
+     */
+    private static void runRollbackBlocking(int threads, int batches, int bodyBytes) throws Exception {
+        Path dir = Files.createTempDirectory("infymq-bench-rollback");
+        WriteAheadLog.Config config = new WriteAheadLog.Config(SyncPolicy.ALWAYS, 64L * 1024 * 1024, 1_000);
+        try (QueueManager manager = QueueManager.open(dir, config, Clock.systemUTC())) {
+            long[] transactions = fillRollbacks(manager, batches, bodyBytes);
+
+            long forcesBefore = manager.forceCount();
+            long[] latencies = new long[batches];
+            AtomicLong cursor = new AtomicLong();
+            CountDownLatch ready = new CountDownLatch(threads);
+            CountDownLatch go = new CountDownLatch(1);
+            CountDownLatch done = new CountDownLatch(threads);
+            List<Thread> workers = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                Thread worker = new Thread(() -> {
+                    ready.countDown();
+                    try {
+                        go.await();
+                        for (long i = cursor.getAndIncrement(); i < batches;
+                                i = cursor.getAndIncrement()) {
+                            long started = System.nanoTime();
+                            manager.rollback(transactions[(int) i]);
+                            latencies[(int) i] = System.nanoTime() - started;
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    } catch (IOException e) {
+                        throw new RuntimeException(e);
+                    } finally {
+                        done.countDown();
+                    }
+                }, "rollbacker-" + t);
+                worker.start();
+                workers.add(worker);
+            }
+            ready.await();
+            long startedAt = System.nanoTime();
+            go.countDown();
+            done.await();
+            long elapsedNanos = System.nanoTime() - startedAt;
+            for (Thread worker : workers) {
+                worker.join();
+            }
+            report("blocking, " + threads + " threads", latencies, elapsedNanos,
+                    manager.forceCount() - forcesBefore);
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
+    /** Rolls back through the continuation, keeping {@code inFlight} outstanding. */
+    private static void runRollbackAsync(int inFlight, int batches, int bodyBytes) throws Exception {
+        Path dir = Files.createTempDirectory("infymq-bench-rollback-async");
+        WriteAheadLog.Config config = new WriteAheadLog.Config(SyncPolicy.ALWAYS, 64L * 1024 * 1024, 1_000);
+        java.util.concurrent.ExecutorService applies =
+                java.util.concurrent.Executors.newFixedThreadPool(POOL);
+        try (QueueManager manager = QueueManager.open(dir, config, Clock.systemUTC())) {
+            long[] transactions = fillRollbacks(manager, batches, bodyBytes);
+
+            long forcesBefore = manager.forceCount();
+            long[] latencies = new long[batches];
+            java.util.concurrent.Semaphore permits = new java.util.concurrent.Semaphore(inFlight);
+            CountDownLatch done = new CountDownLatch(batches);
+
+            long startedAt = System.nanoTime();
+            for (int i = 0; i < batches; i++) {
+                permits.acquire();
+                final int index = i;
+                long issued = System.nanoTime();
+                manager.rollbackAsync(transactions[index], applies).whenComplete((ignored, failure) -> {
+                    latencies[index] = System.nanoTime() - issued;
+                    permits.release();
+                    done.countDown();
+                    if (failure != null) {
+                        throw new RuntimeException(failure);
+                    }
+                });
+            }
+            done.await();
+            long elapsedNanos = System.nanoTime() - startedAt;
+            report("continuation, " + inFlight + " in flight", latencies, elapsedNanos,
+                    manager.forceCount() - forcesBefore);
+        } finally {
+            applies.shutdownNow();
+            deleteTree(dir);
+        }
+    }
+
+    /**
+     * Opens {@code count} transactions, each holding {@link #TXN_SIZE} acknowledgements, so the
+     * timed section is only the rollbacks.
+     *
+     * <p>Acknowledgements rather than puts, because a rollback's cost is in what it hands <em>back</em>:
+     * a transaction whose puts are merely discarded writes one record and returns, and a row built
+     * that way would measure nothing this milestone changed.
+     */
+    private static long[] fillRollbacks(QueueManager manager, int count, int bodyBytes)
+            throws IOException {
+        manager.defineQueue(QueueConfig.persistent("BENCH"));
+        byte[] body = new byte[bodyBytes];
+        for (int i = 0; i < count * TXN_SIZE; i++) {
+            manager.put("BENCH", body);
+        }
+        long[] transactions = new long[count];
+        for (int i = 0; i < count; i++) {
+            long txn = manager.beginTransaction();
+            for (int m = 0; m < TXN_SIZE; m++) {
+                manager.acknowledge("BENCH", manager.get("BENCH").orElseThrow().id(), txn);
+            }
+            transactions[i] = txn;
+        }
+        return transactions;
     }
 
     /** Acknowledges on {@code threads} threads, each waiting for its own force. */

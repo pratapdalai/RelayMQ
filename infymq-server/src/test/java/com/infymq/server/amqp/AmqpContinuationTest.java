@@ -373,6 +373,28 @@ class AmqpContinuationTest {
         assertEquals(delivery, answer.first().longValue());
     }
 
+    @Test
+    @DisplayName("a sender may give its tag up inside the window, and is not left holding a claim")
+    void aClaimIsFiledBeforeTheWaitNotAfterIt() {
+        attachClaimingProducer();
+        driver.clear();
+
+        long delivery = transferPending(PRODUCER_HANDLE, null, message("order-1"));
+        // Inside the window, and legally: the sender has no reason to wait for the broker's
+        // disposition before giving up a delivery it no longer cares to ask about. File the claim
+        // in the continuation instead of here and this frame arrives before the claim does, finds
+        // nothing to release, and the broker keeps a claim that pins the log and burns the tag for
+        // as long as the link lives.
+        pending(new Performative.Disposition(Boolean.FALSE, UInt.of(delivery), UInt.of(delivery),
+                Boolean.TRUE, DeliveryState.ACCEPTED, null));
+        connectionThread.settle(connection);
+
+        assertEquals(0, manager.unsettledDeliveryCount(),
+                "the claim was released by the frame that gave it up");
+        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth(),
+                "and the message itself is on the queue, which settling says nothing about");
+    }
+
     // -- transactions ------------------------------------------------------------------------
 
     @Test
@@ -407,53 +429,49 @@ class AmqpContinuationTest {
     }
 
     @Test
-    @DisplayName("a discharge that rolls back still holds the thread, and is not pretended otherwise")
-    void aRollbackIsStillBlocking() {
-        // Recorded rather than asserted away. A rollback of a transaction that logged anything
-        // appends an abort record and forces it, so replay discards the transaction instead of
-        // inheriting whatever survived a prune -- which makes it one of the writes that costs a
-        // force, and one this milestone did not convert because the queue manager has no
-        // continuation for it. This test is here so that stops being invisible: if somebody gives
-        // rollback a continuation, this fails and tells them to come and read this comment.
+    @DisplayName("a discharge that rolls back is accepted only once its records are down")
+    void aDischargeThatRollsBackWaitsForItsRecords() {
+        // A rollback forces too, and for a reason that is not the obvious one: the abort record
+        // needs no force at all -- replay drops an uncommitted transaction when it reaches the end
+        // of the log -- but the redelivery records a rollback writes for the messages it hands back
+        // carry the backout count, and those do.
         Binary txnId = declareTransaction();
         attachProducer();
         transferSettled(PRODUCER_HANDLE, Transactions.transactionalState(txnId, null),
                 message("in-txn"));
         driver.clear();
+
+        transferPending(COORDINATOR_HANDLE, null, discharge(txnId, true));
+
+        assertEquals(1, connection.writesInFlight(),
+                "the abort record is at the disk and the thread has been given back");
+        assertTrue(driver.all(Performative.Disposition.class).isEmpty(),
+                "and nothing is said about the discharge until it is down");
+
+        connectionThread.settle(connection);
+
+        assertTrue(isAccepted(driver.last(Performative.Disposition.class).orElseThrow()),
+                "and then the discharge is accepted");
+        assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth(),
+                "with the transaction's message gone, which is what a rollback means");
+    }
+
+    @Test
+    @DisplayName("a rollback that wrote nothing is answered without waiting")
+    void anEmptyRollbackNeedsNoWait() {
+        // A transaction that was declared and never used. Nothing was logged and nothing is in
+        // flight, so there is nothing to force and nothing to hand over -- the frame answers itself,
+        // which is also the timing this path had before any of it was converted.
+        Binary txnId = declareTransaction();
+        driver.clear();
         long forcesBefore = manager.forceCount();
 
         transferPending(COORDINATOR_HANDLE, null, discharge(txnId, true));
 
-        assertEquals(0, connection.writesInFlight(),
-                "nothing was registered, because the rollback waited for its own force");
+        assertEquals(0, connection.writesInFlight(), "nothing was registered, because nothing was written");
         assertEquals(1, driver.all(Performative.Disposition.class).size(),
-                "and so the answer was already written by the time the frame returned");
-        assertEquals(forcesBefore + 1, manager.forceCount(),
-                "one force, paid on the connection's thread");
-        assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth(),
-                "and the transaction's message is gone, which is what a rollback means");
-    }
-
-    @Test
-    @DisplayName("a sender may give its tag up inside the window, and is not left holding a claim")
-    void aClaimIsFiledBeforeTheWaitNotAfterIt() {
-        attachClaimingProducer();
-        driver.clear();
-
-        long delivery = transferPending(PRODUCER_HANDLE, null, message("order-1"));
-        // Inside the window, and legally: the sender has no reason to wait for the broker's
-        // disposition before giving up a delivery it no longer cares to ask about. File the claim
-        // in the continuation instead of here and this frame arrives before the claim does, finds
-        // nothing to release, and the broker keeps a claim that pins the log and burns the tag for
-        // as long as the link lives.
-        pending(new Performative.Disposition(Boolean.FALSE, UInt.of(delivery), UInt.of(delivery),
-                Boolean.TRUE, DeliveryState.ACCEPTED, null));
-        connectionThread.settle(connection);
-
-        assertEquals(0, manager.unsettledDeliveryCount(),
-                "the claim was released by the frame that gave it up");
-        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth(),
-                "and the message itself is on the queue, which settling says nothing about");
+                "so the answer was already written by the time the frame returned");
+        assertEquals(forcesBefore, manager.forceCount(), "and no force was paid for it");
     }
 
     // -- the consuming direction ----------------------------------------------------------
