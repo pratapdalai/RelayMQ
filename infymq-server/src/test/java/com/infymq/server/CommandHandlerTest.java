@@ -178,6 +178,58 @@ class CommandHandlerTest {
     }
 
     @Test
+    @DisplayName("releasing a message returns it with neither count touched")
+    void releaseCountsNothing() {
+        connectAndDefineOrders();
+        long messageId = ((Response.PutAccepted) handler.handle(session,
+                new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of(), bytes("order-1")))).messageId();
+        handler.handle(session, Command.Get.immediate(ORDERS));
+
+        assertInstanceOf(Response.Ok.class,
+                handler.handle(session, new Command.Release(ORDERS, messageId)));
+        assertEquals(0, session.leaseCount(), "the session no longer holds it");
+
+        Response.Delivered again = assertInstanceOf(Response.Delivered.class,
+                handler.handle(session, Command.Get.immediate(ORDERS)));
+        assertEquals(messageId, again.messageId(), "the same message, back on the queue at once");
+        assertEquals(0, again.redeliveryCount(), "a release is not a reported failure");
+        assertEquals(0, again.abandonedCount(), "nor a delivery that vanished: the client spoke");
+    }
+
+    @Test
+    @DisplayName("a nack reports a failure where a release does not")
+    void nackAndReleaseDifferInWhatTheyCount() {
+        connectAndDefineOrders();
+        long messageId = ((Response.PutAccepted) handler.handle(session,
+                new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of(), bytes("order-1")))).messageId();
+
+        handler.handle(session, Command.Get.immediate(ORDERS));
+        handler.handle(session, new Command.Nack(ORDERS, messageId));
+        Response.Delivered afterNack = assertInstanceOf(Response.Delivered.class,
+                handler.handle(session, Command.Get.immediate(ORDERS)));
+        assertEquals(1, afterNack.redeliveryCount());
+
+        handler.handle(session, new Command.Release(ORDERS, messageId));
+        Response.Delivered afterRelease = assertInstanceOf(Response.Delivered.class,
+                handler.handle(session, Command.Get.immediate(ORDERS)));
+        assertEquals(1, afterRelease.redeliveryCount(),
+                "the release must not have advanced the count the nack did");
+        assertEquals(0, afterRelease.abandonedCount());
+    }
+
+    @Test
+    @DisplayName("releasing a message this session does not hold gets the lapsed-lease code")
+    void releaseOfSomethingNotHeldIsRefused() {
+        connectAndDefineOrders();
+        long messageId = ((Response.PutAccepted) handler.handle(session,
+                new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of(), bytes("order-1")))).messageId();
+
+        // Never fetched, so never leased: there is nothing to give back.
+        assertEquals(ErrorCode.LEASE_LAPSED,
+                errorCodeOf(handler.handle(session, new Command.Release(ORDERS, messageId))));
+    }
+
+    @Test
     @DisplayName("a transaction commits its puts as one unit")
     void transactionCommits() {
         connectAndDefineOrders();

@@ -55,8 +55,17 @@ public final class Protocol {
      * that was never looked at, and a consumer with a large prefetch loses its whole buffer every
      * time its socket drops. Both counts are on the wire, and a queue's tolerance for the second is
      * part of defining it, so this changes two existing payloads.
+     *
+     * <p>Version 10 added {@code Release}: a message handed back without any claim that it failed.
+     * Version 9 gave the broker two counts but left a native client only one way to return a
+     * message, {@code Nack}, which advances the backout count -- so browsing a queue with the
+     * administration tool spent a message's tolerance for poison, and five looks dead-lettered a
+     * live message. AMQP clients could already say this with a {@code released} outcome; this is
+     * the same thing for the native protocol. A new code, so a version 9 client still works, but
+     * bumped for the reason version 4 was: a tool needs to know at the handshake whether the broker
+     * it is pointed at can take the command, not partway through.
      */
-    public static final int VERSION = 9;
+    public static final int VERSION = 10;
 
     /**
      * What a client asks for when it has no opinion about unanswered deliveries.

@@ -66,6 +66,8 @@ class FrameCodecTest {
         assertEquals(Command.Get.immediate("ORDERS"), roundTrip(Command.Get.immediate("ORDERS")));
         assertEquals(new Command.Ack("ORDERS", 42L, 7L), roundTrip(new Command.Ack("ORDERS", 42L, 7L)));
         assertEquals(new Command.Nack("ORDERS", 42L), roundTrip(new Command.Nack("ORDERS", 42L)));
+        assertEquals(new Command.Release("ORDERS", 42L),
+                roundTrip(new Command.Release("ORDERS", 42L)));
         assertEquals(new Command.BeginTransaction(), roundTrip(new Command.BeginTransaction()));
         assertEquals(new Command.CommitTransaction(7L), roundTrip(new Command.CommitTransaction(7L)));
         assertEquals(new Command.RollbackTransaction(7L), roundTrip(new Command.RollbackTransaction(7L)));

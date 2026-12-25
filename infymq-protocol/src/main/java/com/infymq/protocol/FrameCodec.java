@@ -71,6 +71,10 @@ public final class FrameCodec {
                 WireFormat.writeString(out, c.queue());
                 out.writeLong(c.messageId());
             }
+            case Command.Release c -> {
+                WireFormat.writeString(out, c.queue());
+                out.writeLong(c.messageId());
+            }
             case Command.BeginTransaction ignored -> { }
             case Command.CommitTransaction c -> out.writeLong(c.txnId());
             case Command.RollbackTransaction c -> out.writeLong(c.txnId());
@@ -288,6 +292,11 @@ public final class FrameCodec {
                 String queue = WireFormat.readString(in, "nack.queue");
                 WireFormat.require(in, Long.BYTES, "nack.messageId");
                 yield new Command.Nack(queue, in.readLong());
+            }
+            case Command.CODE_RELEASE -> {
+                String queue = WireFormat.readString(in, "release.queue");
+                WireFormat.require(in, Long.BYTES, "release.messageId");
+                yield new Command.Release(queue, in.readLong());
             }
             case Command.CODE_BEGIN_TRANSACTION -> new Command.BeginTransaction();
             case Command.CODE_COMMIT_TRANSACTION -> {

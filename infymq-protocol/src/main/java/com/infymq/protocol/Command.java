@@ -33,6 +33,7 @@ public sealed interface Command {
     byte CODE_PROMOTE = 0x12;
     byte CODE_REPLICATION_STATUS = 0x13;
     byte CODE_REQUEST_VOTE = 0x14;
+    byte CODE_RELEASE = 0x15;
 
     /** Transaction id meaning "not part of a transaction", matching the log's convention. */
     long NO_TRANSACTION = 0L;
@@ -186,6 +187,25 @@ public sealed interface Command {
         @Override
         public byte code() {
             return CODE_NACK;
+        }
+    }
+
+    /**
+     * Returns a message without saying anything against it.
+     *
+     * <p>The difference from {@link Nack} is which count it advances, and that is the difference
+     * between a message coming back and a message being on its way to the dead letter queue. A
+     * consumer that looked at a message and could not handle it sends {@code Nack}; one that is
+     * handing the message back unexamined -- shutting down, browsing, or finding it is not its work
+     * after all -- sends this, and the message is requeued with neither count touched.
+     *
+     * <p>Not part of a transaction, deliberately. A release says the consumer did nothing with the
+     * message, and nothing is not work a transaction has to hold together.
+     */
+    record Release(String queue, long messageId) implements Command {
+        @Override
+        public byte code() {
+            return CODE_RELEASE;
         }
     }
 

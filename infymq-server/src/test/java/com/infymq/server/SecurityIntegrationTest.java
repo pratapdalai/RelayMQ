@@ -202,6 +202,8 @@ class SecurityIntegrationTest {
             assertEquals(ErrorCode.NOT_AUTHORIZED,
                     errorCodeOf(client.send(new Command.Nack(ORDERS, 1L))));
             assertEquals(ErrorCode.NOT_AUTHORIZED,
+                    errorCodeOf(client.send(new Command.Release(ORDERS, 1L))));
+            assertEquals(ErrorCode.NOT_AUTHORIZED,
                     errorCodeOf(client.send(new Command.QueueStats(ORDERS))));
         }
     }

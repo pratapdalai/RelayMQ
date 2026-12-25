@@ -199,7 +199,7 @@ Response codes have the high bit set, so a captured frame is obviously a request
 | `DefineQueue` | `Ok`, or `Error(QUEUE_EXISTS)` |
 | `Put` | `PutAccepted(messageId)` |
 | `Get(queue, waitMillis)` | `Delivered`, or `NoMessage` once the wait runs out |
-| `Ack` / `Nack` | `Ok`, or `Error(LEASE_LAPSED)` |
+| `Ack` / `Nack` / `Release` | `Ok`, or `Error(LEASE_LAPSED)` |
 | `BeginTransaction` | `TransactionBegun(txnId)` |
 | `CommitTransaction` / `RollbackTransaction` | `Ok` |
 | `QueueStats` | `Stats` |
@@ -627,7 +627,10 @@ A client that means "I am not taking this" and a client that means "this message
 told apart, or a consumer shutting down takes a queue's worth of messages to the dead letter queue on
 its way out and the operator finds them with nothing in any log to say why. The native protocol had
 no way to express it — `negativeAcknowledge` always advanced the count — so `QueueManager.release`
-was added for this.
+was added for this, and in version 10 a native `Release` command to reach it. Until then only AMQP
+clients could say it, and the gap had already cost something: `infymq-admin get QUEUE` without
+`--ack` handed the message back with a nack, so **six looks at a message dead-lettered it** at the
+default limit of five. Browsing is not consuming, and it is not failing either.
 
 A caution, measured rather than assumed: a client shutting down cleanly does **not** necessarily
 release anything. Qpid's JMS client attaches with `default-outcome: modified{delivery-failed: true}`,
@@ -1715,7 +1718,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 608 tests
+mvn test        # 613 tests
 mvn package
 ```
 
@@ -1742,7 +1745,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-608 tests, with the weight on the failure cases rather than the happy path. Every suite above
+613 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -1761,7 +1764,7 @@ written to agree with. Two suites go further and run somebody else's client agai
 | `GroupCommitTest` | the write path with several producers on it, which is the one place the lock is let go mid-operation: that forces really are shared rather than one per record, that every put which returned survives a kill, that priority order is indifferent to the order applies land in, and that a purge, a delete or a commit racing concurrent puts leaves memory and replay describing the same queue |
 | `RedeliveryTest` | lapsed leases, acknowledgement after a lapse, poison messages, dead-letter atomicity across a crash, arrival counts that a redelivery must not inflate, and the two counts kept apart: twenty lapses not reaching a redelivery limit of two, either limit dead-lettering, and both surviving a restart along with the limit they are measured against |
 | `FrameCodecTest` | every command and response round-tripped, truncated frames, declared lengths that exceed the frame |
-| `CommandHandlerTest` | one command at a time, with no Netty in the way |
+| `CommandHandlerTest` | one command at a time, with no Netty in the way -- including what each way of returning a message costs it: a nack a backout, a release neither count, and a release of something the session never held refused rather than ignored |
 | `ServerIntegrationTest` | real sockets: ordering per connection, malformed frames, what a disconnect releases |
 | `LongPollTest` | parked requests: delivery on arrival, timeout, disconnect, two consumers on one queue, no leaked waiters |
 | `InfyMqClientTest` | pipelining, correlation, timeouts, statistics |
@@ -1779,7 +1782,7 @@ written to agree with. Two suites go further and run somebody else's client agai
 | `TlsConnectionTest` | real certificates: a wrong authority refused, a hostname the certificate does not cover refused, plaintext refused by a TLS listener, mutual TLS, re-authentication on reconnect |
 | `JmsSecurityTest` | `createConnection(user, password)` end to end, `JMSSecurityException` for both kinds of refusal, a session surviving a refusal |
 | `ControlPlaneTest` | who may send an administrative command: a consumer that cannot purge, `admin:*` that does not grant `$broker`, a queue that cannot be named `$broker`, a refused purge changing nothing, a policy reload taking effect on a live session, and a claimed delivery showing up in the broker's own statistics, because a claim that pins the log and cannot be seen is a support call |
-| `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise, a prune that removed nothing explaining why |
+| `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise -- and costing it nothing to do so, six looks at a message whose limit is two with the dead letter queue still empty afterwards -- a prune that removed nothing explaining why |
 | `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, a follower refusing every client operation |
 | `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, pruned records refused with instructions, a parked fetch woken by a write, and a write concern satisfied on a broker with **one** broker thread |
 | `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch |

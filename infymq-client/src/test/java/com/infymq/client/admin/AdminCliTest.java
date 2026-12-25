@@ -21,6 +21,7 @@ import java.nio.file.Path;
 import java.time.Clock;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -152,6 +153,30 @@ class AdminCliTest {
         try (InfyMqClient client = client()) {
             assertEquals("still needed", client.receive(ORDERS).orElseThrow().bodyAsString());
         }
+    }
+
+    @Test
+    @DisplayName("browsing a queue does not spend the message's tolerance for poison")
+    void browsingCostsTheMessageNothing() {
+        // A limit of two, so that the third look would dead-letter the message if looking counted.
+        cli("define", ORDERS, "--dlq", "ORDERS.DLQ", "--max-redelivery", "2");
+        cli("define", "ORDERS.DLQ");
+        cli("put", ORDERS, "still needed");
+
+        for (int look = 1; look <= 6; look++) {
+            out.reset();
+            assertEquals(0, cli("get", ORDERS), "look " + look + ": " + errors());
+            assertTrue(output().contains("still needed"), "look " + look + ": " + output());
+            assertTrue(output().contains("redelivered 0 time(s)"),
+                    "look " + look + " must not report a failure nobody reported: " + output());
+            assertFalse(output().contains("abandoned"),
+                    "look " + look + " must not report an abandonment either: " + output());
+        }
+
+        out.reset();
+        assertEquals(0, cli("queue", "ORDERS.DLQ"));
+        assertTrue(output().contains("depth               0"),
+                "six looks at a message must not dead-letter it: " + output());
     }
 
     @Test

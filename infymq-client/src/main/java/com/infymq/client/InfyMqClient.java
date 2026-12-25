@@ -614,10 +614,34 @@ public final class InfyMqClient implements AutoCloseable {
                 Response.Ok.class);
     }
 
-    /** Gives a message back unhandled, for redelivery or dead-lettering. */
+    /**
+     * Gives a message back and reports that this consumer could not handle it.
+     *
+     * <p>Advances the message's backout count, which is what {@code maxRedelivery} is measured
+     * against, so enough of these send the message to its dead letter queue. A consumer that is
+     * handing a message back without having tried it wants {@link #release} instead.
+     */
     public void negativeAcknowledge(InfyMqMessage message) {
         requireSameSession(message);
         expect(send(new Command.Nack(message.queue(), message.id())), Response.Ok.class);
+    }
+
+    /**
+     * Gives a message back without saying anything against it.
+     *
+     * <p>The message is requeued with neither of its counts touched, so releasing it costs it
+     * nothing: this is for a consumer shutting down, looking at a queue, or finding that a message
+     * is not its work after all. Use {@link #negativeAcknowledge} to report an actual failure --
+     * that is the one the dead letter queue is listening to.
+     *
+     * @throws SessionLostException if the client reconnected since the message arrived, in which
+     *                              case the broker has already returned it
+     * @throws BrokerException      with {@link com.infymq.protocol.ErrorCode#LEASE_LAPSED} if the
+     *                              lease ran out and another consumer has the message
+     */
+    public void release(InfyMqMessage message) {
+        requireSameSession(message);
+        expect(send(new Command.Release(message.queue(), message.id())), Response.Ok.class);
     }
 
     private void requireSameSession(InfyMqMessage message) {

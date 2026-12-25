@@ -401,8 +401,10 @@ public final class AdminCli {
             client.acknowledge(message);
         } else {
             // Handed straight back, so that looking at a queue does not hide a message from its real
-            // consumer for a visibility timeout. Browsing is not consuming.
-            client.negativeAcknowledge(message);
+            // consumer for a visibility timeout. Browsing is not consuming -- and released rather
+            // than nacked, because it is not failing either: a nack advances the backout count, so
+            // five looks at a message would have been enough to dead-letter a live one.
+            client.release(message);
         }
         if (options.json()) {
             out.println(Json.object(

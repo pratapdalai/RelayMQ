@@ -123,6 +123,7 @@ public final class CommandHandler {
                 case Command.Get c -> get(session, c);
                 case Command.Ack c -> acknowledge(session, c);
                 case Command.Nack c -> negativeAcknowledge(session, c);
+                case Command.Release c -> release(session, c);
                 case Command.BeginTransaction ignored -> beginTransaction(session);
                 case Command.CommitTransaction c -> commit(session, c);
                 case Command.RollbackTransaction c -> rollback(session, c);
@@ -325,6 +326,18 @@ public final class CommandHandler {
     private Response negativeAcknowledge(Session session, Command.Nack c) throws IOException {
         requirePermission(session, Permission.CONSUME, c.queue());
         boolean applied = manager.negativeAcknowledge(c.queue(), c.messageId());
+        session.removeLease(c.queue(), c.messageId());
+        if (!applied) {
+            return new Response.Error(ErrorCode.LEASE_LAPSED,
+                    "message " + c.messageId() + " on " + c.queue()
+                            + " was no longer leased to this session");
+        }
+        return new Response.Ok();
+    }
+
+    private Response release(Session session, Command.Release c) throws IOException {
+        requirePermission(session, Permission.CONSUME, c.queue());
+        boolean applied = manager.release(c.queue(), c.messageId());
         session.removeLease(c.queue(), c.messageId());
         if (!applied) {
             return new Response.Error(ErrorCode.LEASE_LAPSED,

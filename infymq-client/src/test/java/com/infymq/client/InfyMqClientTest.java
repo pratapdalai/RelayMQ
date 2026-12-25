@@ -98,6 +98,27 @@ class InfyMqClientTest extends BrokerTestBase {
     }
 
     @Test
+    @DisplayName("a released message comes straight back with neither count advanced")
+    void releaseReturnsTheMessageUnmarked() {
+        try (InfyMqClient client = connect("releasing")) {
+            client.defineQueue(QueueDefinition.persistent(ORDERS));
+            client.put(ORDERS, "not mine after all".getBytes());
+
+            InfyMqMessage first = client.get(ORDERS).orElseThrow();
+            client.release(first);
+
+            // Straight back, not after a visibility timeout: the point of saying so is that the
+            // next consumer does not wait for a lease to lapse on a message nobody is holding.
+            InfyMqMessage again = client.get(ORDERS).orElseThrow();
+            assertEquals(first.id(), again.id());
+            assertEquals(0, again.redeliveryCount(), "a release reports no failure");
+            assertEquals(0, again.abandonedCount(), "and is not a delivery that vanished");
+            assertFalse(again.isRedelivered(),
+                    "a message handed back unexamined has not been redelivered");
+        }
+    }
+
+    @Test
     @DisplayName("the string convenience method round-trips UTF-8")
     void putsStrings() {
         try (InfyMqClient client = connect("strings")) {
