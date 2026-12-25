@@ -155,6 +155,10 @@ public final class FrameCodec {
                 out.writeLong(r.nextLogSequence());
                 out.writeLong(r.liveMessages());
                 out.writeInt(r.unsettledDeliveries());
+                out.writeLong(r.bodyCacheBytes());
+                out.writeLong(r.bodyCacheMaxBytes());
+                out.writeLong(r.bodyCacheHits());
+                out.writeLong(r.bodyCacheMisses());
                 WireFormat.writeBoolean(out, r.encrypted());
                 WireFormat.writeBoolean(out, r.authenticationRequired());
             }
@@ -416,10 +420,11 @@ public final class FrameCodec {
             }
             case Response.CODE_BROKER_INFO -> {
                 String version = WireFormat.readString(in, "brokerInfo.version");
-                WireFormat.require(in, Integer.BYTES * 6 + Long.BYTES * 6 + 2, "brokerInfo.counters");
+                WireFormat.require(in, Integer.BYTES * 6 + Long.BYTES * 10 + 2, "brokerInfo.counters");
                 yield new Response.BrokerInfo(version, in.readInt(), in.readLong(), in.readInt(),
                         in.readLong(), in.readLong(), in.readInt(), in.readInt(), in.readInt(),
                         in.readLong(), in.readLong(), in.readLong(), in.readInt(),
+                        in.readLong(), in.readLong(), in.readLong(), in.readLong(),
                         WireFormat.readBoolean(in), WireFormat.readBoolean(in));
             }
             case Response.CODE_PRUNED -> {

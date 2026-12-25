@@ -199,25 +199,78 @@ public final class WriteAheadLog implements AutoCloseable {
     }
 
     /**
+     * Where a record sits in the log, which is enough to read it back without scanning for it.
+     *
+     * <p>The sequence alone is not. Finding a record by sequence means walking a segment's frames
+     * from its header, counting, which is the right way to ship a run of records to a replica and
+     * the wrong way to fetch one message's body on a delivery. With the offset the read is one
+     * positional read of a known length.
+     *
+     * <p>The segment is named rather than looked up. Mapping a sequence to a segment means listing
+     * the directory, which is a reasonable price once per replica fetch and an unreasonable one per
+     * delivery. The writer knows which segment it wrote to, so it says.
+     *
+     * <p>An offset stays valid for as long as the record does. A segment is pruned whole and is
+     * truncated only from its tail, so nothing ever moves a surviving record: the only way to
+     * invalidate one of these is to delete the segment under it, which is what the queue manager's
+     * pins exist to prevent.
+     *
+     * @param sequence    the sequence number assigned to the record
+     * @param segmentBase the first sequence number in the segment holding it, which names the file
+     * @param offset      the byte offset of the record's frame within that segment
+     * @param length      the length of the record's payload, excluding the frame prefix
+     */
+    public record Location(long sequence, long segmentBase, long offset, int length) {
+
+        public Location {
+            if (sequence < 0) {
+                throw new IllegalArgumentException("sequence must not be negative, got " + sequence);
+            }
+            if (segmentBase < 0 || segmentBase > sequence) {
+                throw new IllegalArgumentException("a segment based at " + segmentBase
+                        + " cannot hold sequence " + sequence);
+            }
+            if (offset < 0) {
+                throw new IllegalArgumentException("offset must not be negative, got " + offset);
+            }
+            if (length <= 0) {
+                throw new IllegalArgumentException("length must be positive, got " + length);
+            }
+        }
+    }
+
+    /**
      * Appends one record. It is in the page cache on return, and durable only once {@link #sync}
      * has been called under a policy that forces.
      *
      * @return the sequence number assigned to the record
      */
     public synchronized long append(LogRecord record) throws IOException {
+        return appendLocating(record).sequence();
+    }
+
+    /**
+     * Appends one record and says where it went, for a caller that will read it back.
+     *
+     * <p>The same append; only the answer is fuller. {@link #append} is the whole story for a record
+     * nobody will fetch again, which is most of them.
+     */
+    public synchronized Location appendLocating(LogRecord record) throws IOException {
         requireRecovered();
         propagateFlusherFailure();
         rollIfFull();
+        byte[] encoded = RecordCodec.encode(record);
         // The buffer first, the sequence second, and not the other way round. A forcing thread reads
         // nextSequence to decide what its force will have made durable, without holding this
         // monitor; raising it before the bytes are in the buffer would let that thread credit a
         // record it had not written. The reverse order is merely conservative: a record already
         // buffered but not yet counted is written and forced, just not yet reported as such.
-        active.append(RecordCodec.encode(record));
+        long segmentBase = active.baseSequence();
+        long offset = active.append(encoded);
         flushIfNotForcing();
         long assigned = nextSequence++;
         appendListener.accept(nextSequence);
-        return assigned;
+        return new Location(assigned, segmentBase, offset, encoded.length);
     }
 
     /**
@@ -344,6 +397,36 @@ public final class WriteAheadLog implements AutoCloseable {
     }
 
     /**
+     * Reads every record still in the log, with where each one sits, without re-opening anything.
+     *
+     * <p>For a caller that has to rebuild its state from the log after the log has already been
+     * recovered: a follower repairing divergence has truncated records away and has to start again
+     * from what is left. {@link #recover} cannot serve that, deliberately -- it runs once, because
+     * running it twice would mean replaying records into a log that has been written to since.
+     *
+     * <p>The locations are the real ones, so a caller that leaves message bodies in the log can
+     * rebuild its index from this as it would from recovery.
+     *
+     * @return the number of records replayed
+     */
+    public synchronized long replayAll(LogSegment.RecordVisitor visitor) throws IOException {
+        requireRecovered();
+        active.flush();
+        long records = 0;
+        for (Path path : listSegments()) {
+            long base = sequenceOf(path);
+            if (base == active.baseSequence()) {
+                records += active.replay(visitor);
+            } else {
+                try (LogSegment segment = LogSegment.createOrOpen(path, base)) {
+                    records += segment.replay(visitor);
+                }
+            }
+        }
+        return records;
+    }
+
+    /**
      * Hands buffered records to the operating system without forcing the disk.
      *
      * <p>For a record whose caller will not force it: a put or an acknowledgement inside a
@@ -391,18 +474,64 @@ public final class WriteAheadLog implements AutoCloseable {
      * @return the sequence number assigned, which must match the leader's for the same record
      */
     public synchronized long appendEncoded(byte[] encoded) throws IOException {
+        return appendEncodedLocating(encoded).sequence();
+    }
+
+    /**
+     * Appends an already-encoded record and says where it went.
+     *
+     * <p>The follower's counterpart to {@link #appendLocating}: a replica's messages live in its
+     * own log at its own offsets, so it has to learn them as it writes rather than be told them by
+     * the leader.
+     */
+    public synchronized Location appendEncodedLocating(byte[] encoded) throws IOException {
         requireRecovered();
         propagateFlusherFailure();
         if (encoded.length == 0) {
             throw new IllegalArgumentException("an encoded record cannot be empty");
         }
         rollIfFull();
+        long segmentBase = active.baseSequence();
         // Buffer before sequence; see append(LogRecord) for why that order matters.
-        active.append(encoded);
+        long offset = active.append(encoded);
         flushIfNotForcing();
         long assigned = nextSequence++;
         appendListener.accept(nextSequence);
-        return assigned;
+        return new Location(assigned, segmentBase, offset, encoded.length);
+    }
+
+    /**
+     * Reads back the one record at {@code location}.
+     *
+     * <p>One positional read of a known length, which is what lets a message's body live in the log
+     * rather than in the heap: the record is already there, written once and pinned for as long as
+     * the message is undelivered, so a second copy in memory buys nothing but a bound on how deep a
+     * queue may get.
+     *
+     * <p>The checksum is verified, as it is on every other path that reads this file. A body fetched
+     * on delivery is exactly where bit rot would otherwise go unnoticed -- recovery read this frame
+     * once, at startup, and would not look at it again.
+     *
+     * @throws CorruptLogException if the frame at that offset is not the record that was written
+     *                             there, which means the file has been damaged or the location is
+     *                             not one this log issued
+     */
+    public byte[] readEncodedAt(Location location) throws IOException {
+        Objects.requireNonNull(location, "location");
+        Path path;
+        synchronized (this) {
+            requireRecovered();
+            // The record may still be in the active segment's buffer, which a reader on another
+            // channel cannot see. Flushed rather than forced: this is a read for the broker's own
+            // use on the same machine, and the page cache serves it. Durability is sync's business.
+            if (location.segmentBase() == active.baseSequence()) {
+                active.flush();
+            }
+            path = segmentPath(location.segmentBase());
+        }
+        // Outside the monitor: the read is a file operation on a segment that cannot move, and
+        // holding the log's lock across it would put every delivery behind every append.
+        return LogSegment.readEncodedAt(path, location.offset(), location.length());
     }
 
     /**
@@ -533,7 +662,7 @@ public final class WriteAheadLog implements AutoCloseable {
             active = LogSegment.createOrOpen(survivor, survivorBase);
             // Counted from the file rather than assumed, so that nextSequence describes what is actually
             // on disk even if the truncation did not land where it was asked to.
-            long surviving = active.replay((ignoredSequence, ignoredRecord) -> { });
+            long surviving = active.replay((ignoredLocation, ignoredRecord) -> { });
             nextSequence = survivorBase + surviving;
             // The surviving records were read back off the disk and the truncation was forced, so the
             // whole of what is left is durable. Lowered as well as raised: a truncation moves the end of

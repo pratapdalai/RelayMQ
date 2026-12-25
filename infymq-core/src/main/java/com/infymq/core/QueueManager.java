@@ -1,10 +1,12 @@
 package com.infymq.core;
 
+import com.infymq.core.queue.BodyCache;
 import com.infymq.core.queue.Message;
 import com.infymq.core.queue.MessageQueue;
 import com.infymq.core.queue.QueueConfig;
 import com.infymq.core.txn.Transaction;
 import com.infymq.core.txn.TransactionManager;
+import com.infymq.core.wal.CorruptLogException;
 import com.infymq.core.wal.DeliveryKey;
 import com.infymq.core.wal.LogRecord;
 import com.infymq.core.wal.RecordCodec;
@@ -256,6 +258,19 @@ public final class QueueManager implements AutoCloseable {
     private final Map<Long, Long> putSequence = new HashMap<>();
 
     /**
+     * Recently used message bodies, so that the common case does not go to the disk.
+     *
+     * <p>A logged message is held in its queue without its body; the body stays in the log record
+     * that already carries it, and is read back when the message is delivered. That is what stops a
+     * deep backlog from being a heap problem: a queued message costs a fixed amount of memory
+     * whatever its size. This cache is what stops it from being a throughput problem as well, for
+     * the queues that drain -- a message put and taken moments later finds its body still here.
+     *
+     * <p>Nothing that decides what the broker does may read this. See {@link BodyCache}.
+     */
+    private final BodyCache bodies;
+
+    /**
      * Deliveries a sender has claimed and not yet given up, by the name it claimed them under.
      *
      * <p>This is the broker's half of exactly-once producing: a resend whose key is in here is
@@ -344,10 +359,11 @@ public final class QueueManager implements AutoCloseable {
     /** The vote and epoch floor this broker must remember across a crash. */
     private ConsensusState consensus;
 
-    private QueueManager(Path dataDirectory, WriteAheadLog log, Clock clock) {
+    private QueueManager(Path dataDirectory, WriteAheadLog log, Clock clock, long bodyCacheBytes) {
         this.dataDirectory = dataDirectory;
         this.log = log;
         this.clock = clock;
+        this.bodies = new BodyCache(bodyCacheBytes);
     }
 
     /**
@@ -369,9 +385,22 @@ public final class QueueManager implements AutoCloseable {
      */
     public static QueueManager open(Path dataDirectory, WriteAheadLog.Config walConfig, Clock clock,
                                     ReplicationRole role) throws IOException {
+        return open(dataDirectory, walConfig, clock, role, BodyCache.DEFAULT_MAX_BYTES);
+    }
+
+    /**
+     * Opens with a given body cache size.
+     *
+     * <p>The cache holds message bodies so that a queue which drains does not read the log for every
+     * delivery; it changes speed and memory, never behaviour. A broker given zero reads the log for
+     * every body, which is the slowest this can be and still correct -- and is how the tests check
+     * that the log really is the message store.
+     */
+    public static QueueManager open(Path dataDirectory, WriteAheadLog.Config walConfig, Clock clock,
+                                    ReplicationRole role, long bodyCacheBytes) throws IOException {
         Files.createDirectories(dataDirectory);
         WriteAheadLog log = WriteAheadLog.open(dataDirectory.resolve("wal"), walConfig);
-        QueueManager manager = new QueueManager(dataDirectory, log, clock);
+        QueueManager manager = new QueueManager(dataDirectory, log, clock, bodyCacheBytes);
         manager.role = role;
         try {
             manager.consensus = ConsensusState.open(dataDirectory);
@@ -434,7 +463,8 @@ public final class QueueManager implements AutoCloseable {
      * and the buffer is dropped; while following, the buffer simply waits, because a transaction the
      * leader has not resolved is a transaction that is still open.
      */
-    private void applyLogRecord(long sequence, LogRecord record) {
+    private void applyLogRecord(WriteAheadLog.Location location, LogRecord record) {
+        long sequence = location.sequence();
         if (record.txnId() > highestTxnId) {
             highestTxnId = record.txnId();
         }
@@ -462,38 +492,38 @@ public final class QueueManager implements AutoCloseable {
                 MessageQueue purged = queues.get(purge.queue());
                 if (purged != null) {
                     counters[0] -= purged.depth() + purged.inFlightCount();
-                    purged.clear().forEach(putSequence::remove);
+                    purged.clear().forEach(this::unpin);
                 }
             }
             case LogRecord.QueueDelete delete -> {
                 MessageQueue deleted = queues.remove(delete.queue());
                 if (deleted != null) {
                     counters[0] -= deleted.depth() + deleted.inFlightCount();
-                    deleted.clear().forEach(putSequence::remove);
+                    deleted.clear().forEach(this::unpin);
                 }
             }
             case LogRecord.TxnCommit commit -> {
                 List<Logged> buffered = uncommitted.remove(commit.txnId());
                 if (buffered != null) {
                     for (Logged buffer : buffered) {
-                        applyRecovered(buffer.sequence(), buffer.record(), counters);
+                        applyRecovered(buffer.location(), buffer.record(), counters);
                     }
                 }
             }
             case LogRecord.TxnRollback rollback -> uncommitted.remove(rollback.txnId());
             default -> {
                 if (record.txnId() == LogRecord.AUTOCOMMIT) {
-                    applyRecovered(sequence, record, counters);
+                    applyRecovered(location, record, counters);
                 } else {
                     uncommitted.computeIfAbsent(record.txnId(), id -> new ArrayList<>())
-                            .add(new Logged(sequence, record));
+                            .add(new Logged(location, record));
                 }
             }
         }
     }
 
     /** A record together with where it was found, which is what pruning needs to know. */
-    private record Logged(long sequence, LogRecord record) {
+    private record Logged(WriteAheadLog.Location location, LogRecord record) {
     }
 
     /**
@@ -525,7 +555,9 @@ public final class QueueManager implements AutoCloseable {
         }
     }
 
-    private void applyRecovered(long sequence, LogRecord record, long[] counters) {
+    private void applyRecovered(WriteAheadLog.Location location, LogRecord record,
+                                long[] counters) {
+        long sequence = location.sequence();
         switch (record) {
             case LogRecord.Put put -> {
                 MessageQueue queue = queues.get(put.queue());
@@ -536,7 +568,10 @@ public final class QueueManager implements AutoCloseable {
                     queue = new MessageQueue(QueueConfig.persistent(put.queue()));
                     queues.put(put.queue(), queue);
                 }
-                queue.enqueue(toMessage(put));
+                // Without its body. This is the half of the change that matters most: a broker
+                // restarting over a million-message backlog rebuilds an index, not a heap full of
+                // payloads, and the bodies stay where recovery found them.
+                queue.enqueue(toMessage(put).at(location).withoutBody());
                 putSequence.put(put.messageId(), sequence);
                 if (put.deliveryKey() != null) {
                     // Rebuilt from the record that created it, which is what makes the answer to
@@ -551,7 +586,7 @@ public final class QueueManager implements AutoCloseable {
             }
             case LogRecord.Ack ack -> {
                 MessageQueue queue = queues.get(ack.queue());
-                putSequence.remove(ack.messageId());
+                unpin(ack.messageId());
                 // discard, not remove: the message has left the queue for good, and counting it
                 // keeps totalEnqueued - totalAcknowledged — the figure an operator reads as "still
                 // outstanding" — correct. With the mechanical remove, every recovered or replicated
@@ -581,9 +616,8 @@ public final class QueueManager implements AutoCloseable {
                         queue.remove(m.id());
                         // Re-seated, not newly arrived: replaying the log must not inflate the
                         // arrival count, or the statistics would change across a restart.
-                        queue.requeue(new Message(m.id(), m.queue(), m.priority(), m.persistent(),
-                                m.enqueueTime(), m.expiryTime(), redeliver.redeliveryCount(),
-                                redeliver.abandonedCount(), m.properties(), m.bodyNoCopy()));
+                        queue.requeue(m.withCounts(
+                                redeliver.redeliveryCount(), redeliver.abandonedCount()));
                     }
                 }
             }
@@ -669,7 +703,7 @@ public final class QueueManager implements AutoCloseable {
                 log.append(new LogRecord.QueuePurge(name));
                 log.sync();
             }
-            queue.clear().forEach(putSequence::remove);
+            queue.clear().forEach(this::unpin);
             LOG.log(Level.INFO, () -> "purged " + depth + " message(s) from " + name);
             return depth;
         }
@@ -704,7 +738,7 @@ public final class QueueManager implements AutoCloseable {
                 log.append(new LogRecord.QueueDelete(name));
                 log.sync();
             }
-            queue.clear().forEach(putSequence::remove);
+            queue.clear().forEach(this::unpin);
             queues.remove(name);
             LOG.log(Level.INFO, () -> "deleted queue " + name + " and " + depth + " message(s)");
             return depth;
@@ -797,8 +831,14 @@ public final class QueueManager implements AutoCloseable {
             if (options.txnId() != LogRecord.AUTOCOMMIT) {
                 Transaction transaction = transactions.require(options.txnId());
                 if (queue.config().persistent()) {
-                    long txnSequence =
-                            log.append(toPutRecord(transaction.id(), message, options.deliveryKey()));
+                    WriteAheadLog.Location written = log.appendLocating(
+                            toPutRecord(transaction.id(), message, options.deliveryKey()));
+                    long txnSequence = written.sequence();
+                    // The body is in the log from here on, even though the message is not yet on a
+                    // queue. A transaction holding a thousand large puts open used to hold a
+                    // thousand bodies with it.
+                    bodies.offer(message.id(), message.bodyNoCopy());
+                    message = message.at(written).withoutBody();
                     transaction.markLogged();
                     noteTransactionRecord(transaction.id(), txnSequence);
                     // Pinned from the moment it is logged, not from the commit: until the
@@ -840,8 +880,15 @@ public final class QueueManager implements AutoCloseable {
                 return message.id();
             }
 
-            sequence = log.append(toPutRecord(LogRecord.AUTOCOMMIT, message, options.deliveryKey()));
+            WriteAheadLog.Location written =
+                    log.appendLocating(toPutRecord(LogRecord.AUTOCOMMIT, message, options.deliveryKey()));
+            sequence = written.sequence();
             putSequence.put(message.id(), sequence);
+            // The body is now in the log, so the queue does not need to hold one. Offered to the
+            // cache on the way past, because a message put now is usually taken in a moment and
+            // reading it back off the disk to answer that would be work for nothing.
+            bodies.offer(message.id(), message.bodyNoCopy());
+            message = message.at(written).withoutBody();
             logged = queue;
             logWritesInFlight++;
         }
@@ -856,7 +903,7 @@ public final class QueueManager implements AutoCloseable {
                 // deliver this message after all. That is at-least-once, and a failed put has always
                 // meant "it may or may not have happened" -- but this broker will not hand out a
                 // message it could not confirm, so in memory it did not happen.
-                putSequence.remove(message.id());
+                unpin(message.id());
                 finishLogWrite();
             }
             throw e;
@@ -876,7 +923,7 @@ public final class QueueManager implements AutoCloseable {
                     // forced. Replay sees the delete record after the put and ends with the message
                     // gone, so this ends the same way: a queue that merely shares a name is not the
                     // queue this message was accepted for.
-                    putSequence.remove(message.id());
+                    unpin(message.id());
                 }
             } finally {
                 finishLogWrite();
@@ -945,6 +992,7 @@ public final class QueueManager implements AutoCloseable {
      * @return the message, or empty if the queue has nothing ready
      */
     public Optional<Message> get(String queueName) throws IOException {
+        Optional<Message> taken;
         synchronized (lock) {
             requireOpen();
             requireLeader("deliver a message");
@@ -952,8 +1000,53 @@ public final class QueueManager implements AutoCloseable {
             long now = clock.millis();
             discardExpired(queue, now);
             reclaimLapsedLeases(queue, now);
-            return queue.poll(now, queue.config().visibilityTimeoutMillis());
+            taken = queue.poll(now, queue.config().visibilityTimeoutMillis());
+            if (taken.isEmpty() || taken.get().hasResidentBody()) {
+                return taken;
+            }
+            byte[] cached = bodies.get(taken.get().id());
+            if (cached != null) {
+                return Optional.of(taken.get().withBody(cached));
+            }
         }
+        // The read happens with the lock released. It is the one place a delivery touches the disk,
+        // and holding the broker's single lock across it would put every put and every other get
+        // behind it. Safe to do outside: the message is in flight, so nothing else can take it, and
+        // the segment its body sits in is pinned for as long as the message is unacknowledged.
+        return Optional.of(materialise(taken.get()));
+    }
+
+    /**
+     * Reads a message's body back from the log record that already holds it.
+     *
+     * <p>The counterpart of leaving it there. A message is handed out whole or not at all, so every
+     * path that gives a {@link Message} to a caller comes through here when the body is not in hand.
+     *
+     * @throws CorruptLogException if the record is no longer the one the message points at, which is
+     *                             damage rather than an ordinary miss -- recovery read this frame
+     */
+    private Message materialise(Message message) throws IOException {
+        if (message.hasResidentBody()) {
+            return message;
+        }
+        byte[] encoded = log.readEncodedAt(message.bodyLocation());
+        LogRecord record = RecordCodec.decode(encoded, 0, encoded.length);
+        // Defence in depth, and deliberately not covered by a test: no test can reach it without
+        // building a Message that points at another message's record, which nothing outside this
+        // class can do. The frame's own length and checksum are what catch a locator gone wrong in
+        // practice (LogSegment.readEncodedAt, pinned by LogSegmentTest); this catches the one case
+        // those cannot -- a locator that names a different, perfectly valid put. Delivering another
+        // message's body under this message's id would be a silent corruption, so it is worth a
+        // comparison even with no failing test to show for it.
+        if (!(record instanceof LogRecord.Put put) || put.messageId() != message.id()) {
+            throw new CorruptLogException("the log record at " + message.bodyLocation()
+                    + " is not the put of message " + message.id() + " but " + record);
+        }
+        byte[] body = put.body();
+        synchronized (lock) {
+            bodies.offer(message.id(), body);
+        }
+        return message.withBody(body);
     }
 
     /**
@@ -984,7 +1077,7 @@ public final class QueueManager implements AutoCloseable {
                 }
                 if (!queue.config().persistent()) {
                     queue.acknowledge(messageId);
-                    putSequence.remove(messageId);
+                    unpin(messageId);
                     return true;
                 }
                 // Logged and forced before the message leaves memory. The reverse order would let a
@@ -1028,7 +1121,7 @@ public final class QueueManager implements AutoCloseable {
                 if (queue != null) {
                     queue.discard(messageId);
                 }
-                putSequence.remove(messageId);
+                unpin(messageId);
             } finally {
                 finishLogWrite();
             }
@@ -1105,15 +1198,51 @@ public final class QueueManager implements AutoCloseable {
      *
      * @return the message exactly as it was first delivered, or empty if it is no longer being held
      */
-    public Optional<Message> resumeDelivery(String queueName, long messageId) {
+    public Optional<Message> resumeDelivery(String queueName, long messageId) throws IOException {
+        Optional<Message> resumed;
         synchronized (lock) {
             requireOpen();
             MessageQueue queue = queues.get(queueName);
             if (queue == null) {
                 return Optional.empty();
             }
-            return queue.resumeSuspended(messageId, clock.millis(),
+            resumed = queue.resumeSuspended(messageId, clock.millis(),
                     queue.config().visibilityTimeout().toMillis());
+            if (resumed.isEmpty() || resumed.get().hasResidentBody()) {
+                return resumed;
+            }
+            byte[] cached = bodies.get(resumed.get().id());
+            if (cached != null) {
+                return Optional.of(resumed.get().withBody(cached));
+            }
+        }
+        return Optional.of(materialise(resumed.get()));
+    }
+
+    /**
+     * What the body cache is holding and how well it is working.
+     *
+     * <p>Worth looking at for one reason: {@code misses} is the count of deliveries that went to the
+     * disk for a body. On a queue that drains it should be near zero, and a broker where it is not
+     * is one whose backlog has outgrown the cache -- which is the condition this design is meant to
+     * survive rather than prevent, but is still the thing an operator would want to know.
+     *
+     * @param bytes     bodies held, in bytes
+     * @param maxBytes  the budget they are held against
+     * @param count     how many bodies
+     * @param hits      deliveries answered from memory
+     * @param misses    deliveries that read the log
+     * @param evictions bodies dropped to stay inside the budget
+     */
+    public record BodyCacheStats(long bytes, long maxBytes, int count, long hits, long misses,
+                                 long evictions) {
+    }
+
+    /** See {@link BodyCacheStats}. */
+    public BodyCacheStats bodyCacheStats() {
+        synchronized (lock) {
+            return new BodyCacheStats(bodies.bytes(), bodies.maxBytes(), bodies.size(),
+                    bodies.hits(), bodies.misses(), bodies.evictions());
         }
     }
 
@@ -1391,7 +1520,7 @@ public final class QueueManager implements AutoCloseable {
             if (queue != null) {
                 queue.discard(ack.messageId());
             }
-            putSequence.remove(ack.messageId());
+            unpin(ack.messageId());
         }
 
         transaction.markCommitted();
@@ -1417,7 +1546,7 @@ public final class QueueManager implements AutoCloseable {
             for (Message message : transaction.pendingPuts()) {
                 // Discarded, so its put record pins nothing. The record stays in the log until the
                 // segment goes, where replay will drop it for want of a commit.
-                putSequence.remove(message.id());
+                unpin(message.id());
             }
             for (Transaction.PendingAck ack : transaction.pendingAcks()) {
                 MessageQueue queue = queues.get(ack.queue());
@@ -1622,7 +1751,7 @@ public final class QueueManager implements AutoCloseable {
                 log.append(new LogRecord.Ack(LogRecord.AUTOCOMMIT, queue.name(), message.id()));
                 log.sync();
             }
-            putSequence.remove(message.id());
+            unpin(message.id());
         }
     }
 
@@ -1699,7 +1828,7 @@ public final class QueueManager implements AutoCloseable {
                 log.sync();
             }
             source.discard(message.id());
-            putSequence.remove(message.id());
+            unpin(message.id());
             return;
         }
 
@@ -1710,7 +1839,11 @@ public final class QueueManager implements AutoCloseable {
                     Integer.MAX_VALUE, null, QueueConfig.DEFAULT_VISIBILITY_TIMEOUT));
         }
 
-        Message dead = message.movedTo(dlqName);
+        // Read back before it is written again. A message on its way to the dead letter queue is
+        // one whose body has usually been in the log for a while, and the move writes a new record
+        // under the new queue's name -- so this is the one path that has to hold the body to do its
+        // work. It is also the rarest, which is why it may pay for the read.
+        Message dead = materialise(message).movedTo(dlqName);
         boolean logged = source.config().persistent() || dlq.config().persistent();
 
         if (logged) {
@@ -1720,9 +1853,13 @@ public final class QueueManager implements AutoCloseable {
             }
             // The message keeps its id across the move, so this overwrites the pin rather than
             // adding one: what has to survive now is the arrival on the dead letter queue.
-            putSequence.remove(message.id());
+            unpin(message.id());
             if (dlq.config().persistent()) {
-                putSequence.put(dead.id(), log.append(toPutRecord(internalTxn, dead)));
+                WriteAheadLog.Location written = log.appendLocating(toPutRecord(internalTxn, dead));
+                putSequence.put(dead.id(), written.sequence());
+                // Pointed at the new record, not the old one: the old put is being acknowledged
+                // away in this same transaction, and may be pruned the moment it is.
+                dead = dead.at(written).withoutBody();
             }
             log.append(new LogRecord.TxnCommit(internalTxn));
             log.sync();
@@ -1733,6 +1870,23 @@ public final class QueueManager implements AutoCloseable {
     }
 
     // ----------------------------------------------------------------------------------------
+
+    /**
+     * Forgets everything this broker was keeping for a message that has gone.
+     *
+     * <p>The pin against pruning and the cached body end together, because they answer the same
+     * question from opposite sides: the pin says the log record must survive while the message
+     * might still be read, and the cached body is that read made cheap. A message that has been
+     * acknowledged, purged, deleted or moved will not be read again.
+     *
+     * <p>One method rather than two calls at fourteen sites, so that the two cannot drift apart. A
+     * stale pin is an unprunable log; a stale body is the cache's budget spent on messages that no
+     * longer exist, which on a queue that drains quickly is most of it.
+     */
+    private void unpin(long messageId) {
+        putSequence.remove(messageId);
+        bodies.forget(messageId);
+    }
 
     private MessageQueue requireQueue(String name) {
         MessageQueue queue = queues.get(name);
@@ -2099,17 +2253,19 @@ public final class QueueManager implements AutoCloseable {
             // Decoded first, so a batch with an unreadable record in it is refused before any of it
             // is written. A half-applied batch would leave this replica's log ending mid-transaction
             // with no way to say so.
-            List<Logged> decoded = new ArrayList<>(records.size());
-            long sequence = expected;
+            List<LogRecord> decoded = new ArrayList<>(records.size());
             for (byte[] encoded : records) {
-                decoded.add(new Logged(sequence++, RecordCodec.decode(encoded, 0, encoded.length)));
+                decoded.add(RecordCodec.decode(encoded, 0, encoded.length));
             }
+            // Where each record landed in *this* log, learned as it is written. A replica's messages
+            // live in its own segments at its own offsets; the leader's are no use to it.
+            List<WriteAheadLog.Location> written = new ArrayList<>(records.size());
             for (byte[] encoded : records) {
-                log.appendEncoded(encoded);
+                written.add(log.appendEncodedLocating(encoded));
             }
             log.sync();
-            for (Logged logged : decoded) {
-                applyLogRecord(logged.sequence(), logged.record());
+            for (int i = 0; i < decoded.size(); i++) {
+                applyLogRecord(written.get(i), decoded.get(i));
             }
             nextMessageId = Math.max(nextMessageId, counters[2] + 1);
             transactions.resumeAfter(highestTxnId);
@@ -2225,21 +2381,12 @@ public final class QueueManager implements AutoCloseable {
             highestTxnId = 0;
             nextMessageId = 1;
 
-            long replayed = 0;
-            // From the oldest sequence still on disk, not from zero: a log that has been pruned no
-            // longer starts at zero, and numbering its surviving records from zero would file every
-            // message under the wrong log position.
-            long at = log.oldestSequence();
-            while (at < log.nextSequence()) {
-                List<byte[]> batch = log.readEncodedFrom(at, 1024, 8 * 1024 * 1024);
-                if (batch.isEmpty()) {
-                    break;
-                }
-                for (byte[] encoded : batch) {
-                    applyLogRecord(at++, RecordCodec.decode(encoded, 0, encoded.length));
-                    replayed++;
-                }
-            }
+            // Replayed through the log rather than read back in batches, so that every rebuilt
+            // message learns where its body actually sits. Reading encoded records by sequence says
+            // what they are but not where they are, and a message whose body stays in the log needs
+            // both. This also gets the oldest sequence right for free on a pruned log, which
+            // numbering a batch from zero did not.
+            long replayed = log.replayAll(this::applyLogRecord);
             nextMessageId = Math.max(nextMessageId, counters[2] + 1);
             transactions.resumeAfter(highestTxnId);
             long finalReplayed = replayed;

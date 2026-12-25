@@ -1,6 +1,7 @@
 package com.infymq.server;
 
 import com.infymq.core.QueueManager;
+import com.infymq.core.queue.BodyCache;
 import com.infymq.core.wal.SyncPolicy;
 import com.infymq.core.wal.WriteAheadLog;
 import com.infymq.protocol.Protocol;
@@ -68,6 +69,7 @@ public final class Launcher {
         boolean allowPasswordsOverPlaintext = false;
         Duration prunePeriod = ServerConfig.DEFAULT_PRUNE_PERIOD;
         int brokerThreads = ServerConfig.defaultBrokerThreads();
+        long bodyCacheBytes = BodyCache.DEFAULT_MAX_BYTES;
         String role = null;
         String brokerId = null;
         String leaderAddress = null;
@@ -101,6 +103,8 @@ public final class Launcher {
                         parsePrunePeriod(requireValue(args, ++i, flag));
                 case "--broker-threads" -> brokerThreads =
                         Integer.parseInt(requireValue(args, ++i, flag));
+                case "--body-cache" -> bodyCacheBytes =
+                        parseBodyCacheBytes(requireValue(args, ++i, flag));
                 case "--role" -> role = requireValue(args, ++i, flag);
                 case "--broker-id" -> brokerId = requireValue(args, ++i, flag);
                 case "--leader" -> leaderAddress = requireValue(args, ++i, flag);
@@ -143,7 +147,7 @@ public final class Launcher {
         }
 
         QueueManager manager = QueueManager.open(dataDirectory, walConfig, Clock.systemUTC(),
-                replication.role());
+                replication.role(), bodyCacheBytes);
         QueueManager.RecoveryReport report = manager.recoveryReport();
         System.out.println("recovered " + report.messagesRecovered() + " message(s) across "
                 + report.queuesRecovered() + " queue(s) from " + report.recordsReplayed() + " log record(s)");
@@ -441,7 +445,23 @@ public final class Launcher {
      * {@code off} is spelled out rather than being written as {@code 0}: turning automatic disk
      * reclamation off should look deliberate in a start-up script.
      */
-    private static Duration parsePrunePeriod(String value) {
+    static long parseBodyCacheBytes(String value) {
+        long megabytes;
+        try {
+            megabytes = Long.parseLong(value.strip());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                    "--body-cache takes a number of megabytes, not '" + value + "'");
+        }
+        if (megabytes < 0) {
+            throw new IllegalArgumentException(
+                    "--body-cache cannot be negative; 0 disables the cache, which is slower and "
+                            + "just as safe, because the bodies are read back from the log either way");
+        }
+        return megabytes * 1024 * 1024;
+    }
+
+    static Duration parsePrunePeriod(String value) {
         if (value.equalsIgnoreCase("off")) {
             return Duration.ZERO;
         }
@@ -479,6 +499,12 @@ public final class Launcher {
                                   block on fsync (default: 4x cores, 16 to 64). This is
                                   also how many writes can share one disk flush, so it
                                   bounds write throughput; raise it before anything else.
+                  --body-cache MB how much heap to spend caching message bodies, or 0
+                                  (default: 64). A persistent message's body lives in
+                                  the log, not in the queue, and is read back on
+                                  delivery; this only decides how often that read is
+                                  avoided. It is not a correctness setting: 0 is slower
+                                  and just as safe.
                   --help          this message
 
                 Security. --users and --policy go together; neither alone is a

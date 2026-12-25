@@ -178,6 +178,29 @@ class ControlPlaneTest {
     }
 
     @Test
+    @DisplayName("an operator can see what the body cache is doing, because a miss is a disk read")
+    void brokerInfoReportsTheBodyCache() {
+        put("one");
+
+        Response.BrokerInfo beforeDelivery = assertInstanceOf(Response.BrokerInfo.class,
+                handler.handle(session, new Command.BrokerInfo()));
+        assertTrue(beforeDelivery.bodyCacheMaxBytes() > 0,
+                "the broker must report the budget it is actually running with");
+        assertEquals(0, beforeDelivery.bodyCacheMisses(), "nothing has been delivered yet");
+
+        // The body is in the cache from the put, so delivering it must not cost a read. That is the
+        // ordinary case, and it is the one whose hit rate an operator reads to tell a healthy broker
+        // from one that has started paging on every delivery.
+        assertInstanceOf(Response.Delivered.class,
+                handler.handle(session, Command.Get.immediate(ORDERS)));
+
+        Response.BrokerInfo afterDelivery = assertInstanceOf(Response.BrokerInfo.class,
+                handler.handle(session, new Command.BrokerInfo()));
+        assertEquals(0, afterDelivery.bodyCacheMisses(),
+                "a message put and taken straight back must not have gone to the disk");
+    }
+
+    @Test
     @DisplayName("pruning over the wire reports the same numbers the core does")
     void pruneReportsItsResult() {
         put("acknowledged");

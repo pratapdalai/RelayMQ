@@ -64,8 +64,15 @@ public final class Protocol {
      * the same thing for the native protocol. A new code, so a version 9 client still works, but
      * bumped for the reason version 4 was: a tool needs to know at the handshake whether the broker
      * it is pointed at can take the command, not partway through.
+     *
+     * <p>Version 11 added four body-cache counters to {@code BrokerInfo}. A persistent message's
+     * body now lives in the log rather than in the queue and is read back on delivery, so a broker
+     * can be doing a disk read per message with nothing in its statistics to say so. Fields added to
+     * an existing payload, and in the middle of it, so this is a bump for the same reason version 8
+     * was: a version 10 client reading a version 11 {@code BrokerInfo} would read the cache's byte
+     * count where it expects a flag and report nonsense rather than nothing.
      */
-    public static final int VERSION = 10;
+    public static final int VERSION = 11;
 
     /**
      * What a client asks for when it has no opinion about unanswered deliveries.

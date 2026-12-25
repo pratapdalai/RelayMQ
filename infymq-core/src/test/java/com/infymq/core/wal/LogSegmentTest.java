@@ -35,10 +35,70 @@ class LogSegmentTest {
                 1_700_000_000_000L, LogRecord.AUTOCOMMIT, 0, Map.of("k", "v"), body.getBytes());
     }
 
+    @Test
+    @DisplayName("a record is read back from the offset the append reported")
+    void readsARecordAtItsOffset() throws Exception {
+        Path path = tempDir.resolve("log-0.seg");
+        long secondOffset;
+        int secondLength;
+        try (LogSegment segment = LogSegment.createOrOpen(path, 0)) {
+            segment.append(RecordCodec.encode(put(1, "first")));
+            byte[] encoded = RecordCodec.encode(put(2, "second"));
+            secondOffset = segment.append(encoded);
+            secondLength = encoded.length;
+            segment.flush();
+        }
+
+        byte[] read = LogSegment.readEncodedAt(path, secondOffset, secondLength);
+
+        LogRecord.Put decoded = assertInstanceOf(LogRecord.Put.class,
+                RecordCodec.decode(read, 0, read.length));
+        assertEquals(2, decoded.messageId(), "the offset must name the record it was reported for");
+        assertEquals("second", new String(decoded.body()));
+    }
+
+    @Test
+    @DisplayName("an offset that does not name the expected record is refused, not decoded")
+    void refusesAnOffsetThatNamesSomethingElse() throws Exception {
+        Path path = tempDir.resolve("log-0.seg");
+        long firstOffset;
+        int firstLength;
+        try (LogSegment segment = LogSegment.createOrOpen(path, 0)) {
+            byte[] encoded = RecordCodec.encode(put(1, "first"));
+            firstOffset = segment.append(encoded);
+            firstLength = encoded.length;
+            segment.append(RecordCodec.encode(put(2, "second")));
+            segment.flush();
+        }
+
+        // The length the caller recorded is the cheap half of the check and it fires first: a
+        // frame of the wrong size at this offset means the offset is not this record's, which is
+        // what naming the wrong segment looks like from here. Decoding whatever is there and
+        // handing back its bytes would be the quiet failure this exists to prevent.
+        assertThrows(CorruptLogException.class,
+                () -> LogSegment.readEncodedAt(path, firstOffset, firstLength + 1));
+        assertThrows(CorruptLogException.class,
+                () -> LogSegment.readEncodedAt(path, firstOffset + 1, firstLength));
+    }
+
+    @Test
+    @DisplayName("an offset outside the file is refused rather than read")
+    void refusesAnOffsetOutsideTheFile() throws Exception {
+        Path path = tempDir.resolve("log-0.seg");
+        try (LogSegment segment = LogSegment.createOrOpen(path, 0)) {
+            segment.append(RecordCodec.encode(put(1, "only")));
+            segment.flush();
+        }
+        long size = Files.size(path);
+
+        assertThrows(CorruptLogException.class, () -> LogSegment.readEncodedAt(path, size, 16));
+        assertThrows(CorruptLogException.class, () -> LogSegment.readEncodedAt(path, 0, 16));
+    }
+
     private List<LogRecord> replayAll(Path path) throws IOException {
         List<LogRecord> records = new ArrayList<>();
         try (LogSegment segment = LogSegment.createOrOpen(path, 0)) {
-            segment.replay((sequence, record) -> records.add(record));
+            segment.replay((location, record) -> records.add(record));
         }
         return records;
     }
@@ -46,7 +106,7 @@ class LogSegmentTest {
     private Path writeThreeRecords() throws IOException {
         Path path = tempDir.resolve("seg.seg");
         try (LogSegment segment = LogSegment.createOrOpen(path, 0)) {
-            segment.replay((sequence, record) -> { });
+            segment.replay((location, record) -> { });
             segment.append(RecordCodec.encode(put(1, "one")));
             segment.append(RecordCodec.encode(put(2, "two")));
             segment.append(RecordCodec.encode(put(3, "three")));
@@ -139,7 +199,7 @@ class LogSegmentTest {
         Path path = writeThreeRecords();
 
         try (LogSegment segment = LogSegment.createOrOpen(path, 0)) {
-            segment.replay((sequence, record) -> { });
+            segment.replay((location, record) -> { });
             segment.append(RecordCodec.encode(put(4, "four")));
             segment.force();
         }

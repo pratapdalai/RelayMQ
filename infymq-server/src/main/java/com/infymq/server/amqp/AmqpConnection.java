@@ -714,7 +714,7 @@ public final class AmqpConnection {
 
         // -- links -------------------------------------------------------------------------
 
-        void onAttach(Performative.Attach attach) {
+        void onAttach(Performative.Attach attach) throws IOException {
             long handle = attach.handle() == null ? 0 : attach.handle().longValue();
             if (links.containsKey(handle)) {
                 closeWithError(AmqpError.of(AmqpError.NOT_ALLOWED,
@@ -934,7 +934,7 @@ public final class AmqpConnection {
          * and the message is back on the queue, so saying otherwise would have the client wait for a
          * delivery that is already somebody else's.
          */
-        private Map<Object, Object> resumeHeldDeliveries(LinkState link) {
+        private Map<Object, Object> resumeHeldDeliveries(LinkState link) throws IOException {
             List<AmqpLinkRegistry.HeldDelivery> kept = suspendedLinks.resume(
                     new AmqpLinkRegistry.LinkId(containerId, link.name), System.currentTimeMillis());
             if (kept.isEmpty()) {

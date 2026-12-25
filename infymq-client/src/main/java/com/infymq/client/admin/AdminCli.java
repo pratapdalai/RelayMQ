@@ -213,6 +213,10 @@ public final class AdminCli {
                     "nextLogSequence", Json.number(info.nextLogSequence()),
                     "liveMessages", Json.number(info.liveMessages()),
                     "unsettledDeliveries", Json.number(info.unsettledDeliveries()),
+                    "bodyCacheBytes", Json.number(info.bodyCacheBytes()),
+                    "bodyCacheMaxBytes", Json.number(info.bodyCacheMaxBytes()),
+                    "bodyCacheHits", Json.number(info.bodyCacheHits()),
+                    "bodyCacheMisses", Json.number(info.bodyCacheMisses()),
                     "encrypted", Json.bool(info.encrypted()),
                     "authenticationRequired", Json.bool(info.authenticationRequired())));
             return;
@@ -232,6 +236,9 @@ public final class AdminCli {
         table.row("live messages", Long.toString(info.liveMessages()));
         table.row("claimed deliveries", Integer.toString(info.unsettledDeliveries()));
         table.row("redundant log", Math.round(info.redundantFraction() * 100) + "%");
+        table.row("body cache", humanBytes(info.bodyCacheBytes())
+                + " of " + humanBytes(info.bodyCacheMaxBytes()));
+        table.row("body cache hit rate", Math.round(info.bodyCacheHitRate() * 100) + "%");
         table.row("connection", info.encrypted() ? "TLS" : "plaintext");
         table.row("authentication", info.authenticationRequired() ? "required" : "none");
         table.print(out);

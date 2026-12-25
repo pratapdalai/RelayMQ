@@ -2,7 +2,7 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 14** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 16** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
 administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
@@ -14,8 +14,10 @@ it, commit through it, resend a message after a failure without creating a secon
 consumer that asks — reconnect to find its own unfinished deliveries waiting rather than handed to
 somebody else. A returned delivery is counted against the consumer that returned it only when that
 consumer said it failed, so a dropped prefetch no longer walks a thousand untouched messages towards
-a dead letter queue. Explicit promotion is still there for the deployments that want
-a fencing agent to decide instead. It is not wire-compatible with IBM MQ and does not try to be.
+a dead letter queue. A persistent message's body lives in the log rather than in the heap, so a
+backlog is bounded by the disk and not by the broker's memory: 192 MiB of messages go through a
+64 MiB heap, and a broker restarting over that backlog reads none of it. Explicit promotion is still
+there for the deployments that want a fencing agent to decide instead. It is not wire-compatible with IBM MQ and does not try to be.
 
 ## What it guarantees today
 
@@ -175,6 +177,90 @@ buried default:
 | `INTERVAL` | yes                  | bounded loss        | where producers can replay |
 | `NEVER`    | yes                  | no                  | tests and non-persistent queues |
 
+### The log is the message store
+
+A persistent message's body is written to the log before the queue ever sees it. Holding it in the
+queue as well is storing it twice and bounding the broker by its heap for the privilege, so the queue
+does not: an enqueued persistent message carries a `Location` — segment, offset, length — and no
+body at all.
+
+```
+Put ─► log record ─────────────────────────────► segment file, on disk
+         │                                            ▲
+         └─► queue entry { id, priority, …, Location }┘  read on delivery
+                            ▲
+                            └─ BodyCache: id → bytes, bounded, LRU, pure accelerator
+```
+
+Three properties make that safe:
+
+- **A locator stays valid for as long as the record does.** Pruning drops whole segments and
+  `truncateFromSequence` only cuts a tail, so a surviving record never moves. The one way to
+  invalidate a locator is to delete its segment, and `putSequence` already pins the segment of every
+  message the broker still owes somebody — that pin existed for claimed deliveries before this
+  milestone needed it.
+- **The segment is named in the locator, not looked up.** Mapping a sequence to a segment means
+  listing the directory, which is fine once per replica fetch and indefensible once per delivery.
+- **The cache is never load-bearing.** `BodyCache` is a bounded access-ordered map in front of the
+  log, holding 64 MiB by default — `--body-cache MB` sets it, and `--body-cache 0` switches it off —
+  and refusing any body larger than an eighth of whatever that budget is. Run it at zero and the
+  broker is slower and just as safe. A message is forgotten from it at exactly the
+  point its pin is dropped, which is one method — nothing else counts bytes, because a byte counter
+  threaded through every queue mutation is the thing that drifts.
+
+Every body read back is checked against the frame's CRC32C and against the record's own message id
+before it is handed out. Recovery reads each frame once at startup; delivery is where bit rot in a
+long-lived segment would otherwise arrive at a consumer unnoticed. The id check is the stricter of
+the two — it asks whether this offset really names the record the caller thinks it does — and it
+costs a comparison.
+
+The read happens **outside** the broker lock. The message is already in flight by then, so nothing
+else can take it and its segment cannot be pruned; the alternative is a disk read holding the lock
+that every other operation wants.
+
+What this does not do: properties are still held in memory, and a non-persistent queue still holds
+its own bodies — there is nowhere to page them to, which is what non-persistent means.
+
+#### Measured, not asserted
+
+A unit test can prove the bodies are not in the queue. It cannot prove the broker survives a backlog
+that does not fit, because a test runs in whatever heap the build gives it. So the measurement is a
+separate process with the heap set deliberately too small: 1,536 messages of 128 KiB — **192 MiB of
+bodies in a 64 MiB heap**, with a 16 MiB cache.
+
+```
+HEAP 64 MiB, BODIES 192 MiB (1536 x 128 KiB)
+  put 250, heap in use 30 MiB, depth 250
+  put 750, heap in use 36 MiB, depth 750
+  put 1250, heap in use 40 MiB, depth 1250
+  put 1536, heap in use 43 MiB
+PUT     1536 messages in 1039 ms, cache evictions=1408
+DRAINED 1536 messages in 1028 ms, every body byte-identical
+CACHE   hits=127, misses=1409
+QUEUE   depth=0, totalEnqueued=1536, totalAcknowledged=1536
+```
+
+Heap in use never passes 46 MiB against 192 MiB of messages, and every body comes back byte for byte.
+The cache statistics are the part worth reading: 1,408 evictions during the puts, because 16 MiB of
+cache cannot hold 192 MiB of backlog, and then **127 hits against 1,409 misses** on the drain. A
+backlog is the case the cache is worst at by construction — it holds the newest bodies and a queue
+drains oldest first — so almost every delivery went to the disk for its body. That is the design
+working, not failing: the pathological case pays a read, and the ordinary case
+(`theOrdinaryCaseStaysInMemory`) pays nothing.
+
+The second half is a restart, which is where the old behaviour was worst: recovery used to read
+every body into the heap to rebuild the queue.
+
+```
+RECOVERED depth 1536, heap in use 29 MiB, cache bytes=0, count=0
+DRAINED   1536 messages in 1060 ms, every body byte-identical
+CACHE     hits=0, misses=1536
+```
+
+A broker that reopens over a 192 MiB backlog uses 29 MiB doing it, and the cache is **empty** —
+recovery rebuilt 1,536 queue entries without reading a single body. All 1,536 were then read on
+demand, each verified against its frame's checksum, each byte-identical.
+
 ## Wire protocol
 
 A framed, versioned binary protocol of INFYMQ's own. Own protocol first so the format is ours to
@@ -192,6 +278,12 @@ The length prefix comes first so a reader can frame the stream without understan
 — which is what lets the version be negotiated *inside* the protocol rather than outside it.
 Response codes have the high bit set, so a captured frame is obviously a request or an answer.
 `correlationId` carries no meaning for the server; it exists so a client can pipeline.
+
+The version is **11**. It is bumped whenever a payload changes shape, not only when a command is
+added, because a client that reads a new field as an old one reports numbers that are wrong rather
+than missing — which is worse than failing at the handshake. Version 11 added the body-cache
+counters to `BrokerInfo`, version 10 the `Release` command, and version 9 split a delivery's
+redelivery count in two; `Protocol.VERSION` carries the full history.
 
 | Command | Answer |
 |---|---|
@@ -262,6 +354,12 @@ reason the default is four times the core count rather than the core count: thes
 disk, they do not compute. `--broker-threads` sets it. See [Throughput](#throughput) for what it is
 worth in messages a second.
 
+Since milestone 16 a `Get` can wait on the disk too, when the message's body is no longer cached —
+see [The log is the message store](#the-log-is-the-message-store). It is a read of a known offset
+and length rather than an `fsync`, so it is far cheaper than a put's wait, and it happens with the
+broker lock released; but it is a broker thread blocked on a disk, and on a deep backlog being
+drained it happens on nearly every delivery. The pool is the knob for that as well.
+
 That pinning is why **nothing in the broker may wait by blocking**. A request that blocks its thread
 also stalls every other connection pinned to the same one, and the two places that have to wait — a
 consumer's long-polling `Get`, and a replica's parked fetch — therefore register a callback and
@@ -292,6 +390,9 @@ java -cp "infymq-server/target/classes:infymq-protocol/target/classes:infymq-cor
   --broker-threads N       threads running queue work, which block on fsync
                   (default: 4x cores, 16 to 64). Also how many writes can
                   share one disk flush, so it bounds write throughput
+  --body-cache MB heap spent caching message bodies, or 0 (default: 64).
+                  Not a correctness setting: a persistent body is read
+                  back from the log, and 0 is slower and just as safe
 
   --broker-id ID  this broker's name, as replicas are counted by
   --peer ID@HOST:PORT       a member of the cluster, repeated once per
@@ -1229,6 +1330,13 @@ that composes with a secret store.
 `get` returns the message to the queue unless you pass `--ack`. Looking at a queue should not hide a
 message from its real consumer for a visibility timeout.
 
+`info` reports the **body cache** — how much of its budget is in use, and the hit rate — because
+since milestone 16 a delivery whose body is not cached is a disk read, and a broker that has started
+paying for one on every delivery would otherwise look identical to one that is not. The rate is
+expected to be low while a deep backlog drains, since the cache holds the newest bodies and a queue
+drains oldest first; it is worth a look on a queue that is *not* deep. See [The log is the message
+store](#the-log-is-the-message-store).
+
 ### Broker-wide permissions
 
 Pruning the log and reloading the user file belong to no queue, but the policy language is written
@@ -1737,7 +1845,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 622 tests
+mvn test        # 651 tests
 mvn package
 ```
 
@@ -1764,7 +1872,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-622 tests, with the weight on the failure cases rather than the happy path. Every suite above
+651 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -1775,7 +1883,9 @@ written to agree with. Two suites go further and run somebody else's client agai
 | `RecordCodecTest` | round-trips, non-ASCII text, bodies past the 64 KiB `writeUTF` ceiling, unknown record types, a delivery claim surviving the encoding, and a put written *before* claims existed still reading — so an upgrade is not a migration |
 | `HeldDeliveryTest` | the core half of waiting for a consumer: a held delivery offered to nobody else and not reclaimed while its hold runs, resumed as the very same message with a fresh lease, still acknowledgeable, refused for anything not in flight, and — the case that carries the design — a hold that runs out taking the ordinary lapsed-lease path, backout count and dead-letter queue included, plus a restart proving it was never durable |
 | `ClaimedDeliveryTest` | the producer's half of exactly-once: a resend answered rather than stored, a different tag being a different message, a tag reusable once settled, a claim outliving the message it was made for and pinning its log record until it is given up, a bounded index that refuses rather than forgets, a transaction's claims committing and rolling back with it, and — the one that carries the feature — all of it surviving `stopAbruptly()` |
-| `LogSegmentTest` | framing, torn-tail truncation, zero-filled tails, mid-segment corruption, foreign files |
+| `LogSegmentTest` | framing, torn-tail truncation, zero-filled tails, mid-segment corruption, foreign files, and reading one record back by its offset: the right record returned, an offset that names something else refused rather than decoded, an offset past the end refused |
+| `PagedBodyTest` | that the log really is the message store: an enqueued persistent message holding no body, two hundred 64 KiB messages draining correctly against a 1 MiB cache, bodies found in a segment that is no longer the active one, a restart loading none of them, the ordinary drain-at-once case never reading the disk at all, a byte flipped mid-segment under a running broker reported rather than delivered, a dead-lettered message keeping its body and being repointed at its *new* record so the old segment can go, a transactional put paged the same way, a non-persistent queue keeping its own bodies, and a waiting body pinning its segment against a prune |
+| `BodyCacheTest` | the accelerator on its own, where every case is a way of losing track of bytes: the budget held under load, eviction in access order, a body too large to admit refused rather than evicting everything, replacing a body not counting it twice, forgetting releasing exactly what it held, a zero budget holding nothing, and a negative one refused |
 | `QueueManagerTest` | put/get/acknowledge, priority and FIFO ordering, transaction visibility, expiry |
 | `RecoveryTest` | every test kills the broker with `stopAbruptly()` — no clean shutdown, nothing forced on the way out |
 | `LogPruningTest` | the only operation that destroys log records: every test prunes, kills the broker, reopens, and checks what comes back — a live message in the middle of the log, a dead letter target whose define record was dropped, a backout count, an open transaction pinning the log, a prefix-truncated log still readable |
@@ -1784,6 +1894,7 @@ written to agree with. Two suites go further and run somebody else's client agai
 | `RedeliveryTest` | lapsed leases, acknowledgement after a lapse, poison messages, dead-letter atomicity across a crash, arrival counts that a redelivery must not inflate, and the two counts kept apart: twenty lapses not reaching a redelivery limit of two, either limit dead-lettering, and both surviving a restart along with the limit they are measured against |
 | `FrameCodecTest` | every command and response round-tripped, truncated frames, declared lengths that exceed the frame |
 | `CommandHandlerTest` | one command at a time, with no Netty in the way -- including what each way of returning a message costs it (a nack a backout, a release neither count) and who may say it: every settlement refused from a session that was handed the message by nobody, refused again once the lease has lapsed, and refused identically whether the message is held elsewhere or never existed |
+| `LauncherTest` | the two command-line flags that take a number with a unit attached, because a flag read wrongly misconfigures a broker in production rather than failing in a build: megabytes read as megabytes and not overflowing, `--body-cache 0` accepted — the setting that proves the cache is not load-bearing — where `--prune-period 0` is refused in favour of spelling `off`, and every refusal quoting back what was typed |
 | `SessionTest` | what one connection remembers it is holding, tested directly because the broker-wide message id counter means no sequence of commands can present a session with the same id on two queues |
 | `ServerIntegrationTest` | real sockets: ordering per connection, malformed frames, what a disconnect releases |
 | `LongPollTest` | parked requests: delivery on arrival, timeout, disconnect, two consumers on one queue, no leaked waiters |
@@ -1801,8 +1912,8 @@ written to agree with. Two suites go further and run somebody else's client agai
 | `SecurityIntegrationTest` | authentication and authorization through a socket: the connection dropped after a refusal, `NOT_AUTHORIZED` before `UNKNOWN_QUEUE`, filtered listing, the dead-letter injection path, a transaction not widening permissions |
 | `TlsConnectionTest` | real certificates: a wrong authority refused, a hostname the certificate does not cover refused, plaintext refused by a TLS listener, mutual TLS, re-authentication on reconnect |
 | `JmsSecurityTest` | `createConnection(user, password)` end to end, `JMSSecurityException` for both kinds of refusal, a session surviving a refusal |
-| `ControlPlaneTest` | who may send an administrative command: a consumer that cannot purge, `admin:*` that does not grant `$broker`, a queue that cannot be named `$broker`, a refused purge changing nothing, a policy reload taking effect on a live session, and a claimed delivery showing up in the broker's own statistics, because a claim that pins the log and cannot be seen is a support call |
-| `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise -- and costing it nothing to do so, six looks at a message whose limit is two with the dead letter queue still empty afterwards -- a prune that removed nothing explaining why |
+| `ControlPlaneTest` | who may send an administrative command: a consumer that cannot purge, `admin:*` that does not grant `$broker`, a queue that cannot be named `$broker`, a refused purge changing nothing, a policy reload taking effect on a live session, a claimed delivery showing up in the broker's own statistics, because a claim that pins the log and cannot be seen is a support call, and the body cache reported with a put-then-get costing no disk read at all |
+| `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise -- and costing it nothing to do so, six looks at a message whose limit is two with the dead letter queue still empty afterwards -- a prune that removed nothing explaining why, and `info` showing the body cache and its hit rate |
 | `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, a follower refusing every client operation |
 | `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, pruned records refused with instructions, a parked fetch woken by a write, and a write concern satisfied on a broker with **one** broker thread |
 | `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch |
@@ -1845,8 +1956,8 @@ because a list where the specification says array round-trips perfectly through 
 the same mistake twice. Everything after this that claims to interoperate should be built the same
 way — against somebody else's implementation, early.
 
-What is left is no longer a feature list. The two pieces of work that the measurements point at are
-a put that does not hold its broker thread across the force, and a paged message store; both are in
+What is left is no longer a feature list. The one piece of work the measurements still point at is
+a put that does not hold its broker thread across the force; it is in
 [Known limits](#known-limits). Transactions over AMQP, which milestone 10 called out as the one
 absence a user was likely to notice, are done: a coordinator link, `declare` and `discharge` mapped
 onto this broker's own transactions, and an answer for every way a `discharge` can fail to arrive.
@@ -1862,17 +1973,33 @@ dead-lettering work nobody had read. The counts are now two, and only the one a 
 reaches `maxRedelivery`. What is left on the AMQP side is distributed transactions, which are a
 different piece of work again.
 
+Milestone 15 was three small corrections that the previous two turned up, and each one is the same
+shape: a broker that was blaming the wrong party. `infymq-admin get` handed a message back with a
+nack, so browsing spent a message's tolerance for poison — a native `Release` fixed that. A JMS
+session closing handed its untouched messages back by letting their leases lapse, which is correct
+but slow, so it now releases them outright, except the ones a listener actually failed on. And every
+settlement now checks that the session asking is the one holding the lease, refused in words that do
+not say whether the message is held elsewhere or never existed — a consumer should not be able to
+acknowledge another's work, or map the queue by the shape of the refusals.
+
 Milestone 9 was written down as "breaking up the single lock, group commit, and a paged message
 store", and only one of those three turned out to be the work. Group commit is done, measured, and
 described in [Throughput](#throughput). The lock did not need breaking up: with the flush outside it,
 the same code runs at 65,000 to 110,000 puts a second through that lock, which is far above anything
 the wire path delivers — so splitting it now would be effort spent against a number that is not the
-limit, and the measurement is in the repository for whoever disagrees. The paged message store is a
-memory problem rather than a throughput one, and is still outstanding.
+limit, and the measurement is in the repository for whoever disagrees.
 
-Measured against where the time actually goes, the next two things worth doing are a put that does
-not hold its broker thread across the force, which would decouple write concurrency from the thread
-pool, and that paged store. Both are in [Known limits](#known-limits).
+The paged message store was the third of those three, and milestone 16 is it. It turned out not to
+be a cache problem at all: the body of a persistent message is already on the disk, written there
+before the queue sees it, so the work was to stop keeping a second copy rather than to build a
+pager. The queue holds a locator; the body comes back off the log on delivery, checksum and message
+id checked. A bounded cache in front of it means the ordinary drain-immediately case never touches
+the disk, and nothing about correctness depends on that cache existing. See
+[The log is the message store](#the-log-is-the-message-store).
+
+Measured against where the time actually goes, the next thing worth doing is a put that does not
+hold its broker thread across the force, which would decouple write concurrency from the thread
+pool. It is in [Known limits](#known-limits).
 
 Dynamic membership — adding or removing a broker without stopping the cluster — sits outside that
 list on purpose. It needs joint consensus, which is a second decision procedure as subtle as the
@@ -1890,9 +2017,24 @@ restart is a poor answer but it is a correct one.
   on a busy broker. The fix is to make a put register a continuation and return the thread, exactly
   as a long-polling `Get` and the write-concern wait already do; that is the single highest-value
   piece of work left in the broker and it is not done.
-- Every message is held in memory. Fine for queues that drain; it will not hold a deep backlog.
-  Needs a paged message store. Pruning bounds the *log*, not memory: a queue nobody drains still
-  pins both.
+- **A persistent message's body is paged; its properties are not.** The body comes off the log on
+  delivery, so a backlog is bounded by the disk — see [The log is the message
+  store](#the-log-is-the-message-store). The envelope stays resident: id, queue, priority, enqueue
+  and expiry times, both delivery counts, the locator, and the application properties. Properties are small and paging them
+  would push the log through `Message.properties()` everywhere it is read, which is most places; a
+  deployment that puts kilobytes of properties on millions of queued messages would still find the
+  heap.
+- **A non-persistent queue holds its own bodies, with no bound.** There is no log record to read
+  them back from, which is what non-persistent means. Depth on such a queue is the application's
+  problem, and a producer that outruns its consumer on one will exhaust the heap exactly as before.
+- Pruning bounds the *log*; a queue nobody drains still pins the segments its messages are in, so an
+  abandoned queue costs disk indefinitely. It no longer costs memory.
+- **One check on the body read path has no test behind it.** Before a body is handed out,
+  `materialise` confirms the record it read really is the put of *this* message. No test reaches it:
+  doing so means building a message that points at another message's record, which nothing outside
+  the queue manager can do. The frame length and checksum catch a locator gone wrong in every way a
+  test can produce; this catches the one they cannot, and it is kept on the no-failing-test-to-show
+  basis that delivering another message's body under this message's id would be silent.
 - **A benchmark is not a performance guarantee.** Every figure quoted here came off one Windows
   laptop, and the throughput columns move by a factor of two between runs on that same machine. The
   records-per-flush ratio is the part that is stable, because it measures the mechanism rather than

@@ -1,5 +1,7 @@
 package com.infymq.core.queue;
 
+import com.infymq.core.wal.WriteAheadLog;
+
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -13,6 +15,19 @@ import java.util.Objects;
  * one still queued for another consumer. For large bodies this copying is the obvious thing to
  * revisit, but correctness first: a shared mutable body would let one client corrupt another's
  * delivery.
+ *
+ * <h2>Where the body is</h2>
+ *
+ * <p>A persistent message's body is written to the log before the producer is told the put
+ * succeeded, so the log already holds it. Keeping a second copy on the heap for as long as the
+ * message is undelivered is what bounded how deep a queue could get, and it bought nothing: the
+ * authoritative copy is the one on disk. So a message may be holding its body or may be holding
+ * only {@link #bodyLocation}, which says where in the log to read it from.
+ *
+ * <p>Which of the two it is, is not this class's decision and not visible to anybody outside the
+ * queue manager: a message handed to a caller always has its body. Ask {@link #hasResidentBody}
+ * before {@link #body}, or be certain the manager materialised it -- {@link #body} on a message
+ * whose body is in the log throws rather than returning something wrong.
  *
  * @param id              broker-assigned, unique within a queue manager and monotonically increasing
  * @param queue           the queue this message currently belongs to
@@ -33,6 +48,11 @@ import java.util.Objects;
  *                        thousand failed attempts would dead-letter work nobody had touched. It is
  *                        still counted, because a consumer that crashes on the same message forever
  *                        must not keep its queue forever; the limit is just a much larger one
+ * @param body            the body, or {@code null} when it is in the log and {@code bodyLocation}
+ *                        says where
+ * @param bodyLocation    where the log record carrying this message's body sits, or {@code null}
+ *                        for a message whose body cannot be read back -- one on a non-persistent
+ *                        queue, which was never written down, or one not yet logged
  */
 public record Message(
         long id,
@@ -44,7 +64,21 @@ public record Message(
         int redeliveryCount,
         int abandonedCount,
         Map<String, String> properties,
-        byte[] body) {
+        byte[] body,
+        WriteAheadLog.Location bodyLocation) {
+
+    /**
+     * A message holding its own body and nothing to read it back from.
+     *
+     * <p>Every message starts like this: a put has the bytes in hand, and the log location does not
+     * exist until the record is written. A non-persistent message stays like this for life.
+     */
+    public Message(long id, String queue, byte priority, boolean persistent, long enqueueTime,
+                   long expiryTime, int redeliveryCount, int abandonedCount,
+                   Map<String, String> properties, byte[] body) {
+        this(id, queue, priority, persistent, enqueueTime, expiryTime, redeliveryCount,
+                abandonedCount, properties, body, null);
+    }
 
     /** Sentinel {@link #expiryTime} meaning the message is never discarded for age. */
     public static final long NEVER_EXPIRES = 0L;
@@ -56,7 +90,10 @@ public record Message(
     public Message {
         Objects.requireNonNull(queue, "queue");
         Objects.requireNonNull(properties, "properties");
-        Objects.requireNonNull(body, "body");
+        if (body == null && bodyLocation == null) {
+            throw new IllegalArgumentException("message " + id + " on " + queue
+                    + " has neither a body nor anywhere to read one from");
+        }
         if (priority < MIN_PRIORITY || priority > MAX_PRIORITY) {
             throw new IllegalArgumentException(
                     "priority must be " + MIN_PRIORITY + ".." + MAX_PRIORITY + ", got " + priority);
@@ -68,13 +105,18 @@ public record Message(
             throw new IllegalArgumentException("abandonedCount must not be negative, got " + abandonedCount);
         }
         properties = Map.copyOf(properties);
-        body = body.clone();
+        body = body == null ? null : body.clone();
+    }
+
+    /** Whether the body is on the heap, as opposed to being in the log and nowhere else. */
+    public boolean hasResidentBody() {
+        return body != null;
     }
 
     /** The body. A copy, so the caller may do as it likes with it. */
     @Override
     public byte[] body() {
-        return body.clone();
+        return requireResident().clone();
     }
 
     /**
@@ -82,11 +124,55 @@ public record Message(
      * Callers must not retain or mutate the returned array.
      */
     public byte[] bodyNoCopy() {
-        return body;
+        return requireResident();
     }
 
     public int bodyLength() {
-        return body.length;
+        return requireResident().length;
+    }
+
+    private byte[] requireResident() {
+        if (body == null) {
+            throw new IllegalStateException("the body of message " + id + " on " + queue
+                    + " is in the log at " + bodyLocation + " and not on the heap;"
+                    + " the queue manager materialises a message before handing it to anybody,"
+                    + " so reaching here means one was taken from a queue and used directly");
+        }
+        return body;
+    }
+
+    /**
+     * This message with its body in hand, having been read back from the log.
+     *
+     * <p>The location is kept: a materialised message may be evicted again, and having been read
+     * once does not make the log copy any less authoritative.
+     */
+    public Message withBody(byte[] loaded) {
+        Objects.requireNonNull(loaded, "loaded");
+        return new Message(id, queue, priority, persistent, enqueueTime, expiryTime,
+                redeliveryCount, abandonedCount, properties, loaded, bodyLocation);
+    }
+
+    /**
+     * This message with its body dropped, to be read from the log when it is next needed.
+     *
+     * @throws IllegalStateException if there is nowhere to read it back from, which would make this
+     *                               message loss rather than eviction
+     */
+    public Message withoutBody() {
+        if (bodyLocation == null) {
+            throw new IllegalStateException("message " + id + " on " + queue
+                    + " has no log record to read its body back from, so dropping it would lose it");
+        }
+        return new Message(id, queue, priority, persistent, enqueueTime, expiryTime,
+                redeliveryCount, abandonedCount, properties, null, bodyLocation);
+    }
+
+    /** This message with the log location its body was just written to. */
+    public Message at(WriteAheadLog.Location location) {
+        Objects.requireNonNull(location, "location");
+        return new Message(id, queue, priority, persistent, enqueueTime, expiryTime,
+                redeliveryCount, abandonedCount, properties, body, location);
     }
 
     public boolean isExpired(long nowMillis) {
@@ -113,7 +199,7 @@ public record Message(
     /** This message with its delivery-failure count advanced by one. */
     public Message withOneMoreRedelivery() {
         return new Message(id, queue, priority, persistent, enqueueTime, expiryTime,
-                redeliveryCount + 1, abandonedCount, properties, body);
+                redeliveryCount + 1, abandonedCount, properties, body, bodyLocation);
     }
 
     /**
@@ -124,7 +210,20 @@ public record Message(
      */
     public Message withOneMoreAbandonment() {
         return new Message(id, queue, priority, persistent, enqueueTime, expiryTime,
-                redeliveryCount, abandonedCount + 1, properties, body);
+                redeliveryCount, abandonedCount + 1, properties, body, bodyLocation);
+    }
+
+    /**
+     * This message with the counts the log says it has, and everything else left alone.
+     *
+     * <p>For recovery, which meets a message's put record and its returns as separate records and
+     * has to re-seat the one with the other. Everything else is left alone deliberately, the body's
+     * whereabouts included: a replayed return says what happened to a delivery, not where the
+     * message is kept.
+     */
+    public Message withCounts(int redeliveries, int abandonments) {
+        return new Message(id, queue, priority, persistent, enqueueTime, expiryTime,
+                redeliveries, abandonments, properties, body, bodyLocation);
     }
 
     /** This message re-addressed to another queue, as happens when it is dead-lettered. */
@@ -136,8 +235,11 @@ public record Message(
         // message on a dead letter queue: consumers kept failing at it, or consumers kept vanishing
         // while holding it. Those have different causes and different fixes.
         annotated.put("INFYMQ_AbandonedCount", Integer.toString(abandonedCount));
+        // The location is deliberately not carried over. The body is about to be written again,
+        // under the dead letter queue's name, and the old record is about to be acknowledged away:
+        // pointing at it would be pointing at a record that is no longer this message's.
         return new Message(id, targetQueue, priority, persistent, enqueueTime, expiryTime,
-                redeliveryCount, abandonedCount, annotated, body);
+                redeliveryCount, abandonedCount, annotated, body, null);
     }
 
     // Records compare array components by reference, which would make two messages with identical
@@ -158,13 +260,14 @@ public record Message(
                 && abandonedCount == m.abandonedCount
                 && queue.equals(m.queue)
                 && properties.equals(m.properties)
-                && Arrays.equals(body, m.body);
+                && Arrays.equals(body, m.body)
+                && Objects.equals(bodyLocation, m.bodyLocation);
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(id, queue, priority, persistent, enqueueTime, expiryTime,
-                redeliveryCount, abandonedCount, properties, Arrays.hashCode(body));
+                redeliveryCount, abandonedCount, properties, Arrays.hashCode(body), bodyLocation);
     }
 
     @Override
@@ -172,6 +275,6 @@ public record Message(
         return "Message[id=" + id + ", queue=" + queue + ", priority=" + priority
                 + ", persistent=" + persistent + ", redeliveries=" + redeliveryCount
                 + ", abandoned=" + abandonedCount
-                + ", bodyBytes=" + body.length + "]";
+                + ", bodyBytes=" + (body == null ? "(in the log)" : body.length) + "]";
     }
 }

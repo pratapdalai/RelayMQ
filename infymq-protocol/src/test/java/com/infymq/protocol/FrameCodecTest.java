@@ -214,7 +214,7 @@ class FrameCodecTest {
         // passing by coincidence.
         Response.BrokerInfo original = new Response.BrokerInfo(
                 "0.1.0-SNAPSHOT", 4, 123_456L, 7, 1_001L, 1_002L, 11, 13, 17,
-                1_003L, 1_004L, 1_005L, 19, true, false);
+                1_003L, 1_004L, 1_005L, 19, 1_006L, 1_007L, 1_008L, 1_009L, true, false);
 
         assertEquals(original, roundTrip(original));
     }
@@ -223,7 +223,7 @@ class FrameCodecTest {
     @DisplayName("a truncated broker info frame is refused, not read past its end")
     void refusesTruncatedBrokerInfo() {
         ByteBuf full = encodedResponse(new Response.BrokerInfo(
-                "0.1.0", 4, 1L, 1, 1L, 1L, 1, 1, 1, 1L, 1L, 1L, 1, false, false));
+                "0.1.0", 4, 1L, 1, 1L, 1L, 1, 1, 1, 1L, 1L, 1L, 1, 1L, 1L, 1L, 1L, false, false));
         ByteBuf cut = full.copy(0, full.readableBytes() - 6);
 
         assertThrows(ProtocolException.class, () -> FrameCodec.decodeResponse(cut));

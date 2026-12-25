@@ -461,6 +461,7 @@ public final class CommandHandler {
             inFlight += stat.inFlight();
         }
         QueueManager.LogStats log = manager.logStats();
+        QueueManager.BodyCacheStats cache = manager.bodyCacheStats();
         return new Response.BrokerInfo(
                 BrokerVersion.VERSION,
                 Protocol.VERSION,
@@ -475,6 +476,10 @@ public final class CommandHandler {
                 log.nextSequence(),
                 log.liveMessages(),
                 log.unsettledDeliveries(),
+                cache.bytes(),
+                cache.maxBytes(),
+                cache.hits(),
+                cache.misses(),
                 security.isEncrypted(),
                 security.authenticator().requiresCredentials());
     }

@@ -45,13 +45,14 @@ public final class LogSegment implements AutoCloseable {
     /**
      * Receives each intact record during replay, in the order it was appended.
      *
-     * <p>The sequence number comes with it because recovery has to rebuild more than the queue
-     * contents: pruning needs to know which log position each surviving message came from, and that
-     * is only knowable while the log is being read.
+     * <p>Where the record was found comes with it, because recovery has to rebuild more than the
+     * queue contents: pruning needs to know which log position each surviving message came from,
+     * and a message whose body is left in the log needs the offset to read it back from. Neither is
+     * knowable except while the log is being read.
      */
     @FunctionalInterface
     public interface RecordVisitor {
-        void accept(long sequence, LogRecord record) throws IOException;
+        void accept(WriteAheadLog.Location location, LogRecord record) throws IOException;
     }
 
     private final Path path;
@@ -185,6 +186,7 @@ public final class LogSegment implements AutoCloseable {
             readFully(channel, payload, position + FRAME_PREFIX_BYTES);
             payload.flip();
             byte[] bytes = payload.array();
+            long frameOffset = position;
 
             CRC32C crc = new CRC32C();
             crc.update(bytes, 0, payloadLength);
@@ -199,7 +201,10 @@ public final class LogSegment implements AutoCloseable {
                 break;
             }
 
-            visitor.accept(baseSequence + records, RecordCodec.decode(bytes, 0, payloadLength));
+            visitor.accept(
+                    new WriteAheadLog.Location(
+                            baseSequence + records, baseSequence, frameOffset, payloadLength),
+                    RecordCodec.decode(bytes, 0, payloadLength));
             records++;
             position += FRAME_PREFIX_BYTES + payloadLength;
         }
@@ -281,6 +286,54 @@ public final class LogSegment implements AutoCloseable {
             }
         }
         return records;
+    }
+
+    /**
+     * Reads the single record whose frame begins at {@code offset}.
+     *
+     * <p>No scanning: the caller knows where the frame is, so this reads its prefix and its payload
+     * and nothing else. {@link #readEncodedFrom} walks frames because a sequence number alone does
+     * not say where one is; this is the read for a caller that kept the answer.
+     *
+     * @param expectedLength the payload length the caller recorded, checked against the frame's own
+     * @throws CorruptLogException if the frame does not match what the caller expected to find
+     */
+    public static byte[] readEncodedAt(Path path, long offset, int expectedLength)
+            throws IOException {
+        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            long fileSize = channel.size();
+            if (offset < HEADER_BYTES
+                    || offset + FRAME_PREFIX_BYTES + expectedLength > fileSize) {
+                throw new CorruptLogException(path + ": no frame of " + expectedLength
+                        + " bytes at offset " + offset + " in a file of " + fileSize + " bytes");
+            }
+
+            ByteBuffer prefix = ByteBuffer.allocate(FRAME_PREFIX_BYTES);
+            readFully(channel, prefix, offset);
+            prefix.flip();
+            int payloadLength = prefix.getInt();
+            int expectedCrc = prefix.getInt();
+            if (payloadLength != expectedLength) {
+                throw new CorruptLogException(path + ": the frame at offset " + offset + " is "
+                        + payloadLength + " bytes, not the " + expectedLength + " expected;"
+                        + " this offset does not name the record the caller thinks it does");
+            }
+
+            ByteBuffer payload = ByteBuffer.allocate(payloadLength);
+            readFully(channel, payload, offset + FRAME_PREFIX_BYTES);
+            byte[] encoded = payload.array();
+
+            CRC32C crc = new CRC32C();
+            crc.update(encoded, 0, payloadLength);
+            if ((int) crc.getValue() != expectedCrc) {
+                // Not a torn write: a torn frame is at the end of the log and recovery truncates it.
+                // Reaching here means a frame recovery read cleanly has changed since.
+                throw new CorruptLogException(path + ": checksum mismatch reading the record at"
+                        + " offset " + offset + "; recovery read this frame successfully, so the"
+                        + " file has been damaged since the broker started");
+            }
+            return encoded;
+        }
     }
 
     /**

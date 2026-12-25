@@ -220,6 +220,10 @@ class AdminCliTest {
         assertTrue(report.contains("protocol"), report);
         assertTrue(report.contains("messages waiting"), report);
         assertTrue(report.contains("log size"), report);
+        assertTrue(report.contains("body cache"),
+                "a delivery can cost a disk read, so the cache belongs in the operator's view: "
+                        + report);
+        assertTrue(report.contains("hit rate"), report);
         assertTrue(errors().contains("not encrypted"),
                 "an unencrypted admin session is worth saying out loud: " + errors());
     }

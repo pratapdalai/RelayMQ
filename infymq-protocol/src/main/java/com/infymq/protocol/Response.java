@@ -184,6 +184,13 @@ public sealed interface Response {
      * <p>One response rather than several so that the numbers are consistent with each other: a
      * depth and a log size read a moment apart would not add up, and an operator comparing them
      * would be chasing a discrepancy the broker invented.
+     *
+     * <p>The body-cache counters are here for the same reason the unsettled count is: a persistent
+     * message's body is read back from the log on delivery, so a broker whose cache is missing on
+     * every delivery is doing disk reads an operator would otherwise have no way to see. The hit
+     * rate is the number to read, and on a queue being drained from a deep backlog it is expected
+     * to be low — that is the design, not a fault. What the numbers answer is whether a *shallow*
+     * queue has started paying for reads it should not need to.
      */
     record BrokerInfo(
             String version,
@@ -199,6 +206,10 @@ public sealed interface Response {
             long nextLogSequence,
             long liveMessages,
             int unsettledDeliveries,
+            long bodyCacheBytes,
+            long bodyCacheMaxBytes,
+            long bodyCacheHits,
+            long bodyCacheMisses,
             boolean encrypted,
             boolean authenticationRequired) implements Response {
         @Override

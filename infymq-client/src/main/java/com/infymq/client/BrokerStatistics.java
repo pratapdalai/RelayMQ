@@ -41,6 +41,10 @@ public record BrokerStatistics(
         long nextLogSequence,
         long liveMessages,
         int unsettledDeliveries,
+        long bodyCacheBytes,
+        long bodyCacheMaxBytes,
+        long bodyCacheHits,
+        long bodyCacheMisses,
         boolean encrypted,
         boolean authenticationRequired) {
 
@@ -55,5 +59,24 @@ public record BrokerStatistics(
             return 0;
         }
         return 1.0 - Math.min(1.0, (double) liveMessages / nextLogSequence);
+    }
+
+    /**
+     * How often a delivery found the message's body already in memory, as a fraction.
+     *
+     * <p>A persistent body is read back from the log when it is not cached, so this is how often the
+     * broker is paying for a disk read it could have avoided. A low rate is expected while a deep
+     * backlog is draining -- the cache holds the newest bodies and a queue drains oldest first -- and
+     * is worth looking at on a queue that is not deep.
+     *
+     * <p>Reported as 1 when nothing has been read at all, rather than left undefined: a broker that
+     * has never needed a body has not missed one.
+     */
+    public double bodyCacheHitRate() {
+        long reads = bodyCacheHits + bodyCacheMisses;
+        if (reads <= 0) {
+            return 1.0;
+        }
+        return (double) bodyCacheHits / reads;
     }
 }
