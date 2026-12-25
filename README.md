@@ -623,10 +623,18 @@ delivery that is never settled at all, because that is the case a broker is most
 | anything unrecognised | — | treated as `released` |
 
 The distinction between `released` and the rest is the one that costs messages if you get it wrong.
-A client releases its prefetch when it shuts down cleanly; if that counted as a failed delivery, a
-consumer restarting would dead-letter a queue's worth of messages on its way out, and the operator
-would find them with nothing in any log to say why. The native protocol had no way to express it —
-`negativeAcknowledge` always advanced the count — so `QueueManager.release` was added for this.
+A client that means "I am not taking this" and a client that means "this message is bad" have to be
+told apart, or a consumer shutting down takes a queue's worth of messages to the dead letter queue on
+its way out and the operator finds them with nothing in any log to say why. The native protocol had
+no way to express it — `negativeAcknowledge` always advanced the count — so `QueueManager.release`
+was added for this.
+
+A caution, measured rather than assumed: a client shutting down cleanly does **not** necessarily
+release anything. Qpid's JMS client attaches with `default-outcome: modified{delivery-failed: true}`,
+and on `Connection.close()` it sends exactly one disposition — `modified{delivery-failed: true}` for
+the message the application received and did not acknowledge — and then closes the connection
+outright, with no disposition and not even a detach for the rest of its prefetch. So the `released`
+row protects the clients that use it, and the last row of the table is what protects everyone else.
 
 `undeliverable-here` is folded into "count the attempt" rather than honoured exactly: it asks that
 this particular consumer not see the message again, and this broker has no per-consumer routing.
@@ -668,8 +676,39 @@ consumer that is never going to succeed — and low enough that the loop ends.
 **What a consumer is told** is both counts added together, in AMQP's `delivery-count` and in JMS's
 `JMSRedelivered`. Those ask "might I have seen this before", which a dropped connection answers yes
 to just as a rejection does; it is only the dead-lettering decision that needs to know which kind of
-return it was. A clean shutdown still costs nothing at all, because a client that releases its
-prefetch has told the broker it did not act on those messages.
+return it was.
+
+**What the evidence is.** `AmqpBackoutCountTest` builds the frames by hand, which is the only way to
+state the cases exactly — but the defect was about *Qpid's* prefetch, and a test written against this
+broker's own driver is not evidence about Qpid. So it was also run out of process, against a broker
+running as its own process, with the real client.
+
+Fifty messages on a queue with `maxRedelivery 2`, `maxAbandoned 100` and a dead letter queue. A
+Qpid JMS consumer with the client's default prefetch of a thousand, in a JVM of its own, receives one
+message under `CLIENT_ACKNOWLEDGE`, acknowledges nothing, and is killed with `Stop-Process -Force` —
+a reset socket, not a close. Five times:
+
+```
+CYCLE 1  broker handed over 50 | first=order-1 redelivered=true deliveryCount=3 | ORDERS depth 50 DLQ depth 0
+CYCLE 2  broker handed over 50 | first=order-1 redelivered=true deliveryCount=4 | ORDERS depth 50 DLQ depth 0
+CYCLE 3  broker handed over 50 | first=order-1 redelivered=true deliveryCount=5 | ORDERS depth 50 DLQ depth 0
+CYCLE 4  broker handed over 50 | first=order-1 redelivered=true deliveryCount=6 | ORDERS depth 50 DLQ depth 0
+CYCLE 5  broker handed over 50 | first=order-1 redelivered=true deliveryCount=7 | ORDERS depth 50 DLQ depth 0
+```
+
+The prefetch is real — the broker hands over all fifty every time — and the delivery count the client
+is shown climbs past the limit of two while nothing is dead-lettered. The broker's own view says why:
+
+```
+$ infymq-admin get ORDERS
+message 1 on ORDERS (priority 4, redelivered 0 time(s), abandoned 7 time(s))
+```
+
+Seven returns, none of them blamed on a consumer. Before this change, cycle 3 would have moved all
+fifty to the dead letter queue. And the other half, with the same client: a transacted session that
+receives one message and calls `rollback()`, three times over, against `maxRedelivery 2`. On the
+third the queue went to `depth 0` and the dead letter queue to `depth 1`. A consumer that says it
+failed still reaches the dead letter queue exactly as fast as it always did.
 
 ### Transactions, which arrive as messages
 
