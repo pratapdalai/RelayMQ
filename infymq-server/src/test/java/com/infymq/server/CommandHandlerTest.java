@@ -230,6 +230,85 @@ class CommandHandlerTest {
     }
 
     @Test
+    @DisplayName("every way of settling is refused once the lease has lapsed")
+    void everySettlementIsRefusedAfterALapse() throws IOException {
+        connectAndDefineOrders();
+        long messageId = ((Response.PutAccepted) handler.handle(session,
+                new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of(), bytes("slow")))).messageId();
+        handler.handle(session, Command.Get.immediate(ORDERS));
+
+        clock.advance(Duration.ofSeconds(31));
+        // Reclaimed by housekeeping rather than by another Get, which would hand the very same
+        // message back to this session and make the settlements below legitimate.
+        manager.runHousekeeping();
+
+        // The session still remembers the lease -- nothing has told it otherwise -- so the
+        // ownership check passes and it is the broker's own answer that refuses these. Both gates
+        // are needed: one knows whose message it is, the other knows whether it is still in flight.
+        assertEquals(ErrorCode.LEASE_LAPSED,
+                errorCodeOf(handler.handle(session, new Command.Nack(ORDERS, messageId))));
+        handler.handle(session, Command.Get.immediate(ORDERS));
+        clock.advance(Duration.ofSeconds(31));
+        manager.runHousekeeping();
+        assertEquals(ErrorCode.LEASE_LAPSED,
+                errorCodeOf(handler.handle(session, new Command.Release(ORDERS, messageId))));
+    }
+
+    @Test
+    @DisplayName("one session cannot settle a message leased to another")
+    void sessionsCannotSettleEachOthersMessages() {
+        connectAndDefineOrders();
+        long messageId = ((Response.PutAccepted) handler.handle(session,
+                new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of(), bytes("mine")))).messageId();
+        handler.handle(session, Command.Get.immediate(ORDERS));
+
+        Session other = new Session();
+        handler.handle(other, Command.Connect.anonymous(Protocol.VERSION, "interloper"));
+
+        // Every way of settling a delivery, from a session that was never handed it. The queue
+        // manager knows only that the message is in flight; only the session knows whose it is.
+        assertEquals(ErrorCode.LEASE_LAPSED,
+                errorCodeOf(handler.handle(other, new Command.Ack(ORDERS, messageId, 0L))));
+        assertEquals(ErrorCode.LEASE_LAPSED,
+                errorCodeOf(handler.handle(other, new Command.Nack(ORDERS, messageId))));
+        assertEquals(ErrorCode.LEASE_LAPSED,
+                errorCodeOf(handler.handle(other, new Command.Release(ORDERS, messageId))));
+
+        // And none of it moved the message: the consumer doing the work still has it, unblamed.
+        assertEquals(1, session.leaseCount(), "the lease must still be the first session's");
+        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().inFlight());
+        assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth());
+        assertInstanceOf(Response.Ok.class,
+                handler.handle(session, new Command.Ack(ORDERS, messageId, 0L)));
+    }
+
+    @Test
+    @DisplayName("a message held elsewhere and a message that never existed are refused alike")
+    void doesNotRevealWhetherAnotherConsumerHoldsAMessage() {
+        connectAndDefineOrders();
+        long leasedElsewhere = ((Response.PutAccepted) handler.handle(session,
+                new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of(), bytes("mine")))).messageId();
+        handler.handle(session, Command.Get.immediate(ORDERS));
+
+        Session other = new Session();
+        handler.handle(other, Command.Connect.anonymous(Protocol.VERSION, "interloper"));
+
+        Response held = handler.handle(other, new Command.Ack(ORDERS, leasedElsewhere, 0L));
+        Response absent = handler.handle(other, new Command.Ack(ORDERS, 999_999L, 0L));
+
+        // The same answer in both cases, deliberately: a client that could tell them apart could
+        // probe for message ids and learn which ones another consumer is working on. "The same"
+        // means the reply is a function of the id the caller itself supplied and of nothing else,
+        // which is what these two assertions say between them.
+        String expected = "message %d on " + ORDERS
+                + " is not leased to this session; it has gone for redelivery";
+        assertEquals(ErrorCode.LEASE_LAPSED, errorCodeOf(held));
+        assertEquals(ErrorCode.LEASE_LAPSED, errorCodeOf(absent));
+        assertEquals(expected.formatted(leasedElsewhere), ((Response.Error) held).message());
+        assertEquals(expected.formatted(999_999L), ((Response.Error) absent).message());
+    }
+
+    @Test
     @DisplayName("a transaction commits its puts as one unit")
     void transactionCommits() {
         connectAndDefineOrders();

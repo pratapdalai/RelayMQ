@@ -139,6 +139,26 @@ public final class Session {
         leasedByQueue.computeIfAbsent(queue, name -> new LinkedHashSet<>()).add(messageId);
     }
 
+    /**
+     * Whether this session is the one holding that message.
+     *
+     * <p>Asked before any command that settles a delivery. The queue manager knows only whether a
+     * message is in flight, not whose flight it is in -- it has no notion of a session, deliberately,
+     * being the layer underneath this one. So without this check a client with
+     * {@code CONSUME} on a queue could acknowledge, nack or release a message leased to a different
+     * consumer, by id: taking work away from a consumer that was doing it, or discarding work that
+     * consumer was about to confirm.
+     *
+     * <p>A lease that has lapsed is also not held, and this returns false for a message this session
+     * never had just as it does for one the broker took back. That is deliberate: a caller gets the
+     * same answer either way, so no client learns from an error whether another consumer holds a
+     * message it has guessed the id of.
+     */
+    public boolean holdsLease(String queue, long messageId) {
+        Set<Long> leases = leasedByQueue.get(queue);
+        return leases != null && leases.contains(messageId);
+    }
+
     public void removeLease(String queue, long messageId) {
         Set<Long> leases = leasedByQueue.get(queue);
         if (leases != null) {

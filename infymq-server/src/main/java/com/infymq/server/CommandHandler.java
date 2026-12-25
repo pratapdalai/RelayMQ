@@ -307,6 +307,9 @@ public final class CommandHandler {
         if (c.txnId() != Command.NO_TRANSACTION && !session.ownsTransaction(c.txnId())) {
             return notYourTransaction(c.txnId());
         }
+        if (!session.holdsLease(c.queue(), c.messageId())) {
+            return notYourLease(c.queue(), c.messageId());
+        }
         boolean applied = manager.acknowledge(c.queue(), c.messageId(), c.txnId());
         if (!applied) {
             session.removeLease(c.queue(), c.messageId());
@@ -325,6 +328,9 @@ public final class CommandHandler {
 
     private Response negativeAcknowledge(Session session, Command.Nack c) throws IOException {
         requirePermission(session, Permission.CONSUME, c.queue());
+        if (!session.holdsLease(c.queue(), c.messageId())) {
+            return notYourLease(c.queue(), c.messageId());
+        }
         boolean applied = manager.negativeAcknowledge(c.queue(), c.messageId());
         session.removeLease(c.queue(), c.messageId());
         if (!applied) {
@@ -337,6 +343,9 @@ public final class CommandHandler {
 
     private Response release(Session session, Command.Release c) throws IOException {
         requirePermission(session, Permission.CONSUME, c.queue());
+        if (!session.holdsLease(c.queue(), c.messageId())) {
+            return notYourLease(c.queue(), c.messageId());
+        }
         boolean applied = manager.release(c.queue(), c.messageId());
         session.removeLease(c.queue(), c.messageId());
         if (!applied) {
@@ -677,6 +686,25 @@ public final class CommandHandler {
     private static Response notYourTransaction(long txnId) {
         return new Response.Error(ErrorCode.UNKNOWN_TRANSACTION,
                 "no open transaction " + txnId + " in this session");
+    }
+
+    /**
+     * Refuses a settlement of a message this session is not holding.
+     *
+     * <p>One answer for two situations -- a lease that lapsed, and a message that was never this
+     * session's -- told apart nowhere in the reply, for the reason {@link #notYourTransaction}
+     * gives one answer for an unknown transaction and another session's. A client that could tell
+     * them apart could ask about a message id it has only guessed and learn whether some other
+     * consumer is working on it.
+     *
+     * <p>{@code LEASE_LAPSED} rather than {@code NOT_AUTHORIZED}, because it is not an authorization
+     * failure: the caller may consume this queue perfectly legitimately. It simply does not have
+     * this message, and the thing it needs to know is that its work will be redone by whoever does.
+     */
+    private static Response notYourLease(String queue, long messageId) {
+        return new Response.Error(ErrorCode.LEASE_LAPSED,
+                "message " + messageId + " on " + queue + " is not leased to this session;"
+                        + " it has gone for redelivery");
     }
 
     /**

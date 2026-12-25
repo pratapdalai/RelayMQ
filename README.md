@@ -1110,9 +1110,11 @@ Three things the broker does that are easy to leave out:
 ### Authorization
 
 Four permissions — `put`, `consume`, `browse`, `admin` — granted to roles over queue patterns.
-`consume` is one permission rather than three because `get`, `ack` and `nack` are one operation split
-across round trips; a caller who could get but not acknowledge could only hold messages until their
-leases lapsed, which is a denial of service wearing a permission's clothes.
+`consume` is one permission rather than three because `get`, `ack`, `nack` and `release` are one
+operation split across round trips; a caller who could get but not acknowledge could only hold
+messages until their leases lapsed, which is a denial of service wearing a permission's clothes. What
+stops that one permission from being a claim on another consumer's work is the lease check below,
+not a finer permission.
 
 Patterns are an exact name, a trailing `*`, or `*` for everything. A `*` anywhere else is **refused**
 rather than matched literally: somebody who writes `ORDERS.*.EU` meant something by it, and matching
@@ -1130,6 +1132,15 @@ Two decisions worth stating:
 - **A dead letter queue needs `put` on the target.** Otherwise a caller who may administer `ORDERS.*`
   could point `ORDERS.ANYTHING` at `PAYROLL` and have the broker deliver into it on their behalf —
   an injection path that never required permission on the target.
+- **`consume` on a queue is not a claim on every message in it.** A settlement is refused unless the
+  session holding the lease is the one sending it. The permission says which queues a caller may
+  consume; it does not say which of that queue's in-flight messages are theirs, and the queue manager
+  cannot tell the difference — it knows a message is in flight, not whose flight it is in, having no
+  notion of a session by design. Without the check, any consumer of a queue could acknowledge,
+  nack or release a message leased to a different consumer, by id: taking work away from someone
+  doing it, or discarding work they were about to confirm. The refusal is `LEASE_LAPSED` and is
+  identical for a message held elsewhere and a message that never existed, so nobody can probe for
+  ids and learn which ones are being worked on.
 
 ### TLS
 
@@ -1726,7 +1737,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 616 tests
+mvn test        # 622 tests
 mvn package
 ```
 
@@ -1753,7 +1764,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-616 tests, with the weight on the failure cases rather than the happy path. Every suite above
+622 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -1772,7 +1783,8 @@ written to agree with. Two suites go further and run somebody else's client agai
 | `GroupCommitTest` | the write path with several producers on it, which is the one place the lock is let go mid-operation: that forces really are shared rather than one per record, that every put which returned survives a kill, that priority order is indifferent to the order applies land in, and that a purge, a delete or a commit racing concurrent puts leaves memory and replay describing the same queue |
 | `RedeliveryTest` | lapsed leases, acknowledgement after a lapse, poison messages, dead-letter atomicity across a crash, arrival counts that a redelivery must not inflate, and the two counts kept apart: twenty lapses not reaching a redelivery limit of two, either limit dead-lettering, and both surviving a restart along with the limit they are measured against |
 | `FrameCodecTest` | every command and response round-tripped, truncated frames, declared lengths that exceed the frame |
-| `CommandHandlerTest` | one command at a time, with no Netty in the way -- including what each way of returning a message costs it: a nack a backout, a release neither count, and a release of something the session never held refused rather than ignored |
+| `CommandHandlerTest` | one command at a time, with no Netty in the way -- including what each way of returning a message costs it (a nack a backout, a release neither count) and who may say it: every settlement refused from a session that was handed the message by nobody, refused again once the lease has lapsed, and refused identically whether the message is held elsewhere or never existed |
+| `SessionTest` | what one connection remembers it is holding, tested directly because the broker-wide message id counter means no sequence of commands can present a session with the same id on two queues |
 | `ServerIntegrationTest` | real sockets: ordering per connection, malformed frames, what a disconnect releases |
 | `LongPollTest` | parked requests: delivery on arrival, timeout, disconnect, two consumers on one queue, no leaked waiters |
 | `InfyMqClientTest` | pipelining, correlation, timeouts, statistics |
