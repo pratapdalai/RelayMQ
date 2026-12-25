@@ -362,6 +362,9 @@ public final class AdminCli {
         if (options.maxRedelivery() >= 0) {
             definition = definition.withMaxRedelivery(options.maxRedelivery());
         }
+        if (options.maxAbandoned() >= 0) {
+            definition = definition.withMaxAbandoned(options.maxAbandoned());
+        }
         if (options.visibilityTimeout() != null) {
             definition = definition.withVisibilityTimeout(options.visibilityTimeout());
         }
@@ -407,13 +410,17 @@ public final class AdminCli {
                     "messageId", Json.number(message.id()),
                     "priority", Json.number(message.priority()),
                     "redeliveryCount", Json.number(message.redeliveryCount()),
+                    "abandonedCount", Json.number(message.abandonedCount()),
                     "acknowledged", Json.bool(options.acknowledge()),
                     "body", Json.string(message.bodyAsString())));
             return;
         }
         out.println("message " + message.id() + " on " + message.queue()
                 + " (priority " + message.priority()
-                + ", redelivered " + message.redeliveryCount() + " time(s))");
+                + ", redelivered " + message.redeliveryCount() + " time(s)"
+                + (message.abandonedCount() == 0
+                        ? ""
+                        : ", abandoned " + message.abandonedCount() + " time(s)") + ")");
         out.println(message.bodyAsString());
         if (!options.acknowledge()) {
             out.println("(returned to the queue; pass --ack to consume it)");
@@ -531,7 +538,11 @@ public final class AdminCli {
                   --json                   one JSON object per command, for scripts
                   --non-persistent         with 'define': a memory-only queue
                   --dlq QUEUE              with 'define': the dead letter queue
-                  --max-redelivery N       with 'define': attempts before dead-lettering
+                  --max-redelivery N       with 'define': failures a consumer reported,
+                                           before dead-lettering
+                  --max-abandoned N        with 'define': deliveries that ended with
+                                           nothing said -- a dropped connection, a lease
+                                           that ran out -- before dead-lettering
                   --visibility-timeout S   with 'define': lease length, in seconds
                   --priority N             with 'put': 0 (lowest) to 9 (highest)
                   --ack                    with 'get': consume the message rather than
@@ -564,6 +575,7 @@ public final class AdminCli {
             boolean memoryOnly,
             String deadLetterQueue,
             int maxRedelivery,
+            int maxAbandoned,
             Duration visibilityTimeout,
             int priority,
             boolean acknowledge,
@@ -586,6 +598,7 @@ public final class AdminCli {
             boolean memoryOnly = false;
             String deadLetterQueue = null;
             int maxRedelivery = -1;
+            int maxAbandoned = -1;
             Duration visibilityTimeout = null;
             int priority = -1;
             boolean acknowledge = false;
@@ -611,6 +624,8 @@ public final class AdminCli {
                     case "--dlq" -> deadLetterQueue = value(args, ++i, argument);
                     case "--max-redelivery" ->
                             maxRedelivery = integer(value(args, ++i, argument), argument);
+                    case "--max-abandoned" ->
+                            maxAbandoned = integer(value(args, ++i, argument), argument);
                     case "--visibility-timeout" -> visibilityTimeout =
                             Duration.ofSeconds(integer(value(args, ++i, argument), argument));
                     case "--priority" -> priority = integer(value(args, ++i, argument), argument);
@@ -641,7 +656,8 @@ public final class AdminCli {
 
             return new Options(command, List.copyOf(arguments), host, port, user, password,
                     tlsTrust, tlsClientCertificate, tlsClientKey, skipHostnameVerification,
-                    timeout, json, memoryOnly, deadLetterQueue, maxRedelivery, visibilityTimeout,
+                    timeout, json, memoryOnly, deadLetterQueue, maxRedelivery, maxAbandoned,
+                    visibilityTimeout,
                     priority, acknowledge, force, wantsHelp);
         }
 

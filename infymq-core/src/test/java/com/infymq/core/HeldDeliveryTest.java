@@ -55,6 +55,11 @@ class HeldDeliveryTest {
         return new QueueConfig(ORDERS, true, 2, DLQ, Duration.ofSeconds(30));
     }
 
+    /** The same, but dead-lettering after {@code maxAbandoned} deliveries nobody answered for. */
+    private static QueueConfig abandoningAfter(int maxAbandoned) {
+        return new QueueConfig(ORDERS, true, 2, maxAbandoned, DLQ, Duration.ofSeconds(30));
+    }
+
     @Test
     @DisplayName("a held delivery is offered to nobody else")
     void aHeldDeliveryIsNotRedelivered() throws IOException {
@@ -206,23 +211,29 @@ class HeldDeliveryTest {
 
             Message again = manager.get(ORDERS).orElseThrow();
             assertEquals(taken.id(), again.id());
-            assertEquals(1, again.redeliveryCount(),
-                    "a hold that ran out is a failed attempt, and counts as one");
+            // Counted as an abandonment, not a failure. The consumer asked to be waited for and then
+            // was not there inside its own window, which says nothing about whether the message can
+            // be processed -- and under a large prefetch most of what it was holding was never
+            // looked at.
+            assertEquals(0, again.redeliveryCount(),
+                    "nobody reported failing at this message");
+            assertEquals(1, again.abandonedCount(),
+                    "a hold that ran out is a delivery that ended with nothing said");
             assertTrue(manager.resumeDelivery(ORDERS, taken.id()).isEmpty(),
                     "it is somebody else's delivery now");
         }
     }
 
     @Test
-    @DisplayName("a hold that keeps running out dead-letters, like any other failure")
+    @DisplayName("a hold that keeps running out dead-letters in the end")
     void repeatedLapsedHoldsReachTheDeadLetterQueue() throws IOException {
         try (QueueManager manager = open()) {
-            manager.defineQueue(queue());
+            manager.defineQueue(abandoningAfter(2));
             manager.put(ORDERS, bytes("poison"));
 
-            // Two redeliveries are allowed, so the third failure dead-letters. Nothing about this
-            // is specific to holding -- that is the point of making a lapsed hold take the same
-            // path -- but a consumer that reconnects forever must not keep a queue blocked forever.
+            // Two abandonments are allowed, so the third dead-letters. Nothing about this is
+            // specific to holding -- that is the point of making a lapsed hold take the same path --
+            // but a consumer that reconnects forever must not keep a queue blocked forever.
             for (int attempt = 0; attempt < 3; attempt++) {
                 Message taken = manager.get(ORDERS).orElseThrow();
                 assertTrue(manager.holdDelivery(ORDERS, taken.id(), Duration.ofSeconds(10)));

@@ -46,6 +46,7 @@ public final class FrameCodec {
                 WireFormat.writeString(out, c.queue());
                 WireFormat.writeBoolean(out, c.persistent());
                 out.writeInt(c.maxRedelivery());
+                out.writeInt(c.maxAbandoned());
                 WireFormat.writeString(out, c.deadLetterQueue() == null ? "" : c.deadLetterQueue());
                 out.writeLong(c.visibilityTimeoutMillis());
             }
@@ -116,6 +117,7 @@ public final class FrameCodec {
                 out.writeLong(r.enqueueTime());
                 out.writeLong(r.expiryTime());
                 out.writeInt(r.redeliveryCount());
+                out.writeInt(r.abandonedCount());
                 WireFormat.writeMap(out, r.properties());
                 WireFormat.writeBytes(out, r.body());
             }
@@ -249,12 +251,13 @@ public final class FrameCodec {
             }
             case Command.CODE_DEFINE_QUEUE -> {
                 String queue = WireFormat.readString(in, "defineQueue.queue");
-                WireFormat.require(in, 1 + Integer.BYTES, "defineQueue.flags");
+                WireFormat.require(in, 1 + Integer.BYTES * 2, "defineQueue.flags");
                 boolean persistent = WireFormat.readBoolean(in);
                 int maxRedelivery = in.readInt();
+                int maxAbandoned = in.readInt();
                 String dlq = WireFormat.readString(in, "defineQueue.deadLetterQueue");
                 WireFormat.require(in, Long.BYTES, "defineQueue.visibilityTimeoutMillis");
-                yield new Command.DefineQueue(queue, persistent, maxRedelivery,
+                yield new Command.DefineQueue(queue, persistent, maxRedelivery, maxAbandoned,
                         dlq.isEmpty() ? null : dlq, in.readLong());
             }
             case Command.CODE_PUT -> {
@@ -365,14 +368,15 @@ public final class FrameCodec {
                 WireFormat.require(in, Long.BYTES, "delivered.messageId");
                 long messageId = in.readLong();
                 String queue = WireFormat.readString(in, "delivered.queue");
-                WireFormat.require(in, 1 + Long.BYTES * 2 + Integer.BYTES, "delivered.header");
+                WireFormat.require(in, 1 + Long.BYTES * 2 + Integer.BYTES * 2, "delivered.header");
                 byte priority = in.readByte();
                 long enqueueTime = in.readLong();
                 long expiryTime = in.readLong();
                 int redeliveryCount = in.readInt();
+                int abandonedCount = in.readInt();
                 Map<String, String> properties = WireFormat.readMap(in, "delivered.properties");
                 yield new Response.Delivered(messageId, queue, priority, enqueueTime, expiryTime,
-                        redeliveryCount, properties,
+                        redeliveryCount, abandonedCount, properties,
                         WireFormat.readBytes(in, "delivered.body", Protocol.MAX_BODY_BYTES));
             }
             case Response.CODE_NO_MESSAGE -> new Response.NoMessage();

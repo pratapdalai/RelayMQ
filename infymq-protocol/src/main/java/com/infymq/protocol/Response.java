@@ -70,6 +70,7 @@ public sealed interface Response {
             long enqueueTime,
             long expiryTime,
             int redeliveryCount,
+            int abandonedCount,
             Map<String, String> properties,
             byte[] body) implements Response {
 

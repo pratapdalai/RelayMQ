@@ -76,8 +76,16 @@ public sealed interface Command {
             String queue,
             boolean persistent,
             int maxRedelivery,
+            int maxAbandoned,
             String deadLetterQueue,
             long visibilityTimeoutMillis) implements Command {
+
+        /** A definition from a caller with no opinion about unanswered deliveries. */
+        public DefineQueue(String queue, boolean persistent, int maxRedelivery,
+                           String deadLetterQueue, long visibilityTimeoutMillis) {
+            this(queue, persistent, maxRedelivery, Protocol.DEFAULT_MAX_ABANDONED,
+                    deadLetterQueue, visibilityTimeoutMillis);
+        }
         @Override
         public byte code() {
             return CODE_DEFINE_QUEUE;

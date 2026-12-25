@@ -40,14 +40,23 @@ public sealed interface LogRecord {
             int redeliveryCount,
             Map<String, String> properties,
             byte[] body,
-            DeliveryKey deliveryKey) implements LogRecord {
+            DeliveryKey deliveryKey,
+            int abandonedCount) implements LogRecord {
 
         /** A put no sender claimed, which is every put that did not come in over a recovering link. */
         public Put(long txnId, long messageId, String queue, byte priority, long enqueueTime,
                    long expiryTime, int redeliveryCount, Map<String, String> properties,
                    byte[] body) {
             this(txnId, messageId, queue, priority, enqueueTime, expiryTime, redeliveryCount,
-                    properties, body, null);
+                    properties, body, null, 0);
+        }
+
+        /** A claimed put of a message that has never been abandoned, which is almost every one. */
+        public Put(long txnId, long messageId, String queue, byte priority, long enqueueTime,
+                   long expiryTime, int redeliveryCount, Map<String, String> properties,
+                   byte[] body, DeliveryKey deliveryKey) {
+            this(txnId, messageId, queue, priority, enqueueTime, expiryTime, redeliveryCount,
+                    properties, body, deliveryKey, 0);
         }
     }
 
@@ -81,7 +90,20 @@ public sealed interface LogRecord {
      * an incremented count. Persisted so that a broker restart cannot reset a poison message's
      * backout count and send it round the redelivery loop forever.
      */
-    record Redeliver(String queue, long messageId, int redeliveryCount) implements LogRecord {
+    /**
+     * A message went back on its queue for another attempt, with the counts it goes back with.
+     *
+     * <p>Both counts travel together because a return advances exactly one of them and recovery has
+     * to know which: a message whose consumer vanished must not come back looking as though a
+     * consumer had failed at it.
+     */
+    record Redeliver(String queue, long messageId, int redeliveryCount, int abandonedCount)
+            implements LogRecord {
+
+        /** A return written before abandonment was counted separately. */
+        public Redeliver(String queue, long messageId, int redeliveryCount) {
+            this(queue, messageId, redeliveryCount, 0);
+        }
         @Override
         public long txnId() {
             return AUTOCOMMIT;
@@ -143,8 +165,18 @@ public sealed interface LogRecord {
     record QueueDefine(
             String queue,
             int maxRedelivery,
+            int maxAbandoned,
             String deadLetterQueue,
             long visibilityTimeoutMillis) implements LogRecord {
+
+        /**
+         * {@code maxAbandoned} of a queue defined before that limit existed.
+         *
+         * <p>A sentinel rather than the default itself, because the default lives with the rest of a
+         * queue's settings and this package is the layer underneath those. Whoever replays the
+         * record substitutes the current default; this says only that the log does not know.
+         */
+        public static final int UNRECORDED = -1;
         @Override
         public long txnId() {
             return AUTOCOMMIT;

@@ -283,7 +283,9 @@ public final class InfyMqServer implements AutoCloseable {
                 + " delivery/deliveries for links that did not come back");
         for (AmqpLinkRegistry.HeldDelivery delivery : expired) {
             try {
-                manager.negativeAcknowledge(delivery.queue(), delivery.messageId());
+                // The consumer never came back and never said anything, which is an abandonment
+                // rather than a failure: see QueueManager.abandon.
+                manager.abandon(delivery.queue(), delivery.messageId());
             } catch (IOException | RuntimeException e) {
                 LOG.log(Level.FINE, "could not return held message " + delivery.messageId(), e);
             }

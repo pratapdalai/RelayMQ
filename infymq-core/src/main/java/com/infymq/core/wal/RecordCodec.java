@@ -60,6 +60,7 @@ public final class RecordCodec {
                     out.writeInt(r.body().length);
                     out.write(r.body());
                     writeDeliveryKey(out, r.deliveryKey());
+                    out.writeInt(r.abandonedCount());
                 }
                 case LogRecord.Ack r -> {
                     out.writeByte(TYPE_ACK);
@@ -72,6 +73,7 @@ public final class RecordCodec {
                     writeString(out, r.queue());
                     out.writeLong(r.messageId());
                     out.writeInt(r.redeliveryCount());
+                    out.writeInt(r.abandonedCount());
                 }
                 case LogRecord.TxnCommit r -> {
                     out.writeByte(TYPE_TXN_COMMIT);
@@ -87,6 +89,10 @@ public final class RecordCodec {
                     out.writeInt(r.maxRedelivery());
                     writeString(out, r.deadLetterQueue());
                     out.writeLong(r.visibilityTimeoutMillis());
+                    // Appended, so a define written by an older build still reads: see
+                    // readTrailingInt. That is why this is not next to maxRedelivery, where it
+                    // belongs by meaning.
+                    out.writeInt(r.maxAbandoned());
                 }
                 case LogRecord.QueuePurge r -> {
                     out.writeByte(TYPE_QUEUE_PURGE);
@@ -119,11 +125,19 @@ public final class RecordCodec {
         return switch (type) {
             case TYPE_PUT -> decodePut(in);
             case TYPE_ACK -> new LogRecord.Ack(in.readLong(), readString(in), in.readLong());
-            case TYPE_REDELIVER -> new LogRecord.Redeliver(readString(in), in.readLong(), in.readInt());
+            case TYPE_REDELIVER -> new LogRecord.Redeliver(readString(in), in.readLong(),
+                    in.readInt(), readTrailingInt(in, 0));
             case TYPE_TXN_COMMIT -> new LogRecord.TxnCommit(in.readLong());
             case TYPE_TXN_ROLLBACK -> new LogRecord.TxnRollback(in.readLong());
-            case TYPE_QUEUE_DEFINE ->
-                    new LogRecord.QueueDefine(readString(in), in.readInt(), readString(in), in.readLong());
+            case TYPE_QUEUE_DEFINE -> {
+                String queue = readString(in);
+                int maxRedelivery = in.readInt();
+                String deadLetterQueue = readString(in);
+                long visibilityTimeoutMillis = in.readLong();
+                yield new LogRecord.QueueDefine(queue, maxRedelivery,
+                        readTrailingInt(in, LogRecord.QueueDefine.UNRECORDED),
+                        deadLetterQueue, visibilityTimeoutMillis);
+            }
             case TYPE_QUEUE_PURGE -> new LogRecord.QueuePurge(readString(in));
             case TYPE_QUEUE_DELETE -> new LogRecord.QueueDelete(readString(in));
             case TYPE_EPOCH_BEGIN -> new LogRecord.EpochBegin(in.readLong(), readString(in));
@@ -162,8 +176,9 @@ public final class RecordCodec {
         if (body.length != bodyLength) {
             throw new CorruptLogException("truncated body: wanted " + bodyLength + " got " + body.length);
         }
+        DeliveryKey deliveryKey = readDeliveryKey(in);
         return new LogRecord.Put(txnId, messageId, queue, priority, enqueueTime, expiryTime,
-                redeliveryCount, props, body, readDeliveryKey(in));
+                redeliveryCount, props, body, deliveryKey, readTrailingInt(in, 0));
     }
 
     /**
@@ -193,6 +208,22 @@ public final class RecordCodec {
      * log outright and turn an upgrade into a migration -- for a field that is absent from almost
      * every record anyway.
      */
+    /**
+     * Reads a field added to the end of a record type after that type was already being written.
+     *
+     * <p>Same device as {@link #readDeliveryKey}: a record written by an older build simply ends
+     * here, and gets the default. The alternative is a version number on the segment format, which
+     * would turn every upgrade into a migration of files the broker is still recovering from.
+     *
+     * @param absent what a record written before this field existed should be read as
+     */
+    private static int readTrailingInt(DataInputStream in, int absent) throws IOException {
+        if (in.available() < Integer.BYTES) {
+            return absent;
+        }
+        return in.readInt();
+    }
+
     private static DeliveryKey readDeliveryKey(DataInputStream in) throws IOException {
         if (in.available() == 0) {
             return null;

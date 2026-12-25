@@ -26,6 +26,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.UnaryOperator;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -509,6 +510,11 @@ public final class QueueManager implements AutoCloseable {
                 define.queue(),
                 true,
                 define.maxRedelivery(),
+                // A queue defined before this limit existed gets today's default rather than a
+                // refusal: the log is telling us it does not know, not that the limit is zero.
+                define.maxAbandoned() == LogRecord.QueueDefine.UNRECORDED
+                        ? QueueConfig.DEFAULT_MAX_ABANDONED
+                        : define.maxAbandoned(),
                 define.deadLetterQueue().isEmpty() ? null : define.deadLetterQueue(),
                 Duration.ofMillis(define.visibilityTimeoutMillis()));
         MessageQueue existing = queues.get(define.queue());
@@ -577,7 +583,7 @@ public final class QueueManager implements AutoCloseable {
                         // arrival count, or the statistics would change across a restart.
                         queue.requeue(new Message(m.id(), m.queue(), m.priority(), m.persistent(),
                                 m.enqueueTime(), m.expiryTime(), redeliver.redeliveryCount(),
-                                m.properties(), m.bodyNoCopy()));
+                                redeliver.abandonedCount(), m.properties(), m.bodyNoCopy()));
                     }
                 }
             }
@@ -588,7 +594,8 @@ public final class QueueManager implements AutoCloseable {
 
     private static Message toMessage(LogRecord.Put put) {
         return new Message(put.messageId(), put.queue(), put.priority(), true, put.enqueueTime(),
-                put.expiryTime(), put.redeliveryCount(), put.properties(), put.body());
+                put.expiryTime(), put.redeliveryCount(), put.abandonedCount(),
+                put.properties(), put.body());
     }
 
     /** What the last recovery found. Never null once {@link #open} has returned. */
@@ -632,6 +639,7 @@ public final class QueueManager implements AutoCloseable {
         return new LogRecord.QueueDefine(
                 config.name(),
                 config.maxRedelivery(),
+                config.maxAbandoned(),
                 config.hasDeadLetterQueue() ? config.deadLetterQueue() : "",
                 config.visibilityTimeoutMillis());
     }
@@ -784,7 +792,7 @@ public final class QueueManager implements AutoCloseable {
                     : now + options.timeToLive().toMillis();
 
             message = new Message(nextMessageId++, queueName, options.priority(),
-                    queue.config().persistent(), now, expiry, 0, options.properties(), body);
+                    queue.config().persistent(), now, expiry, 0, 0, options.properties(), body);
 
             if (options.txnId() != LogRecord.AUTOCOMMIT) {
                 Transaction transaction = transactions.require(options.txnId());
@@ -1257,6 +1265,12 @@ public final class QueueManager implements AutoCloseable {
         }
     }
 
+    /**
+     * Returns a message because a consumer reported that it could not process it.
+     *
+     * <p>Advances the backout count, which is the count {@code maxRedelivery} is measured against:
+     * the consumer has said the message itself is the problem.
+     */
     public boolean negativeAcknowledge(String queueName, long messageId) throws IOException {
         synchronized (lock) {
             requireOpen();
@@ -1266,6 +1280,29 @@ public final class QueueManager implements AutoCloseable {
                 return false;
             }
             returnForRedelivery(queue, messageId);
+            return true;
+        }
+    }
+
+    /**
+     * Returns a message whose consumer went away without saying anything about it.
+     *
+     * <p>What a server calls when a connection drops, a link is torn down, or a hold for a
+     * reattaching link runs out. The message goes back for another attempt and its abandonment
+     * count advances, but its backout count does not -- nobody reported a failure, and the broker
+     * must not invent one on their behalf. See {@link #returnAbandoned}.
+     *
+     * @return false if the message was not in flight, so there was nothing to return
+     */
+    public boolean abandon(String queueName, long messageId) throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            requireLeader("return a message");
+            MessageQueue queue = requireQueue(queueName);
+            if (queue.peekInFlight(messageId).isEmpty()) {
+                return false;
+            }
+            returnAbandoned(queue, messageId);
             return true;
         }
     }
@@ -1570,7 +1607,11 @@ public final class QueueManager implements AutoCloseable {
         // its hold runs out; see MessageQueue.Lease for why it is not treated differently.
         List<Long> lapsed = queue.lapsedLeaseIds(now);
         for (long messageId : lapsed) {
-            returnForRedelivery(queue, messageId);
+            // Abandoned, not failed. A lease that runs out is the broker hearing nothing, and under
+            // a large prefetch it is the commonest way to hear nothing: messages sit in a consumer's
+            // buffer while it works through the ones in front, and their leases lapse without the
+            // application ever seeing them.
+            returnAbandoned(queue, messageId);
         }
         return lapsed.size();
     }
@@ -1586,25 +1627,56 @@ public final class QueueManager implements AutoCloseable {
     }
 
     /**
-     * Puts a message back for another attempt, or moves it aside if it has failed too often.
+     * Puts a message back because a consumer said it tried and failed.
      *
      * <p>The backout count is written to the log before the message becomes visible again, so a
      * restart cannot reset it. Without that, a message that poisons its consumer would be retried
      * forever across restarts instead of landing on the dead letter queue.
      */
     private void returnForRedelivery(MessageQueue queue, long messageId) throws IOException {
+        returnToQueue(queue, messageId, Message::withOneMoreRedelivery);
+    }
+
+    /**
+     * Puts a message back because the consumer holding it went away without saying anything.
+     *
+     * <p>Separate from {@link #returnForRedelivery} because the broker does not know the same thing
+     * in the two cases. A rejection is a consumer reporting a failure; a dropped connection or a
+     * lapsed lease is the broker hearing nothing, and it cannot tell a delivery that failed from one
+     * that was never looked at. A consumer with a thousand-message prefetch loses its whole buffer
+     * when its socket drops, and counting those as a thousand failed attempts would dead-letter work
+     * nobody had touched -- which is exactly what this broker used to do.
+     *
+     * <p>Not free, though: it is still counted, against a much larger limit, because a consumer that
+     * crashes on the same message every time it starts would otherwise keep its queue stopped for
+     * good.
+     */
+    private void returnAbandoned(MessageQueue queue, long messageId) throws IOException {
+        returnToQueue(queue, messageId, Message::withOneMoreAbandonment);
+    }
+
+    /**
+     * The shared half: advance whichever count applies, then requeue or dead-letter.
+     *
+     * @param advance which count this return advances, and therefore what the broker is claiming to
+     *                know about the delivery that has just ended
+     */
+    private void returnToQueue(MessageQueue queue, long messageId, UnaryOperator<Message> advance)
+            throws IOException {
         Message delivered = queue.peekInFlight(messageId)
                 .orElseThrow(() -> new IllegalStateException(
                         "message " + messageId + " is not in flight on " + queue.name()));
-        Message retried = delivered.withOneMoreRedelivery();
+        Message retried = advance.apply(delivered);
 
-        if (retried.redeliveryCount() > queue.config().maxRedelivery()) {
+        if (retried.redeliveryCount() > queue.config().maxRedelivery()
+                || retried.abandonedCount() > queue.config().maxAbandoned()) {
             deadLetter(queue, retried);
             return;
         }
 
         if (queue.config().persistent()) {
-            log.append(new LogRecord.Redeliver(queue.name(), retried.id(), retried.redeliveryCount()));
+            log.append(new LogRecord.Redeliver(queue.name(), retried.id(),
+                    retried.redeliveryCount(), retried.abandonedCount()));
             log.sync();
         }
         queue.takeInFlight(messageId);

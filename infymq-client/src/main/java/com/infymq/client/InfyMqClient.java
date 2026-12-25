@@ -453,6 +453,7 @@ public final class InfyMqClient implements AutoCloseable {
                 definition.name(),
                 definition.persistent(),
                 definition.maxRedelivery(),
+                definition.maxAbandoned(),
                 definition.deadLetterQueue(),
                 definition.visibilityTimeout().toMillis())), Response.Ok.class);
     }
@@ -632,6 +633,7 @@ public final class InfyMqClient implements AutoCloseable {
     InfyMqMessage toMessage(Response.Delivered delivered) {
         return new InfyMqMessage(delivered.messageId(), delivered.queue(), delivered.priority(),
                 delivered.enqueueTime(), delivered.expiryTime(), delivered.redeliveryCount(),
+                delivered.abandonedCount(),
                 delivered.properties(), delivered.body(), sessionEpoch.get());
     }
 

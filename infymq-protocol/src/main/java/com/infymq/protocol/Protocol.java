@@ -48,8 +48,25 @@ public final class Protocol {
      * to an existing payload, which is why this is a bump and not a new code -- a version 7 client
      * reading a version 8 {@code Stats} frame would take the held count for the first half of a
      * total and report numbers that are wrong rather than missing.
+     *
+     * <p>Version 9 split a delivery's redelivery count in two. A delivery that came back with
+     * nothing said about it -- a dropped connection, a lease that ran out -- now advances a count of
+     * its own rather than the backout count, because the broker cannot tell such a delivery from one
+     * that was never looked at, and a consumer with a large prefetch loses its whole buffer every
+     * time its socket drops. Both counts are on the wire, and a queue's tolerance for the second is
+     * part of defining it, so this changes two existing payloads.
      */
-    public static final int VERSION = 8;
+    public static final int VERSION = 9;
+
+    /**
+     * What a client asks for when it has no opinion about unanswered deliveries.
+     *
+     * <p>Must match the broker's own {@code QueueConfig.DEFAULT_MAX_ABANDONED}, and is a second copy
+     * of it because this module deliberately does not depend on the broker's core -- a wire format
+     * that drags in a queue implementation is one nobody else can implement against. The two are
+     * checked against each other by a test in the server module, which can see both.
+     */
+    public static final int DEFAULT_MAX_ABANDONED = 100;
 
     /**
      * Largest number of records a replica may ask for in one fetch.

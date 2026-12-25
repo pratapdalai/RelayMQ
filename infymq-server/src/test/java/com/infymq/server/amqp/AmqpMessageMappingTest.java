@@ -54,8 +54,12 @@ class AmqpMessageMappingTest {
         }
     }
 
-    /** Puts a message through storage and back, as the broker does. */
     private static AmqpMessage through(AmqpMessage sent, int redeliveries) {
+        return through(sent, redeliveries, 0);
+    }
+
+    /** Puts a message through storage and back, as the broker does. */
+    private static AmqpMessage through(AmqpMessage sent, int redeliveries, int abandonments) {
         byte[] encoded = encode(sent);
         AmqpMessageMapping.Stored stored = AmqpMessageMapping.toStored(encoded, decode(encoded));
         Message inQueue = new Message(1L, "ORDERS", stored.priority(), true,
@@ -63,7 +67,7 @@ class AmqpMessageMappingTest {
                 stored.timeToLive().isZero()
                         ? Message.NEVER_EXPIRES
                         : 1_700_000_000_000L + stored.timeToLive().toMillis(),
-                redeliveries, stored.properties(), stored.body());
+                redeliveries, abandonments, stored.properties(), stored.body());
         return decode(AmqpMessageMapping.toWire(inQueue));
     }
 
@@ -227,10 +231,27 @@ class AmqpMessageMappingTest {
     }
 
     @Test
+    @DisplayName("a delivery nobody answered for still counts towards the delivery count")
+    void abandonedDeliveriesReachTheClientToo() {
+        AmqpMessage sent = new AmqpMessage(null, null, null, null, null,
+                List.of(data("retried")), null);
+
+        // AMQP's delivery-count is the number of prior delivery attempts that did not succeed, which
+        // is what a receiver reads to decide whether it might be holding a duplicate. A delivery
+        // whose consumer vanished was an attempt, even though the broker holds nobody responsible
+        // for it, so leaving it out would tell a client its first sight of a message was its first
+        // delivery when it was the fourth.
+        assertEquals(UInt.of(2), through(sent, 0, 2).headerOrEmpty().deliveryCount(),
+                "two dropped connections are two prior attempts");
+        assertEquals(UInt.of(5), through(sent, 2, 3).headerOrEmpty().deliveryCount(),
+                "and the count a client sees is both kinds together");
+    }
+
+    @Test
     @DisplayName("a message put by a native client reads as a data body over AMQP")
     void nativeMessagesBecomeDataBodies() {
         Message native_ = new Message(1L, "ORDERS", Message.DEFAULT_PRIORITY, true,
-                1_700_000_000_000L, Message.NEVER_EXPIRES, 0, Map.of("source", "native"),
+                1_700_000_000_000L, Message.NEVER_EXPIRES, 0, 0, Map.of("source", "native"),
                 "put by the native client".getBytes(StandardCharsets.UTF_8));
         AmqpMessage asAmqp = decode(AmqpMessageMapping.toWire(native_));
 

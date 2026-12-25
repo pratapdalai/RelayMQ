@@ -385,7 +385,11 @@ public final class AmqpMessageMapping {
                         ? null : UByte.of(message.priority()),
                 ttl == 0 ? null : UInt.of(ttl),
                 "false".equals(stored.get(FIRST_ACQUIRER)) ? Boolean.FALSE : null,
-                message.redeliveryCount() == 0 ? null : UInt.of(message.redeliveryCount()));
+                // Both counts. AMQP's delivery-count is the number of prior delivery attempts that
+                // did not succeed, which is what a receiver reads to decide whether this might be a
+                // duplicate -- and a delivery whose consumer vanished was an attempt even though
+                // nobody reported failing at it.
+                message.deliveryAttempts() == 0 ? null : UInt.of(message.deliveryAttempts()));
 
         AmqpMessage.Properties properties = rebuildProperties(stored);
 

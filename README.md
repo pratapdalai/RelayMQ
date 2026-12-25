@@ -2,7 +2,7 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 13** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 14** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
 administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
@@ -12,7 +12,9 @@ second to several thousand by letting concurrent producers share one disk flush,
 with **transactions** and **link recovery in both directions**, so clients nobody here wrote can use
 it, commit through it, resend a message after a failure without creating a second one, and — a
 consumer that asks — reconnect to find its own unfinished deliveries waiting rather than handed to
-somebody else. Explicit promotion is still there for the deployments that want
+somebody else. A returned delivery is counted against the consumer that returned it only when that
+consumer said it failed, so a dropped prefetch no longer walks a thousand untouched messages towards
+a dead letter queue. Explicit promotion is still there for the deployments that want
 a fencing agent to decide instead. It is not wire-compatible with IBM MQ and does not try to be.
 
 ## What it guarantees today
@@ -23,8 +25,13 @@ a fencing agent to decide instead. It is not wire-compatible with IBM MQ and doe
   that dies holding one loses its lease, and the message is offered to somebody else.
 - **Atomic transactions.** The puts and acknowledgements in a transaction take effect together or
   not at all, across a crash as well as in normal running.
-- **Bounded poison messages.** A message that repeatedly fails is moved to a dead letter queue
-  rather than retried forever, and its backout count is not reset by a restart.
+- **Bounded poison messages, without blaming the innocent.** A message that repeatedly fails is
+  moved to a dead letter queue rather than retried forever, and its backout count is not reset by a
+  restart. Only a consumer *reporting* a failure advances that count: a delivery that simply came
+  back — a dropped connection, a lease that ran out — advances a separate count against a much
+  larger limit, because the broker cannot tell such a delivery from one that was never read, and a
+  client's prefetch means most of them were not. See
+  [What a returned delivery counts](#what-a-returned-delivery-counts).
 - **Nothing is permitted that was not granted.** A queue operation is refused unless a policy rule
   covers the caller's role, the queue and the operation. There are no deny rules to reason about and
   no ordering: the answer is yes only if something said yes.
@@ -602,15 +609,17 @@ remaining credit without a transfer and is answered with a `flow`, which is how 
 ### What an outcome means
 
 A receiver settles a delivery with one of four outcomes, and they are four different things. A
-broker that collapses them loses something a user can see.
+broker that collapses them loses something a user can see. The table has a fifth row, for the
+delivery that is never settled at all, because that is the case a broker is most tempted to guess at.
 
 | Outcome | What the client is saying | What the broker does |
 |---|---|---|
 | `accepted` | handled | acknowledge; the message is gone |
-| `released` | I am not taking this | back on the queue, **backout count untouched** |
-| `rejected` | I tried and it is bad | count the attempt; dead-letter once past the limit |
+| `released` | I am not taking this | back on the queue, **neither count touched** |
+| `rejected` | I tried and it is bad | **backout count**; dead-letter once past `maxRedelivery` |
 | `modified` with `delivery-failed` | I tried and failed | the same |
-| `modified` with `undeliverable-here` | do not send it to *me* again | counted as an attempt; see below |
+| `modified` with `undeliverable-here` | do not send it to *me* again | the same; see below |
+| nothing at all | — | **abandonment count**; dead-letter once past `maxAbandoned` |
 | anything unrecognised | — | treated as `released` |
 
 The distinction between `released` and the rest is the one that costs messages if you get it wrong.
@@ -624,6 +633,43 @@ this particular consumer not see the message again, and this broker has no per-c
 Counting it is the closest true thing, and it at least stops a consumer looping on a message
 forever. An unrecognised state is read as `released` and never as `accepted`: guessing `accepted`
 would throw a message away on the strength of a frame nobody understood.
+
+### What a returned delivery counts
+
+The last row of that table is the hard one, and getting it wrong cost this broker the same messages
+the `released` row was added to protect. A consumer that says *nothing* — its socket dropped, its
+lease ran out — used to be treated exactly like one that said `rejected`, and a prefetch makes that
+ruinous: Qpid's client asks for a thousand messages by default, so one dropped socket returns a
+thousand deliveries at once, of which the application has seen a handful. At the default limit of
+five, **five reconnections would dead-letter a queue's worth of work nobody had ever looked at**, and
+a flaky afternoon on the network would read afterwards as a thousand poison messages.
+
+The broker cannot tell these apart. A delivery it never heard about might have been processed and
+failed, or might have sat untouched in a client's buffer — nothing on the wire distinguishes them,
+and no amount of care in the broker invents the information. What it *can* do is stop asserting the
+one it does not know. So a message carries two counts:
+
+| Count | Advanced by | Limit | What it means |
+|---|---|---|---|
+| **backout** | `rejected`, `modified` with `delivery-failed`, a native nack, a rolled back transaction | `maxRedelivery`, 5 | a consumer tried this message and reported that it could not handle it |
+| **abandonment** | a dropped connection, a torn-down link, a lease or a consumer hold that ran out | `maxAbandoned`, 100 | the message went out and nothing came back, which may mean nothing at all |
+
+Either limit dead-letters, and a dead-lettered message is annotated with both
+(`INFYMQ_RedeliveryCount`, `INFYMQ_AbandonedCount`), because *which* limit was reached is the first
+question an operator asks: consumers keep failing at this message, or consumers keep vanishing while
+holding it. Those have different causes and different fixes.
+
+**Why the abandonment count exists at all**, rather than returning such a delivery untouched: a
+consumer that crashes on the same message every time it starts would otherwise keep its queue stopped
+for good, and the classic reason to have a backout count in the first place is exactly that message.
+The limit is high because a hundred restarts with nothing ever acknowledged is not a flap — it is a
+consumer that is never going to succeed — and low enough that the loop ends.
+
+**What a consumer is told** is both counts added together, in AMQP's `delivery-count` and in JMS's
+`JMSRedelivered`. Those ask "might I have seen this before", which a dropped connection answers yes
+to just as a rejection does; it is only the dead-lettering decision that needs to know which kind of
+return it was. A clean shutdown still costs nothing at all, because a client that releases its
+prefetch has told the broker it did not act on those messages.
 
 ### Transactions, which arrive as messages
 
@@ -820,7 +866,7 @@ which is why that direction is durable. The asymmetry is the point, not an overs
   because AMQP has the sender state what it will do and a client told "yes" would plan around an
   hour this broker was never going to keep.
 - **A hold that runs out takes the same path as a lapsed lease**: the message goes back on the queue
-  with its backout count advanced, and after enough of those it is dead-lettered. A client that asked
+  with its abandonment count advanced, and after enough of those it is dead-lettered. A client that asked
   to be waited for and then was not there inside its own stated window has failed by its own
   definition, and a feature that withholds messages from other consumers must not be able to
   withhold them forever.
@@ -864,8 +910,9 @@ once, not 20 deliveries of 12 messages.
 And the other half of the promise, because a feature that withholds messages has to be bounded: a
 consumer that took 4, accepted 1, dropped, and never came back. Immediately after the drop the queue
 read `depth 0, in-flight 3, held 3`; sixty seconds later — its own stated hold — it read
-`depth 3, held 0`, and the messages came back with their backout counts advanced, which is the
-ordinary lapsed-lease path and the one that ends at the dead letter queue.
+`depth 3, held 0`, and the messages came back marked as redelivered — under milestone 14's split,
+against the abandonment count rather than the backout count, since nobody reported a failure — which
+is the ordinary lapsed-lease path and the one that ends at the dead letter queue.
 
 ### How an AMQP message lives in an INFYMQ queue
 
@@ -1629,7 +1676,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 594 tests
+mvn test        # 608 tests
 mvn package
 ```
 
@@ -1656,7 +1703,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-594 tests, with the weight on the failure cases rather than the happy path. Every suite above
+608 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -1673,7 +1720,7 @@ written to agree with. Two suites go further and run somebody else's client agai
 | `LogPruningTest` | the only operation that destroys log records: every test prunes, kills the broker, reopens, and checks what comes back — a live message in the middle of the log, a dead letter target whose define record was dropped, a backout count, an open transaction pinning the log, a prefix-truncated log still readable |
 | `QueueAdministrationTest` | purge and delete across a kill, in-flight messages, a purge that must not reach forwards, delete refused during a transaction, a reused queue name honouring its *second* definition, and an empty queue reporting no outstanding work however the messages left it |
 | `GroupCommitTest` | the write path with several producers on it, which is the one place the lock is let go mid-operation: that forces really are shared rather than one per record, that every put which returned survives a kill, that priority order is indifferent to the order applies land in, and that a purge, a delete or a commit racing concurrent puts leaves memory and replay describing the same queue |
-| `RedeliveryTest` | lapsed leases, acknowledgement after a lapse, poison messages, dead-letter atomicity across a crash, arrival counts that a redelivery must not inflate |
+| `RedeliveryTest` | lapsed leases, acknowledgement after a lapse, poison messages, dead-letter atomicity across a crash, arrival counts that a redelivery must not inflate, and the two counts kept apart: twenty lapses not reaching a redelivery limit of two, either limit dead-lettering, and both surviving a restart along with the limit they are measured against |
 | `FrameCodecTest` | every command and response round-tripped, truncated frames, declared lengths that exceed the frame |
 | `CommandHandlerTest` | one command at a time, with no Netty in the way |
 | `ServerIntegrationTest` | real sockets: ordering per connection, malformed frames, what a disconnect releases |
@@ -1709,6 +1756,7 @@ written to agree with. Two suites go further and run somebody else's client agai
 | `AmqpLinkRecoveryTest` | link recovery in the **producing** direction, driven frame by frame because no JMS client can reach it: the default mode settling on the spot and claiming nothing, `second` holding the delivery open, a reattached link being told what arrived, a resend not stored twice, a resend with no body at all still resolved, a closing detach forgetting the claims where a dropped connection keeps them, `durable: 2` answered rather than refused on a source and honoured on a target, claims kept apart by link and by container, and the claim surviving the broker restarting |
 | `AmqpConsumerRecoveryTest` | link recovery in the **consuming** direction, frame by frame for the same reason: a dropped consumer's deliveries kept rather than requeued, a reattach handed the same messages under the same tags with `resume` set and new ids, nothing held under the default expiry policy or any of the other three, a closing detach releasing what a suspending one keeps — including a suspension another connection left under the same link name — the granted hold echoed back and capped, `durable: 2` clamped to 1, resumed deliveries pumped before new ones, a tag never reused while the delivery holding it is open, a hold that ran out not reported and redelivered as new, links kept apart by name and by container, and a pre-settled link having nothing to hold |
 | `AmqpLinkRegistryTest` | the two ways a suspension ends badly: the hold running out, and a thousand links holding at once. Every method hands back what it dropped, because a delivery this class forgets is a message nobody would ever put back |
+| `AmqpBackoutCountTest` | what a returned delivery counts: a dropped connection blaming nobody, a twenty-message prefetch coming back as twenty untouched messages rather than twenty failures, eight reconnections not dead-lettering a message no consumer ever looked at — and, the other half of the bargain, a consumer that never succeeds still bounded. Plus each outcome counting what it says it does: `rejected` a backout, `released` nothing at all, `modified` whichever its `delivery-failed` flag claims |
 | `AmqpUnsettledMapInteropTest` | the attach's unsettled map handed to **Qpid Proton's own encoder and decoder**, both directions. The one new structure on the wire, checked against a codec written by people who have never seen this broker — because milestone 10 twice shipped a frame this one round-tripped perfectly and no real peer accepted |
 | `AmqpSecurityInteropTest` | the same client against an authenticating TLS broker: a correct password putting where its role allows, a wrong password and an unknown user refused in **identical** words, a producer refused a consumer link and vice versa, a queue outside the policy refused, and no credential reachable through a frame's `toString` |
 
@@ -1744,8 +1792,13 @@ Link recovery followed in milestone 12, in the direction where it changes an out
 application cannot change for itself: a producer's resend. Milestone 13 did the consuming direction,
 which is a weaker promise on purpose — a dropped connection, not a dead broker — because the stronger
 one would make every delivery cost a disk write to buy something a consumer can already do with
-`Message.id()`. What is left on the AMQP side is distributed transactions, which are a different
-piece of work again.
+`Message.id()`. Milestone 14 is what milestone 13 turned up by being tried: holding a consumer's
+deliveries made it obvious that *returning* them had been counted wrongly all along. A delivery that
+came back with nothing said was counted as a reported failure, and a client that prefetches a
+thousand messages turns one dropped socket into a thousand failures — five reconnections from
+dead-lettering work nobody had read. The counts are now two, and only the one a consumer speaks for
+reaches `maxRedelivery`. What is left on the AMQP side is distributed transactions, which are a
+different piece of work again.
 
 Milestone 9 was written down as "breaking up the single lock, group commit, and a paged message
 store", and only one of those three turned out to be the work. Group commit is done, measured, and
@@ -1786,6 +1839,11 @@ restart is a poor answer but it is a correct one.
 - Pruning drops whole segments only, so a long-lived unacknowledged message pins every segment from
   its own onwards, however much of what follows is redundant. Compaction — rewriting a segment
   without its dead records — would fix that and is not done.
+- **The abandonment limit is a backstop, not a diagnosis.** A consumer that crashes on a message
+  rather than reporting it gets `maxAbandoned` attempts — 100 by default — not `maxRedelivery`, and
+  the broker has no way to tell that crash from a network it was unlucky with. The limit stops the
+  loop; it does not stop it quickly. A consumer that wants the fast answer has to say `rejected`,
+  which is what the outcome is for.
 - Queue statistics are rebuilt from the log, so `totalEnqueued` and `totalAcknowledged` reset across
   a restart and shrink after a prune. They describe the current log, not the broker's lifetime.
 - An `IOException` from the log is treated as fatal by convention but not yet enforced — the queue

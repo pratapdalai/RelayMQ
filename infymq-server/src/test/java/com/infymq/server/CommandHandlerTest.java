@@ -5,6 +5,7 @@ import com.infymq.core.wal.WriteAheadLog;
 import com.infymq.protocol.Command;
 import com.infymq.server.security.SecurityConfig;
 import com.infymq.protocol.ErrorCode;
+import com.infymq.core.queue.QueueConfig;
 import com.infymq.protocol.Protocol;
 import com.infymq.protocol.Response;
 import org.junit.jupiter.api.AfterEach;
@@ -243,6 +244,21 @@ class CommandHandlerTest {
     }
 
     @Test
+    @DisplayName("the broker's default tolerance and the wire's are the same number")
+    void theDefaultsAgreeAcrossTheModuleBoundary() {
+        // QueueConfig is the broker's; Protocol is what a client asks for when it has no opinion.
+        // Two copies, because the wire format deliberately does not depend on the queue
+        // implementation -- a protocol that drags one in is a protocol nobody else can implement.
+        // This is the only thing keeping them honest, so it is a test rather than a comment.
+        assertEquals(QueueConfig.DEFAULT_MAX_ABANDONED, Protocol.DEFAULT_MAX_ABANDONED,
+                "a queue defined over the wire would tolerate a different number of unanswered "
+                        + "deliveries from one defined in process");
+        assertEquals(Protocol.DEFAULT_MAX_ABANDONED,
+                new Command.DefineQueue("Q", true, 5, null, 30_000L).maxAbandoned(),
+                "and a define that names no limit must ask for that default");
+    }
+
+    @Test
     @DisplayName("a disconnecting session rolls back its transaction and returns its messages")
     void disconnectReleasesEverythingTheSessionHeld() {
         connectAndDefineOrders();
@@ -260,8 +276,12 @@ class CommandHandlerTest {
         Response.Delivered redelivered = assertInstanceOf(Response.Delivered.class,
                 handler.handle(next, Command.Get.immediate(ORDERS)));
         assertEquals("held", new String(redelivered.body(), StandardCharsets.UTF_8));
-        assertEquals(1, redelivered.redeliveryCount(),
-                "the consumer that vanished counts as one failed attempt");
+        assertEquals(0, redelivered.redeliveryCount(),
+                "a consumer that vanished reported no failure, so none may be counted against the "
+                        + "message: it is what dead-letters it, and nobody has tried it yet");
+        assertEquals(1, redelivered.abandonedCount(),
+                "it is counted, though, against the limit that bounds a consumer which never "
+                        + "succeeds");
         assertInstanceOf(Response.NoMessage.class, handler.handle(next, Command.Get.immediate(ORDERS)),
                 "the uncommitted transactional put must not have survived the disconnect");
         assertEquals(0, manager.openTransactionCount());

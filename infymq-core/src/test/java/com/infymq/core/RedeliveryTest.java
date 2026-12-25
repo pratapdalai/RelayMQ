@@ -42,9 +42,15 @@ class RedeliveryTest {
         return text.getBytes(StandardCharsets.UTF_8);
     }
 
-    /** A queue that dead-letters after {@code maxRedelivery} failures, with a 30s lease. */
+    /** A queue that dead-letters after {@code maxRedelivery} reported failures, with a 30s lease. */
     private static QueueConfig queueWith(int maxRedelivery, String deadLetterQueue) {
         return new QueueConfig(ORDERS, true, maxRedelivery, deadLetterQueue, Duration.ofSeconds(30));
+    }
+
+    /** A queue that dead-letters after {@code maxAbandoned} deliveries nobody answered for. */
+    private static QueueConfig abandoningAfter(int maxAbandoned, String deadLetterQueue) {
+        return new QueueConfig(ORDERS, true, QueueConfig.DEFAULT_MAX_REDELIVERY, maxAbandoned,
+                deadLetterQueue, Duration.ofSeconds(30));
     }
 
     @Test
@@ -102,6 +108,39 @@ class RedeliveryTest {
     }
 
     @Test
+    @DisplayName("an abandonment count survives a restart, and so does the limit it is measured against")
+    void abandonmentSurvivesARestart() throws IOException {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(abandoningAfter(3, DLQ));
+            manager.put(ORDERS, bytes("work"));
+            for (int lapse = 0; lapse < 3; lapse++) {
+                manager.get(ORDERS).orElseThrow();
+                clock.advance(Duration.ofSeconds(31));
+                manager.runHousekeeping();
+            }
+            assertEquals(3, manager.get(ORDERS).orElseThrow().abandonedCount());
+        }
+
+        try (QueueManager manager = open()) {
+            // Both halves have to come back. The count, or a consumer that never succeeds would get
+            // a fresh start at every broker restart and could keep its queue stopped indefinitely.
+            // And the limit, because a queue recovers with the behaviour it was created with --
+            // reading it back as the current default would quietly give this message four more
+            // chances than its queue was configured for.
+            Message recovered = manager.get(ORDERS).orElseThrow();
+            assertEquals(3, recovered.abandonedCount(), "the count was logged, so it is still here");
+            assertEquals(0, recovered.redeliveryCount());
+
+            clock.advance(Duration.ofSeconds(31));
+            manager.runHousekeeping();
+
+            assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth());
+            assertEquals(1, manager.queueStats(DLQ).orElseThrow().depth(),
+                    "the fourth abandonment passes the limit of three this queue was defined with");
+        }
+    }
+
+    @Test
     @DisplayName("a consumer that dies holding a message loses its lease, and the message returns")
     void lapsedLeaseReturnsTheMessage() throws IOException {
         try (QueueManager manager = open()) {
@@ -116,7 +155,15 @@ class RedeliveryTest {
 
             Message returned = manager.get(ORDERS).orElseThrow();
             assertEquals("work", new String(returned.body()));
-            assertEquals(1, returned.redeliveryCount(), "the lapsed attempt counts as a failure");
+            // Not a failure. A lease that ran out is the broker hearing nothing, and it cannot tell
+            // a delivery that failed from one that sat untouched in a consumer's prefetch buffer
+            // while the consumer worked through what was in front of it. Counting it as a failure is
+            // how a queue under a large prefetch used to dead-letter work nobody had looked at.
+            assertEquals(0, returned.redeliveryCount(),
+                    "nobody reported a failure, so none may be counted against the message");
+            assertEquals(1, returned.abandonedCount(), "the delivery did happen, and is counted");
+            assertTrue(returned.isRedelivered(),
+                    "and the consumer is still told this may be a message it has seen");
         }
     }
 
@@ -209,7 +256,11 @@ class RedeliveryTest {
     @DisplayName("repeatedly lapsed leases eventually dead-letter the message")
     void repeatedlyLapsedLeasesDeadLetter() throws IOException {
         try (QueueManager manager = open()) {
-            manager.defineQueue(queueWith(2, DLQ));
+            // Against the abandonment limit, not the redelivery one: a lease that runs out is a
+            // consumer that said nothing. The limit is still a limit, which is the point of this
+            // test -- a consumer that crashes on the same message every time it starts must not be
+            // able to keep its queue stopped for good.
+            manager.defineQueue(abandoningAfter(2, DLQ));
             manager.put(ORDERS, bytes("nobody-finishes-this"));
 
             for (int attempt = 0; attempt < 3; attempt++) {
@@ -220,6 +271,70 @@ class RedeliveryTest {
 
             assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth());
             assertEquals(1, manager.queueStats(DLQ).orElseThrow().depth());
+        }
+    }
+
+    @Test
+    @DisplayName("a lapsed lease does not count towards the redelivery limit")
+    void lapsedLeasesDoNotReachTheRedeliveryLimit() throws IOException {
+        try (QueueManager manager = open()) {
+            // The case this split exists for. A consumer holding a thousand-message prefetch loses
+            // the lot every time its socket drops, and none of those messages has been tried; at the
+            // redelivery limit a handful of reconnections would dead-letter a queue's worth of
+            // untouched work. Here: ten times more lapses than the redelivery limit allows.
+            manager.defineQueue(queueWith(2, DLQ));
+            manager.put(ORDERS, bytes("never-actually-processed"));
+
+            for (int attempt = 0; attempt < 20; attempt++) {
+                manager.get(ORDERS).orElseThrow();
+                clock.advance(Duration.ofSeconds(31));
+                assertEquals(1, manager.runHousekeeping());
+            }
+
+            Message still = manager.get(ORDERS).orElseThrow();
+            assertEquals("never-actually-processed", new String(still.body()));
+            assertEquals(0, still.redeliveryCount());
+            assertEquals(20, still.abandonedCount());
+            assertTrue(manager.queueStats(DLQ).isEmpty(),
+                    "no consumer ever said it could not process this message");
+        }
+    }
+
+    @Test
+    @DisplayName("the two counts are kept apart, and either one can dead-letter")
+    void bothLimitsApply() throws IOException {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(abandoningAfter(3, DLQ));
+            manager.put(ORDERS, bytes("work"));
+
+            // Two lapses and two reported failures, interleaved: neither limit is reached, and each
+            // count has followed only its own kind of event.
+            for (int round = 0; round < 2; round++) {
+                manager.get(ORDERS).orElseThrow();
+                clock.advance(Duration.ofSeconds(31));
+                manager.runHousekeeping();
+                Message taken = manager.get(ORDERS).orElseThrow();
+                manager.negativeAcknowledge(ORDERS, taken.id());
+            }
+
+            Message message = manager.get(ORDERS).orElseThrow();
+            assertEquals(2, message.redeliveryCount());
+            assertEquals(2, message.abandonedCount());
+            assertEquals(4, message.deliveryAttempts(), "four deliveries, two of each kind");
+            assertTrue(manager.queueStats(DLQ).isEmpty());
+
+            // This queue tolerates three abandonments and the default five reported failures, so
+            // the abandonment limit is the one within reach: two more lapses pass it.
+            manager.release(ORDERS, message.id());
+            for (int round = 0; round < 2; round++) {
+                manager.get(ORDERS).orElseThrow();
+                clock.advance(Duration.ofSeconds(31));
+                manager.runHousekeeping();
+            }
+
+            assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth());
+            assertEquals(1, manager.queueStats(DLQ).orElseThrow().depth(),
+                    "the abandonment limit dead-letters just as the redelivery limit does");
         }
     }
 

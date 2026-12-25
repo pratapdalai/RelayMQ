@@ -265,7 +265,10 @@ class ServerIntegrationTest {
             Response.Delivered redelivered = assertInstanceOf(Response.Delivered.class,
                     next.send(Command.Get.immediate(ORDERS)));
             assertArrayEquals(bytes("work"), redelivered.body());
-            assertEquals(1, redelivered.redeliveryCount());
+            assertEquals(0, redelivered.redeliveryCount(),
+                    "the consumer said nothing about this message, so nothing is held against it");
+            assertEquals(1, redelivered.abandonedCount(),
+                    "but the delivery did happen, and the next consumer is told so");
         }
     }
 

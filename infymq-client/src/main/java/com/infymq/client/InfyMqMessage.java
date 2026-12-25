@@ -23,12 +23,14 @@ public final class InfyMqMessage {
     private final long enqueueTime;
     private final long expiryTime;
     private final int redeliveryCount;
+    private final int abandonedCount;
     private final Map<String, String> properties;
     private final byte[] body;
     private final long sessionEpoch;
 
     InfyMqMessage(long id, String queue, byte priority, long enqueueTime, long expiryTime,
-                  int redeliveryCount, Map<String, String> properties, byte[] body,
+                  int redeliveryCount, int abandonedCount,
+                  Map<String, String> properties, byte[] body,
                   long sessionEpoch) {
         this.id = id;
         this.queue = queue;
@@ -36,6 +38,7 @@ public final class InfyMqMessage {
         this.enqueueTime = enqueueTime;
         this.expiryTime = expiryTime;
         this.redeliveryCount = redeliveryCount;
+        this.abandonedCount = abandonedCount;
         this.properties = Map.copyOf(properties);
         this.body = body;
         this.sessionEpoch = sessionEpoch;
@@ -71,13 +74,32 @@ public final class InfyMqMessage {
      * finish with it, so work may already have been done — the reason a consumer that is not
      * idempotent should check this.
      */
+    /** How many consumers have reported that they tried this message and could not. */
     public int redeliveryCount() {
         return redeliveryCount;
     }
 
+    /**
+     * How many deliveries of this message ended with nothing said about it at all.
+     *
+     * <p>A consumer whose connection dropped, or whose lease ran out, without reporting an outcome.
+     * Counted apart from {@link #redeliveryCount()} because the broker cannot tell such a delivery
+     * from one that was never looked at: a client holding a large prefetch loses the whole buffer
+     * when its socket goes, and none of those messages has been tried.
+     */
+    public int abandonedCount() {
+        return abandonedCount;
+    }
+
     /** True if this message has been delivered before. */
+    /**
+     * Whether this message may have been delivered before, by any route.
+     *
+     * <p>Either count, because both mean the message has been out: a consumer that failed at it, or
+     * one that vanished while holding it. This is what {@code JMSRedelivered} is asking.
+     */
     public boolean isRedelivered() {
-        return redeliveryCount > 0;
+        return redeliveryCount > 0 || abandonedCount > 0;
     }
 
     public Map<String, String> properties() {
@@ -116,6 +138,7 @@ public final class InfyMqMessage {
                 && id == m.id
                 && queue.equals(m.queue)
                 && redeliveryCount == m.redeliveryCount
+                && abandonedCount == m.abandonedCount
                 && Arrays.equals(body, m.body);
     }
 
@@ -127,6 +150,7 @@ public final class InfyMqMessage {
     @Override
     public String toString() {
         return "InfyMqMessage[id=" + id + ", queue=" + queue + ", priority=" + priority
-                + ", redeliveries=" + redeliveryCount + ", bodyBytes=" + body.length + "]";
+                + ", redeliveries=" + redeliveryCount + ", abandoned=" + abandonedCount
+                + ", bodyBytes=" + body.length + "]";
     }
 }

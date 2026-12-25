@@ -87,11 +87,12 @@ class RecordCodecTest {
     @DisplayName("the control records round trip")
     void roundTripsControlRecords() throws IOException {
         assertEquals(new LogRecord.Ack(5L, "Q", 9L), roundTrip(new LogRecord.Ack(5L, "Q", 9L)));
-        assertEquals(new LogRecord.Redeliver("Q", 9L, 2), roundTrip(new LogRecord.Redeliver("Q", 9L, 2)));
+        assertEquals(new LogRecord.Redeliver("Q", 9L, 2, 7),
+                roundTrip(new LogRecord.Redeliver("Q", 9L, 2, 7)));
         assertEquals(new LogRecord.TxnCommit(5L), roundTrip(new LogRecord.TxnCommit(5L)));
         assertEquals(new LogRecord.TxnRollback(5L), roundTrip(new LogRecord.TxnRollback(5L)));
-        assertEquals(new LogRecord.QueueDefine("Q", 5, "DLQ", 30_000L),
-                roundTrip(new LogRecord.QueueDefine("Q", 5, "DLQ", 30_000L)));
+        assertEquals(new LogRecord.QueueDefine("Q", 5, 100, "DLQ", 30_000L),
+                roundTrip(new LogRecord.QueueDefine("Q", 5, 100, "DLQ", 30_000L)));
     }
 
     @Test

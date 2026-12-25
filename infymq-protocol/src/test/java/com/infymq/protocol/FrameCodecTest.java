@@ -61,8 +61,8 @@ class FrameCodecTest {
     void roundTripsEveryCommand() {
         assertEquals(Command.Connect.anonymous(1, "reporting-service"),
                 roundTrip(Command.Connect.anonymous(1, "reporting-service")));
-        assertEquals(new Command.DefineQueue("ORDERS", true, 5, "ORDERS.DLQ", 30_000L),
-                roundTrip(new Command.DefineQueue("ORDERS", true, 5, "ORDERS.DLQ", 30_000L)));
+        assertEquals(new Command.DefineQueue("ORDERS", true, 5, 100, "ORDERS.DLQ", 30_000L),
+                roundTrip(new Command.DefineQueue("ORDERS", true, 5, 100, "ORDERS.DLQ", 30_000L)));
         assertEquals(Command.Get.immediate("ORDERS"), roundTrip(Command.Get.immediate("ORDERS")));
         assertEquals(new Command.Ack("ORDERS", 42L, 7L), roundTrip(new Command.Ack("ORDERS", 42L, 7L)));
         assertEquals(new Command.Nack("ORDERS", 42L), roundTrip(new Command.Nack("ORDERS", 42L)));
@@ -230,8 +230,11 @@ class FrameCodecTest {
     @Test
     @DisplayName("a delivered message survives with every field a consumer needs")
     void roundTripsDelivery() {
+        // Both counts, and different from each other: a delivery carries how many consumers failed
+        // at this message and how many simply vanished holding it, and a codec that confused the two
+        // would answer a consumer's 'have I seen this before' with the wrong number.
         Response.Delivered original = new Response.Delivered(42L, "ORDERS", (byte) 7,
-                1_700_000_000_000L, 1_700_000_060_000L, 2,
+                1_700_000_000_000L, 1_700_000_060_000L, 2, 9,
                 Map.of("INFYMQ_SourceQueue", "UPSTREAM"), "body".getBytes(StandardCharsets.UTF_8));
 
         assertEquals(original, roundTrip(original));

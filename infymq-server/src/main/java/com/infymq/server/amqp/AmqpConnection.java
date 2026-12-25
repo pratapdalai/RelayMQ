@@ -1971,7 +1971,10 @@ public final class AmqpConnection {
 
         private void returnToQueue(long messageId) {
             try {
-                manager.negativeAcknowledge(queue, messageId);
+                // Abandoned rather than rejected: this consumer never said anything about the
+                // message. Its connection went, or its link did, and a client with a large prefetch
+                // loses messages it had not looked at along with the one it was working on.
+                manager.abandon(queue, messageId);
             } catch (IOException | RuntimeException e) {
                 LOG.log(Level.FINE, "could not return message " + messageId
                         + " on link '" + name + "'", e);
@@ -1998,7 +2001,7 @@ public final class AmqpConnection {
     private void releaseHeld(List<AmqpLinkRegistry.HeldDelivery> held) {
         for (AmqpLinkRegistry.HeldDelivery delivery : held) {
             try {
-                manager.negativeAcknowledge(delivery.queue(), delivery.messageId());
+                manager.abandon(delivery.queue(), delivery.messageId());
             } catch (IOException | RuntimeException e) {
                 LOG.log(Level.FINE, "could not return held message " + delivery.messageId(), e);
             }

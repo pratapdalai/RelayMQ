@@ -246,6 +246,7 @@ public final class CommandHandler {
                 c.queue(),
                 c.persistent(),
                 c.maxRedelivery(),
+                c.maxAbandoned(),
                 c.deadLetterQueue(),
                 Duration.ofMillis(c.visibilityTimeoutMillis())));
         return new Response.Ok();
@@ -295,6 +296,7 @@ public final class CommandHandler {
                 delivered.enqueueTime(),
                 delivered.expiryTime(),
                 delivered.redeliveryCount(),
+                delivered.abandonedCount(),
                 delivered.properties(),
                 delivered.body());
     }
@@ -684,7 +686,9 @@ public final class CommandHandler {
         }
         for (Session.Lease lease : session.leases()) {
             try {
-                manager.negativeAcknowledge(lease.queue(), lease.messageId());
+                // Abandoned, not rejected. This client said nothing about these messages -- its
+                // socket went -- and the broker does not know whether it had even looked at them.
+                manager.abandon(lease.queue(), lease.messageId());
             } catch (IOException | RuntimeException e) {
                 LOG.log(Level.WARNING, "could not return message " + lease.messageId()
                         + " on " + lease.queue() + " from departing session "

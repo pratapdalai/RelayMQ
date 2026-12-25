@@ -68,6 +68,36 @@ class InfyMqClientTest extends BrokerTestBase {
     }
 
     @Test
+    @DisplayName("a message whose consumer vanished comes back marked but unblamed")
+    void aVanishedConsumerLeavesTheMessageRedeliveredButNotFailed() {
+        try (InfyMqClient setup = connect("setup")) {
+            setup.defineQueue(QueueDefinition.persistent(ORDERS));
+            setup.put(ORDERS, "work".getBytes());
+        }
+
+        InfyMqClient dying = connect("dying-consumer");
+        assertTrue(dying.get(ORDERS).isPresent());
+        dying.close();
+
+        try (InfyMqClient next = connect("next-consumer")) {
+            // Waited for on the queue's depth, not by polling get: the server handles the
+            // disconnect on another thread, and a get that succeeded would take the message the
+            // assertions below are about.
+            awaitTrue("the message to come back",
+                    () -> next.queueStatistics(ORDERS).depth() == 1);
+            InfyMqMessage again = next.get(ORDERS).orElseThrow();
+
+            // Both halves matter to an application. It has to know the message may be one it has
+            // seen -- that is what JMSRedelivered is for -- without the broker claiming a consumer
+            // failed at it, because that count is what dead-letters the message.
+            assertTrue(again.isRedelivered(),
+                    "a consumer must be able to tell this might be a duplicate");
+            assertEquals(0, again.redeliveryCount(), "nobody reported failing at it");
+            assertEquals(1, again.abandonedCount(), "but a delivery did happen");
+        }
+    }
+
+    @Test
     @DisplayName("the string convenience method round-trips UTF-8")
     void putsStrings() {
         try (InfyMqClient client = connect("strings")) {
