@@ -44,6 +44,7 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
     private final SecurityConfig security;
     private final AmqpFrameDecoder decoder;
     private final boolean encrypted;
+    private final AmqpLinkRegistry suspendedLinks;
 
     private AmqpConnection connection;
     private QueueManager.ActivityListener activityListener;
@@ -51,16 +52,27 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
 
     public AmqpChannelHandler(QueueManager manager, SecurityConfig security,
                               AmqpFrameDecoder decoder, boolean encrypted) {
+        this(manager, security, decoder, encrypted, new AmqpLinkRegistry());
+    }
+
+    /**
+     * @param suspendedLinks shared by every connection on this broker, because the connection that
+     *                       resumes a link is never the one that suspended it
+     */
+    public AmqpChannelHandler(QueueManager manager, SecurityConfig security,
+                              AmqpFrameDecoder decoder, boolean encrypted,
+                              AmqpLinkRegistry suspendedLinks) {
         this.manager = manager;
         this.security = security;
         this.decoder = decoder;
         this.encrypted = encrypted;
+        this.suspendedLinks = suspendedLinks;
     }
 
     @Override
     public void channelActive(ChannelHandlerContext ctx) {
         connection = new AmqpConnection(manager, security, new NettyOutput(ctx, decoder), encrypted,
-                String.valueOf(ctx.channel().remoteAddress()));
+                String.valueOf(ctx.channel().remoteAddress()), suspendedLinks);
 
         activityListener = queue -> {
             // On the putting thread, with the queue manager's lock held. Hand it over and return.

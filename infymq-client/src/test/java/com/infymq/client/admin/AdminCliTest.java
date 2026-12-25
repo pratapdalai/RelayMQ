@@ -103,10 +103,12 @@ class AdminCliTest {
         assertTrue(table.contains("QUEUE"), table);
         assertTrue(table.contains(ORDERS), table);
         assertTrue(table.contains("persistent"), table);
+        assertTrue(table.contains("HELD"), "an operator needs to see what is being held: " + table);
 
         out.reset();
         assertEquals(0, cli("queue", ORDERS));
         assertTrue(output().contains("depth"), output());
+        assertTrue(output().contains("held for consumers"), output());
     }
 
     @Test
@@ -226,6 +228,7 @@ class AdminCliTest {
         assertTrue(json.contains("\"queue\":\"ORDERS\""), json);
         assertTrue(json.contains("\"depth\":1"), json);
         assertTrue(json.contains("\"persistent\":true"), json);
+        assertTrue(json.contains("\"held\":0"), json);
     }
 
     @Test

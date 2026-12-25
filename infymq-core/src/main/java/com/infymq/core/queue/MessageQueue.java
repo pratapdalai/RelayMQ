@@ -34,7 +34,25 @@ public final class MessageQueue {
             .thenComparingLong(Message::enqueueTime)
             .thenComparingLong(Message::id);
 
-    private record Lease(Message message, long expiresAt) {
+    /**
+     * A message handed out and not yet finished with.
+     *
+     * <p>{@code suspended} marks one whose consumer has gone but which is being kept for it rather
+     * than offered to anybody else, because the link it went out on may be resumed. Only two things
+     * turn on the flag: such a delivery may be handed back to the link that had it, and it is
+     * counted separately so an operator can see why messages are in flight with nobody holding them.
+     *
+     * <p>What does <em>not</em> turn on it is what happens when the deadline passes. A hold that
+     * runs out is a consumer that never came back, which is the same thing a lapsed lease has always
+     * meant, and it takes the same path: the message goes back on the queue with its backout count
+     * advanced. A client that asked to be waited for and then was not there within its own stated
+     * window has failed by its own definition.
+     */
+    private record Lease(Message message, long expiresAt, boolean suspended) {
+
+        Lease(Message message, long expiresAt) {
+            this(message, expiresAt, false);
+        }
     }
 
     private static final Comparator<Lease> LEASE_ORDER = Comparator
@@ -167,6 +185,62 @@ public final class MessageQueue {
         }
         leasesByExpiry.remove(lease);
         return Optional.of(lease.message());
+    }
+
+    /**
+     * Holds a message for a link that has gone, instead of offering it to anybody else.
+     *
+     * <p>The message stays exactly where it is -- out of the ready set, in flight, under the same
+     * delivery -- so that the consumer which had it can be handed the very same delivery if it
+     * reattaches. Only the deadline changes, and what happens when it passes.
+     *
+     * @return false if the message was not in flight, which means its lease had already lapsed and
+     *         it has gone to somebody else; there is then nothing to hold.
+     */
+    public boolean suspend(long messageId, long untilMillis) {
+        Lease lease = inFlight.get(messageId);
+        if (lease == null) {
+            return false;
+        }
+        leasesByExpiry.remove(lease);
+        Lease held = new Lease(lease.message(), untilMillis, true);
+        inFlight.put(messageId, held);
+        leasesByExpiry.add(held);
+        return true;
+    }
+
+    /**
+     * Hands a suspended message back to the link that had it, with a fresh lease.
+     *
+     * @return the message as it was first delivered, or empty if it is not being held
+     */
+    public Optional<Message> resumeSuspended(long messageId, long nowMillis, long leaseMillis) {
+        Lease lease = inFlight.get(messageId);
+        if (lease == null || !lease.suspended()) {
+            return Optional.empty();
+        }
+        leasesByExpiry.remove(lease);
+        Lease revived = new Lease(lease.message(), nowMillis + leaseMillis, false);
+        inFlight.put(messageId, revived);
+        leasesByExpiry.add(revived);
+        return Optional.of(revived.message());
+    }
+
+    /** Whether this message is being held for a link rather than worked on by a consumer. */
+    public boolean isSuspended(long messageId) {
+        Lease lease = inFlight.get(messageId);
+        return lease != null && lease.suspended();
+    }
+
+    /** Messages being held for links that have gone. */
+    public int suspendedCount() {
+        int held = 0;
+        for (Lease lease : inFlight.values()) {
+            if (lease.suspended()) {
+                held++;
+            }
+        }
+        return held;
     }
 
     /**

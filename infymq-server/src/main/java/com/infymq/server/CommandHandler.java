@@ -387,7 +387,8 @@ public final class CommandHandler {
         List<Response.QueueDepth> depths = new ArrayList<>(stats.size());
         for (QueueManager.QueueStats stat : stats) {
             depths.add(new Response.QueueDepth(stat.name(), stat.persistent(), stat.depth(),
-                    stat.inFlight(), stat.totalEnqueued(), stat.totalAcknowledged()));
+                    stat.inFlight(), stat.held(),
+                    stat.totalEnqueued(), stat.totalAcknowledged()));
         }
         return new Response.Stats(depths);
     }

@@ -2,15 +2,17 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 12** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 13** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
 administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
 replication, **automatic failover** — a cluster of brokers elects its own leader by consensus, and
 elects another when that one dies — **group commit**, which took durable writes from a few hundred a
 second to several thousand by letting concurrent producers share one disk flush, and **AMQP 1.0**
-with **transactions** and **link recovery**, so clients nobody here wrote can use it, commit through
-it, and resend a message after a failure without creating a second one. Explicit promotion is still there for the deployments that want
+with **transactions** and **link recovery in both directions**, so clients nobody here wrote can use
+it, commit through it, resend a message after a failure without creating a second one, and — a
+consumer that asks — reconnect to find its own unfinished deliveries waiting rather than handed to
+somebody else. Explicit promotion is still there for the deployments that want
 a fencing agent to decide instead. It is not wire-compatible with IBM MQ and does not try to be.
 
 ## What it guarantees today
@@ -49,6 +51,13 @@ a fencing agent to decide instead. It is not wire-compatible with IBM MQ and doe
   between a duplicate and a loss. The memory is in the log, so it survives the broker's own death,
   which is the failure that leaves a producer least able to tell what happened. See
   [Link recovery](#link-recovery-which-is-how-a-resend-stops-being-a-duplicate).
+- **A consumer that asks to be waited for is waited for.** A consumer whose connection drops
+  normally has its unfinished deliveries put back on the queue, where another consumer repeats the
+  work. A consumer that asked — the source's `expiry-policy` is `never` — instead has them kept for
+  it, out of everybody's reach, and reattaching the same link within the granted hold hands them
+  back under the same delivery tags. The hold is bounded and is echoed back at attach, so the client
+  is told what it actually got. Deliberately not durable; the reasoning is in
+  [The consuming direction](#the-consuming-direction-a-consumer-that-asks-to-be-waited-for).
 - **An acknowledged write survives the loss of the leader.** In a cluster, a write is acknowledged
   only once a majority holds it, and only a broker holding everything a majority holds can be
   elected. The two rules together mean the new leader has every record the old one acknowledged —
@@ -670,8 +679,10 @@ care on the producer's side settles this, because the information it needs is on
 
 A consumer has a way out of the matching problem: it can discard a message it has seen before,
 because `Message.id()` is stable across redeliveries, and the README has said so since milestone 1.
-A producer has no equivalent. That asymmetry is why this milestone does the producing direction and
-not the consuming one: it is the half the application cannot do for itself.
+A producer has no equivalent. That asymmetry is why the producing direction was built first, and why
+it is the direction that is **durable**: it is the half the application cannot do for itself. The
+consuming direction came next and is a different promise, described in
+[The consuming direction](#the-consuming-direction-a-consumer-that-asks-to-be-waited-for) below.
 
 **How a client asks for it.** Two things. The link's `rcv-settle-mode` must be `second`, and each
 transfer must carry a delivery tag. That is all; both are ordinary AMQP, and a client that asks for
@@ -756,6 +767,106 @@ sent and none settled, the broker killed and restarted, the producer reattaching
 50 were already held, then resending all 50 — and the queue ending with 50 messages and a
 `total enqueued` of 50, not 100. Every frame in that run was encoded and decoded by proton-j.
 
+### The consuming direction: a consumer that asks to be waited for
+
+The other half. A consumer takes a hundred messages, works through thirty of them, and its
+connection dies. What happens by default is that all hundred go back on the queue and another
+consumer starts again on the seventy — correct, and at-least-once, but it makes a network blip
+indistinguishable from a consumer that failed, and it means the same work gets done twice.
+
+What a client can ask for instead is to be waited for: its deliveries stay exactly where they are,
+nobody else is offered them, and if it reattaches the same link inside its hold it is handed the
+very same deliveries under the very same tags.
+
+```
+consumer                                     broker
+   |-- attach(orders-consumer, source{expiry-policy: never, timeout: 30}) -->|
+   |<-------- attach(source{expiry-policy: never, timeout: 30}) |  granted, and said so
+   |-- flow(link-credit: 10) ----------------->|
+   |<------------- transfer(tag=00000000) -----|   message 1, in flight
+   |<------------- transfer(tag=00000001) -----|   message 2, in flight
+   |                                           |
+   |  ...the connection drops...               |   both kept, not requeued
+   |                                           |
+   |-- attach(orders-consumer, ...) ---------->|
+   |<-- attach(unsettled: {00000000: -, 00000001: -}) |  "I am still holding these"
+   |-- flow(link-credit: 10) ----------------->|
+   |<-- transfer(tag=00000000, resume=true) ---|   the same delivery, not a copy
+   |<-- transfer(tag=00000001, resume=true) ---|
+```
+
+**How a client asks for it.** The source's `expiry-policy` must be `never`, and the hold it wants
+goes in the source's `timeout`. Nothing else changes.
+
+**Why that is the gate.** AMQP's expiry policies are `link-detach`, `session-end`,
+`connection-close` and `never`, and the default is `session-end`. A dropped connection satisfies the
+first three, so under any of them the terminus has expired and its deliveries are nobody's — which
+is this broker's behaviour and has been since it spoke AMQP at all. Only `never` asks to be waited
+for. That default matters more than it looks: Qpid's client prefetches a thousand messages, and a
+broker that kept every dropped link's prefetch would answer a bad afternoon on the network by making
+its queues stop moving.
+
+**Why it is deliberately not durable.** Making it durable would mean writing a log record every time
+a message is handed to a consumer — making consuming cost what producing costs, after a whole
+milestone spent on not paying for a flush you do not need. What that would buy is resumption across
+a broker *restart*, and a consumer already has a cheaper answer to that: `Message.id()` is stable
+across redeliveries, so it can discard what it has already seen. A producer has no such answer,
+which is why that direction is durable. The asymmetry is the point, not an oversight.
+
+**The decisions, and what each one costs.**
+
+- **The hold is bounded, and the bound is echoed back.** Sixty seconds by default, ten minutes at
+  most. A client that asked for an hour is answered with `timeout: 600` rather than its own number,
+  because AMQP has the sender state what it will do and a client told "yes" would plan around an
+  hour this broker was never going to keep.
+- **A hold that runs out takes the same path as a lapsed lease**: the message goes back on the queue
+  with its backout count advanced, and after enough of those it is dead-lettered. A client that asked
+  to be waited for and then was not there inside its own stated window has failed by its own
+  definition, and a feature that withholds messages from other consumers must not be able to
+  withhold them forever.
+- **A delivery whose hold ran out is not reported at reattach**, even though the broker's own record
+  of who it was being kept for may outlive it. Reporting it would have the client wait for a delivery
+  that is already somebody else's.
+- **A closing detach releases everything held under that link name; a dropped connection keeps it.**
+  AMQP's own rule, and the one that bounds the mechanism for a well-behaved client.
+- **Resumed deliveries go out before anything new.** Handing a consumer fresh work while its own
+  unfinished deliveries wait would be a poor reading of what it asked for.
+- **A resumed delivery keeps its tag and gets a new delivery id.** The tag is how the consumer
+  recognises the delivery it is already holding; the id is numbered within a session, and that
+  session has gone. Which is also why a link mints its tags from a counter of its own rather than
+  from delivery ids: a resumed tag's number is one a new session's ids would reach again, and the
+  second delivery to carry it would be one the consumer could not tell from the first.
+- **`durable: 2` on a source is answered with `durable: 1`, not refused.** Milestone 12 refused it,
+  and that was wrong: it conflated echoing the field with echoing the value asked for. The unsettled
+  state is not durable here, and 1 — the node and its configuration are durable, its unsettled state
+  is not — says exactly that in the field whose purpose is to say it, while still giving the client
+  a link it can use.
+- **At most a thousand links are held at once**, and past that the oldest suspension is given up
+  rather than the newest refused: refusing would punish the link that is behaving in order to
+  protect the one that left.
+- **Held deliveries are counted where an operator looks.** `infymq-admin queues` has a `HELD`
+  column and `infymq-admin queue NAME` a `held for consumers` row, because in flight with nobody
+  holding it is exactly what a leaked lease looks like, and that is the first thing an operator
+  would try to fix.
+
+**What the evidence is.** The same shape as the producing direction, and for the same reason: the
+frames are built and read by hand in `AmqpConsumerRecoveryTest`, because no JMS client can ask for
+any of this.
+
+Out of process, over a socket, against a broker running as its own process — every frame encoded and
+decoded by proton-j — a consumer took 12 deliveries, accepted 4, and had its socket closed under it
+with 8 open. Reattaching the same link name from the same container, it was told the broker still
+held all 8, was granted the `never` policy and the 120-second hold it asked for, and received all 8
+again: **same tags, `resume=true`, bodies identical, new delivery ids**. The queue finished at depth
+0 with `total enqueued 12` and `total acknowledged 12` — 12 messages enqueued once and acknowledged
+once, not 20 deliveries of 12 messages.
+
+And the other half of the promise, because a feature that withholds messages has to be bounded: a
+consumer that took 4, accepted 1, dropped, and never came back. Immediately after the drop the queue
+read `depth 0, in-flight 3, held 3`; sixty seconds later — its own stated hold — it read
+`depth 3, held 0`, and the messages came back with their backout counts advanced, which is the
+ordinary lapsed-lease path and the one that ends at the dead letter queue.
+
 ### How an AMQP message lives in an INFYMQ queue
 
 An INFYMQ message is a body and a map of string to string. An AMQP message is a sequence of
@@ -826,11 +937,12 @@ act as though it did.
 - **Dynamic nodes.** `dynamic: true` asks the broker to create a node and name it. Refused with
   `amqp:not-implemented`, because attaching it would hand back a link to a queue that does not
   exist. Define the queue first.
-- **Link recovery in the receiving direction.** A link this broker *sends* on keeps no unsettled
-  state: a delivery in flight when a connection drops goes back on the queue and is delivered again,
-  which is at-least-once. A source asking for `durable: 2` is refused rather than humoured, because
-  echoing it would be a promise. The *sending* direction — a client producing into this broker — does
-  recover, durably; see below.
+- **Durable unsettled state on a link this broker sends on.** A consumer's deliveries are kept for
+  it across a dropped connection when its source asks, and resumed under the same tags — see
+  [The consuming direction](#the-consuming-direction-a-consumer-that-asks-to-be-waited-for) — but
+  nothing about that survives the broker restarting, and a source asking for `durable: 2` is answered
+  with `durable: 1` to say so. The *sending* direction — a client producing into this broker — does
+  recover across a restart, durably. The asymmetry is deliberate and the reasoning is below.
 - **Filters**, **topics and pub/sub** — this broker has no topics — and SASL mechanisms beyond
   `PLAIN` and `ANONYMOUS`.
 
@@ -1517,7 +1629,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 550 tests
+mvn test        # 593 tests
 mvn package
 ```
 
@@ -1544,7 +1656,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-550 tests, with the weight on the failure cases rather than the happy path. Every suite above
+593 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -1553,6 +1665,7 @@ written to agree with. Two suites go further and run somebody else's client agai
 | Suite | Covers |
 |-------|--------|
 | `RecordCodecTest` | round-trips, non-ASCII text, bodies past the 64 KiB `writeUTF` ceiling, unknown record types, a delivery claim surviving the encoding, and a put written *before* claims existed still reading — so an upgrade is not a migration |
+| `HeldDeliveryTest` | the core half of waiting for a consumer: a held delivery offered to nobody else and not reclaimed while its hold runs, resumed as the very same message with a fresh lease, still acknowledgeable, refused for anything not in flight, and — the case that carries the design — a hold that runs out taking the ordinary lapsed-lease path, backout count and dead-letter queue included, plus a restart proving it was never durable |
 | `ClaimedDeliveryTest` | the producer's half of exactly-once: a resend answered rather than stored, a different tag being a different message, a tag reusable once settled, a claim outliving the message it was made for and pinning its log record until it is given up, a bounded index that refuses rather than forgets, a transaction's claims committing and rolling back with it, and — the one that carries the feature — all of it surviving `stopAbruptly()` |
 | `LogSegmentTest` | framing, torn-tail truncation, zero-filled tails, mid-segment corruption, foreign files |
 | `QueueManagerTest` | put/get/acknowledge, priority and FIFO ordering, transaction visibility, expiry |
@@ -1593,7 +1706,9 @@ written to agree with. Two suites go further and run somebody else's client agai
 | `AmqpMessageMappingTest` | both halves of the storage bargain: a plain message projected so a native consumer reads it as text, every scalar property type surviving storage, and a footer, an `amqp-sequence`, a map-valued property or a property named like one of the broker's own fields sending the whole message down the byte-for-byte path instead |
 | `AmqpInteropTest` | **Apache Qpid's JMS client against this broker, over a socket.** A send stored and readable natively; a native put received as AMQP; a round trip with typed properties, priority and delivery mode; a 400 kB message fragmented across frames and reassembled; credit holding a queue back; an unsettled delivery returned when its connection dies; a `MapMessage` carried through the byte-for-byte path; two sessions not seeing each other's deliveries; fifty sends still on disk after `stopAbruptly()`; and **eight transaction tests** — sends invisible until the commit, a rollback leaving nothing, uncommitted work dying with the connection, a transacted consume committing and rolling back, a consume and a send committing as one, a commit surviving `stopAbruptly()` while an open transaction does not, and two sessions' transactions staying apart |
 | `AmqpTransactionTest` | the transaction paths a well-behaved client never reaches, driven frame by frame: a transfer and a disposition naming a transaction nobody declared, a discharge arriving twice, a `declare` carrying a `global-id`, a coordinator put where a source belongs, a pre-settled coordinator message, nonsense sent to a coordinator, a transactional *rejection* applied at once rather than held, and a rollback on each of detach, end, close and a dropped socket |
-| `AmqpLinkRecoveryTest` | link recovery driven frame by frame, because no JMS client can reach it: the default mode settling on the spot and claiming nothing, `second` holding the delivery open, a reattached link being told what arrived, a resend not stored twice, a resend with no body at all still resolved, a closing detach forgetting the claims where a dropped connection keeps them, `durable: 2` refused on a source and honoured on a target, claims kept apart by link and by container, and the claim surviving the broker restarting |
+| `AmqpLinkRecoveryTest` | link recovery in the **producing** direction, driven frame by frame because no JMS client can reach it: the default mode settling on the spot and claiming nothing, `second` holding the delivery open, a reattached link being told what arrived, a resend not stored twice, a resend with no body at all still resolved, a closing detach forgetting the claims where a dropped connection keeps them, `durable: 2` answered rather than refused on a source and honoured on a target, claims kept apart by link and by container, and the claim surviving the broker restarting |
+| `AmqpConsumerRecoveryTest` | link recovery in the **consuming** direction, frame by frame for the same reason: a dropped consumer's deliveries kept rather than requeued, a reattach handed the same messages under the same tags with `resume` set and new ids, nothing held under the default expiry policy or any of the other three, a closing detach releasing what a suspending one keeps — including a suspension another connection left under the same link name — the granted hold echoed back and capped, `durable: 2` clamped to 1, resumed deliveries pumped before new ones, a tag never reused while the delivery holding it is open, a hold that ran out not reported and redelivered as new, links kept apart by name and by container, and a pre-settled link having nothing to hold |
+| `AmqpLinkRegistryTest` | the two ways a suspension ends badly: the hold running out, and a thousand links holding at once. Every method hands back what it dropped, because a delivery this class forgets is a message nobody would ever put back |
 | `AmqpUnsettledMapInteropTest` | the attach's unsettled map handed to **Qpid Proton's own encoder and decoder**, both directions. The one new structure on the wire, checked against a codec written by people who have never seen this broker — because milestone 10 twice shipped a frame this one round-tripped perfectly and no real peer accepted |
 | `AmqpSecurityInteropTest` | the same client against an authenticating TLS broker: a correct password putting where its role allows, a wrong password and an unknown user refused in **identical** words, a producer refused a consumer link and vice versa, a queue outside the policy refused, and no credential reachable through a frame's `toString` |
 
@@ -1626,9 +1741,11 @@ a put that does not hold its broker thread across the force, and a paged message
 absence a user was likely to notice, are done: a coordinator link, `declare` and `discharge` mapped
 onto this broker's own transactions, and an answer for every way a `discharge` can fail to arrive.
 Link recovery followed in milestone 12, in the direction where it changes an outcome the
-application cannot change for itself: a producer's resend. What is left on the AMQP side is
-recovery in the other direction, and distributed transactions, which are a different piece of work
-again.
+application cannot change for itself: a producer's resend. Milestone 13 did the consuming direction,
+which is a weaker promise on purpose — a dropped connection, not a dead broker — because the stronger
+one would make every delivery cost a disk write to buy something a consumer can already do with
+`Message.id()`. What is left on the AMQP side is distributed transactions, which are a different
+piece of work again.
 
 Milestone 9 was written down as "breaking up the single lock, group commit, and a paged message
 store", and only one of those three turned out to be the work. Group commit is done, measured, and
@@ -1680,10 +1797,13 @@ AMQP 1.0, specifically. Each of these is refused with a reason rather than ignor
 - **Transactions are local, not distributed.** A `declare` carrying a `global-id` is refused; there
   is no two-phase commit and no XA. An application that needs one transaction to span this broker
   and a database has to arrange that itself.
-- **Recovery is one-directional.** A producer's resend cannot create a duplicate, durably. A
-  delivery this broker *sent* and did not hear about goes back on the queue and is delivered again,
-  so consumers are still at-least-once and still deduplicate on `Message.id()`. That asymmetry is
-  deliberate: a consumer can dedupe for itself, a producer cannot.
+- **Recovery is durable in one direction only.** A producer's resend cannot create a duplicate,
+  across a broker restart included. A consumer's deliveries are kept and resumed under the same tags
+  across a dropped *connection* when its source asks for it, but not across a restart of the broker:
+  consumers are still at-least-once over that failure and still deduplicate on `Message.id()`. That
+  asymmetry is deliberate — a consumer can dedupe for itself, a producer cannot — and making it
+  symmetric would mean a log record per delivery, which is the cost producing pays and consuming
+  does not.
 - **No dynamic nodes, no filters, no topics.**
 - **SASL `PLAIN` and `ANONYMOUS` only.** No `SCRAM`, no `GSSAPI`, no `EXTERNAL` — so a client
   certificate authenticates the *channel* but cannot by itself name the principal.

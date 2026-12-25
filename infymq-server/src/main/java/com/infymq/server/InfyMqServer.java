@@ -18,12 +18,14 @@ import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import io.netty.util.concurrent.EventExecutorGroup;
 
 import com.infymq.server.amqp.AmqpChannelHandler;
+import com.infymq.server.amqp.AmqpLinkRegistry;
 import com.infymq.server.amqp.AmqpConnection;
 import com.infymq.server.amqp.AmqpFrameDecoder;
 import com.infymq.server.replication.ReplicationService;
 import com.infymq.server.security.TlsConfig;
 
 import java.io.IOException;
+import java.util.List;
 import java.net.InetSocketAddress;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -83,6 +85,14 @@ public final class InfyMqServer implements AutoCloseable {
     private final EventLoopGroup ioThreads;
     private final EventExecutorGroup brokerThreads;
     private final ScheduledExecutorService housekeeping;
+
+    /**
+     * Links whose connections have gone but which may be resumed.
+     *
+     * <p>One per broker rather than one per connection, which is the whole point: the connection
+     * that resumes a link is by definition not the one that suspended it.
+     */
+    private final AmqpLinkRegistry suspendedLinks = new AmqpLinkRegistry();
 
     private final long startedAtMillis = System.currentTimeMillis();
 
@@ -231,7 +241,7 @@ public final class InfyMqServer implements AutoCloseable {
                                 // On the broker pool: a transfer ends in a put, and a put blocks.
                                 .addLast(brokerThreads, "amqp",
                                         new AmqpChannelHandler(manager, config.security(),
-                                                decoder, tls != null));
+                                                decoder, tls != null, suspendedLinks));
                     }
                 });
 
@@ -255,6 +265,31 @@ public final class InfyMqServer implements AutoCloseable {
         return ((InetSocketAddress) amqpChannel.localAddress()).getPort();
     }
 
+    /**
+     * Drops suspensions whose hold has run out, and puts their messages back on the queue.
+     *
+     * <p>The core would get there anyway -- a held delivery's lease lapses like any other, and
+     * {@code runHousekeeping} above returns it. This clears the broker's own record of who it was
+     * being held for, so a link reattaching later is told the truth rather than handed a delivery
+     * somebody else now has.
+     */
+    private void sweepSuspendedLinks() {
+        List<AmqpLinkRegistry.HeldDelivery> expired =
+                suspendedLinks.sweep(System.currentTimeMillis());
+        if (expired.isEmpty()) {
+            return;
+        }
+        LOG.fine(() -> "gave up holding " + expired.size()
+                + " delivery/deliveries for links that did not come back");
+        for (AmqpLinkRegistry.HeldDelivery delivery : expired) {
+            try {
+                manager.negativeAcknowledge(delivery.queue(), delivery.messageId());
+            } catch (IOException | RuntimeException e) {
+                LOG.log(Level.FINE, "could not return held message " + delivery.messageId(), e);
+            }
+        }
+    }
+
     private void runHousekeeping() {
         try {
             int reclaimed = manager.runHousekeeping();
@@ -264,6 +299,7 @@ public final class InfyMqServer implements AutoCloseable {
         } catch (IOException | RuntimeException e) {
             LOG.log(Level.WARNING, "housekeeping pass failed; will try again next period", e);
         }
+        sweepSuspendedLinks();
         pruneIfDue();
     }
 

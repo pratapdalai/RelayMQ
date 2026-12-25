@@ -51,6 +51,25 @@ public record Terminus(
     public static final Symbol COORDINATOR = Symbol.of("amqp:coordinator");
 
     /**
+     * The expiry policies: when a terminus, and the unsettled state it holds, is thrown away.
+     *
+     * <p>{@link #EXPIRY_SESSION_END} is the default when a peer names none. A dropped connection
+     * satisfies that one, {@link #EXPIRY_LINK_DETACH} and {@link #EXPIRY_CONNECTION_CLOSE} alike,
+     * so under any of the three a broker may discard what the link was holding. Only
+     * {@link #EXPIRY_NEVER} asks to be waited for.
+     */
+    public static final Symbol EXPIRY_LINK_DETACH = Symbol.of("link-detach");
+
+    /** @see #EXPIRY_LINK_DETACH */
+    public static final Symbol EXPIRY_SESSION_END = Symbol.of("session-end");
+
+    /** @see #EXPIRY_LINK_DETACH */
+    public static final Symbol EXPIRY_CONNECTION_CLOSE = Symbol.of("connection-close");
+
+    /** @see #EXPIRY_LINK_DETACH */
+    public static final Symbol EXPIRY_NEVER = Symbol.of("never");
+
+    /**
      * A coordinator, modelled as the target it arrived in the place of.
      *
      * <p>Carrying its capabilities, so a broker can refuse the link with a reason rather than

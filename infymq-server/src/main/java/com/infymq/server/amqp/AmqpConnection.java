@@ -33,12 +33,14 @@ import io.netty.buffer.ByteBufAllocator;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.OptionalLong;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.logging.Level;
@@ -114,6 +116,20 @@ public final class AmqpConnection {
      */
     private static final int MAX_UNSETTLED_IN_ATTACH = 500;
 
+    /** How long a resumable link's deliveries are kept when its source names no timeout. */
+    private static final Duration DEFAULT_HOLD = Duration.ofSeconds(60);
+
+    /**
+     * The longest a link's deliveries are kept, whatever it asks for.
+     *
+     * <p>A held delivery is a message no other consumer can have, so an unbounded hold is a queue
+     * that can be stopped by one client walking away. AMQP's {@code never} expiry policy means the
+     * terminus outlives everything, which no broker can honour literally; what it is honoured as is
+     * 'for as long as this broker is willing', and this is that. The granted timeout is echoed back
+     * in the attach, so a client is told what it actually got.
+     */
+    private static final Duration MAX_HOLD = Duration.ofMinutes(10);
+
     /** How long this broker waits for a frame before declaring the peer gone. */
     private static final long IDLE_TIMEOUT_MILLIS = 60_000;
 
@@ -149,6 +165,9 @@ public final class AmqpConnection {
     private Principal principal;
     private String containerId = "(unidentified)";
 
+    /** Links suspended across this whole broker, not just this connection; see the constructor. */
+    private final AmqpLinkRegistry suspendedLinks;
+
     private boolean saslOffered;
     private boolean saslComplete;
     private boolean headerExchanged;
@@ -163,11 +182,22 @@ public final class AmqpConnection {
 
     public AmqpConnection(QueueManager manager, SecurityConfig security, Output out,
                           boolean encrypted, String remoteAddress) {
+        this(manager, security, out, encrypted, remoteAddress, new AmqpLinkRegistry());
+    }
+
+    /**
+     * @param links links suspended by connections that have gone, shared across every connection on
+     *              this broker. It has to outlive the connection, because resuming a link is by
+     *              definition something a <em>different</em> connection does.
+     */
+    public AmqpConnection(QueueManager manager, SecurityConfig security, Output out,
+                          boolean encrypted, String remoteAddress, AmqpLinkRegistry links) {
         this.manager = manager;
         this.security = security;
         this.out = out;
         this.encrypted = encrypted;
         this.remoteAddress = remoteAddress == null ? "(unknown)" : remoteAddress;
+        this.suspendedLinks = links;
     }
 
     public String connectionId() {
@@ -729,36 +759,24 @@ public final class AmqpConnection {
                 return;
             }
 
-            if (clientIsReceiver && wantsDurableUnsettledState(terminus)) {
-                // Asking that the unsettled state of a *receiving* link survive a restart. This
-                // broker keeps no such state in that direction: a delivery it sent and did not hear
-                // about goes back on the queue and is delivered again, which is at-least-once and
-                // is what the source's durability field would be promising to improve on. Refused
-                // rather than echoed, because echoing it is a promise, and the client would settle
-                // its side of a conversation this broker will not remember.
-                refuseAttach(attach, AmqpError.of(AmqpError.NOT_IMPLEMENTED,
-                        "this broker does not preserve the unsettled state of a receiving link; a "
-                                + "delivery left unsettled when a connection drops returns to the "
-                                + "queue and is delivered again. A sending link may ask for "
-                                + "durable unsettled state, and gets it."));
-                return;
-            }
-
             LinkState link = new LinkState(handle, attach.name(), queue, clientIsReceiver,
                     settleMode(attach.sendSettleMode()));
-            // Two-phase settlement is only offered where it means something: on a link this broker
-            // receives on. Agreeing to it as a sender would commit it to remembering outgoing
-            // deliveries across a restart, which it does not do.
-            link.twoPhase = !clientIsReceiver && secondMode(attach.receiveSettleMode());
+            link.twoPhase = secondMode(attach.receiveSettleMode());
+            if (clientIsReceiver) {
+                link.resumable = keepsItsDeliveries(terminus);
+                link.hold = grantedHold(terminus);
+            }
             links.put(handle, link);
 
-            Map<Object, Object> resumed = link.twoPhase ? heldDeliveries(link) : null;
+            Map<Object, Object> resumed = clientIsReceiver
+                    ? resumeHeldDeliveries(link)
+                    : link.twoPhase ? heldDeliveries(link) : null;
             send(channel, new Performative.Attach(attach.name(), attach.handle(),
                     clientIsReceiver ? Boolean.FALSE : Boolean.TRUE,
                     UByte.of(link.senderSettled ? 1 : 0),
                     UByte.of(link.twoPhase ? 1 : 0),
-                    clientIsReceiver ? terminus : other,
-                    clientIsReceiver ? other : terminus,
+                    clientIsReceiver ? grantedTerminus(link, terminus) : other,
+                    clientIsReceiver ? other : grantedTerminus(link, terminus),
                     resumed == null || resumed.isEmpty() ? null : resumed,
                     link.incompleteUnsettled ? Boolean.TRUE : null,
                     clientIsReceiver ? UInt.ZERO : null,
@@ -841,6 +859,111 @@ public final class AmqpConnection {
                     && terminus.durable().longValue() == 2;
         }
 
+        /**
+         * Whether a source asked for its deliveries to be kept when its connection goes.
+         *
+         * <p>AMQP's expiry policies are {@code link-detach}, {@code session-end},
+         * {@code connection-close} and {@code never}, and the default is {@code session-end}. A
+         * dropped connection satisfies the first three, so under any of them the terminus expires
+         * and its deliveries go back on the queue -- which is this broker's behaviour and has been
+         * since the AMQP listener existed. Only {@code never} asks to be waited for.
+         *
+         * <p>So the default is unchanged and nothing is held unless a client said so. That matters
+         * more than it looks: Qpid's client prefetches a thousand messages by default, and a broker
+         * that kept every dropped link's prefetch would answer a flaky network by making its queues
+         * stop moving.
+         */
+        private boolean keepsItsDeliveries(Terminus terminus) {
+            return terminus != null && Terminus.EXPIRY_NEVER.equals(terminus.expiryPolicy());
+        }
+
+        /** How long this broker will actually keep them, which is not always what was asked. */
+        private Duration grantedHold(Terminus terminus) {
+            if (terminus == null || !keepsItsDeliveries(terminus)) {
+                return Duration.ZERO;
+            }
+            if (terminus.timeoutSeconds() == null || terminus.timeoutSeconds().longValue() == 0) {
+                return DEFAULT_HOLD;
+            }
+            Duration asked = Duration.ofSeconds(terminus.timeoutSeconds().longValue());
+            return asked.compareTo(MAX_HOLD) > 0 ? MAX_HOLD : asked;
+        }
+
+        /**
+         * The terminus echoed back, carrying the hold this broker actually granted.
+         *
+         * <p>Echoing the client's own number back would be the easy thing and the wrong one: a
+         * client that asked to be waited for an hour and is told 'yes' would plan around an hour.
+         * AMQP has the sender state what it will do, and this is where that is done.
+         */
+        private Terminus grantedTerminus(LinkState link, Terminus terminus) {
+            if (terminus == null) {
+                return null;
+            }
+            UInt durable = terminus.durable();
+            if (terminus.isSource() && wantsDurableUnsettledState(terminus)) {
+                // The source asked that its unsettled state outlive a restart. It will not: a
+                // delivery this broker sent and never heard about goes back on the queue when the
+                // hold runs out, and after a restart there is no hold at all. Echoed back as 1 --
+                // the node and its configuration are durable, its unsettled state is not -- which
+                // is AMQP's own way of answering, and better than refusing the link: the client can
+                // still consume, still resume within a connection's lifetime, and is told in the
+                // field whose purpose is to say so what it did not get.
+                durable = UInt.of(1);
+            }
+            UInt timeout = link.resumable ? UInt.of(link.hold.toSeconds()) : terminus.timeoutSeconds();
+            if (durable == terminus.durable() && timeout == terminus.timeoutSeconds()) {
+                return terminus;
+            }
+            return new Terminus(terminus.isSource(), terminus.address(), durable,
+                    terminus.expiryPolicy(), timeout, terminus.dynamic(),
+                    terminus.dynamicNodeProperties(), terminus.distributionMode(),
+                    terminus.filter(), terminus.defaultOutcome(), terminus.outcomes(),
+                    terminus.capabilities());
+        }
+
+        /**
+         * Takes back the deliveries kept for a reattaching link, and reports them by tag.
+         *
+         * <p>This is link recovery in the consuming direction. Each delivery is handed back to the
+         * link that had it -- same message, same tag -- rather than offered to another consumer, so
+         * a consumer that lost its connection mid-work resumes instead of starting again, and the
+         * queue behind it does not move on without it.
+         *
+         * <p>A delivery the core no longer holds is dropped rather than reported: its hold ran out
+         * and the message is back on the queue, so saying otherwise would have the client wait for a
+         * delivery that is already somebody else's.
+         */
+        private Map<Object, Object> resumeHeldDeliveries(LinkState link) {
+            List<AmqpLinkRegistry.HeldDelivery> kept = suspendedLinks.resume(
+                    new AmqpLinkRegistry.LinkId(containerId, link.name), System.currentTimeMillis());
+            if (kept.isEmpty()) {
+                return null;
+            }
+            Map<Object, Object> report = new LinkedHashMap<>();
+            for (AmqpLinkRegistry.HeldDelivery held : kept) {
+                Optional<Message> message = manager.resumeDelivery(held.queue(), held.messageId());
+                if (message.isEmpty()) {
+                    LOG.fine(() -> "link '" + link.name + "' asked for delivery " + held.tag()
+                            + " but its hold had run out; the message has gone back on the queue");
+                    continue;
+                }
+                link.toResume.add(new Resumed(held.tag(), message.get()));
+                // Make room above it, so no delivery invented on this link from here on can be
+                // given the tag of one the client is already holding.
+                link.nextTag = Math.max(link.nextTag, tagNumber(held.tag()) + 1);
+                // No outcome: this broker handed the message over and never heard how it went, which
+                // is exactly what it is about to ask again.
+                report.put(held.tag(), null);
+            }
+            if (report.isEmpty()) {
+                return null;
+            }
+            LOG.fine(() -> "link '" + link.name + "' of container '" + containerId + "' resumed with "
+                    + report.size() + " delivery/deliveries still open");
+            return report;
+        }
+
         /** 0 first -- settle on accepting; 1 second -- settle once the sender has. */
         private boolean secondMode(UByte receiveSettleMode) {
             return receiveSettleMode != null && receiveSettleMode.intValue() == 1;
@@ -918,7 +1041,15 @@ public final class AmqpConnection {
                 }
             }
             link.awaitingSettlement.clear();
-            link.releaseEverything();
+            boolean closedForGood = Boolean.TRUE.equals(detach.closed());
+            if (closedForGood && link.clientIsReceiver) {
+                // Nothing of this link survives, so nothing may be kept for it. AMQP's own rule,
+                // and the one that bounds the holding: a client that says it will never resume
+                // cannot leave messages nobody else can have.
+                releaseHeld(suspendedLinks.forget(
+                        new AmqpLinkRegistry.LinkId(containerId, link.name)));
+            }
+            link.releaseEverything(!closedForGood);
             send(channel, new Performative.Detach(detach.handle(), detach.closed(), null));
             out.flush();
         }
@@ -1011,6 +1142,14 @@ public final class AmqpConnection {
 
         private void pumpLink(LinkState link) {
             while (link.credit > 0 && remoteIncomingWindow > 0 && !closed && !closing) {
+                if (!link.toResume.isEmpty()) {
+                    // Before anything new. These are deliveries this consumer already has open, and
+                    // handing it fresh work while its own unfinished deliveries wait would be a poor
+                    // reading of what it asked for when it said the link could be resumed.
+                    Resumed resumed = link.toResume.remove(0);
+                    deliver(link, resumed.message(), resumed.tag());
+                    continue;
+                }
                 Optional<Message> next;
                 try {
                     next = manager.get(link.queue);
@@ -1041,15 +1180,30 @@ public final class AmqpConnection {
         }
 
         private void deliver(LinkState link, Message message) {
+            deliver(link, message, null);
+        }
+
+        /**
+         * Writes one delivery.
+         *
+         * @param existingTag the tag this delivery already went out under, when it is being resumed
+         *                    rather than sent for the first time. It has to be the same tag: that is
+         *                    what tells the consumer this is the delivery it is already holding and
+         *                    not a second copy of the message. The delivery <em>id</em> is new,
+         *                    because ids are numbered within a session and the old session is gone.
+         */
+        private void deliver(LinkState link, Message message, Binary existingTag) {
             long deliveryId = nextOutgoingId;
             byte[] encoded = AmqpMessageMapping.toWire(message);
-            byte[] tag = deliveryTag(deliveryId);
+            boolean resume = existingTag != null;
+            byte[] tag = resume ? existingTag.bytes() : deliveryTag(link.nextTag++);
 
             if (!link.senderSettled) {
-                unsettled.put(deliveryId, new Outgoing(link.handle, link.queue, message.id()));
-                link.inFlight.add(Long.valueOf(message.id()));
+                unsettled.put(deliveryId,
+                        new Outgoing(link.handle, link.queue, message.id(), new Binary(tag)));
+                link.inFlight.put(Long.valueOf(message.id()), new Binary(tag));
             }
-            sendTransfer(link, deliveryId, tag, encoded, link.senderSettled);
+            sendTransfer(link, deliveryId, tag, encoded, link.senderSettled, resume);
             link.deliveryCount++;
             link.credit--;
             nextOutgoingId++;
@@ -1067,10 +1221,25 @@ public final class AmqpConnection {
             }
         }
 
-        private byte[] deliveryTag(long deliveryId) {
+        private byte[] deliveryTag(long number) {
             return new byte[]{
-                    (byte) (deliveryId >>> 24), (byte) (deliveryId >>> 16),
-                    (byte) (deliveryId >>> 8), (byte) deliveryId};
+                    (byte) (number >>> 24), (byte) (number >>> 16),
+                    (byte) (number >>> 8), (byte) number};
+        }
+
+        /**
+         * The number a tag this broker minted was made from, or -1 for anything else.
+         *
+         * <p>Only this broker's own four-byte tags can collide with the ones it is about to invent,
+         * so a tag of any other shape needs no room made for it.
+         */
+        private long tagNumber(Binary tag) {
+            byte[] bytes = tag.bytes();
+            if (bytes.length != 4) {
+                return -1;
+            }
+            return ((long) (bytes[0] & 0xFF) << 24) | ((bytes[1] & 0xFF) << 16)
+                    | ((bytes[2] & 0xFF) << 8) | (bytes[3] & 0xFF);
         }
 
         /**
@@ -1082,7 +1251,7 @@ public final class AmqpConnection {
          * the continuation frames carry the handle and nothing else they need not.
          */
         private void sendTransfer(LinkState link, long deliveryId, byte[] tag, byte[] body,
-                                  boolean settled) {
+                                  boolean settled, boolean resume) {
             int offset = 0;
             boolean first = true;
             while (true) {
@@ -1108,7 +1277,9 @@ public final class AmqpConnection {
                             first ? UInt.ZERO : null,
                             first && settled ? Boolean.TRUE : null,
                             last ? null : Boolean.TRUE,
-                            null, null, null, null, null));
+                            null, null,
+                            first && resume ? Boolean.TRUE : null,
+                            null, null));
                     frame.writeBytes(body, offset, chunk);
                     AmqpFraming.endFrame(frame, size);
                 } catch (RuntimeException e) {
@@ -1629,7 +1800,9 @@ public final class AmqpConnection {
             // after the links were cleared would mean rolling back into links that no longer exist.
             rollbackEverything("its session ended");
             for (LinkState link : links.values()) {
-                link.releaseEverything();
+                // A session ending satisfies the default expiry policy, but a link that asked for
+                // 'never' outlives it -- which is the whole of what that policy says.
+                link.releaseEverything(true);
             }
             links.clear();
             unsettled.clear();
@@ -1652,8 +1825,44 @@ public final class AmqpConnection {
         private long credit;
         private boolean drain;
 
-        /** Messages sent on this link and not yet settled, so a disconnect can hand them back. */
-        private final Set<Long> inFlight = new LinkedHashSet<>();
+        /**
+         * Messages sent on this link and not yet settled, by the tag each went out under.
+         *
+         * <p>A map rather than a set because a disconnect now has two possible answers: hand the
+         * messages back to the queue, or keep them for this link and report them by tag if it
+         * reattaches. The second needs the tags.
+         */
+        private final Map<Long, Binary> inFlight = new LinkedHashMap<>();
+
+        /**
+         * Whether this link's deliveries are kept for it when its connection goes.
+         *
+         * <p>Off unless the client's source asked for it, and that default is the important half.
+         * A held delivery is a message no other consumer can have, so a broker that held them for
+         * every link that ever dropped would answer a bad afternoon on the network by making the
+         * queue stop moving. A client that wants the guarantee says so, and pays for it knowingly.
+         */
+        private boolean resumable;
+
+        /** How long this link's deliveries are kept once its connection has gone. */
+        private Duration hold = Duration.ZERO;
+
+        /** Deliveries kept for this link and not yet resent, oldest first. */
+        private final List<Resumed> toResume = new ArrayList<>();
+
+        /**
+         * The number the next delivery tag this broker invents on this link is made from.
+         *
+         * <p>Per link, and not the delivery id, although the two look interchangeable and were.
+         * A delivery id is numbered within a <em>session</em>; a delivery tag has to be unique among
+         * a <em>link's</em> unsettled deliveries, which is a different scope and a longer-lived one.
+         * Minting tags from ids works right up until a resumed delivery brings an old tag back: its
+         * number is one the new session's ids will reach again, and the second delivery to carry it
+         * would be a delivery the client cannot tell apart from the one it is already holding.
+         *
+         * <p>So resuming moves this past every tag it hands back. See {@link #resumeHeldDeliveries}.
+         */
+        private long nextTag;
 
         /** A message arriving across several frames. */
         private ByteBuf partial;
@@ -1700,24 +1909,100 @@ public final class AmqpConnection {
         }
 
         void releaseEverything() {
+            releaseEverything(false);
+        }
+
+        /**
+         * Gives up this link's open deliveries.
+         *
+         * @param mayHold whether the link might still come back. True when a connection drops or a
+         *                link is suspended; false when it is closed for good or refused, because
+         *                then there is nobody left to hold anything for.
+         */
+        void releaseEverything(boolean mayHold) {
             if (partial != null) {
                 partial.release();
                 partial = null;
             }
-            for (Long messageId : inFlight) {
+            for (Resumed pending : toResume) {
+                // Handed back at attach and never resent, because credit ran out or the connection
+                // went again. It is an ordinary in-flight message now and goes back like one.
+                returnToQueue(pending.message().id());
+            }
+            toResume.clear();
+
+            if (mayHold && resumable && !inFlight.isEmpty()) {
+                suspend();
+                return;
+            }
+            for (Long messageId : inFlight.keySet()) {
+                returnToQueue(messageId);
+            }
+            inFlight.clear();
+        }
+
+        /**
+         * Keeps this link's deliveries for it rather than putting them back on the queue.
+         *
+         * <p>What a consumer that asked to be resumed gets: the messages stay exactly where they
+         * are, nobody else is offered them, and if the link reattaches within its hold it is handed
+         * the very same deliveries under the very same tags.
+         */
+        private void suspend() {
+            List<AmqpLinkRegistry.HeldDelivery> held = new ArrayList<>();
+            for (Map.Entry<Long, Binary> delivery : inFlight.entrySet()) {
                 try {
-                    manager.negativeAcknowledge(queue, messageId);
+                    if (manager.holdDelivery(queue, delivery.getKey(), hold)) {
+                        held.add(new AmqpLinkRegistry.HeldDelivery(
+                                delivery.getValue(), queue, delivery.getKey()));
+                    }
                 } catch (IOException | RuntimeException e) {
-                    LOG.log(Level.FINE, "could not return message " + messageId
+                    LOG.log(Level.FINE, "could not hold message " + delivery.getKey()
                             + " on link '" + name + "'", e);
                 }
             }
             inFlight.clear();
+            LOG.fine(() -> "link '" + name + "' of container '" + containerId + "' suspended, "
+                    + held.size() + " delivery/deliveries kept for " + hold.toSeconds() + "s");
+            // Anything a previous suspension of this same link was holding is now unreachable.
+            releaseHeld(suspendedLinks.suspend(new AmqpLinkRegistry.LinkId(containerId, name),
+                    held, hold, System.currentTimeMillis()));
+        }
+
+        private void returnToQueue(long messageId) {
+            try {
+                manager.negativeAcknowledge(queue, messageId);
+            } catch (IOException | RuntimeException e) {
+                LOG.log(Level.FINE, "could not return message " + messageId
+                        + " on link '" + name + "'", e);
+            }
         }
     }
 
-    /** A delivery this broker sent and is waiting to hear about. */
-    private record Outgoing(long handle, String queue, long messageId) {
+    /**
+     * A delivery this broker sent and is waiting to hear about.
+     *
+     * <p>The tag is kept because a resumed delivery has to go out under the <em>same</em> tag it
+     * had the first time -- that is how the consumer recognises it as the delivery it already
+     * holds. The delivery id, by contrast, is new: ids are numbered within a session, and the
+     * session is gone.
+     */
+    private record Outgoing(long handle, String queue, long messageId, Binary tag) {
+    }
+
+    /** A delivery handed back to the link that had it, waiting on credit to go out again. */
+    private record Resumed(Binary tag, Message message) {
+    }
+
+    /** Puts back messages that were being held for a link nothing can resume any more. */
+    private void releaseHeld(List<AmqpLinkRegistry.HeldDelivery> held) {
+        for (AmqpLinkRegistry.HeldDelivery delivery : held) {
+            try {
+                manager.negativeAcknowledge(delivery.queue(), delivery.messageId());
+            } catch (IOException | RuntimeException e) {
+                LOG.log(Level.FINE, "could not return held message " + delivery.messageId(), e);
+            }
+        }
     }
 
     @Override

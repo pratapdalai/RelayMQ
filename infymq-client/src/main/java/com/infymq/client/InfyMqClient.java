@@ -686,7 +686,7 @@ public final class InfyMqClient implements AutoCloseable {
 
     private static QueueStatistics toStatistics(Response.QueueDepth depth) {
         return new QueueStatistics(depth.queue(), depth.persistent(), depth.depth(),
-                depth.inFlight(), depth.totalEnqueued(), depth.totalAcknowledged());
+                depth.inFlight(), depth.held(), depth.totalEnqueued(), depth.totalAcknowledged());
     }
 
     /** What the broker reports about itself: its version, its totals, and its log. */

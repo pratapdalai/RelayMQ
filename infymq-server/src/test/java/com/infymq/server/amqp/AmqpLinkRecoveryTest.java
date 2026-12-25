@@ -73,6 +73,9 @@ class AmqpLinkRecoveryTest {
     private AmqpConnection connection;
     private long nextDeliveryId;
 
+    /** Shared across every connection the test makes, as it is across every connection a broker has. */
+    private final AmqpLinkRegistry suspendedLinks = new AmqpLinkRegistry();
+
     /** Collects what the connection writes, decoded. */
     private static final class Driver implements AmqpConnection.Output {
 
@@ -142,7 +145,7 @@ class AmqpLinkRecoveryTest {
     private void connect() {
         driver = new Driver();
         connection = new AmqpConnection(manager, SecurityConfig.insecureDevelopment(), driver,
-                false, "test-" + System.nanoTime());
+                false, "test-" + System.nanoTime(), suspendedLinks);
         nextDeliveryId = 0;
 
         connection.onProtocolHeader(AmqpFraming.AMQP_PROTOCOL_HEADER);
@@ -453,8 +456,8 @@ class AmqpLinkRecoveryTest {
     }
 
     @Test
-    @DisplayName("asking for durable unsettled state on a receiving link is refused, with a reason")
-    void durableUnsettledStateOnASourceIsRefused() throws IOException {
+    @DisplayName("a source asking for durable unsettled state is told what it actually got")
+    void durableUnsettledStateOnASourceIsAnswered() throws IOException {
         manager = openManager();
         connect();
         perform(new Performative.Attach("consumer", UInt.of(5), Boolean.TRUE,
@@ -464,13 +467,15 @@ class AmqpLinkRecoveryTest {
                 Terminus.of(false, null),
                 null, null, UInt.ZERO, null, null, null, null));
 
-        Performative.Detach detach = driver.last(Performative.Detach.class).orElseThrow();
-        assertNotNull(detach.error());
-        assertEquals(Symbol.of("amqp:not-implemented"), detach.error().condition(),
-                "this broker keeps no outgoing unsettled state, and must not promise to");
-        assertTrue(detach.error().description().contains("sending link"),
-                "the refusal should say which direction does work: " + detach.error().description());
-        assertFalse(driver.closed, "one refused link is not a reason to drop the connection");
+        // Milestone 12 refused this attach outright, on the grounds that echoing the field would be
+        // a promise. That conflated echoing the field with echoing the value asked for: AMQP's own
+        // mechanism is for the sender to state what it will do, and 1 states it exactly -- the node
+        // is durable, its unsettled state is not. Refusing denied the client a link it can use.
+        assertNull(driver.last(Performative.Detach.class).orElse(null),
+                "the link is usable, so there is nothing to refuse");
+        assertEquals(1, attachEcho().source().durable().longValue(),
+                "the node and its configuration survive a restart; the unsettled state does not");
+        assertFalse(driver.closed);
     }
 
     @Test
@@ -589,7 +594,7 @@ class AmqpLinkRecoveryTest {
         // must not be handed another sender's deliveries -- nor have its own swallowed.
         driver = new Driver();
         connection = new AmqpConnection(manager, SecurityConfig.insecureDevelopment(), driver,
-                false, "test-other");
+                false, "test-other", suspendedLinks);
         nextDeliveryId = 0;
         connection.onProtocolHeader(AmqpFraming.AMQP_PROTOCOL_HEADER);
         perform(new Performative.Open("some-other-service", null, UInt.of(65_536), UShort.of(16),

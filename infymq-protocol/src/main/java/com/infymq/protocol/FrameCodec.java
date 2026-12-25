@@ -128,6 +128,7 @@ public final class FrameCodec {
                     WireFormat.writeBoolean(out, queue.persistent());
                     out.writeInt(queue.depth());
                     out.writeInt(queue.inFlight());
+                    out.writeInt(queue.held());
                     out.writeLong(queue.totalEnqueued());
                     out.writeLong(queue.totalAcknowledged());
                 }
@@ -388,9 +389,10 @@ public final class FrameCodec {
                 List<Response.QueueDepth> queues = new ArrayList<>(Math.min(count, 1024));
                 for (int i = 0; i < count; i++) {
                     String queue = WireFormat.readString(in, "stats.queue");
-                    WireFormat.require(in, 1 + Integer.BYTES * 2 + Long.BYTES * 2, "stats.counters");
+                    WireFormat.require(in, 1 + Integer.BYTES * 3 + Long.BYTES * 2, "stats.counters");
                     queues.add(new Response.QueueDepth(queue, WireFormat.readBoolean(in),
-                            in.readInt(), in.readInt(), in.readLong(), in.readLong()));
+                            in.readInt(), in.readInt(), in.readInt(),
+                            in.readLong(), in.readLong()));
                 }
                 yield new Response.Stats(queues);
             }

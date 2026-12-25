@@ -173,11 +173,22 @@ public final class QueueManager implements AutoCloseable {
     }
 
     /** A point-in-time view of one queue, for monitoring. */
+    /**
+     * A point-in-time view of one queue.
+     *
+     * @param held messages in flight that are being kept for consumers which have gone, in case
+     *             their links are resumed. Reported next to {@code inFlight} rather than folded
+     *             into it because the two mean different things to whoever is looking: in flight
+     *             is work somebody is doing, held is work nobody is doing yet. Without the
+     *             distinction a held delivery looks exactly like a leaked lease, which is the
+     *             first thing an operator would try to fix.
+     */
     public record QueueStats(
             String name,
             boolean persistent,
             int depth,
             int inFlight,
+            int held,
             long totalEnqueued,
             long totalAcknowledged) {
     }
@@ -705,7 +716,7 @@ public final class QueueManager implements AutoCloseable {
                 return Optional.empty();
             }
             return Optional.of(new QueueStats(queue.name(), queue.config().persistent(),
-                    queue.depth(), queue.inFlightCount(),
+                    queue.depth(), queue.inFlightCount(), queue.suspendedCount(),
                     queue.totalEnqueued(), queue.totalAcknowledged()));
         }
     }
@@ -1043,6 +1054,72 @@ public final class QueueManager implements AutoCloseable {
      *
      * @return false if the lease had already lapsed and the message went to another consumer
      */
+    // ----------------------------------------------------------------------------------------
+    // Held deliveries
+    // ----------------------------------------------------------------------------------------
+
+    /**
+     * Holds a delivery for the consumer that had it, instead of offering it to anybody else.
+     *
+     * <p>For a consumer whose connection has gone but whose link may be resumed. Without this, a
+     * dropped connection puts the message straight back on the queue, where another consumer takes
+     * it -- correct, and at-least-once, but it means a network blip is indistinguishable from a
+     * consumer that failed, and the same work is done twice.
+     *
+     * <p>The cost is liveness, and it is paid by every other consumer of the queue: a held message
+     * is one nobody can have. That is why the hold is bounded, why nothing is held unless a client
+     * asked for it, and why {@code hold} is capped by the caller rather than taken on trust.
+     *
+     * @return false if the message was not in flight -- its lease had already lapsed and it has
+     *         gone to somebody else, so there is nothing left to hold.
+     */
+    public boolean holdDelivery(String queueName, long messageId, Duration hold) throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            requireLeader("hold a delivery");
+            MessageQueue queue = requireQueue(queueName);
+            boolean held = queue.suspend(messageId, clock.millis() + Math.max(0, hold.toMillis()));
+            if (held) {
+                LOG.fine(() -> "holding message " + messageId + " on " + queueName + " for "
+                        + hold.toSeconds() + "s in case its consumer comes back");
+            }
+            return held;
+        }
+    }
+
+    /**
+     * Hands a held delivery back to the consumer it was being kept for.
+     *
+     * <p>Nothing is logged and no count moves, because nothing durable changed: the message never
+     * left the queue, never reached the ready set, and was never given to anybody else. From the
+     * log's point of view this delivery has simply been in flight the whole time, which is the
+     * truth.
+     *
+     * @return the message exactly as it was first delivered, or empty if it is no longer being held
+     */
+    public Optional<Message> resumeDelivery(String queueName, long messageId) {
+        synchronized (lock) {
+            requireOpen();
+            MessageQueue queue = queues.get(queueName);
+            if (queue == null) {
+                return Optional.empty();
+            }
+            return queue.resumeSuspended(messageId, clock.millis(),
+                    queue.config().visibilityTimeout().toMillis());
+        }
+    }
+
+    /** How many deliveries are being held for consumers that have gone, across every queue. */
+    public int heldDeliveryCount() {
+        synchronized (lock) {
+            int held = 0;
+            for (MessageQueue queue : queues.values()) {
+                held += queue.suspendedCount();
+            }
+            return held;
+        }
+    }
+
     // ----------------------------------------------------------------------------------------
     // Claimed deliveries
     // ----------------------------------------------------------------------------------------
@@ -1489,6 +1566,8 @@ public final class QueueManager implements AutoCloseable {
     }
 
     private int reclaimLapsedLeases(MessageQueue queue, long now) throws IOException {
+        // A delivery being held for a link that may come back is reclaimed by this same path when
+        // its hold runs out; see MessageQueue.Lease for why it is not treated differently.
         List<Long> lapsed = queue.lapsedLeaseIds(now);
         for (long messageId : lapsed) {
             returnForRedelivery(queue, messageId);

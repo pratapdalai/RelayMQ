@@ -165,12 +165,13 @@ public final class AdminCli {
             out.println("no queues (or none this user may browse)");
             return;
         }
-        Table table = new Table("QUEUE", "TYPE", "DEPTH", "IN-FLIGHT", "ENQUEUED", "ACKED");
+        Table table = new Table("QUEUE", "TYPE", "DEPTH", "IN-FLIGHT", "HELD", "ENQUEUED", "ACKED");
         for (QueueStatistics queue : queues) {
             table.row(queue.queue(),
                     queue.persistent() ? "persistent" : "memory",
                     Long.toString(queue.depth()),
                     Long.toString(queue.inFlight()),
+                    Long.toString(queue.held()),
                     Long.toString(queue.totalEnqueued()),
                     Long.toString(queue.totalAcknowledged()));
         }
@@ -188,6 +189,7 @@ public final class AdminCli {
         table.row("type", queue.persistent() ? "persistent" : "memory");
         table.row("depth", Long.toString(queue.depth()));
         table.row("in flight", Long.toString(queue.inFlight()));
+        table.row("held for consumers", Long.toString(queue.held()));
         table.row("outstanding", Long.toString(queue.outstanding()));
         table.row("total enqueued", Long.toString(queue.totalEnqueued()));
         table.row("total acknowledged", Long.toString(queue.totalAcknowledged()));
@@ -443,6 +445,7 @@ public final class AdminCli {
                 "persistent", Json.bool(queue.persistent()),
                 "depth", Json.number(queue.depth()),
                 "inFlight", Json.number(queue.inFlight()),
+                "held", Json.number(queue.held()),
                 "totalEnqueued", Json.number(queue.totalEnqueued()),
                 "totalAcknowledged", Json.number(queue.totalAcknowledged()));
     }

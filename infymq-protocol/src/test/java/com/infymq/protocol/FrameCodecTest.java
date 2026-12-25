@@ -241,8 +241,8 @@ class FrameCodecTest {
     @DisplayName("statistics for several queues survive a round trip")
     void roundTripsStats() {
         Response.Stats original = new Response.Stats(List.of(
-                new Response.QueueDepth("ORDERS", true, 3, 1, 10L, 7L),
-                new Response.QueueDepth("SCRATCH", false, 0, 0, 0L, 0L)));
+                new Response.QueueDepth("ORDERS", true, 3, 1, 1, 10L, 7L),
+                new Response.QueueDepth("SCRATCH", false, 0, 0, 0, 0L, 0L)));
 
         assertEquals(original, roundTrip(original));
     }

@@ -381,8 +381,15 @@ class AmqpInteropTest {
                 session.rollback();
                 assertEquals(0, manager.queueStats("SECOND").orElseThrow().depth(),
                         "the send must not survive a rollback");
-                assertEquals(1, manager.queueStats(QUEUE).orElseThrow().depth(),
-                        "nor may the consume");
+                // Depth alone cannot be asserted here, and this test was wrong to: a rollback
+                // requeues the message and wakes this consumer, which still has credit, so by the
+                // time rollback() returns the message may be ready or may already be in flight
+                // again. Both mean 'still here'. What must be true either way is that nothing was
+                // acknowledged and the message has not gone anywhere.
+                QueueManager.QueueStats after = manager.queueStats(QUEUE).orElseThrow();
+                assertEquals(1, after.depth() + after.inFlight(),
+                        "the consume must not survive a rollback either");
+                assertEquals(0, after.totalAcknowledged());
 
                 assertNotNull(consumer.receive(10_000));
                 producer.send(session.createTextMessage("moved"));

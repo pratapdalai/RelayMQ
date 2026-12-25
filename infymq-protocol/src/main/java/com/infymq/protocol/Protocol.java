@@ -42,8 +42,14 @@ public final class Protocol {
      * <p>Version 5 added replication: a replica fetches log records, and a follower can be promoted.
      * Bumped for the same reason as version 4, and more pressingly — a replica pointed at a broker
      * that cannot replicate must find that out before it starts reporting itself as a replica.
+     *
+     * <p>Version 8 added a held count to each queue's statistics: messages in flight that are being
+     * kept for consumers whose connections have gone, in case their links come back. A field added
+     * to an existing payload, which is why this is a bump and not a new code -- a version 7 client
+     * reading a version 8 {@code Stats} frame would take the held count for the first half of a
+     * total and report numbers that are wrong rather than missing.
      */
-    public static final int VERSION = 7;
+    public static final int VERSION = 8;
 
     /**
      * Largest number of records a replica may ask for in one fetch.

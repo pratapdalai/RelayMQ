@@ -129,11 +129,17 @@ public sealed interface Response {
     }
 
     /** One queue's counters. */
+    /**
+     * @param held messages in flight that are being kept for consumers which have gone, waiting to
+     *             see whether their links come back. Part of {@code inFlight}, reported separately
+     *             because a held delivery and a leaked lease look identical without it.
+     */
     record QueueDepth(
             String queue,
             boolean persistent,
             int depth,
             int inFlight,
+            int held,
             long totalEnqueued,
             long totalAcknowledged) {
     }
