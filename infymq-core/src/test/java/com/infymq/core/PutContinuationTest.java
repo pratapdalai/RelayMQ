@@ -384,19 +384,19 @@ class PutContinuationTest {
     }
 
     @Test
-    @DisplayName("a put refused before anything is written fails the future rather than throwing")
-    void validationFailsTheFuture() throws Exception {
+    @DisplayName("a put refused before anything is written throws rather than failing the future")
+    void validationThrowsRatherThanFailingTheFuture() throws Exception {
+        // On the caller's thread, which is the contract both callers are built on. The broker's
+        // handler turns the reason into one answer and the AMQP transfer path turns it into one of
+        // three different link errors, and both have to do so in the order their client sent its
+        // work -- before anything waits for a disk. A failed future would be seen only afterwards.
         try (QueueManager manager = open()) {
             Gate gate = new Gate();
 
-            CompletableFuture<Long> missingQueue = manager.putAsync("NO.SUCH.QUEUE", bytes("x"),
-                    QueueManager.PutOptions.defaults(), gate);
+            assertThrows(IllegalArgumentException.class, () -> manager.putAsync("NO.SUCH.QUEUE",
+                    bytes("x"), QueueManager.PutOptions.defaults(), gate));
 
-            assertTrue(missingQueue.isCompletedExceptionally());
             assertEquals(0, gate.queued(), "nothing was written, so there is nothing to apply");
-            ExecutionException failure = assertThrows(ExecutionException.class,
-                    () -> missingQueue.get(5, TimeUnit.SECONDS));
-            assertInstanceOf(IllegalArgumentException.class, failure.getCause());
         }
     }
 

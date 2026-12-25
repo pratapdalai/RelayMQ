@@ -40,9 +40,12 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -162,8 +165,13 @@ public final class AmqpConnection {
     private final String remoteAddress;
     private final String connectionId = UUID.randomUUID().toString();
 
+    private final Executor self;
+
     private Principal principal;
     private String containerId = "(unidentified)";
+
+    /** Writes registered with the log and not yet answered; see {@link #writesInFlight()}. */
+    private int writesInFlight;
 
     /** Links suspended across this whole broker, not just this connection; see the constructor. */
     private final AmqpLinkRegistry suspendedLinks;
@@ -182,22 +190,126 @@ public final class AmqpConnection {
 
     public AmqpConnection(QueueManager manager, SecurityConfig security, Output out,
                           boolean encrypted, String remoteAddress) {
-        this(manager, security, out, encrypted, remoteAddress, new AmqpLinkRegistry());
+        this(manager, security, out, encrypted, remoteAddress, new AmqpLinkRegistry(),
+                Runnable::run);
+    }
+
+    public AmqpConnection(QueueManager manager, SecurityConfig security, Output out,
+                          boolean encrypted, String remoteAddress, AmqpLinkRegistry links) {
+        this(manager, security, out, encrypted, remoteAddress, links, Runnable::run);
     }
 
     /**
      * @param links links suspended by connections that have gone, shared across every connection on
      *              this broker. It has to outlive the connection, because resuming a link is by
      *              definition something a <em>different</em> connection does.
+     * @param self  this connection's own thread -- the one its frames are handled on. Every
+     *              continuation is run here and nowhere else, which is what lets all the state in
+     *              this class stay unsynchronised; see the class comment.
      */
     public AmqpConnection(QueueManager manager, SecurityConfig security, Output out,
-                          boolean encrypted, String remoteAddress, AmqpLinkRegistry links) {
+                          boolean encrypted, String remoteAddress, AmqpLinkRegistry links,
+                          Executor self) {
         this.manager = manager;
         this.security = security;
         this.out = out;
         this.encrypted = encrypted;
         this.remoteAddress = remoteAddress == null ? "(unknown)" : remoteAddress;
         this.suspendedLinks = links;
+        this.self = Objects.requireNonNull(self, "self");
+    }
+
+    /**
+     * How many writes this connection has at the disk and has not finished answering.
+     *
+     * <p>Counted on this connection's own thread, incremented when a write is registered and
+     * decremented when its continuation has run, so it is exact rather than a sample. Exists so a
+     * test can tell "nothing is outstanding" from "the answer has not arrived yet", which from
+     * outside look identical and are the difference between a passing test and a flaky one.
+     */
+    public int writesInFlight() {
+        return writesInFlight;
+    }
+
+    /**
+     * Runs the in-memory half of a write, and whatever this connection owes its client for it.
+     *
+     * <p>{@code applyOn} for every asynchronous write this connection makes, which means the apply
+     * and the frames that answer it happen in one task on this connection's own thread. Two things
+     * fall out of that and both are the point. The state in this class -- links, credit, delivery
+     * maps, open transactions -- is never touched by a second thread, so it needs no locking, which
+     * for a state machine this size is the difference between a change that is reviewable and one
+     * that is not. And the frames a continuation writes cannot interleave with the frames another
+     * one writes, because there is only ever one of these running.
+     *
+     * <p>It is safe to run an apply on this thread only because nothing an AMQP connection does
+     * waits for an apply. A purge, a delete and a close do wait, by blocking the thread they are on,
+     * which is why the native side runs its applies on a pool of their own -- see
+     * {@link com.infymq.server.InfyMqServer}. Those are administrative commands and arrive on the
+     * native listener, never here, and AMQP channels are given an executor group of their own so
+     * that no native connection shares a thread with one. Put an apply-waiting operation on this
+     * path and that reasoning fails with it.
+     */
+    private void continueOnOwnThread(Runnable work) {
+        // The hand-off is belt and braces, and mutation testing says so: replacing it with
+        // Runnable::run breaks no test. The queue manager completes every one of these futures from
+        // inside the task it posted to this same executor, so the continuation would already be on
+        // the right thread. Kept anyway, for two reasons. Nothing in that class's contract promises
+        // it -- it is an implementation detail of how a write is scheduled, and this class's
+        // thread-confinement is not something to rest on an implementation detail of another. And
+        // there is one case where it does not hold: when this executor refuses the apply because the
+        // broker is shutting down, the failure is completed on the log's forcing thread. Then this
+        // execute throws there, the answer is dropped, and the link state is left alone -- which is
+        // the right outcome, because a shutting-down broker touching link state from the forcing
+        // thread is worse than a client not hearing about a write it will have to ask about anyway.
+        self.execute(() -> {
+            writesInFlight--;
+            if (closed) {
+                // The connection went while this was at the disk. The write itself stands -- it is
+                // on the log either way -- but there is nobody left to send a disposition to, and
+                // the link state it would touch has already been handed back.
+                return;
+            }
+            try {
+                work.run();
+                out.flush();
+            } catch (RuntimeException e) {
+                LOG.log(Level.WARNING, "an AMQP write could not be answered", e);
+            }
+        });
+    }
+
+    /** A wait that is already over, for the branches that write nothing or force nothing. */
+    private static final CompletableFuture<Void> COMPLETED = CompletableFuture.completedFuture(null);
+
+    /** Whether every one of these waits was over before it was looked at. */
+    private static boolean settledAlready(List<CompletableFuture<Void>> waits) {
+        for (CompletableFuture<Void> wait : waits) {
+            if (!wait.isDone()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Registers a write as outstanding. Must be followed by exactly one continuation. */
+    private void noteWriteInFlight() {
+        writesInFlight++;
+    }
+
+    /**
+     * The message of the real failure behind a future's wrapper.
+     *
+     * <p>A {@link CompletableFuture} reports a failure wrapped in a {@code CompletionException}, and
+     * reading that wrapper's own message would tell a client the name of a Java class instead of
+     * what went wrong with its message.
+     */
+    private static String rootMessage(Throwable failure) {
+        Throwable root = failure instanceof java.util.concurrent.CompletionException
+                && failure.getCause() != null
+                ? failure.getCause()
+                : failure;
+        return String.valueOf(root.getMessage());
     }
 
     public String connectionId() {
@@ -1041,6 +1153,7 @@ public final class AmqpConnection {
                 }
             }
             link.awaitingSettlement.clear();
+            link.claimsBeingWritten.clear();
             boolean closedForGood = Boolean.TRUE.equals(detach.closed());
             if (closedForGood && link.clientIsReceiver) {
                 // Nothing of this link survives, so nothing may be kept for it. AMQP's own rule,
@@ -1213,8 +1326,21 @@ public final class AmqpConnection {
                 // At-most-once, because the client asked for it: the message is gone from the queue
                 // the moment it is written to the socket, and a connection that drops in between
                 // loses it. Acknowledged here so the broker's view matches that.
+                //
+                // Nothing waits for this one. The transfer has already gone out and no frame is owed
+                // in answer, so there is no client-visible event to hold back -- which is exactly
+                // what at-most-once means. Giving the thread back still matters, because a consumer
+                // draining a queue this way would otherwise pay a force per message on it.
                 try {
-                    manager.acknowledge(link.queue, message.id());
+                    CompletableFuture<Void> settled = manager.acknowledgeAsync(
+                            link.queue, message.id(), LogRecord.AUTOCOMMIT, self).durable();
+                    noteWriteInFlight();
+                    settled.whenComplete((ignored, failure) -> continueOnOwnThread(() -> {
+                        if (failure != null) {
+                            LOG.log(Level.WARNING, "could not settle a pre-settled AMQP delivery",
+                                    failure);
+                        }
+                    }));
                 } catch (IOException | RuntimeException e) {
                     LOG.log(Level.WARNING, "could not settle a pre-settled AMQP delivery", e);
                 }
@@ -1437,8 +1563,10 @@ public final class AmqpConnection {
             }
 
             AmqpMessageMapping.Stored stored = AmqpMessageMapping.toStored(encoded, decoded);
+            CompletableFuture<Long> accepted;
             try {
-                manager.put(link.queue, stored.body(), stored.putOptions(txn, claim));
+                accepted = manager.putAsync(link.queue, stored.body(),
+                        stored.putOptions(txn, claim), self);
             } catch (IllegalArgumentException e) {
                 reject(deliveryId, presettled, AmqpError.of(AmqpError.NOT_FOUND, e.getMessage()));
                 return;
@@ -1453,18 +1581,64 @@ public final class AmqpConnection {
                 return;
             }
             if (claim != null) {
+                // Recorded before the wait, not in the continuation. A sender may settle this
+                // delivery the moment it is accepted, and the disposition saying so arrives on this
+                // same thread: a claim filed later would be filed after the frame that gives it up,
+                // and the broker would hold a claim nobody will ever release.
                 link.awaitingSettlement.put(deliveryId, claim);
+                link.claimsBeingWritten.put(deliveryId, Boolean.FALSE);
             }
 
-            // Accepted only now. Outside a transaction the put returned, which for a persistent
-            // queue means the message is on disk, so this is a promise already kept. Inside one the
-            // outcome is wrapped in the transactional state, which is how the client is told that
-            // the broker took the message *into the transaction* rather than onto the queue -- and
-            // it is provisional until the discharge.
-            settle(deliveryId, presettled, txnId == null
-                            ? DeliveryState.ACCEPTED
-                            : Transactions.transactionalState(txnId, DeliveryState.ACCEPTED),
-                    claim == null);
+            Object outcome = txnId == null
+                    ? DeliveryState.ACCEPTED
+                    : Transactions.transactionalState(txnId, DeliveryState.ACCEPTED);
+            noteWriteInFlight();
+            accepted.whenComplete((id, failure) -> continueOnOwnThread(() -> {
+                if (failure != null) {
+                    // The record did not reach the disk, so the message did not happen. Said as a
+                    // rejection rather than dropped: a sender told nothing waits for this delivery
+                    // for as long as it is willing to.
+                    if (claim != null) {
+                        link.awaitingSettlement.remove(deliveryId);
+                        link.claimsBeingWritten.remove(deliveryId);
+                    }
+                    reject(deliveryId, presettled, AmqpError.of(AmqpError.INTERNAL_ERROR,
+                            "this broker could not store the message: " + rootMessage(failure)));
+                    return;
+                }
+                // Accepted only now, and now is once the record is on the disk -- the same line the
+                // blocking put drew by returning, crossed by the same thread that would have been
+                // waiting at it. Inside a transaction the outcome is wrapped in the transactional
+                // state, which is how the client is told the broker took the message *into the
+                // transaction* rather than onto the queue, provisional until the discharge.
+                settle(deliveryId, presettled, outcome, claim == null);
+                if (Boolean.TRUE.equals(link.claimsBeingWritten.remove(deliveryId))) {
+                    // The sender gave the tag up while this was at the disk. Now there is a claim
+                    // to give up, so now it is given up -- the frame that asked for it is long gone.
+                    releaseClaim(link, deliveryId);
+                }
+            }));
+        }
+
+        /**
+         * Gives up one claim the sender has settled, logging rather than throwing if the disk will
+         * not take it.
+         *
+         * <p>Separate because it is reached from a continuation, which has no caller left to throw
+         * an {@link IOException} at. Losing this record costs one redundant round trip on the next
+         * attach and nothing else, which is why the queue manager only flushes it.
+         */
+        private void releaseClaim(LinkState link, long deliveryId) {
+            DeliveryKey claim = link.awaitingSettlement.remove(deliveryId);
+            if (claim == null) {
+                return;
+            }
+            try {
+                manager.settleDelivery(claim);
+            } catch (IOException e) {
+                LOG.log(Level.WARNING, "a sender settled delivery " + deliveryId
+                        + " but its claim could not be released", e);
+            }
         }
 
         /**
@@ -1549,22 +1723,47 @@ public final class AmqpConnection {
                         "no transaction " + discharge.txnId() + " is open on this session"));
                 return;
             }
-            try {
-                if (discharge.isFail()) {
+            if (discharge.isFail()) {
+                // Still blocking, and deliberately so rather than by oversight. A rollback of a
+                // transaction that logged anything appends an abort record and forces it, so replay
+                // discards the transaction rather than inheriting whatever a prune left of it --
+                // which means this does hold the thread. The queue manager has no continuation for a
+                // rollback to use, and giving it one is its own piece of work; see the README's
+                // known limits. A rollback is also the path nobody is waiting on for throughput.
+                try {
                     manager.rollback(open);
-                } else {
-                    manager.commit(open);
+                } catch (IllegalStateException e) {
+                    reject(deliveryId, false, AmqpError.of(Transactions.ROLLBACK, e.getMessage()));
+                    return;
                 }
-            } catch (IllegalStateException e) {
+                settle(deliveryId, false, DeliveryState.ACCEPTED);
+                return;
+            }
+
+            CompletableFuture<Void> committed;
+            try {
+                committed = manager.commitAsync(open, self);
+            } catch (IllegalStateException | IllegalArgumentException e) {
                 // The transaction did not resolve the way the client asked. amqp:transaction:
                 // rollback is the condition for exactly that, and is more use to a client than an
                 // internal error, because it says what state the transaction is now in.
                 reject(deliveryId, false, AmqpError.of(Transactions.ROLLBACK, e.getMessage()));
                 return;
             }
-            // Accepted, not 'declared': what is being accepted here is the discharge message, and
-            // for a commit it is accepted only once the queue manager has forced the commit record.
-            settle(deliveryId, false, DeliveryState.ACCEPTED);
+            noteWriteInFlight();
+            committed.whenComplete((ignored, failure) -> continueOnOwnThread(() -> {
+                if (failure != null) {
+                    reject(deliveryId, false, AmqpError.of(Transactions.ROLLBACK,
+                            "the commit record did not reach the disk, so the transaction did not "
+                                    + "commit: " + rootMessage(failure)));
+                    return;
+                }
+                // Accepted, not 'declared': what is being accepted here is the discharge message,
+                // and for a commit it is accepted only once the commit record is forced. The
+                // transaction's puts become visible and its acknowledgements take effect at that
+                // same instant, so this frame and that moment are the same moment.
+                settle(deliveryId, false, DeliveryState.ACCEPTED);
+            }));
         }
 
         /**
@@ -1675,29 +1874,61 @@ public final class AmqpConnection {
                 }
 
                 DeliveryState.Outcome outcome = DeliveryState.outcomeOf(disposition.state());
+                // One disposition can settle a whole range, and each acknowledgement in it costs a
+                // force. The deliveries leave this session's own books here, on this thread and in
+                // the order they were named; only the waiting for the disk is collected up.
+                List<CompletableFuture<Void>> waits = new ArrayList<>();
                 for (long id = first; id <= last; id++) {
                     Outgoing delivery = unsettled.remove(id);
                     if (delivery == null) {
                         continue;
                     }
                     if (transaction != null && outcome.isAccepted()) {
-                        acknowledgeInTransaction(delivery, transaction);
+                        waits.add(acknowledgeInTransaction(delivery, transaction));
                     } else {
                         // Not accepted, so not transactional work however it was labelled. A
                         // release or a rejection says the consumer is not taking the message, and
                         // making that wait for a commit would hold a message back from every other
                         // consumer for as long as the client kept its transaction open.
-                        apply(delivery, outcome);
+                        waits.add(apply(delivery, outcome));
                     }
                 }
-                if (!disposition.isSettled()) {
-                    // The receiver wants this broker to settle; it already has.
-                    send(channel, new Performative.Disposition(Boolean.FALSE, disposition.first(),
-                            disposition.last(), Boolean.TRUE, disposition.state(), null));
+
+                Runnable answer = () -> {
+                    if (!disposition.isSettled()) {
+                        // The receiver wants this broker to settle; by now it has.
+                        send(channel, new Performative.Disposition(Boolean.FALSE,
+                                disposition.first(), disposition.last(), Boolean.TRUE,
+                                disposition.state(), null));
+                    }
+                    pump(null);
+                };
+
+                // Answered here when nothing had to wait, which is every release, every rejection
+                // and every acknowledgement inside a transaction -- a transactional one is made
+                // durable by its commit and has nothing of its own to wait for. Those keep the
+                // timing they always had.
+                if (settledAlready(waits)) {
+                    answer.run();
                     out.flush();
+                    return;
                 }
-                pump(null);
-                out.flush();
+                // The settlement this broker sends back must not claim more than the disk has. One
+                // continuation for the whole range rather than one per delivery, because the frame
+                // that answers it is one frame.
+                noteWriteInFlight();
+                CompletableFuture.allOf(waits.toArray(new CompletableFuture[0]))
+                        .whenComplete((ignored, failure) -> continueOnOwnThread(() -> {
+                            if (failure != null) {
+                                // The record did not reach the disk, so the message is still in
+                                // flight and will be redelivered when its lease lapses. The
+                                // disposition is still sent: the client asked this broker to settle
+                                // and at-least-once is what it was promised.
+                                LOG.log(Level.WARNING, "an AMQP settlement did not reach the disk; "
+                                        + "its message will be redelivered", failure);
+                            }
+                            answer.run();
+                        }));
                 return;
             }
 
@@ -1714,6 +1945,14 @@ public final class AmqpConnection {
             int released = 0;
             for (long id = first; id <= last; id++) {
                 for (LinkState link : links.values()) {
+                    if (link.claimsBeingWritten.containsKey(id)) {
+                        // Inside the window: the claim is not registered yet, so there is nothing
+                        // here to settle. Remembered instead, and settled by the continuation that
+                        // registers it. Counted as released because to the sender it is.
+                        link.claimsBeingWritten.put(id, Boolean.TRUE);
+                        released++;
+                        break;
+                    }
                     DeliveryKey claim = link.awaitingSettlement.remove(id);
                     if (claim != null) {
                         // The sender will not ask about this delivery again, so the broker can stop
@@ -1740,14 +1979,16 @@ public final class AmqpConnection {
          * whole queue. {@code rejected} and a {@code modified} that says delivery failed are 'I
          * tried and could not', which is what the redelivery count is counting.
          */
-        private void apply(Outgoing delivery, DeliveryState.Outcome outcome) throws IOException {
+        private CompletableFuture<Void> apply(Outgoing delivery, DeliveryState.Outcome outcome)
+                throws IOException {
             LinkState link = links.get(delivery.handle());
             if (link != null) {
                 link.inFlight.remove(Long.valueOf(delivery.messageId()));
             }
             if (outcome.isAccepted()) {
-                manager.acknowledge(delivery.queue(), delivery.messageId());
-                return;
+                // The one branch here that costs a force, and so the one that waits.
+                return manager.acknowledgeAsync(delivery.queue(), delivery.messageId(),
+                        LogRecord.AUTOCOMMIT, self).durable();
             }
             if (outcome.deliveryFailed() || outcome.undeliverableHere()) {
                 // negativeAcknowledge advances the redelivery count and dead-letters the message
@@ -1758,14 +1999,24 @@ public final class AmqpConnection {
                 // of per-consumer routing, so the closest true thing it can do is count the attempt:
                 // the message is retried, and a consumer that keeps saying this eventually sends it
                 // to the dead letter queue rather than looping on it forever.
+                //
+                // Still blocking: this appends a redelivery record and forces it, and the queue
+                // manager has no continuation for it, so the thread waits here. Returning an
+                // already-finished wait is not a claim that nothing was forced -- it is the truthful
+                // statement that by the time this returns there is nothing left to wait for. A
+                // rejection is the path a consumer takes when something has already gone wrong, so
+                // it is the last of these worth making fast; see the README's known limits.
                 manager.negativeAcknowledge(delivery.queue(), delivery.messageId());
-                return;
+                return COMPLETED;
             }
             // released, or a modified that does not blame the consumer. Back on the queue with the
             // redelivery count untouched: the consumer said it did not take the message, not that
             // it tried and failed, and counting the two the same would let a client that releases
             // its prefetch on shutdown dead-letter the queue behind it.
+            // release writes nothing at all -- a lease is a memory idea, and a crash redelivers
+            // the message anyway -- so there is no disk here to wait for.
             manager.release(delivery.queue(), delivery.messageId());
+            return COMPLETED;
         }
 
         /**
@@ -1776,13 +2027,16 @@ public final class AmqpConnection {
          * because the queue manager owns its fate from here: a disconnect must not try to return a
          * message a transaction is already holding.
          */
-        private void acknowledgeInTransaction(Outgoing delivery, long transaction)
+        private CompletableFuture<Void> acknowledgeInTransaction(Outgoing delivery, long transaction)
                 throws IOException {
             LinkState link = links.get(delivery.handle());
             if (link != null) {
                 link.inFlight.remove(Long.valueOf(delivery.messageId()));
             }
-            manager.acknowledge(delivery.queue(), delivery.messageId(), transaction);
+            // Returns an already-finished wait: a transactional acknowledgement is made durable by
+            // its commit, so it has no force of its own to sit behind.
+            return manager.acknowledgeAsync(delivery.queue(), delivery.messageId(), transaction,
+                    self).durable();
         }
 
         /** Ends this session with an error, handing back everything it held. */
@@ -1898,6 +2152,20 @@ public final class AmqpConnection {
          * survives this object, this connection, and the broker.
          */
         private final Map<Long, DeliveryKey> awaitingSettlement = new LinkedHashMap<>();
+
+        /**
+         * Claimed deliveries whose record is still at the disk, and whether the sender has already
+         * given the tag up, by delivery id.
+         *
+         * <p>This exists only because a transfer is now answered after its record is durable rather
+         * than before. A sender does not have to wait for that answer to settle a delivery it has
+         * stopped caring about, so the frame giving the claim up can arrive before the claim is
+         * registered -- and settling a claim the broker does not hold yet does nothing at all, which
+         * would leave a claim that pins the log and burns its tag for the life of the link. A
+         * settlement that lands inside the window is remembered here and made when the record
+         * applies, which is the first moment there is anything to settle.
+         */
+        private final Map<Long, Boolean> claimsBeingWritten = new LinkedHashMap<>();
 
         LinkState(long handle, String name, String queue, boolean clientIsReceiver,
                   boolean senderSettled) {

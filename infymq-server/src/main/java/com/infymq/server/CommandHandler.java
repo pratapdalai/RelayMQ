@@ -308,19 +308,18 @@ public final class CommandHandler {
             return CompletableFuture.completedFuture(new Response.Error(ErrorCode.NOT_CONNECTED,
                     "send Connect before any other command"));
         }
-        Response refusal;
         try {
-            refusal = refusePut(session, c);
+            Response refusal = refusePut(session, c);
+            if (refusal != null) {
+                return CompletableFuture.completedFuture(refusal);
+            }
+            return manager.putAsync(c.queue(), c.body(), putOptions(c), applyOn)
+                    .handle((id, failure) -> failure == null
+                            ? new Response.PutAccepted(id)
+                            : refusalFor(c, unwrap(failure)));
         } catch (IOException | RuntimeException e) {
             return CompletableFuture.completedFuture(refusalFor(c, e));
         }
-        if (refusal != null) {
-            return CompletableFuture.completedFuture(refusal);
-        }
-        return manager.putAsync(c.queue(), c.body(), putOptions(c), applyOn)
-                .handle((id, failure) -> failure == null
-                        ? new Response.PutAccepted(id)
-                        : refusalFor(c, unwrap(failure)));
     }
 
     /**

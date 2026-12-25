@@ -24,9 +24,17 @@ import java.util.logging.Logger;
  *
  * <h2>Which thread this runs on</h2>
  *
- * <p>Added to the pipeline on the broker pool, not the I/O pool, because a transfer ends in a
- * {@code put} and a put blocks on {@code fsync}. The pool pins a channel to one of its threads for
- * that channel's life, so the connection's state needs no locking of its own.
+ * <p>Added to the pipeline on the AMQP pool, not the I/O pool, because a transfer ends in a
+ * {@code put} and a put touches a disk. The pool pins a channel to one of its threads for that
+ * channel's life, and every continuation runs on that same thread, so the connection's state needs
+ * no locking of its own -- which for a state machine of this size is what keeps it reviewable.
+ *
+ * <p>That pool is the AMQP listener's own, not shared with native connections, and the separation is
+ * load-bearing rather than tidiness. A continuation's first half is the in-memory apply of a write,
+ * and an apply must never be queued behind a thread waiting for it. Native connections carry
+ * commands that do wait that way -- a purge, a delete -- so sharing threads with them would put an
+ * apply behind a wait for itself. Nothing an AMQP connection does waits for an apply, so on these
+ * threads the cycle cannot form. See {@link com.infymq.server.InfyMqServer}.
  *
  * <h2>Waking a consumer</h2>
  *
@@ -71,8 +79,10 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
 
     @Override
     public void channelActive(ChannelHandlerContext ctx) {
+        // ctx.executor() is this channel's own thread for the whole of its life, which is what every
+        // continuation is handed back to.
         connection = new AmqpConnection(manager, security, new NettyOutput(ctx, decoder), encrypted,
-                String.valueOf(ctx.channel().remoteAddress()), suspendedLinks);
+                String.valueOf(ctx.channel().remoteAddress()), suspendedLinks, ctx.executor());
 
         activityListener = queue -> {
             // On the putting thread, with the queue manager's lock held. Hand it over and return.

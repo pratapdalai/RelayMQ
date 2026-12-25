@@ -28,19 +28,22 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.List;
 import java.net.InetSocketAddress;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
  * Serves a {@link QueueManager} over the INFYMQ wire protocol.
  *
- * <h2>Why there are three thread pools</h2>
+ * <h2>Why there are five thread pools</h2>
  *
  * <p>Queue manager operations block on {@code fsync}. Running them on a Netty event loop would stall
- * every other connection that loop serves for the length of a disk write, so there are three pools
+ * every other connection that loop serves for the length of a disk write, so there are five pools
  * with distinct jobs:
  *
  * <ul>
@@ -48,7 +51,20 @@ import java.util.logging.Logger;
  *   <li><b>I/O threads</b> — read and write sockets, frame and unframe. Never touch the broker, so
  *       they never block on disk.</li>
  *   <li><b>broker threads</b> — run {@link CommandHandler}. These are the ones allowed to block.</li>
+ *   <li><b>AMQP threads</b> — the same job for the AMQP listener, in a pool of their own.</li>
+ *   <li><b>apply threads</b> — finish a write in memory once the disk has it.</li>
  * </ul>
+ *
+ * <p>The last of those is small and exists for one reason: <b>an apply must never queue behind a
+ * thread that is waiting for it.</b> A purge, a delete and a close each wait for every appended
+ * record to be applied before they touch anything, and they wait by blocking the broker thread they
+ * are on. Scheduling applies onto the broker pool therefore deadlocks whenever the pool hands one to
+ * a thread already waiting in that way -- certainly on a single-threaded pool, and one time in
+ * {@code n} on a pool of {@code n}. The broker hung exactly so, with no stack trace and no timeout
+ * able to break it, because the wait swallows interrupts to keep an interrupt away from the log's
+ * channel. An apply takes the queue manager's lock and no disk, so a pool of its own costs almost
+ * nothing and makes the cycle impossible: the thread that owes the apply is never the thread
+ * awaiting it. {@code AppliesAreNotStarvedTest} is the regression.
  *
  * <p>The broker pool is a {@link DefaultEventExecutorGroup}, which pins each channel to one of its
  * threads for that channel's lifetime. A client's commands are therefore handled strictly in the
@@ -85,6 +101,8 @@ public final class InfyMqServer implements AutoCloseable {
     private final EventLoopGroup acceptors;
     private final EventLoopGroup ioThreads;
     private final EventExecutorGroup brokerThreads;
+    private final EventExecutorGroup amqpThreads;
+    private final ExecutorService applyThreads;
     private final ScheduledExecutorService housekeeping;
 
     /**
@@ -122,6 +140,25 @@ public final class InfyMqServer implements AutoCloseable {
         this.ioThreads = new MultiThreadIoEventLoopGroup(
                 config.ioThreads(), NioIoHandler.newFactory());
         this.brokerThreads = new DefaultEventExecutorGroup(config.brokerThreads());
+        // A pool of its own for AMQP, so that no AMQP channel shares a thread with a native
+        // connection. An AMQP continuation runs its write's apply on the channel's own thread, which
+        // is safe only because nothing on these threads ever waits for an apply; a native connection
+        // can purge or delete, and both of those wait exactly that way. See AmqpChannelHandler.
+        this.amqpThreads = new DefaultEventExecutorGroup(config.brokerThreads());
+        // Two, not one per core: these run the in-memory half of a write, which takes the queue
+        // manager's lock and no disk, so they serialise on that lock anyway. The pool exists to be
+        // *separate* from the broker pool rather than to be wide. Two instead of one only so that
+        // one unexpectedly slow apply cannot hold up every other write.
+        this.applyThreads = Executors.newFixedThreadPool(2, new ThreadFactory() {
+            private final AtomicInteger next = new AtomicInteger();
+
+            @Override
+            public Thread newThread(Runnable runnable) {
+                Thread thread = new Thread(runnable, "infymq-apply-" + next.incrementAndGet());
+                thread.setDaemon(true);
+                return thread;
+            }
+        });
         this.housekeeping = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "infymq-housekeeping");
             thread.setDaemon(true);
@@ -129,8 +166,8 @@ public final class InfyMqServer implements AutoCloseable {
         });
         // Parked requests are woken on broker threads, and timed out by the housekeeping scheduler:
         // completing a timeout is a few microseconds of work and does not deserve a pool of its own.
-        this.dispatcher = new CommandDispatcher(manager, commands, brokerThreads, housekeeping,
-                config.maxGetWait().toMillis(), replication);
+        this.dispatcher = new CommandDispatcher(manager, commands, brokerThreads, applyThreads,
+                housekeeping, config.maxGetWait().toMillis(), replication);
     }
 
     /**
@@ -239,8 +276,13 @@ public final class InfyMqServer implements AutoCloseable {
                                 new AmqpFrameDecoder(AmqpConnection.MAX_FRAME_SIZE);
                         channel.pipeline()
                                 .addLast("amqpFrameDecoder", decoder)
-                                // On the broker pool: a transfer ends in a put, and a put blocks.
-                                .addLast(brokerThreads, "amqp",
+                                // On a pool of its own, not the broker pool. An AMQP connection
+                                // runs its own applies on the thread it is pinned to, and a purge or
+                                // a delete arriving on the native listener blocks a broker thread
+                                // until every apply is done: shared threads would let a purge block
+                                // the one thread a transfer's apply was queued on. See
+                                // AppliesAreNotStarvedTest.aPurgeBehindAnAmqpTransfer.
+                                .addLast(amqpThreads, "amqp",
                                         new AmqpChannelHandler(manager, config.security(),
                                                 decoder, tls != null, suspendedLinks));
                     }
@@ -464,6 +506,16 @@ public final class InfyMqServer implements AutoCloseable {
             LOG.warning("some writes were still being made durable at shutdown; their producers "
                     + "have not been told they were accepted, and recovery may produce them");
         }
+        // After the drain above, which needs these threads to run the applies it is waiting for, and
+        // before the broker pool, which has nothing left to hand them.
+        applyThreads.shutdown();
+        try {
+            if (!applyThreads.awaitTermination(5, TimeUnit.SECONDS)) {
+                LOG.warning("an apply did not finish at shutdown");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
         shutdownPools();
         LOG.info("INFYMQ listener stopped");
     }
@@ -474,5 +526,6 @@ public final class InfyMqServer implements AutoCloseable {
         acceptors.shutdownGracefully(0, 2, TimeUnit.SECONDS);
         ioThreads.shutdownGracefully(0, 2, TimeUnit.SECONDS);
         brokerThreads.shutdownGracefully(0, 2, TimeUnit.SECONDS);
+        amqpThreads.shutdownGracefully(0, 2, TimeUnit.SECONDS);
     }
 }

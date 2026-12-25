@@ -840,16 +840,13 @@ public final class QueueManager implements AutoCloseable {
      * @param applyOn where the in-memory apply runs once the record is durable
      */
     public CompletableFuture<Long> putAsync(String queueName, byte[] body, PutOptions options,
-                                            Executor applyOn) {
+                                            Executor applyOn) throws IOException {
         Objects.requireNonNull(applyOn, "applyOn");
-        PendingPut pending;
-        try {
-            pending = beginPut(queueName, body, options);
-        } catch (IOException | RuntimeException e) {
-            // Nothing was appended, or the append itself failed; either way there is no waiter to
-            // register and no apply to schedule.
-            return CompletableFuture.failedFuture(e);
-        }
+        // Thrown rather than returned as a failed future, as on acknowledgeAsync and commitAsync.
+        // A refused put wrote nothing, and a caller that has to answer for it -- the AMQP transfer
+        // path turns the reason into one of three different link errors -- must be able to do so
+        // before it waits, in the order its client sent its frames.
+        PendingPut pending = beginPut(queueName, body, options);
         if (pending.settled()) {
             return CompletableFuture.completedFuture(pending.messageId());
         }

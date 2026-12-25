@@ -308,8 +308,9 @@ Four things make that work:
   `infymq-wal-commit` — does it, and it calls the same `syncThrough` a blocking producer calls rather
   than forcing directly, so there is exactly one piece of code deciding when and what to force. A
   blocking put and the committer serialise through the same monitor: whichever arrives first forces,
-  and the other finds the work done. Both paths therefore still work, which is why
-  `AmqpConnection` continuing to block changed nothing.
+  and the other finds the work done. Both paths therefore still work — which is what let the AMQP
+  listener keep blocking for two milestones after the native one stopped, and what still lets the
+  two writes AMQP has not converted block beside the five that do not.
 - **It is stopped by a flag, never by an interrupt.** A Java `FileChannel` is interruptible, so
   interrupting a thread inside a force closes the log's channel for good. `close` clears a flag,
   notifies, and joins with a bound.
@@ -421,10 +422,27 @@ Rules worth stating:
 
 ### Threading
 
-Queue manager operations block on `fsync`, so the server runs three pools: acceptors, I/O threads
-that never touch the broker, and broker threads that are allowed to block. The broker pool pins each
-channel to one thread for its lifetime, so a client's commands take effect in the order it sent
-them.
+Queue manager operations block on `fsync`, so the server runs five pools: acceptors, I/O threads
+that never touch the broker, broker threads that are allowed to block, AMQP threads that are allowed
+to block, and two threads that do nothing but apply writes. Both listener pools pin each channel to
+one thread for its lifetime, so a client's commands take effect in the order it sent them.
+
+The last two pools are the scar of a real deadlock, and it is worth being plain about it because it
+sat in the broker for two milestones before a test went looking. A purge, a delete and a close each
+wait for every appended record to have been applied before they touch anything, and each waits by
+blocking the thread it is on. Applies were being scheduled onto the broker pool. So the moment that
+pool handed an apply to a thread already waiting that way, the apply waited for the thread and the
+thread waited for the apply — certainly on a single-threaded pool, one time in *n* on a pool of *n*.
+It is the worst kind of hang: no stack, no timeout, and `@Timeout` cannot break it either, because
+the wait swallows interrupts on purpose (a Java `FileChannel` is interruptible, and letting an
+interrupt reach one closes the log for good). `AppliesAreNotStarvedTest` is the regression, and it is
+written to fail by hanging, because that is the only way it can fail.
+
+The AMQP pool is the same reasoning from the other side. An AMQP connection runs its own applies on
+the thread it is pinned to, which is safe only because nothing an AMQP connection does waits for an
+apply. A purge does wait, and it arrives on the native listener — so a shared pool would let a purge
+block the very thread a transfer's apply was queued on. Separating the listeners is what makes the
+AMQP side's "run applies inline" true; `aPurgeBehindAnAmqpTransfer` hangs without it.
 
 None of the three writes that cost a force — a put, an acknowledgement, the commit of a transaction
 — blocks its broker thread while its record is forced. Each registers a continuation and gives the
@@ -1188,6 +1206,40 @@ The test of a projection is not that it round-trips something. It is that it rou
 byte what the peer sent, or declines — because a projection that is *nearly* right is how a footer
 checksum comes to fail at the far end of a chain of three brokers, with nothing in any log to say
 which one did it.
+
+### A disposition is a promise about a disk
+
+A transfer is answered with a disposition, and `accepted` in that disposition means one thing: the
+broker has the message. Milestone 19 moved *when* that frame is written without moving what it says.
+The transfer is taken, the record appended, the thread given back, and the disposition written by
+whichever thread the force released — a few hundred microseconds later and on the other side of an
+`fsync`, which is the only side on which the word is true.
+
+Nothing a client can see distinguishes that from a broker which answers first and writes afterwards,
+until it is killed. So the tests for it drive a connection frame by frame through the `Output` it was
+built to be given, hold the continuations in a queue they run by hand, and look inside the window:
+the transfer is taken, `writesInFlight` is 1, the queue is still empty, and **no disposition has been
+written**. Then the continuation runs and all three change together.
+
+Five writes were converted and two were not; the two are named in
+[Known limits](#known-limits). Three things about the five are worth stating:
+
+- **A range is answered once.** A receiver may settle fifty deliveries in one disposition, and the
+  reply is one frame however many of them had to reach the disk. The waits are collected and
+  `allOf`-ed, and the frame is written when the last one lands. One continuation per frame, not per
+  delivery — otherwise a client settling its prefetch would be answered fifty times.
+- **The branches that force nothing keep the timing they had.** A `released` outcome writes nothing
+  at all; an acknowledgement inside a transaction is made durable by the commit and has nothing of
+  its own to wait for. Both are answered inline, on the frame's own thread, with no hand-off. The
+  code asks the futures whether they are already done rather than tracking which branch it took.
+- **A claim is filed before the wait, not in the continuation.** This is the bug the conversion
+  introduced and the one the mutation testing found. A sender does not have to wait for a
+  disposition before giving up a delivery tag it no longer cares about, so the frame that releases
+  the claim can arrive *inside* the window — before the claim exists. Settling a claim the broker
+  does not hold yet does nothing at all, so the claim was left behind: pinning its log record and
+  burning its tag for the life of the link. A settlement that lands inside the window is now
+  remembered and made when the record applies, which is the first moment there is anything to
+  settle.
 
 ### Security is the same gate
 
@@ -1965,16 +2017,43 @@ no flush runs at 65,000 to 110,000 puts a second through it. Breaking it up is w
 something else makes it the limit, and nothing does yet.
 
 **The write path is no longer what bounds this broker; the wire path is.** All three forcing writes
-now give their thread back, so the remaining limit on a client's throughput is framing, the round
-trip, and how many commands it is willing to have outstanding. A client that waits for each
-acknowledgement before sending the next gets none of this, by its own choice — see
-[Known limits](#known-limits).
+give their thread back on the native listener, and five of the seven do on the AMQP one, so the
+remaining limit on a client's throughput is framing, the round trip, and how many commands it is
+willing to have outstanding. A client that waits for each acknowledgement before sending the next
+gets none of this, by its own choice — see [Known limits](#known-limits).
 
-**AMQP still blocks.** `AmqpConnection` calls the blocking `put`, `acknowledge` and `commit`, so an
-AMQP client's write concurrency is still the size of the broker pool. Both paths work and serialise
-through the same monitor, so this is a limit rather than a bug, and converting it is a separate
-piece of work: AMQP settlement is a protocol state machine with its own ordering rules, not one
-command in and one response out.
+### What AMQP does per fsync
+
+Milestone 19 did the same to the AMQP listener, and that one cannot be measured the same way. The
+core benchmark drives the queue manager directly, so it says nothing about a protocol; and there is
+no blocking row to compare against, because the blocking version is gone. What stands in for it is
+arithmetic. `AmqpThroughput` runs the broker with **one** AMQP thread and lets Qpid's own client
+decide how many transfers to keep in flight:
+
+```
+CASE                              SENDS/SEC PER FSYNC   MEAN ms    p99 ms
+1 amqp thread, 1 conn sync              741      1.0     1.348     4.449
+1 amqp thread, 1 conn async           5,282      7.6     0.188     2.082
+1 amqp thread, 8 conns sync           3,559      4.0     2.242     6.638
+1 amqp thread, 8 conns async         14,274     16.1     0.545    12.485
+4 amqp threads, 8 conns sync          3,048      3.8     2.609    11.459
+4 amqp threads, 8 conns async        12,052     17.7     0.653     3.752
+```
+
+The third row is the whole claim: **4.0 transfers per `fsync` on one AMQP thread.** A broker whose
+transfer path waits for its own force cannot exceed 1.0 there, however many clients connect — one
+thread, one write at the disk, one force. It reaches 16.1 when the clients pipeline. The first row
+is the floor and is exactly 1.0, which is the sanity check: a client that waits for each disposition
+before sending the next gets one record per force no matter what the broker does, and this is the
+deployment that pays the hand-off cost and gets nothing for it.
+
+A second run gave 809, 6,186, 3,889, 10,264, 2,719 and 17,488 sends a second, with the per-fsync
+column at 1.0, 8.2, 4.0, 12.3, 3.9 and 30.6. The throughput moves by a factor of two, as it does
+everywhere in this file; 1.0 and 4.0 do not move, because they are the mechanism rather than the
+disk.
+
+Two AMQP writes still block, and they are listed in [Known limits](#known-limits) rather than hidden
+in this table: a `rejected` disposition and a rollback both force on the connection's thread.
 
 ## Using the core directly
 
@@ -2008,7 +2087,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 708 tests
+mvn test        # 726 tests
 mvn package
 ```
 
@@ -2018,7 +2097,7 @@ machine-specific and untracked.
 
 ### Benchmarks
 
-Two, both `main` classes in test trees so that `mvn test` compiles them and does not run them. They
+Three, all `main` classes in test trees so that `mvn test` compiles them and does not run them. They
 are measuring instruments rather than tests: there is nothing to assert, because the answer depends
 on the disk.
 
@@ -2028,6 +2107,9 @@ java -cp "...:$(cat cp.txt)" com.infymq.server.bench.Throughput [messages] [body
 
 # End to end: real clients, real sockets, a real broker.
 java -cp "...:$(cat cp.txt)" com.infymq.client.bench.WireThroughput [perClient] [bodyBytes]
+
+# The AMQP listener, driven by Qpid's own client: how many transfers one thread has at the disk.
+java -cp "...:$(cat cp.txt)" com.infymq.server.bench.AmqpThroughput [messages] [bodyBytes]
 ```
 
 Both print records-per-flush beside throughput, which is the figure to compare across machines: it
@@ -2035,7 +2117,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-708 tests, with the weight on the failure cases rather than the happy path. Every suite above
+726 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -2051,6 +2133,8 @@ written to agree with. Two suites go further and run somebody else's client agai
 | `PutContinuationTest` | the put that gives its thread back, with the apply driven by hand so the window between "the producer has gone" and "the message is on the queue" can be looked at: the thread returned before the message is deliverable, nothing visible before it is durable, two thousand puts in flight from one thread, a thousand puts costing far fewer than a thousand forces, a delete made to wait for a put it must not overtake, `close` waiting for an unapplied put, a refused apply undone rather than left pinned, and -- the promise itself -- every put answered before a kill still there after it |
 | `AckContinuationTest` | the acknowledgement that gives its thread back, which runs the opposite way round from the put: a message must not leave memory *before* its record is down. The apply is driven by hand so the window can be inspected — the thread returned while the message is still held, the answer known before the disk, a lapsed lease refused on the caller's thread for no force at all, a transactional acknowledgement settled at once because its commit owns its durability, an unknown queue thrown rather than failed through the future, five hundred in flight from one thread sharing their forces, a delete made to wait and `close` made to wait, a refused apply undone — and the promise itself, an acknowledgement forced but never applied still honoured after a kill |
 | `CommitContinuationTest` | the sharpest line in the broker, crossed by a different thread: a transaction's puts and acknowledgements all take effect at the instant its commit record is durable, and never half of them. Before the apply runs the transaction looks entirely uncommitted on every queue it touched; after it, all of it is there. Plus a commit forced but unapplied replaying in full after a kill, an uncommitted one leaving nothing, a transaction with nothing logged committing on the calling thread with no force, an unknown transaction thrown rather than failed through the future, two hundred commits in flight, and `close` waiting for one that has not applied |
+| `AmqpContinuationTest` | the AMQP writes that give their thread back, which no client can observe: a connection driven frame by frame with its continuations held in a queue, so the window between "the transfer was taken" and "the disposition was written" can be looked at. A transfer accepted only once it is durable and two hundred of them at the disk at once; a refused transfer rejected on the spot with no wait at all; a discharge accepted only once the commit record is down; a disposition confirmed only once the acknowledgement is, and a fifty-delivery range answered with one frame rather than fifty; a release and a transactional settlement answered inline because neither forces anything of its own; a sender giving up its delivery tag *inside* the window and not being left holding a claim; accepted transfers surviving a kill; a disconnect in the window neither undoing the write nor writing to a connection that has gone — and, checked after every test, that every frame was written by the connection's own thread |
+| `AppliesAreNotStarvedTest` | the deadlock that sat in this broker for two milestones: a purge, a delete and a close each wait for every record to be applied, by blocking the thread they are on, so an apply scheduled onto that same pool waits for the thread that waits for it. Each test pipelines the wholesale operation immediately behind a write, on a broker with **one** broker thread — behind a put, a delete behind a put, behind an acknowledgement, behind a commit, a shutdown behind fifty puts, and a purge behind two hundred AMQP transfers, which is the one that says the two listeners must not share a pool. They are written to fail by hanging, because a wait that swallows interrupts cannot be broken by `@Timeout` |
 | `ConsumeConcurrencyTest` | the consuming half of `PutConcurrencyTest`, over a socket against a broker with **one** broker thread: five hundred pipelined acknowledgements and two hundred pipelined commits sharing their forces — asserted on the force count, because blocking would cost one each — work answered from behind a batch, and the two windows that decide where a session's bookkeeping happens: a `Release` pipelined behind an acknowledgement refused rather than allowed to undo it, and a `Put` pipelined behind a commit refused rather than allowed to join it |
 | `PagedBodyTest` | that the log really is the message store: an enqueued persistent message holding no body, two hundred 64 KiB messages draining correctly against a 1 MiB cache, bodies found in a segment that is no longer the active one, a restart loading none of them, the ordinary drain-at-once case never reading the disk at all, a byte flipped mid-segment under a running broker reported rather than delivered, a dead-lettered message keeping its body and being repointed at its *new* record so the old segment can go, a transactional put paged the same way, a non-persistent queue keeping its own bodies, and a waiting body pinning its segment against a prune |
 | `BodyCacheTest` | the accelerator on its own, where every case is a way of losing track of bytes: the budget held under load, eviction in access order, a body too large to admit refused rather than evicting everything, replacing a body not counting it twice, forgetting releasing exactly what it held, a zero budget holding nothing, and a negative one refused |
@@ -2126,8 +2210,10 @@ the same mistake twice. Everything after this that claims to interoperate should
 way — against somebody else's implementation, early.
 
 What is left is no longer a feature list. The pieces of work the measurements pointed at are done:
-the paged message store in milestone 16, the put continuation in 17, and the acknowledgement and
-commit continuations in 18. Transactions over AMQP, which milestone 10 called out as the one
+the paged message store in milestone 16, the put continuation in 17, the acknowledgement and commit
+continuations in 18, and the AMQP listener in 19 — where the conversion turned up both a deadlock
+that had been in the broker since 17 and a lost delivery claim, neither of which any existing test
+could see. Transactions over AMQP, which milestone 10 called out as the one
 absence a user was likely to notice, are done: a coordinator link, `declare` and `discharge` mapped
 onto this broker's own transactions, and an answer for every way a `discharge` can fail to arrive.
 Link recovery followed in milestone 12, in the direction where it changes an outcome the
@@ -2215,17 +2301,29 @@ restart is a poor answer but it is a correct one.
   acknowledgement and commit rows are less clear-cut than the put's — at four in flight against four
   threads they came out slightly *ahead* on one run and behind on another — so for those two, treat
   "about the same at low concurrency" as the honest reading rather than a win.
-- **AMQP writes still block.** `AmqpConnection` calls the blocking `put`, `acknowledge` and
-  `commit`, so an AMQP client's write concurrency is still bounded by the broker pool. The two paths
-  serialise through the same monitor, so nothing is broken by the mixture; it is unconverted work,
-  and it is a larger job than the native path was because settlement over AMQP is a state machine
-  rather than a command and a reply.
+- **Two AMQP writes still block, and they are named.** Five of the seven are converted: a transfer,
+  a transfer into a transaction, a discharge that commits, an accepted disposition, and the
+  acknowledgement behind a pre-settled delivery. The two that are not are a `rejected` or
+  `delivery-failed` disposition, which forces a redelivery record, and a discharge that rolls back,
+  which forces an abort record. Neither has a continuation in the queue manager, so each is a piece
+  of core work rather than an AMQP one, and both are on the paths a client takes when something has
+  already gone wrong — the last two worth making fast. They are commented where they sit, and
+  `aRollbackIsStillBlocking` fails if somebody converts the rollback without coming back to read
+  this.
 - **A shutdown can refuse a write that is already on the disk.** A put written but not yet applied
   when the broker pool stops is refused, and its record may still be recovered. `close` drains
   first and waits five seconds for it, so this needs a disk that has stopped answering; what is left
   is the ordinary "may or may not have happened" of a failed put, and a producer that retries may
   duplicate.
-- **Two of this milestone's mutations survived**, both deliberately. Dropping the re-check in
+- **One of milestone 19's mutations survived, and it is a redundancy rather than a gap.** An AMQP
+  continuation re-posts itself onto the connection's own executor, and replacing that with
+  `Runnable::run` breaks no test — because the queue manager already completes every one of these
+  futures from inside the task it posted to that same executor. It is kept because nothing in that
+  class's contract promises it, and because there is one case where it does not hold: when the
+  executor refuses the apply during shutdown, the failure is completed on the log's forcing thread,
+  and the hand-off is what stops a shutting-down broker touching link state from there. Commented
+  where it sits.
+- **Two of milestone 17's mutations survived**, both deliberately. Dropping the re-check in
   `awaitDurable` costs a redundant force and changes no behaviour, and dropping the failure of
   leftover waiters in `stopCommitter` is unreachable while `close` drains its writes first. Both are
   commented where they sit, with what they are for and why nothing fails without them.

@@ -34,16 +34,25 @@ final class CommandDispatcher implements AutoCloseable {
     private final QueueManager manager;
     private final ReplicationService replication;
     private final Executor workers;
+    private final Executor applies;
     private final ScheduledExecutorService timeouts;
     private final long maxWaitMillis;
 
+    /**
+     * @param workers broker threads, which may block on a disk: where a parked request is retried
+     * @param applies the apply pool, which must never block: where the in-memory half of a write
+     *                runs. Deliberately not {@code workers} -- a purge, a delete or a close waits
+     *                for applies by blocking a broker thread, so an apply queued behind one of those
+     *                would be waiting for the thread that is waiting for it. See {@link InfyMqServer}.
+     */
     CommandDispatcher(QueueManager manager, CommandHandler commands, Executor workers,
-                      ScheduledExecutorService timeouts, long maxWaitMillis,
+                      Executor applies, ScheduledExecutorService timeouts, long maxWaitMillis,
                       ReplicationService replication) {
         this.manager = manager;
         this.commands = commands;
         this.replication = replication;
         this.workers = workers;
+        this.applies = applies;
         this.timeouts = timeouts;
         this.maxWaitMillis = maxWaitMillis;
         this.waiting = new WaitingGets(
@@ -66,13 +75,13 @@ final class CommandDispatcher implements AutoCloseable {
         // without holding this thread across that force; the wait for replicas, where there is one,
         // is chained on to the answer rather than wrapped around it.
         if (command instanceof Command.Put put) {
-            return whenReplicated(commands.putAsync(session, put, workers), put);
+            return whenReplicated(commands.putAsync(session, put, applies), put);
         }
         if (command instanceof Command.Ack ack) {
-            return commands.acknowledgeAsync(session, ack, workers);
+            return commands.acknowledgeAsync(session, ack, applies);
         }
         if (command instanceof Command.CommitTransaction commit) {
-            return whenReplicated(commands.commitAsync(session, commit, workers), commit);
+            return whenReplicated(commands.commitAsync(session, commit, applies), commit);
         }
         return CompletableFuture.completedFuture(commands.handle(session, command));
     }

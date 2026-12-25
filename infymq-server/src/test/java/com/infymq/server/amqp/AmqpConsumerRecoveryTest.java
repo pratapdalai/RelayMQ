@@ -91,6 +91,7 @@ class AmqpConsumerRecoveryTest {
     private QueueManager manager;
     private Driver driver;
     private AmqpConnection connection;
+    private final ConnectionThread connectionThread = new ConnectionThread();
 
     /** One broker, so a link suspended on one connection can be found by the next. */
     private final AmqpLinkRegistry suspendedLinks = new AmqpLinkRegistry();
@@ -214,6 +215,9 @@ class AmqpConsumerRecoveryTest {
 
     @AfterEach
     void close() throws IOException {
+        // Before the manager: an apply still queued here is a record it counts as written and
+        // not applied, and closing waits for those without a bound.
+        connectionThread.drainQuietly(connection);
         if (manager != null) {
             manager.close();
         }
@@ -225,7 +229,7 @@ class AmqpConsumerRecoveryTest {
     private void connect(String containerId) {
         driver = new Driver();
         connection = new AmqpConnection(manager, SecurityConfig.insecureDevelopment(), driver,
-                false, "test-" + System.nanoTime(), suspendedLinks);
+                false, "test-" + System.nanoTime(), suspendedLinks, connectionThread);
 
         connection.onProtocolHeader(AmqpFraming.AMQP_PROTOCOL_HEADER);
         perform(new Performative.Open(containerId, null, UInt.of(AmqpConnection.MAX_FRAME_SIZE),
@@ -236,8 +240,21 @@ class AmqpConsumerRecoveryTest {
                 null, null, null, null, null, null, null));
     }
 
+    /**
+     * Hands one frame to the connection, then runs whatever that frame owes in answer.
+     *
+     * <p>A transfer, a disposition and a discharge are each answered once the disk has the record,
+     * on the connection's own thread -- which in this test is {@link ConnectionThread}. Draining it
+     * here, at the single point every frame goes through, is what keeps the tests below written as
+     * though the broker still answered on the spot.
+     */
+    private void frame(int channel, Performative performative, ByteBuf payload) {
+        connection.onPerformative(channel, performative, payload);
+        connectionThread.settle(connection);
+    }
+
     private void perform(Performative performative) {
-        connection.onPerformative(CHANNEL, performative, Unpooled.EMPTY_BUFFER);
+        frame(CHANNEL, performative, Unpooled.EMPTY_BUFFER);
     }
 
     /** A source that asks to be waited for, for as long as this broker will allow. */

@@ -71,6 +71,7 @@ class AmqpLinkRecoveryTest {
     private QueueManager manager;
     private Driver driver;
     private AmqpConnection connection;
+    private final ConnectionThread connectionThread = new ConnectionThread();
     private long nextDeliveryId;
 
     /** Shared across every connection the test makes, as it is across every connection a broker has. */
@@ -145,7 +146,7 @@ class AmqpLinkRecoveryTest {
     private void connect() {
         driver = new Driver();
         connection = new AmqpConnection(manager, SecurityConfig.insecureDevelopment(), driver,
-                false, "test-" + System.nanoTime(), suspendedLinks);
+                false, "test-" + System.nanoTime(), suspendedLinks, connectionThread);
         nextDeliveryId = 0;
 
         connection.onProtocolHeader(AmqpFraming.AMQP_PROTOCOL_HEADER);
@@ -159,6 +160,9 @@ class AmqpLinkRecoveryTest {
 
     @AfterEach
     void close() throws IOException {
+        // Before the manager: an apply still queued here is a record it counts as written and
+        // not applied, and closing waits for those without a bound.
+        connectionThread.drainQuietly(connection);
         if (manager != null) {
             manager.close();
         }
@@ -166,8 +170,21 @@ class AmqpLinkRecoveryTest {
 
     // -- driving ---------------------------------------------------------------------------
 
+    /**
+     * Hands one frame to the connection, then runs whatever that frame owes in answer.
+     *
+     * <p>A transfer, a disposition and a discharge are each answered once the disk has the record,
+     * on the connection's own thread -- which in this test is {@link ConnectionThread}. Draining it
+     * here, at the single point every frame goes through, is what keeps the tests below written as
+     * though the broker still answered on the spot.
+     */
+    private void frame(int channel, Performative performative, ByteBuf payload) {
+        connection.onPerformative(channel, performative, payload);
+        connectionThread.settle(connection);
+    }
+
     private void perform(Performative performative) {
-        connection.onPerformative(CHANNEL, performative, Unpooled.EMPTY_BUFFER);
+        frame(CHANNEL, performative, Unpooled.EMPTY_BUFFER);
     }
 
     /**
@@ -211,7 +228,7 @@ class AmqpLinkRecoveryTest {
         ByteBuf payload = Unpooled.buffer(encoded.length);
         payload.writeBytes(encoded);
         try {
-            connection.onPerformative(CHANNEL, new Performative.Transfer(
+            frame(CHANNEL, new Performative.Transfer(
                     UInt.of(HANDLE), UInt.of(deliveryId), deliveryTag, UInt.ZERO,
                     null, null, null, null, resume ? Boolean.TRUE : null, null, null), payload);
         } finally {
@@ -349,7 +366,7 @@ class AmqpLinkRecoveryTest {
         // A sender resuming purely to settle need not send the message again. Decoding the body
         // first would reject the very frame that was about to resolve the delivery.
         long deliveryId = nextDeliveryId++;
-        connection.onPerformative(CHANNEL, new Performative.Transfer(
+        frame(CHANNEL, new Performative.Transfer(
                 UInt.of(HANDLE), UInt.of(deliveryId), tag("t1"), UInt.ZERO,
                 null, null, null, null, Boolean.TRUE, null, null), Unpooled.EMPTY_BUFFER);
 
@@ -511,7 +528,7 @@ class AmqpLinkRecoveryTest {
         ByteBuf payload = Unpooled.buffer(encoded.length);
         payload.writeBytes(encoded);
         try {
-            connection.onPerformative(CHANNEL, new Performative.Transfer(
+            frame(CHANNEL, new Performative.Transfer(
                     UInt.of(HANDLE), UInt.of(deliveryId), null, UInt.ZERO,
                     null, null, null, null, null, null, null), payload);
         } finally {
@@ -566,7 +583,7 @@ class AmqpLinkRecoveryTest {
         ByteBuf payload = Unpooled.buffer(encoded.length);
         payload.writeBytes(encoded);
         try {
-            connection.onPerformative(CHANNEL, new Performative.Transfer(
+            frame(CHANNEL, new Performative.Transfer(
                     UInt.of(9), UInt.of(deliveryId), tag("t1"), UInt.ZERO,
                     null, null, null, null, null, null, null), payload);
         } finally {
@@ -594,7 +611,7 @@ class AmqpLinkRecoveryTest {
         // must not be handed another sender's deliveries -- nor have its own swallowed.
         driver = new Driver();
         connection = new AmqpConnection(manager, SecurityConfig.insecureDevelopment(), driver,
-                false, "test-other", suspendedLinks);
+                false, "test-other", suspendedLinks, connectionThread);
         nextDeliveryId = 0;
         connection.onProtocolHeader(AmqpFraming.AMQP_PROTOCOL_HEADER);
         perform(new Performative.Open("some-other-service", null, UInt.of(65_536), UShort.of(16),
