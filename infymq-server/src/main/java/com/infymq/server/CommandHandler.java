@@ -153,8 +153,9 @@ public final class CommandHandler {
     /**
      * Turns whatever a command threw into the answer its client gets.
      *
-     * <p>Shared by {@link #handle} and by {@link #putAsync}, whose failure arrives later and on
-     * another thread but means exactly the same things. One copy rather than two, because a second
+     * <p>Shared by {@link #handle} and by the three continuation paths, whose failures arrive later
+     * and on another thread but mean exactly the same things. One copy rather than four, because a
+     * second
      * copy would drift: the order of these checks is part of the answer, and a client told
      * {@code INTERNAL_ERROR} where it should have been told {@code NOT_LEADER} has been sent to retry
      * a broker that will refuse it for ever.
@@ -388,6 +389,63 @@ public final class CommandHandler {
     }
 
     private Response acknowledge(Session session, Command.Ack c) throws IOException {
+        Response refusal = refuseAck(session, c);
+        if (refusal != null) {
+            return refusal;
+        }
+        boolean applied = manager.acknowledge(c.queue(), c.messageId(), c.txnId());
+        return recordAck(session, c, applied);
+    }
+
+    /**
+     * Acknowledges a message without holding this thread while the record is forced.
+     *
+     * <p>Consuming pays a force per message exactly as producing does, so an acknowledgement held a
+     * broker thread at the disk in the same way a put did. See {@link QueueManager#acknowledgeAsync}.
+     *
+     * <p>The session's own records are updated here, on the calling thread, before the wait --
+     * never in the continuation. Two things depend on that. A connection's commands take effect in
+     * the order the client sent them, which is what lets a client acknowledge and then commit
+     * without waiting in between; and the lease bookkeeping stays on the one thread the connection
+     * is pinned to, which is what makes it safe without a lock. Both would be lost if this ran
+     * later, on whichever thread the disk released.
+     *
+     * <p>So the records move before the record is down. If the force then fails the client is told
+     * so and this broker's log is finished, which is the only case where the two disagree; what the
+     * acknowledgement actually did is settled on recovery by the log, not by anything held here.
+     *
+     * @param applyOn where the in-memory half runs once the record is on the disk
+     */
+    CompletableFuture<Response> acknowledgeAsync(Session session, Command.Ack c, Executor applyOn) {
+        if (!session.isConnected()) {
+            // The check handle makes, repeated for the same reason it is repeated in putAsync: this
+            // command no longer goes through handle.
+            return CompletableFuture.completedFuture(new Response.Error(ErrorCode.NOT_CONNECTED,
+                    "send Connect before any other command"));
+        }
+        try {
+            Response refusal = refuseAck(session, c);
+            if (refusal != null) {
+                return CompletableFuture.completedFuture(refusal);
+            }
+            QueueManager.Acknowledgement ack =
+                    manager.acknowledgeAsync(c.queue(), c.messageId(), c.txnId(), applyOn);
+            // A refused acknowledgement wrote nothing, so its wait is already over and this returns
+            // the refusal immediately; there is no second case to write here.
+            Response recorded = recordAck(session, c, ack.accepted());
+            return ack.durable().handle((ignored, failure) -> failure == null
+                    ? recorded
+                    : refusalFor(c, unwrap(failure)));
+        } catch (IOException | RuntimeException e) {
+            return CompletableFuture.completedFuture(refusalFor(c, e));
+        }
+    }
+
+    /**
+     * Checks everything an acknowledgement must satisfy before anything is written, or returns null
+     * if it may go ahead. Shared by the blocking and the continuation path so the two cannot drift.
+     */
+    private Response refuseAck(Session session, Command.Ack c) {
         requirePermission(session, Permission.CONSUME, c.queue());
         if (c.txnId() != Command.NO_TRANSACTION && !session.ownsTransaction(c.txnId())) {
             return notYourTransaction(c.txnId());
@@ -395,7 +453,14 @@ public final class CommandHandler {
         if (!session.holdsLease(c.queue(), c.messageId())) {
             return notYourLease(c.queue(), c.messageId());
         }
-        boolean applied = manager.acknowledge(c.queue(), c.messageId(), c.txnId());
+        return null;
+    }
+
+    /**
+     * Moves the session's lease records to match what the acknowledgement decided, and gives the
+     * answer that goes with it. Shared by both paths for the same reason {@link #refuseAck} is.
+     */
+    private Response recordAck(Session session, Command.Ack c, boolean applied) {
         if (!applied) {
             session.removeLease(c.queue(), c.messageId());
             return new Response.Error(ErrorCode.LEASE_LAPSED,
@@ -448,17 +513,62 @@ public final class CommandHandler {
     }
 
     private Response commit(Session session, Command.CommitTransaction c) throws IOException {
-        if (!session.ownsTransaction(c.txnId())) {
-            return notYourTransaction(c.txnId());
-        }
-        requireLeadership("commit a transaction");
-        Response unreplicated = refuseIfUnreplicated();
-        if (unreplicated != null) {
-            return unreplicated;
+        Response refusal = refuseCommit(session, c);
+        if (refusal != null) {
+            return refusal;
         }
         manager.commit(c.txnId());
         session.removeTransaction(c.txnId());
         return new Response.Ok();
+    }
+
+    /**
+     * Commits without holding this thread while the commit record is forced.
+     *
+     * <p>The most expensive force a client can ask for, because a transaction's whole outcome turns
+     * on it: every put in it becomes visible and every acknowledgement in it takes effect at the
+     * instant that one record is down. A transactional producer therefore spent a broker thread at
+     * the disk once per batch. See {@link QueueManager#commitAsync}.
+     *
+     * <p>The transaction leaves the session here rather than in the continuation, for the reasons
+     * set out on {@link #acknowledgeAsync}. It also closes the window the other way round: between
+     * the commit record being logged and being applied the queue manager still holds the
+     * transaction, and a client that sent another command against it in that gap is told it is gone
+     * -- which it is, as far as that client is concerned -- instead of being allowed to add to a
+     * transaction whose fate is already written.
+     */
+    CompletableFuture<Response> commitAsync(Session session, Command.CommitTransaction c,
+                                            Executor applyOn) {
+        if (!session.isConnected()) {
+            return CompletableFuture.completedFuture(new Response.Error(ErrorCode.NOT_CONNECTED,
+                    "send Connect before any other command"));
+        }
+        try {
+            Response refusal = refuseCommit(session, c);
+            if (refusal != null) {
+                return CompletableFuture.completedFuture(refusal);
+            }
+            CompletableFuture<Void> durable = manager.commitAsync(c.txnId(), applyOn);
+            session.removeTransaction(c.txnId());
+            return durable.handle((ignored, failure) -> failure == null
+                    ? new Response.Ok()
+                    : refusalFor(c, unwrap(failure)));
+        } catch (IOException | RuntimeException e) {
+            return CompletableFuture.completedFuture(refusalFor(c, e));
+        }
+    }
+
+    /**
+     * Checks everything a commit must satisfy before the commit record is written, or returns null
+     * if it may go ahead. Shared by the blocking and the continuation path so the two cannot drift.
+     */
+    private Response refuseCommit(Session session, Command.CommitTransaction c) {
+        if (!session.ownsTransaction(c.txnId())) {
+            return notYourTransaction(c.txnId());
+        }
+        // Leadership before write concern, in that order and for the reason given in refusePut.
+        requireLeadership("commit a transaction");
+        return refuseIfUnreplicated();
     }
 
     private Response rollback(Session session, Command.RollbackTransaction c) throws IOException {

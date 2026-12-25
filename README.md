@@ -46,9 +46,11 @@ promotion is still there for the deployments that want a fencing agent to decide
   acknowledged only once the required number of replicas have the record on their own disks. A
   replica's log is byte-identical to its leader's, so promoting one gives a broker that recovers to
   the same state the leader was in.
-- **Concurrent producers do not queue behind each other's disk flushes.** A durable write is
-  acknowledged only once it is forced, but one force serves every record written while it was
-  running, so throughput rises with the number of producers instead of staying flat. See
+- **Concurrent clients do not queue behind each other's disk flushes, or behind the thread pool.** A
+  durable write is acknowledged only once it is forced, but one force serves every record written
+  while it was running. None of the three writes that cost a force — a put, an acknowledgement, the
+  commit of a transaction — holds a broker thread while it waits, so the number of writes at the disk
+  at once is the number of clients writing rather than the size of the pool. See
   [Throughput](#throughput).
 - **A client this project did not write can use it.** The AMQP 1.0 listener is exercised against
   Apache Qpid's JMS client, which was written against the specification by people who have never
@@ -264,13 +266,14 @@ A broker that reopens over a 192 MiB backlog uses 29 MiB doing it, and the cache
 recovery rebuilt 1,536 queue entries without reading a single body. All 1,536 were then read on
 demand, each verified against its frame's checksum, each byte-identical.
 
-### A put that does not wait
+### Writes that do not wait
 
-A put is three steps: append the record under the lock, force it, apply the message in memory under
-the lock again. The force is the slow one, and until milestone 17 the producer's thread sat through
-it. That put a hard ceiling on the broker — a pool of sixteen threads could have sixteen writes at
-the disk and no more, however many producers were connected — and the ceiling had nothing to do with
-the disk's capacity.
+Three commands cost a disk force: a put, an acknowledgement, and the commit of a transaction. Each is
+the same three steps — append the record under the lock, force it, apply the change in memory under
+the lock again. The force is the slow one, and until milestone 17 the calling thread sat through it.
+That put a hard ceiling on the broker — a pool of sixteen threads could have sixteen writes at the
+disk and no more, however many clients were connected — and the ceiling had nothing to do with the
+disk's capacity.
 
 So the middle step no longer owns a thread:
 
@@ -285,10 +288,18 @@ return the thread               force()
                                                            answer the client
 ```
 
-`QueueManager.putAsync` does the first step and registers with `WriteAheadLog.awaitDurable`, which
-calls back when a force has covered the record. Nothing about the guarantee moves: the message
-becomes visible to consumers only once its record is durable, which is the same line in the same
-order, crossed by a different thread.
+`putAsync`, `acknowledgeAsync` and `commitAsync` each do the first step and register with
+`WriteAheadLog.awaitDurable`, which calls back when a force has covered the record. Nothing about
+any of the three guarantees moves. A message becomes visible to consumers only once its record is
+durable; a message leaves memory only once the record acknowledging it is durable; and a
+transaction's puts and acknowledgements all take effect at the instant its commit record is durable,
+together. Same lines, same order, crossed by a different thread.
+
+Those lines are not interchangeable, and the acknowledgement's is the one worth stating plainly,
+because it runs the other way round from the put's. A put must not become visible *before* its
+record is down; an acknowledgement must not drop the message *before* its record is down. Reverse
+either and a crash in the window loses work: the put's reverse invents a message, the
+acknowledgement's redelivers one a consumer has already dealt with.
 
 Four things make that work:
 
@@ -312,9 +323,22 @@ Four things make that work:
   thread and never touches the committer — which is also why the policies that do not force on the
   write path, `INTERVAL` and `NEVER`, behave exactly as they did.
 
-The cost is two thread hand-offs on the critical path of a single put, and at one write in flight
-that makes a put slower than it was. The measurements are in [Throughput](#throughput), including
-that row.
+A fifth thing applies only to the two writes a *session* has bookkeeping for:
+
+- **The session's records move before the wait, not in the continuation.** An acknowledgement takes
+  a lease off the connection that held it; a commit takes the transaction off it. Both happen on the
+  calling thread, the moment the queue manager has decided, and before anything waits for a disk —
+  which is why `acknowledgeAsync` hands back its answer and its wait as two separate things rather
+  than one future. Deferring either into the continuation opens a window a client can reach into: a
+  `Release` pipelined behind an acknowledgement would be allowed to hand back a message whose
+  acknowledgement was already on the disk, and a `Put` pipelined behind a commit would join a
+  transaction whose outcome was already written — and then be applied along with it, without a force
+  of its own. Both are in `ConsumeConcurrencyTest`, and both were confirmed by making the change and
+  watching them fail.
+
+The cost is two thread hand-offs on the critical path of a single write, and at one write in flight
+that makes each of the three slower than it was. The measurements are in [Throughput](#throughput),
+including those rows.
 
 ## Wire protocol
 
@@ -402,15 +426,26 @@ that never touch the broker, and broker threads that are allowed to block. The b
 channel to one thread for its lifetime, so a client's commands take effect in the order it sent
 them.
 
-A put **does not** block its broker thread while its record is forced — it registers a continuation
-and gives the thread back, so the number of writes at the disk at once is the number of clients
-writing and not the size of the pool. That was not true before milestone 17, and it was the single
-biggest thing bounding this broker's writes; see [A put that does not wait](#a-put-that-does-not-wait).
+None of the three writes that cost a force — a put, an acknowledgement, the commit of a transaction
+— blocks its broker thread while its record is forced. Each registers a continuation and gives the
+thread back, so the number of writes at the disk at once is the number of clients writing and not the
+size of the pool. That was not true of any of them before milestone 17, and it was the single biggest
+thing bounding this broker's writes; see [Writes that do not wait](#writes-that-do-not-wait).
 
 What the pool still bounds is the work either side of the disk: taking a command off the wire,
-checking it, and putting the message on a queue once its record is durable. None of that waits on
-anything, so `--broker-threads` matters far less than it did. It is still four times the core count
-by default, because a `Get` can wait on a read and a commit still waits on a force.
+checking it, and changing a queue once the record is durable. None of that waits on anything, so
+`--broker-threads` matters far less than it did. It is still four times the core count by default,
+because a `Get` can wait on a read.
+
+One consequence is worth naming, because it invalidated an assumption this broker had held since
+long polling arrived. A connection is pinned to one broker thread, and that was taken to mean its
+`Session` — the leases and open transactions it holds — was touched by one thread and needed no
+locking. It never was: a parked `Get` is retried by whichever thread the arriving message woke, and
+that thread adds a lease. So `Session` was being written from two threads against plain collections,
+and `onDisconnect`, which walks the lease map to hand messages back, could meet a
+`ConcurrentModificationException`. It is locked now, and `SessionTest` drives eight threads through
+it — a test that fails every run against the unlocked version. The continuations made this visible
+rather than causing it.
 
 Since milestone 16 a `Get` can wait on the disk too, when the message's body is no longer cached —
 see [The log is the message store](#the-log-is-the-message-store). It is a read of a known offset
@@ -418,7 +453,7 @@ and length rather than an `fsync`, so it is far cheaper than a put's wait, and i
 broker lock released; but it is a broker thread blocked on a disk, and on a deep backlog being
 drained it happens on nearly every delivery. The pool is the knob for that as well.
 
-That pinning is why **nothing in the broker may wait by blocking**. A request that blocks its thread
+That pinning is still why **nothing in the broker may wait by blocking**. A request that blocks its thread
 also stalls every other connection pinned to the same one, and the two places that have to wait — a
 consumer's long-polling `Get`, and a replica's parked fetch — therefore register a callback and
 return the thread. Write concern learned this the expensive way: an earlier version waited for
@@ -1864,7 +1899,7 @@ lost and nothing invented.
 
 Group commit made the flush shared, but a producer still had to be *there* to share it: the thread
 waited, so the number of writes at the disk was the number of threads. Milestone 17 removed that; see
-[A put that does not wait](#a-put-that-does-not-wait). The comparison that matters holds the pool at
+[Writes that do not wait](#writes-that-do-not-wait). The comparison that matters holds the pool at
 four threads and varies how many writes the clients keep in flight:
 
 ```
@@ -1890,9 +1925,38 @@ The last column is worth noting too: the maximum latency falls, from 140 ms to 8
 could be unlucky and sit behind a slow flush with a thread doing nothing; a registered one is woken
 by whichever force arrives.
 
+Milestone 18 did the same to the other two writes. An acknowledgement costs a force per message, so a
+consumer settling one at a time was bounded exactly as a producer had been:
+
+```
+CASE                           ACKS/SEC PER FSYNC   MEAN ms    p99 ms    MAX ms
+blocking, 4 threads               1,430      2.3     2.795     7.560   116.589
+continuation, 4 in flight         1,911      2.0     2.071     4.026    34.512
+continuation, 64 in flight       30,168     32.0     2.064     2.976    34.213
+continuation, 1024 in flight    376,077    500.0     2.302     3.534     4.021
+```
+
+And a commit, where the force is the whole cost of a transaction:
+
+```
+CASE                        COMMITS/SEC PER FSYNC   MEAN ms    p99 ms    MAX ms
+blocking, 4 threads               1,714      2.1     2.330    13.312    35.206
+continuation, 4 in flight         1,804      1.9     2.184     6.766    99.807
+continuation, 64 in flight       32,609     31.3     1.758     2.913     3.119
+continuation, 1024 in flight    101,577    250.0     5.139     8.109     9.605
+```
+
+The commit rows took two attempts to mean anything, and the first attempt is worth recording. Built
+the obvious way — open a transaction, put ten messages into it, commit, repeat — the table barely
+moved: 937 commits a second blocking against 1,138 at 1,024 in flight, with `PER FSYNC` stuck near
+1.0. Nothing was wrong with the commit. The ten puts are made on the issuing thread and dominate it,
+so the row was reporting the speed of the benchmark's own loop. The transactions are now built
+before the clock starts, and the rows measure the commit.
+
 As ever, these came off one Windows laptop and the throughput columns move by a factor of two
-between runs — the `PER FSYNC` column is the stable one, because it measures the mechanism rather
-than the disk.
+between runs: a second run of the acknowledgement table gave 2,259 blocking against 72,677 at 1,024
+in flight, rather than 1,430 against 376,077. The ratio survives, the absolute numbers do not, and
+the `PER FSYNC` column is the stable one — because it measures the mechanism rather than the disk.
 
 ### What is still slow
 
@@ -1900,9 +1964,17 @@ The lock is still one lock — it is simply no longer what bounds throughput, si
 no flush runs at 65,000 to 110,000 puts a second through it. Breaking it up is worth doing when
 something else makes it the limit, and nothing does yet.
 
-**A commit and an acknowledgement still hold their broker thread across the force.** They have the
-same three-step shape as a put, so the mechanism is already there for them; it has simply not been
-applied, which means a transacted producer's write concurrency is still the size of the pool.
+**The write path is no longer what bounds this broker; the wire path is.** All three forcing writes
+now give their thread back, so the remaining limit on a client's throughput is framing, the round
+trip, and how many commands it is willing to have outstanding. A client that waits for each
+acknowledgement before sending the next gets none of this, by its own choice — see
+[Known limits](#known-limits).
+
+**AMQP still blocks.** `AmqpConnection` calls the blocking `put`, `acknowledge` and `commit`, so an
+AMQP client's write concurrency is still the size of the broker pool. Both paths work and serialise
+through the same monitor, so this is a limit rather than a bug, and converting it is a separate
+piece of work: AMQP settlement is a protocol state machine with its own ordering rules, not one
+command in and one response out.
 
 ## Using the core directly
 
@@ -1936,7 +2008,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 676 tests
+mvn test        # 708 tests
 mvn package
 ```
 
@@ -1963,7 +2035,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-676 tests, with the weight on the failure cases rather than the happy path. Every suite above
+708 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -1977,6 +2049,9 @@ written to agree with. Two suites go further and run somebody else's client agai
 | `LogSegmentTest` | framing, torn-tail truncation, zero-filled tails, mid-segment corruption, foreign files, and reading one record back by its offset: the right record returned, an offset that names something else refused rather than decoded, an offset past the end refused |
 | `DurabilityWaitTest` | being told a record is on the disk without waiting for it, and the one comparison that makes it a lie. A force covers what was appended before it began, so releasing the waiter *at* the forced mark rather than below it reports a record that is still in a buffer -- invisible afterwards and unreachable by a crash test, so six threads append while every callback checks the invariant for itself. Plus: an already-forced record settling on the caller's thread with no hand-off, a registered waiter forced for by the committer with no second producer to ride along with, a closed log answering its waiters instead of dropping them, and the non-forcing policies registering nothing |
 | `PutContinuationTest` | the put that gives its thread back, with the apply driven by hand so the window between "the producer has gone" and "the message is on the queue" can be looked at: the thread returned before the message is deliverable, nothing visible before it is durable, two thousand puts in flight from one thread, a thousand puts costing far fewer than a thousand forces, a delete made to wait for a put it must not overtake, `close` waiting for an unapplied put, a refused apply undone rather than left pinned, and -- the promise itself -- every put answered before a kill still there after it |
+| `AckContinuationTest` | the acknowledgement that gives its thread back, which runs the opposite way round from the put: a message must not leave memory *before* its record is down. The apply is driven by hand so the window can be inspected — the thread returned while the message is still held, the answer known before the disk, a lapsed lease refused on the caller's thread for no force at all, a transactional acknowledgement settled at once because its commit owns its durability, an unknown queue thrown rather than failed through the future, five hundred in flight from one thread sharing their forces, a delete made to wait and `close` made to wait, a refused apply undone — and the promise itself, an acknowledgement forced but never applied still honoured after a kill |
+| `CommitContinuationTest` | the sharpest line in the broker, crossed by a different thread: a transaction's puts and acknowledgements all take effect at the instant its commit record is durable, and never half of them. Before the apply runs the transaction looks entirely uncommitted on every queue it touched; after it, all of it is there. Plus a commit forced but unapplied replaying in full after a kill, an uncommitted one leaving nothing, a transaction with nothing logged committing on the calling thread with no force, an unknown transaction thrown rather than failed through the future, two hundred commits in flight, and `close` waiting for one that has not applied |
+| `ConsumeConcurrencyTest` | the consuming half of `PutConcurrencyTest`, over a socket against a broker with **one** broker thread: five hundred pipelined acknowledgements and two hundred pipelined commits sharing their forces — asserted on the force count, because blocking would cost one each — work answered from behind a batch, and the two windows that decide where a session's bookkeeping happens: a `Release` pipelined behind an acknowledgement refused rather than allowed to undo it, and a `Put` pipelined behind a commit refused rather than allowed to join it |
 | `PagedBodyTest` | that the log really is the message store: an enqueued persistent message holding no body, two hundred 64 KiB messages draining correctly against a 1 MiB cache, bodies found in a segment that is no longer the active one, a restart loading none of them, the ordinary drain-at-once case never reading the disk at all, a byte flipped mid-segment under a running broker reported rather than delivered, a dead-lettered message keeping its body and being repointed at its *new* record so the old segment can go, a transactional put paged the same way, a non-persistent queue keeping its own bodies, and a waiting body pinning its segment against a prune |
 | `BodyCacheTest` | the accelerator on its own, where every case is a way of losing track of bytes: the budget held under load, eviction in access order, a body too large to admit refused rather than evicting everything, replacing a body not counting it twice, forgetting releasing exactly what it held, a zero budget holding nothing, and a negative one refused |
 | `QueueManagerTest` | put/get/acknowledge, priority and FIFO ordering, transaction visibility, expiry |
@@ -1989,7 +2064,7 @@ written to agree with. Two suites go further and run somebody else's client agai
 | `CommandHandlerTest` | one command at a time, with no Netty in the way -- including what each way of returning a message costs it (a nack a backout, a release neither count) and who may say it: every settlement refused from a session that was handed the message by nobody, refused again once the lease has lapsed, and refused identically whether the message is held elsewhere or never existed |
 | `LauncherTest` | the two command-line flags that take a number with a unit attached, because a flag read wrongly misconfigures a broker in production rather than failing in a build: megabytes read as megabytes and not overflowing, `--body-cache 0` accepted — the setting that proves the cache is not load-bearing — where `--prune-period 0` is refused in favour of spelling `off`, and every refusal quoting back what was typed |
 | `PutConcurrencyTest` | the same thing over a socket against a broker with **one** broker thread: five hundred pipelined puts sharing their forces -- asserted on the force count, because a blocking put on one thread would cost one force each and the clock is a poor witness -- a ping and a queue-stats answered from behind two hundred puts, eight connections sharing the one thread, refusals still refused, and every acknowledged put still on the disk after a kill |
-| `SessionTest` | what one connection remembers it is holding, tested directly because the broker-wide message id counter means no sequence of commands can present a session with the same id on two queues |
+| `SessionTest` | what one connection remembers it is holding, tested directly because the broker-wide message id counter means no sequence of commands can present a session with the same id on two queues — plus eight threads using one session at once, and a transaction resolved on one thread while another works, which is the pair that fails every run against the unlocked version this class used to be |
 | `ServerIntegrationTest` | real sockets: ordering per connection, malformed frames, what a disconnect releases |
 | `LongPollTest` | parked requests: delivery on arrival, timeout, disconnect, two consumers on one queue, no leaked waiters |
 | `InfyMqClientTest` | pipelining, correlation, timeouts, statistics |
@@ -2003,13 +2078,13 @@ written to agree with. Two suites go further and run somebody else's client agai
 | `PasswordHashTest` | salting, the stored cost being honoured after the default changes, a lowered cost refused, every shape of malformed entry failing closed |
 | `AccessPolicyTest` | deny by default, prefix bounds (`SHIP.*` must not reach `SHIPPING`), ambiguous patterns refused, the reserved system principal |
 | `PasswordFileAuthenticatorTest` | an unknown user and a wrong password refused in identical words, reserved names, duplicate users, all-or-nothing reload |
-| `SecurityIntegrationTest` | authentication and authorization through a socket: the connection dropped after a refusal, `NOT_AUTHORIZED` before `UNKNOWN_QUEUE`, filtered listing, the dead-letter injection path, a transaction not widening permissions |
+| `SecurityIntegrationTest` | authentication and authorization through a socket: the connection dropped after a refusal, `NOT_AUTHORIZED` before `UNKNOWN_QUEUE`, filtered listing, the dead-letter injection path, a transaction not widening permissions, and every command that bypasses `handle` — a put, an acknowledgement, a commit — refused before `Connect` just as the ones that go through it are |
 | `TlsConnectionTest` | real certificates: a wrong authority refused, a hostname the certificate does not cover refused, plaintext refused by a TLS listener, mutual TLS, re-authentication on reconnect |
 | `JmsSecurityTest` | `createConnection(user, password)` end to end, `JMSSecurityException` for both kinds of refusal, a session surviving a refusal |
 | `ControlPlaneTest` | who may send an administrative command: a consumer that cannot purge, `admin:*` that does not grant `$broker`, a queue that cannot be named `$broker`, a refused purge changing nothing, a policy reload taking effect on a live session, a claimed delivery showing up in the broker's own statistics, because a claim that pins the log and cannot be seen is a support call, and the body cache reported with a put-then-get costing no disk read at all |
 | `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise -- and costing it nothing to do so, six looks at a message whose limit is two with the dead letter queue still empty afterwards -- a prune that removed nothing explaining why, and `info` showing the body cache and its hit rate |
 | `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, a follower refusing every client operation |
-| `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, pruned records refused with instructions, a parked fetch woken by a write, and a write concern satisfied on a broker with **one** broker thread |
+| `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, pruned records refused with instructions, a parked fetch woken by a write, a write concern satisfied on a broker with **one** broker thread, and a commit held open until a replica has it — distinguished from an outright refusal by which of the two messages comes back, so the test cannot pass by the write never happening |
 | `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch |
 | `AmqpCodecTest` | the AMQP type system, weighted towards *reading* encodings this codec does not write: every legal form of the same value, a compound whose size width comes from its constructor and not its value, arrays sharing one element constructor, a described array's descriptor written once, declared lengths bounds-checked before anything is allocated, and that a symbol array is written as an **array** and never a list |
 | `PerformativeCodecTest` | all nine performatives: a short field list being legal (absent is not zero), a long one ignored rather than refused, a `flow` distinguishing absent credit from no credit, capabilities in every shape a peer sends, a wrongly typed field refused *by position*, and a coordinator read and written back as a coordinator rather than as a target wearing a label — asserted on the bytes, because this codec would read its own mistake back perfectly |
@@ -2050,8 +2125,9 @@ because a list where the specification says array round-trips perfectly through 
 the same mistake twice. Everything after this that claims to interoperate should be built the same
 way — against somebody else's implementation, early.
 
-What is left is no longer a feature list. The two pieces of work the measurements pointed at are
-both done: the paged message store in milestone 16, and the put continuation in 17. Transactions over AMQP, which milestone 10 called out as the one
+What is left is no longer a feature list. The pieces of work the measurements pointed at are done:
+the paged message store in milestone 16, the put continuation in 17, and the acknowledgement and
+commit continuations in 18. Transactions over AMQP, which milestone 10 called out as the one
 absence a user was likely to notice, are done: a coordinator link, `declare` and `discharge` mapped
 onto this broker's own transactions, and an answer for every way a `discharge` can fail to arrive.
 Link recovery followed in milestone 12, in the direction where it changes an outcome the
@@ -2100,9 +2176,24 @@ measurably *worse*: a lone producer waiting for each acknowledgement pays two th
 gets about half the throughput it had. That is written down in [Known limits](#known-limits) rather
 than left for somebody to discover.
 
-The same shape would convert a commit and an acknowledgement, which still wait. Doing the put first
-was deliberate — it is the operation whose concurrency anybody notices — but the other two are now a
-smaller job than the first one was, and they are the obvious next thing.
+Milestone 18 is the other two. An acknowledgement and a commit have the same three steps as a put, so
+the mechanism was already built; what the work turned out to be about was not the disk at all but
+what a *session* remembers. Both of them change per-connection bookkeeping — an acknowledgement
+gives up a lease, a commit gives up a transaction — and a put does not, which is why milestone 17
+never had to think about it. Moving that bookkeeping into the continuation, where it looks like it
+belongs, opens a window a pipelining client can reach into: a `Release` sent behind an
+acknowledgement could hand back a message already acknowledged on the disk, and a `Put` sent behind a
+commit could join a transaction already committed. Both were confirmed by writing the test, making
+the change, and watching it fail. So the bookkeeping happens on the calling thread, before the wait,
+and `acknowledgeAsync` returns its answer and its wait as two separate values to make that possible.
+
+Looking for that window turned up something older and worse. A connection is pinned to one broker
+thread, and `Session` had been relying on that for its thread safety since the beginning — but a
+parked `Get` has been satisfied on a *different* thread ever since long polling arrived, and it adds
+a lease when it succeeds. `Session` was two threads writing plain collections, and a disconnect
+walking the lease map could meet a `ConcurrentModificationException`. That is fixed, with a test that
+fails every run against the old version. It predates milestone 18 by seven milestones; the
+continuations only made it visible.
 
 Dynamic membership — adding or removing a broker without stopping the cluster — sits outside that
 list on purpose. It needs joint consensus, which is a second decision procedure as subtle as the
@@ -2115,16 +2206,20 @@ restart is a poor answer but it is a correct one.
   [Throughput](#throughput). It is no longer what bounds throughput and breaking it up is not
   currently worth doing, but it is still a single serialised writer, and a workload that made
   in-memory work the cost rather than the disk would find it.
-- **A single put is slower than it was.** Measured on the same machine, at one write in flight the
+- **A single write is slower than it was.** Measured on the same machine, at one write in flight the
   continuation turns in roughly half the throughput of the blocking put it replaced — 941 against
   1,707 puts a second on one run, 1,509 against 2,124 on another — because an answer now crosses two
-  thread hand-offs that it used to wait through on one thread. Everything this milestone buys is
-  bought above that point. A deployment with a handful of producers that each wait for an
-  acknowledgement before sending again is the case that pays and gets nothing back.
-- **Only the put was converted.** A commit and an acknowledgement still hold their broker thread
-  across the force. They go through the same three steps — append under the lock, force outside it,
-  apply under it again — so the mechanism now exists for both, but it has not been applied to them,
-  and a transacted producer therefore still has its write concurrency bounded by the pool.
+  thread hand-offs that it used to wait through on one thread. Everything these milestones buy is
+  bought above that point. A deployment with a handful of clients that each wait for one
+  acknowledgement before sending again is the case that pays and gets nothing back. The
+  acknowledgement and commit rows are less clear-cut than the put's — at four in flight against four
+  threads they came out slightly *ahead* on one run and behind on another — so for those two, treat
+  "about the same at low concurrency" as the honest reading rather than a win.
+- **AMQP writes still block.** `AmqpConnection` calls the blocking `put`, `acknowledge` and
+  `commit`, so an AMQP client's write concurrency is still bounded by the broker pool. The two paths
+  serialise through the same monitor, so nothing is broken by the mixture; it is unconverted work,
+  and it is a larger job than the native path was because settlement over AMQP is a state machine
+  rather than a command and a reply.
 - **A shutdown can refuse a write that is already on the disk.** A put written but not yet applied
   when the broker pool stops is refused, and its record may still be recovered. `close` drains
   first and waits five seconds for it, so this needs a disk that has stopped answering; what is left

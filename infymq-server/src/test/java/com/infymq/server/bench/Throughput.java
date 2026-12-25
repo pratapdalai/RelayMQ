@@ -52,6 +52,259 @@ public final class Throughput {
         System.out.println("-".repeat(78));
 
         poolComparison(messages, bodyBytes);
+        consumeComparison(messages, bodyBytes);
+    }
+
+    /**
+     * What an acknowledgement and a commit cost when the pool is the scarce thing.
+     *
+     * <p>The same comparison {@link #poolComparison} makes for the put, for the two other writes
+     * that cost a force. A consumer pays one per message acknowledged and a transactional producer
+     * pays one per batch, so before these were converted a broker could have only as many of either
+     * at the disk as it had threads.
+     */
+    private static void consumeComparison(int messages, int bodyBytes) throws Exception {
+        System.out.printf("%nAcknowledgements in flight against a pool of %d threads%n", POOL);
+        System.out.println("=".repeat(78));
+        System.out.printf("%-26s %12s %8s %9s %9s %9s%n",
+                "CASE", "ACKS/SEC", "PER FSYNC", "MEAN ms", "p99 ms", "MAX ms");
+        System.out.println("-".repeat(78));
+        runAckBlocking(POOL, messages, bodyBytes);
+        for (int inFlight : new int[] {POOL, 64, 1_024}) {
+            runAckAsync(inFlight, messages, bodyBytes);
+        }
+        System.out.println("-".repeat(78));
+
+        int batches = Math.max(1, messages / 10);
+        System.out.printf("%nCommits in flight against a pool of %d threads (%,d transactions of 10)%n",
+                POOL, batches);
+        System.out.println("=".repeat(78));
+        System.out.printf("%-26s %12s %8s %9s %9s %9s%n",
+                "CASE", "COMMITS/SEC", "PER FSYNC", "MEAN ms", "p99 ms", "MAX ms");
+        System.out.println("-".repeat(78));
+        runCommitBlocking(POOL, batches, bodyBytes);
+        for (int inFlight : new int[] {POOL, 64, 1_024}) {
+            runCommitAsync(inFlight, batches, bodyBytes);
+        }
+        System.out.println("-".repeat(78));
+    }
+
+    /** Acknowledges on {@code threads} threads, each waiting for its own force. */
+    private static void runAckBlocking(int threads, int messages, int bodyBytes) throws Exception {
+        Path dir = Files.createTempDirectory("infymq-bench-ack");
+        WriteAheadLog.Config config = new WriteAheadLog.Config(SyncPolicy.ALWAYS, 64L * 1024 * 1024, 1_000);
+        try (QueueManager manager = QueueManager.open(dir, config, Clock.systemUTC())) {
+            long[] ids = fill(manager, messages, bodyBytes);
+
+            long forcesBefore = manager.forceCount();
+            long[] latencies = new long[messages];
+            AtomicLong cursor = new AtomicLong();
+            CountDownLatch ready = new CountDownLatch(threads);
+            CountDownLatch go = new CountDownLatch(1);
+            CountDownLatch done = new CountDownLatch(threads);
+            List<Thread> workers = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                Thread worker = new Thread(() -> {
+                    ready.countDown();
+                    try {
+                        go.await();
+                        for (long i = cursor.getAndIncrement(); i < messages;
+                                i = cursor.getAndIncrement()) {
+                            long started = System.nanoTime();
+                            manager.acknowledge("BENCH", ids[(int) i]);
+                            latencies[(int) i] = System.nanoTime() - started;
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    } catch (IOException e) {
+                        throw new RuntimeException(e);
+                    } finally {
+                        done.countDown();
+                    }
+                }, "acker-" + t);
+                worker.start();
+                workers.add(worker);
+            }
+            ready.await();
+            long startedAt = System.nanoTime();
+            go.countDown();
+            done.await();
+            long elapsedNanos = System.nanoTime() - startedAt;
+            for (Thread worker : workers) {
+                worker.join();
+            }
+            report("blocking, " + threads + " threads", latencies, elapsedNanos,
+                    manager.forceCount() - forcesBefore);
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
+    /** Acknowledges through the continuation, keeping {@code inFlight} outstanding. */
+    private static void runAckAsync(int inFlight, int messages, int bodyBytes) throws Exception {
+        Path dir = Files.createTempDirectory("infymq-bench-ack-async");
+        WriteAheadLog.Config config = new WriteAheadLog.Config(SyncPolicy.ALWAYS, 64L * 1024 * 1024, 1_000);
+        java.util.concurrent.ExecutorService applies =
+                java.util.concurrent.Executors.newFixedThreadPool(POOL);
+        try (QueueManager manager = QueueManager.open(dir, config, Clock.systemUTC())) {
+            long[] ids = fill(manager, messages, bodyBytes);
+
+            long forcesBefore = manager.forceCount();
+            long[] latencies = new long[messages];
+            java.util.concurrent.Semaphore permits = new java.util.concurrent.Semaphore(inFlight);
+            CountDownLatch done = new CountDownLatch(messages);
+
+            long startedAt = System.nanoTime();
+            for (int i = 0; i < messages; i++) {
+                permits.acquire();
+                final int index = i;
+                long issued = System.nanoTime();
+                manager.acknowledgeAsync("BENCH", ids[index], 0L, applies).durable()
+                        .whenComplete((ignored, failure) -> {
+                            latencies[index] = System.nanoTime() - issued;
+                            permits.release();
+                            done.countDown();
+                            if (failure != null) {
+                                throw new RuntimeException(failure);
+                            }
+                        });
+            }
+            done.await();
+            long elapsedNanos = System.nanoTime() - startedAt;
+            report("continuation, " + inFlight + " in flight", latencies, elapsedNanos,
+                    manager.forceCount() - forcesBefore);
+        } finally {
+            applies.shutdownNow();
+            deleteTree(dir);
+        }
+    }
+
+    /** Commits on {@code threads} threads, each waiting for its own force. */
+    private static void runCommitBlocking(int threads, int batches, int bodyBytes) throws Exception {
+        Path dir = Files.createTempDirectory("infymq-bench-commit");
+        WriteAheadLog.Config config = new WriteAheadLog.Config(SyncPolicy.ALWAYS, 64L * 1024 * 1024, 1_000);
+        try (QueueManager manager = QueueManager.open(dir, config, Clock.systemUTC())) {
+            long[] transactions = fillTransactions(manager, batches, bodyBytes);
+
+            long forcesBefore = manager.forceCount();
+            long[] latencies = new long[batches];
+            AtomicLong cursor = new AtomicLong();
+            CountDownLatch ready = new CountDownLatch(threads);
+            CountDownLatch go = new CountDownLatch(1);
+            CountDownLatch done = new CountDownLatch(threads);
+            List<Thread> workers = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                Thread worker = new Thread(() -> {
+                    ready.countDown();
+                    try {
+                        go.await();
+                        for (long i = cursor.getAndIncrement(); i < batches;
+                                i = cursor.getAndIncrement()) {
+                            long started = System.nanoTime();
+                            manager.commit(transactions[(int) i]);
+                            latencies[(int) i] = System.nanoTime() - started;
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    } catch (IOException e) {
+                        throw new RuntimeException(e);
+                    } finally {
+                        done.countDown();
+                    }
+                }, "committer-" + t);
+                worker.start();
+                workers.add(worker);
+            }
+            ready.await();
+            long startedAt = System.nanoTime();
+            go.countDown();
+            done.await();
+            long elapsedNanos = System.nanoTime() - startedAt;
+            for (Thread worker : workers) {
+                worker.join();
+            }
+            report("blocking, " + threads + " threads", latencies, elapsedNanos,
+                    manager.forceCount() - forcesBefore);
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
+    /** Commits through the continuation, keeping {@code inFlight} outstanding. */
+    private static void runCommitAsync(int inFlight, int batches, int bodyBytes) throws Exception {
+        Path dir = Files.createTempDirectory("infymq-bench-commit-async");
+        WriteAheadLog.Config config = new WriteAheadLog.Config(SyncPolicy.ALWAYS, 64L * 1024 * 1024, 1_000);
+        java.util.concurrent.ExecutorService applies =
+                java.util.concurrent.Executors.newFixedThreadPool(POOL);
+        try (QueueManager manager = QueueManager.open(dir, config, Clock.systemUTC())) {
+            long[] transactions = fillTransactions(manager, batches, bodyBytes);
+
+            long forcesBefore = manager.forceCount();
+            long[] latencies = new long[batches];
+            java.util.concurrent.Semaphore permits = new java.util.concurrent.Semaphore(inFlight);
+            CountDownLatch done = new CountDownLatch(batches);
+
+            long startedAt = System.nanoTime();
+            for (int i = 0; i < batches; i++) {
+                permits.acquire();
+                final int index = i;
+                long issued = System.nanoTime();
+                manager.commitAsync(transactions[index], applies).whenComplete((ignored, failure) -> {
+                    latencies[index] = System.nanoTime() - issued;
+                    permits.release();
+                    done.countDown();
+                    if (failure != null) {
+                        throw new RuntimeException(failure);
+                    }
+                });
+            }
+            done.await();
+            long elapsedNanos = System.nanoTime() - startedAt;
+            report("continuation, " + inFlight + " in flight", latencies, elapsedNanos,
+                    manager.forceCount() - forcesBefore);
+        } finally {
+            applies.shutdownNow();
+            deleteTree(dir);
+        }
+    }
+
+    /** Messages per transaction in the commit rows. */
+    private static final int TXN_SIZE = 10;
+
+    /**
+     * Opens {@code count} transactions and fills each, so the timed section is only the commits.
+     *
+     * <p>Built up front deliberately. A loop that put ten messages and then committed would be
+     * measuring the puts: they are made on the issuing thread, and at ten per commit they dominate,
+     * leaving the commit rows reporting the speed of the loop rather than the cost of a commit.
+     */
+    private static long[] fillTransactions(QueueManager manager, int count, int bodyBytes)
+            throws IOException {
+        manager.defineQueue(QueueConfig.persistent("BENCH"));
+        byte[] body = new byte[bodyBytes];
+        long[] transactions = new long[count];
+        for (int i = 0; i < count; i++) {
+            long txn = manager.beginTransaction();
+            for (int m = 0; m < TXN_SIZE; m++) {
+                manager.put("BENCH", body, QueueManager.PutOptions.defaults().inTransaction(txn));
+            }
+            transactions[i] = txn;
+        }
+        return transactions;
+    }
+
+    /** Puts {@code count} messages and takes them all, so every one is ready to acknowledge. */
+    private static long[] fill(QueueManager manager, int count, int bodyBytes) throws IOException {
+        manager.defineQueue(QueueConfig.persistent("BENCH"));
+        byte[] body = new byte[bodyBytes];
+        for (int i = 0; i < count; i++) {
+            manager.put("BENCH", body);
+        }
+        long[] ids = new long[count];
+        for (int i = 0; i < count; i++) {
+            ids[i] = manager.get("BENCH").orElseThrow().id();
+        }
+        return ids;
     }
 
     /**

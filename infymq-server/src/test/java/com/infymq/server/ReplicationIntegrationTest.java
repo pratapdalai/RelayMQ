@@ -321,6 +321,44 @@ class ReplicationIntegrationTest {
     }
 
     @Test
+    @DisplayName("a commit is held until its replicas have it, and refused if they never do")
+    void aCommitIsNotAcknowledgedUntilItIsReplicated() throws Exception {
+        // The write concern is a promise about a commit as much as about a put: a transaction
+        // acknowledged by a leader that then failed over must be on the replica that takes over.
+        // Both are answered through a continuation now, so the wait is chained on to the answer
+        // rather than wrapped around a blocking write -- and this is what proves the chain is there.
+        startLeader(1);
+        startFollower();
+        leaderManager.defineQueue(QueueConfig.persistent(ORDERS));
+        awaitCaughtUp();
+
+        try (TestClient client = connect(leader, "app", "app-password")) {
+            // The broker holds an unreplicated write for ten seconds before giving up on it, so the
+            // socket must outlast that or the test would be timing the socket instead.
+            client.readTimeout(30_000);
+            Response.TransactionBegun begun = assertInstanceOf(Response.TransactionBegun.class,
+                    client.send(new Command.BeginTransaction()));
+            assertInstanceOf(Response.PutAccepted.class, client.send(new Command.Put(
+                    ORDERS, (byte) 4, 0, begun.txnId(), Map.of(), "in-txn".getBytes())));
+
+            // The replica stops fetching but is still inside its lease, so the commit is allowed to
+            // be written and then has nobody to reach. That is the window the wait exists for; with
+            // the lease expired instead, the commit would be refused before it was ever written.
+            follower.close();
+            follower = null;
+
+            Response answer = client.send(new Command.CommitTransaction(begun.txnId()));
+
+            Response.Error error = assertInstanceOf(Response.Error.class, answer,
+                    "a commit that reached no replica must not be acknowledged: " + answer);
+            assertEquals(ErrorCode.NOT_REPLICATED, error.errorCode());
+            assertTrue(error.message().contains("did not reach the replicas"),
+                    "the commit must have been written and then held, not refused before it was "
+                            + "written; this says it was refused up front: " + error.message());
+        }
+    }
+
+    @Test
     @DisplayName("promoting a follower makes it serve clients in a new epoch")
     void promotionMakesAFollowerServe() throws Exception {
         startLeader(0);

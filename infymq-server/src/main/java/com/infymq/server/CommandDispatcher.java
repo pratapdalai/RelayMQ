@@ -14,17 +14,18 @@ import java.util.concurrent.TimeUnit;
 /**
  * Routes a command either to an immediate answer or to a parked one.
  *
- * <p>Four commands are not answered on the spot: a waiting {@code Get}, a waiting replica fetch, a
- * write that has to reach replicas, and a {@code Put}, which is answered when its record is on the
- * disk. Everything else is a lookup, so this exists to keep {@link CommandHandler} free of the
- * asynchrony those cases need. That handler stays a plain command-in, response-out function, which is
+ * <p>Five commands are not answered on the spot: a waiting {@code Get}, a waiting replica fetch,
+ * and the three writes -- a {@code Put}, an {@code Ack} and a {@code CommitTransaction} -- each
+ * answered when its record is on the disk, and after replicas have it where that is promised.
+ * Everything else is a lookup, so this exists to keep {@link CommandHandler} free of the asynchrony
+ * those cases need. That handler stays a plain command-in, response-out function, which is
  * what makes it testable without a socket or a clock.
  *
  * <p>Every wait is a registration rather than a blocked thread. The broker pins each connection to
  * one of its threads for that connection's lifetime, so a request that waited by blocking would
- * stall every other connection pinned to the same thread -- and in the case of a put, the number of
- * writes the broker could have at the disk at once would be the size of its thread pool rather than
- * the number of clients writing.
+ * stall every other connection pinned to the same thread -- and the number of writes the broker
+ * could have at the disk at once would be the size of its thread pool rather than the number of
+ * clients writing.
  */
 final class CommandDispatcher implements AutoCloseable {
 
@@ -61,20 +62,35 @@ final class CommandDispatcher implements AutoCloseable {
                 && session.isConnected()) {
             return fetchAndWait(session, fetch);
         }
+        // The three commands whose cost is a disk force rather than a lookup. Each is written
+        // without holding this thread across that force; the wait for replicas, where there is one,
+        // is chained on to the answer rather than wrapped around it.
         if (command instanceof Command.Put put) {
-            // The one command whose cost is a disk force. It is written without holding this thread
-            // across that force; the wait for replicas, where there is one, is chained on to the
-            // answer rather than wrapped around it.
-            CompletableFuture<Response> written = commands.putAsync(session, put, workers);
-            if (replication.writeConcernApplies() && needsReplicas(put)) {
-                return written.thenCompose(response -> awaitReplicas(response, manager.nextSequence()));
-            }
-            return written;
+            return whenReplicated(commands.putAsync(session, put, workers), put);
         }
-        if (replication.writeConcernApplies() && needsReplicas(command)) {
-            return writeAndWaitForReplicas(session, command);
+        if (command instanceof Command.Ack ack) {
+            return commands.acknowledgeAsync(session, ack, workers);
+        }
+        if (command instanceof Command.CommitTransaction commit) {
+            return whenReplicated(commands.commitAsync(session, commit, workers), commit);
         }
         return CompletableFuture.completedFuture(commands.handle(session, command));
+    }
+
+    /**
+     * Holds a written answer until enough replicas have it, where that command's acknowledgement
+     * promises as much.
+     *
+     * <p>Chained on to a continuation rather than wrapped around a blocking write, which is why the
+     * sequence is read when the answer arrives: by then the record is on this broker's disk, so the
+     * log's next sequence is at or past it and waiting through it waits for at least this write.
+     */
+    private CompletableFuture<Response> whenReplicated(CompletableFuture<Response> written,
+                                                       Command command) {
+        if (replication.writeConcernApplies() && needsReplicas(command)) {
+            return written.thenCompose(response -> awaitReplicas(response, manager.nextSequence()));
+        }
+        return written;
     }
 
     /**
@@ -93,26 +109,12 @@ final class CommandDispatcher implements AutoCloseable {
     }
 
     /**
-     * Makes a write, then holds its acknowledgement until enough replicas have it.
-     *
-     * <p>Registered before the check, not after, so a replica's position advancing between the two is
-     * caught rather than missed. The write itself is already on this broker's disk by then; a timeout
-     * here means the client was not told it happened, not that it did not happen, and the client is
-     * right to retry.
-     */
-    private CompletableFuture<Response> writeAndWaitForReplicas(Session session, Command command) {
-        Response response = commands.handle(session, command);
-        if (response instanceof Response.Error) {
-            return CompletableFuture.completedFuture(response);
-        }
-        return awaitReplicas(response, manager.nextSequence());
-    }
-
-    /**
      * Holds an answer the broker has already written until enough replicas hold it too.
      *
-     * <p>Split out so that a put, which is written without blocking a thread, can chain this on
-     * instead of having it wrapped around a blocking write.
+     * <p>Registered before the check, not after, so a replica's position advancing between the two
+     * is caught rather than missed. The write itself is already on this broker's disk by then; a
+     * timeout here means the client was not told it happened, not that it did not happen, and the
+     * client is right to retry.
      */
     private CompletableFuture<Response> awaitReplicas(Response response, long sequence) {
         if (response instanceof Response.Error) {

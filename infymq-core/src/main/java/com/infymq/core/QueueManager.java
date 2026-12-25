@@ -31,6 +31,8 @@ import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.UnaryOperator;
 import java.util.logging.Level;
@@ -852,57 +854,74 @@ public final class QueueManager implements AutoCloseable {
             return CompletableFuture.completedFuture(pending.messageId());
         }
 
-        if (log.isDurable(pending.sequence())) {
-            // Nothing to wait for: a force has already covered this record, or the operator's policy
-            // does not force on the write path. Applied on this thread, because handing a finished
-            // put to another one would add a thread hand-off to the case that had no wait in it --
-            // and under load, with one force covering many records, this is the common case.
+        return settleWhenDurable(pending.sequence(), () -> {
             completePut(pending);
-            return CompletableFuture.completedFuture(pending.messageId());
-        }
-
-        CompletableFuture<Long> answer = new CompletableFuture<>();
-        log.awaitDurable(pending.sequence(), failure -> settle(pending, failure, answer, applyOn));
-        return answer;
+            return pending.messageId();
+        }, failure -> abortPut(pending), applyOn);
     }
 
     /**
-     * Finishes a {@link #putAsync} once the log has said whether its record is on the disk.
+     * Applies a write in memory once its record is on the disk, without waiting for that to happen.
      *
-     * <p>Runs on whoever called back -- the committer, or the producer itself when the record was
-     * already durable -- and does no more than hand the apply to {@code applyOn}, because the
-     * committer must not be made to wait for this queue manager's lock.
+     * <p>The scheduling half of every non-blocking write -- a put, an acknowledgement, a commit.
+     * Each of those has the same shape: a record is already in the log, something has to happen in
+     * memory once it is durable, and something else has to happen instead if it never gets there.
+     * This decides <em>when</em> and <em>on which thread</em>; the two lambdas are the what.
      *
-     * <p>If {@code applyOn} will not take the task, the put is undone here instead. A rejected task
-     * is a message that would stay pinned in memory and a producer that would never be answered, and
-     * since the counter it holds is what {@link #close} waits on, the shutdown that rejected the
-     * task would then never finish.
+     * <p>{@code onDurable} runs under no lock of this class's -- it takes {@code lock} itself -- and
+     * its return value answers the future. {@code onFailure} undoes the write; it must leave
+     * {@code logWritesInFlight} decremented, because that counter is what {@link #close} waits on.
+     *
+     * <p>Already durable means no hand-off at all: under load one force covers many records, so by
+     * the time a caller asks, its record is usually already down. That case runs on the calling
+     * thread, which is also why the policies that do not force on the write path behave exactly as
+     * they did.
+     *
+     * <p>If {@code applyOn} will not take the task, the write is undone here instead. A rejected
+     * task would otherwise be a caller never answered and a counter never decremented, so the
+     * shutdown that rejected it would never finish either.
      */
-    private void settle(PendingPut pending, Throwable failure, CompletableFuture<Long> answer,
-                        Executor applyOn) {
-        Runnable task = () -> {
-            if (failure != null) {
-                abortPut(pending);
-                answer.completeExceptionally(failure);
-                return;
-            }
+    private <T> CompletableFuture<T> settleWhenDurable(long sequence, Supplier<T> onDurable,
+                                                       Consumer<Throwable> onFailure,
+                                                       Executor applyOn) {
+        if (log.isDurable(sequence)) {
+            return CompletableFuture.completedFuture(onDurable.get());
+        }
+
+        CompletableFuture<T> answer = new CompletableFuture<>();
+        log.awaitDurable(sequence, failure -> {
+            Runnable task = () -> {
+                if (failure != null) {
+                    onFailure.accept(failure);
+                    answer.completeExceptionally(failure);
+                    return;
+                }
+                try {
+                    answer.complete(onDurable.get());
+                } catch (RuntimeException e) {
+                    // The apply takes the lock and touches memory only, so this is not a disk
+                    // failure; it is still answered rather than dropped, because a caller waiting on
+                    // a future nobody completes waits for ever.
+                    answer.completeExceptionally(e);
+                }
+            };
             try {
-                completePut(pending);
-                answer.complete(pending.messageId());
-            } catch (RuntimeException e) {
-                // completePut takes the lock and touches memory only, so this is not a disk
-                // failure; it is still answered rather than dropped, because a producer waiting on
-                // a future nobody completes waits for ever.
-                answer.completeExceptionally(e);
+                applyOn.execute(task);
+            } catch (RejectedExecutionException e) {
+                onFailure.accept(e);
+                answer.completeExceptionally(new IOException(
+                        "this broker is shutting down and cannot confirm a write it has already "
+                                + "made; the record may be on the disk, so a retry may duplicate it",
+                        e));
             }
-        };
-        try {
-            applyOn.execute(task);
-        } catch (RejectedExecutionException e) {
-            abortPut(pending);
-            answer.completeExceptionally(new IOException(
-                    "this broker is shutting down and cannot confirm the message it has written; "
-                            + "the record may be on the disk, so a retry may duplicate it", e));
+        });
+        return answer;
+    }
+
+    /** Undoes a logged write that could not be confirmed, leaving the in-flight count correct. */
+    private void abortLoggedWrite() {
+        synchronized (lock) {
+            finishLogWrite();
         }
     }
 
@@ -1270,7 +1289,92 @@ public final class QueueManager implements AutoCloseable {
 
     /** Acknowledges within a transaction; see {@link #acknowledge(String, long)}. */
     public boolean acknowledge(String queueName, long messageId, long txnId) throws IOException {
-        long sequence;
+        PendingAck pending = beginAcknowledge(queueName, messageId, txnId);
+        if (pending.settled()) {
+            return pending.accepted();
+        }
+        try {
+            log.syncThrough(pending.sequence());
+        } catch (IOException | RuntimeException e) {
+            abortLoggedWrite();
+            throw e;
+        }
+        completeAcknowledge(pending);
+        return true;
+    }
+
+    /**
+     * Acknowledges a message without holding this thread while the record is forced.
+     *
+     * <p>The same acknowledgement, split at the disk, exactly as {@link #putAsync} splits a put. The
+     * order that matters is unchanged: the record is on the disk before the message leaves memory,
+     * because the reverse would let a crash in between lose the acknowledgement of a message already
+     * dropped -- and that message would come back to a consumer that had already dealt with it.
+     *
+     * <p>Consuming pays this force once per message, so a consumer that acknowledges one at a time
+     * was limited to one broker thread's worth of disk waiting in exactly the way a producer was.
+     *
+     * <p>The answer and the wait are handed back separately, and that split is the point of the
+     * signature. Whether the acknowledgement was accepted is decided here, on the calling thread,
+     * before anything reaches the disk; only the wait is deferred. A caller that keeps its own
+     * per-connection bookkeeping can therefore update it in the order its client sent its commands,
+     * on its own thread, and wait for the disk afterwards -- which is what keeps the broker's lease
+     * records out of a second thread's hands.
+     *
+     * @param applyOn where the in-memory half runs once the record is durable
+     * @throws IllegalArgumentException if the queue or the transaction is unknown
+     */
+    public Acknowledgement acknowledgeAsync(String queueName, long messageId, long txnId,
+                                            Executor applyOn) throws IOException {
+        Objects.requireNonNull(applyOn, "applyOn");
+        // Thrown rather than returned as a failed future, so that a caller which acts on the answer
+        // before waiting never gets as far as acting on a write that was refused outright.
+        PendingAck pending = beginAcknowledge(queueName, messageId, txnId);
+        if (pending.settled()) {
+            return new Acknowledgement(pending.accepted(), CompletableFuture.completedFuture(null));
+        }
+        return new Acknowledgement(true, settleWhenDurable(pending.sequence(), () -> {
+            completeAcknowledge(pending);
+            return (Void) null;
+        }, failure -> abortLoggedWrite(), applyOn));
+    }
+
+    /**
+     * What an acknowledgement decided, and when that decision is safe from a crash.
+     *
+     * <p>{@code accepted} is false for a lease that had already lapsed: the message had gone back for
+     * redelivery before this acknowledgement arrived, so there was nothing to acknowledge and nothing
+     * was written. That answer is final the moment it is given.
+     *
+     * <p>{@code durable} completes once the record is on the disk and the message has left memory. It
+     * is already complete where no force was needed -- a non-persistent queue, or an acknowledgement
+     * inside a transaction, whose durability is its commit's business.
+     */
+    public record Acknowledgement(boolean accepted, CompletableFuture<Void> durable) {
+
+        public Acknowledgement {
+            Objects.requireNonNull(durable, "durable");
+        }
+    }
+
+    /**
+     * An acknowledgement that has been logged but not yet applied in memory.
+     *
+     * <p>{@code settled} marks one that is already finished and carries its answer in
+     * {@code accepted}: a lease that had lapsed (false), a message on a non-persistent queue, and one
+     * acknowledged inside a transaction, whose durability is its commit's business.
+     */
+    private record PendingAck(boolean settled, boolean accepted, long sequence, String queueName,
+                              long messageId) {
+
+        static PendingAck settled(boolean accepted) {
+            return new PendingAck(true, accepted, -1, null, -1);
+        }
+    }
+
+    /** Does everything an acknowledgement does before its record has to be on the disk. */
+    private PendingAck beginAcknowledge(String queueName, long messageId, long txnId)
+            throws IOException {
         synchronized (lock) {
             requireOpen();
             requireLeader("acknowledge a message");
@@ -1278,60 +1382,59 @@ public final class QueueManager implements AutoCloseable {
 
             if (txnId == LogRecord.AUTOCOMMIT) {
                 if (!queue.isInFlight(messageId)) {
-                    return false;
+                    return PendingAck.settled(false);
                 }
                 if (!queue.config().persistent()) {
                     queue.acknowledge(messageId);
                     unpin(messageId);
-                    return true;
+                    return PendingAck.settled(true);
                 }
                 // Logged and forced before the message leaves memory. The reverse order would let a
                 // crash in between lose the acknowledgement of a message already dropped in memory.
-                sequence = log.append(new LogRecord.Ack(LogRecord.AUTOCOMMIT, queueName, messageId));
+                long sequence =
+                        log.append(new LogRecord.Ack(LogRecord.AUTOCOMMIT, queueName, messageId));
                 logWritesInFlight++;
-                // Falls out of the lock to force; applied below.
-            } else {
-                Transaction transaction = transactions.require(txnId);
-                if (!queue.contains(messageId)) {
-                    return false;
-                }
-                if (queue.config().persistent()) {
-                    long txnSequence =
-                            log.append(new LogRecord.Ack(transaction.id(), queueName, messageId));
-                    log.flush();
-                    transaction.markLogged();
-                    noteTransactionRecord(transaction.id(), txnSequence);
-                }
-                transaction.addAck(queueName, messageId);
-                return true;
+                return new PendingAck(false, true, sequence, queueName, messageId);
             }
-        }
 
-        try {
-            log.syncThrough(sequence);
-        } catch (IOException | RuntimeException e) {
-            synchronized (lock) {
-                finishLogWrite();
+            Transaction transaction = transactions.require(txnId);
+            if (!queue.contains(messageId)) {
+                return PendingAck.settled(false);
             }
-            throw e;
+            if (queue.config().persistent()) {
+                long txnSequence =
+                        log.append(new LogRecord.Ack(transaction.id(), queueName, messageId));
+                log.flush();
+                transaction.markLogged();
+                noteTransactionRecord(transaction.id(), txnSequence);
+            }
+            transaction.addAck(queueName, messageId);
+            return PendingAck.settled(true);
         }
+    }
 
+    /**
+     * Applies an acknowledgement whose record is now on the disk.
+     *
+     * <p>Runs on whichever thread was told the record is durable: the caller itself for
+     * {@link #acknowledge}, or an apply thread for {@link #acknowledgeAsync}.
+     */
+    private void completeAcknowledge(PendingAck pending) {
         synchronized (lock) {
             try {
-                MessageQueue queue = queues.get(queueName);
+                MessageQueue queue = queues.get(pending.queueName());
                 // discard, not acknowledge: exactly what replay does with an Ack record, and for the
                 // same reason -- the lease may have lapsed and the message gone back to ready while
                 // this record was being forced. Replay would remove it from wherever it sits, so this
                 // does too, and live state and recovered state cannot disagree.
                 if (queue != null) {
-                    queue.discard(messageId);
+                    queue.discard(pending.messageId());
                 }
-                unpin(messageId);
+                unpin(pending.messageId());
             } finally {
                 finishLogWrite();
             }
         }
-        return true;
     }
 
     /**
@@ -1663,38 +1766,88 @@ public final class QueueManager implements AutoCloseable {
      * no window in which it is half done.
      */
     public void commit(long txnId) throws IOException {
-        long sequence = -1;
-        synchronized (lock) {
-            requireOpen();
-            requireLeader("commit a transaction");
-            Transaction transaction = transactions.require(txnId);
-
-            if (transaction.hasLoggedWork()) {
-                sequence = log.append(new LogRecord.TxnCommit(txnId));
-                logWritesInFlight++;
-            }
-        }
-
-        if (sequence >= 0) {
+        PendingCommit pending = beginCommit(txnId);
+        if (pending.needsForce()) {
             // The commit record is forced here, with the lock released, and applied below. Up to the
             // force the transaction is not committed and a crash discards it; after it, a crash
             // replays it. Dropping the lock moves nothing across that line -- it only lets other
             // producers log while this one waits on the disk.
             try {
-                log.syncThrough(sequence);
+                log.syncThrough(pending.sequence());
             } catch (IOException | RuntimeException e) {
-                synchronized (lock) {
-                    finishLogWrite();
-                }
+                abortLoggedWrite();
                 throw e;
             }
         }
+        completeCommit(pending);
+    }
 
+    /**
+     * Commits without holding this thread while the commit record is forced.
+     *
+     * <p>The same commit, split at the disk, exactly as {@link #putAsync} splits a put -- and the
+     * line it must not move is the sharpest one in this broker. A transaction's puts become visible
+     * and its acknowledgements take effect at the instant its commit record is durable, all of them
+     * together; before that force a crash discards the whole transaction, after it a crash replays
+     * the whole transaction. There is no window in which it is half done, and which thread crosses
+     * that line does not change where the line is.
+     *
+     * <p>A transaction that logged nothing has nothing to force and is applied on the calling
+     * thread, exactly as before.
+     *
+     * @param applyOn where the in-memory half runs once the commit record is durable
+     * @throws IllegalArgumentException if the transaction is unknown
+     */
+    public CompletableFuture<Void> commitAsync(long txnId, Executor applyOn) throws IOException {
+        Objects.requireNonNull(applyOn, "applyOn");
+        // Thrown rather than returned as a failed future, for the reason given on acknowledgeAsync:
+        // a caller that updates its own records before waiting must not do so for a refused commit.
+        PendingCommit pending = beginCommit(txnId);
+        if (!pending.needsForce()) {
+            completeCommit(pending);
+            return CompletableFuture.completedFuture(null);
+        }
+        return settleWhenDurable(pending.sequence(), () -> {
+            completeCommit(pending);
+            return (Void) null;
+        }, failure -> abortLoggedWrite(), applyOn);
+    }
+
+    /**
+     * A commit whose record is in the log but not yet applied in memory.
+     *
+     * <p>A sequence of -1 means the transaction logged nothing -- it only read, or it only touched
+     * non-persistent queues -- so there is no record to wait for and nothing a crash could replay.
+     */
+    private record PendingCommit(long txnId, long sequence) {
+        boolean needsForce() {
+            return sequence >= 0;
+        }
+    }
+
+    /** Logs the commit record, if there is anything to commit. */
+    private PendingCommit beginCommit(long txnId) throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            requireLeader("commit a transaction");
+            Transaction transaction = transactions.require(txnId);
+
+            if (!transaction.hasLoggedWork()) {
+                return new PendingCommit(txnId, -1);
+            }
+            long sequence = log.append(new LogRecord.TxnCommit(txnId));
+            logWritesInFlight++;
+            return new PendingCommit(txnId, sequence);
+        }
+    }
+
+    /** Applies a committed transaction once its record is on the disk, or at once if it had none. */
+    private void completeCommit(PendingCommit pending) {
         synchronized (lock) {
             try {
-                applyCommitted(txnId);
+                applyCommitted(pending.txnId());
             } finally {
-                if (sequence >= 0) {
+                if (pending.needsForce()) {
                     finishLogWrite();
                 }
             }

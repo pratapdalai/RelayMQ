@@ -45,6 +45,17 @@ final class TestClient implements AutoCloseable {
         return new TestClient(socket);
     }
 
+    /**
+     * Gives this client longer to wait for one answer.
+     *
+     * <p>For the few tests about a broker that deliberately holds a request -- a write waiting for
+     * replicas it will not get, for instance -- where the default would time out on the socket
+     * before the broker gave its answer, and the test would be measuring the socket.
+     */
+    void readTimeout(int millis) throws IOException {
+        socket.setSoTimeout(millis);
+    }
+
     /** Opens a socket and completes the handshake, which is what most tests want. */
     static TestClient openAndConnect(String host, int port, String clientId) throws IOException {
         TestClient client = TestClient.open(host, port);

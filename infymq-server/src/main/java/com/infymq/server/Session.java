@@ -19,14 +19,42 @@ import java.util.UUID;
  * lets {@link CommandHandler#onDisconnect} put everything back promptly, rather than waiting for
  * leases to lapse.
  *
- * <p>Confined to one thread. Each connection's commands are handled on a single executor thread,
- * so this needs no synchronisation of its own.
+ * <h2>Why this is synchronised</h2>
+ *
+ * <p>Most of a connection's commands are handled on the single broker thread that connection is
+ * pinned to, and for a long time that was taken to mean this needed no locking. It is not enough.
+ * Two paths reach a session from another thread entirely:
+ *
+ * <ul>
+ *   <li>a parked {@code Get}, which is retried by whichever broker thread the arriving message woke,
+ *       and which adds a lease when it succeeds; and
+ *   <li>a write answered through a continuation, whose in-memory half runs on a broker thread chosen
+ *       when the disk released it.
+ * </ul>
+ *
+ * <p>So two threads can be in here at once, and the collections below are ordinary ones. Several of
+ * these operations are also compound -- {@link #removeLease} drops a queue's entry once its last
+ * lease goes, {@link #removeTransaction} releases every lease a transaction acknowledged -- and a
+ * reader that saw half of one would believe a message was leased to a session that had let it go.
+ * Locking the lot is cheap: a session's collections hold one connection's work, the operations are
+ * short and none of them touches a disk.
+ *
+ * <p>Locking makes each operation safe; it does not make a sequence of them atomic. Where the order
+ * of two commands matters -- an acknowledgement inside a transaction and the commit that follows it
+ * -- the caller keeps them in order by doing both on the connection's own thread, before waiting for
+ * any disk. See {@link CommandHandler#acknowledgeAsync}.
  *
  * <p>The principal is set once, by a successful {@code Connect}, and never replaced. A session
  * whose identity could change partway would mean an authorization decision made at one moment
  * could be relied upon at another.
  */
 public final class Session {
+
+    /**
+     * Guards everything mutable below. A lock of its own rather than the session itself, so that no
+     * caller can take it and no caller can be blocked by one that has.
+     */
+    private final Object lock = new Object();
 
     private final String sessionId = UUID.randomUUID().toString();
     private final Set<Long> openTransactions = new LinkedHashSet<>();
@@ -69,20 +97,27 @@ public final class Session {
     }
 
     public boolean isConnected() {
-        return connected;
+        synchronized (lock) {
+            return connected;
+        }
     }
 
     public void markConnected(String clientId, Principal principal) {
-        if (connected) {
-            throw new IllegalStateException("this session is already connected");
+        java.util.Objects.requireNonNull(principal, "principal");
+        synchronized (lock) {
+            if (connected) {
+                throw new IllegalStateException("this session is already connected");
+            }
+            this.connected = true;
+            this.clientId = clientId == null || clientId.isBlank() ? "(unnamed)" : clientId;
+            this.principal = principal;
         }
-        this.connected = true;
-        this.clientId = clientId == null || clientId.isBlank() ? "(unnamed)" : clientId;
-        this.principal = java.util.Objects.requireNonNull(principal, "principal");
     }
 
     public String clientId() {
-        return clientId;
+        synchronized (lock) {
+            return clientId;
+        }
     }
 
     /**
@@ -93,20 +128,26 @@ public final class Session {
      *                               site that forgot to check.
      */
     public Principal principal() {
-        if (principal == null) {
-            throw new IllegalStateException(
-                    "session " + sessionId + " has no principal; it has not authenticated");
+        synchronized (lock) {
+            if (principal == null) {
+                throw new IllegalStateException(
+                        "session " + sessionId + " has no principal; it has not authenticated");
+            }
+            return principal;
         }
-        return principal;
     }
 
     public void addTransaction(long txnId) {
-        openTransactions.add(txnId);
+        synchronized (lock) {
+            openTransactions.add(txnId);
+        }
     }
 
     /** Whether this session owns the transaction, so one client cannot resolve another's. */
     public boolean ownsTransaction(long txnId) {
-        return openTransactions.contains(txnId);
+        synchronized (lock) {
+            return openTransactions.contains(txnId);
+        }
     }
 
     /**
@@ -117,26 +158,34 @@ public final class Session {
      * make disconnect try to return messages the session no longer has.
      */
     public void removeTransaction(long txnId) {
-        openTransactions.remove(txnId);
-        List<Lease> released = acknowledgedInTransaction.remove(txnId);
-        if (released != null) {
-            released.forEach(lease -> removeLease(lease.queue(), lease.messageId()));
+        synchronized (lock) {
+            openTransactions.remove(txnId);
+            List<Lease> released = acknowledgedInTransaction.remove(txnId);
+            if (released != null) {
+                released.forEach(lease -> removeLease(lease.queue(), lease.messageId()));
+            }
         }
     }
 
     /** Records that a message was acknowledged inside a transaction, pending its outcome. */
     public void addTransactionalAck(long txnId, String queue, long messageId) {
-        acknowledgedInTransaction
-                .computeIfAbsent(txnId, id -> new ArrayList<>())
-                .add(new Lease(queue, messageId));
+        synchronized (lock) {
+            acknowledgedInTransaction
+                    .computeIfAbsent(txnId, id -> new ArrayList<>())
+                    .add(new Lease(queue, messageId));
+        }
     }
 
     public List<Long> openTransactions() {
-        return List.copyOf(openTransactions);
+        synchronized (lock) {
+            return List.copyOf(openTransactions);
+        }
     }
 
     public void addLease(String queue, long messageId) {
-        leasedByQueue.computeIfAbsent(queue, name -> new LinkedHashSet<>()).add(messageId);
+        synchronized (lock) {
+            leasedByQueue.computeIfAbsent(queue, name -> new LinkedHashSet<>()).add(messageId);
+        }
     }
 
     /**
@@ -155,21 +204,24 @@ public final class Session {
      * message it has guessed the id of.
      */
     public boolean holdsLease(String queue, long messageId) {
-        Set<Long> leases = leasedByQueue.get(queue);
-        return leases != null && leases.contains(messageId);
+        synchronized (lock) {
+            Set<Long> leases = leasedByQueue.get(queue);
+            return leases != null && leases.contains(messageId);
+        }
     }
 
     public void removeLease(String queue, long messageId) {
-        Set<Long> leases = leasedByQueue.get(queue);
-        if (leases != null) {
-            leases.remove(messageId);
-            if (leases.isEmpty()) {
-                leasedByQueue.remove(queue);
+        synchronized (lock) {
+            Set<Long> leases = leasedByQueue.get(queue);
+            if (leases != null) {
+                leases.remove(messageId);
+                if (leases.isEmpty()) {
+                    leasedByQueue.remove(queue);
+                }
             }
         }
     }
 
-    /** Every message this session still holds, as (queue, messageId) pairs. */
     /**
      * Drops every lease this session held on a queue, without returning the messages.
      *
@@ -178,17 +230,26 @@ public final class Session {
      * session return them again when it disconnected.
      */
     public void forgetLeases(String queue) {
-        leasedByQueue.remove(queue);
+        synchronized (lock) {
+            leasedByQueue.remove(queue);
+        }
     }
 
     public List<Lease> leases() {
-        List<Lease> all = new ArrayList<>();
-        leasedByQueue.forEach((queue, ids) -> ids.forEach(id -> all.add(new Lease(queue, id))));
-        return all;
+        synchronized (lock) {
+            // A copy, not a view: the caller hands these back to the queue manager one at a time,
+            // and iterating the session's own collections while doing so would be iterating them
+            // while removeLease changed them.
+            List<Lease> all = new ArrayList<>();
+            leasedByQueue.forEach((queue, ids) -> ids.forEach(id -> all.add(new Lease(queue, id))));
+            return all;
+        }
     }
 
     public int leaseCount() {
-        return leasedByQueue.values().stream().mapToInt(Set::size).sum();
+        synchronized (lock) {
+            return leasedByQueue.values().stream().mapToInt(Set::size).sum();
+        }
     }
 
     public record Lease(String queue, long messageId) {
@@ -196,9 +257,11 @@ public final class Session {
 
     @Override
     public String toString() {
-        return "Session[" + sessionId + ", client=" + clientId
-                + ", principal=" + (principal == null ? "(none)" : principal.name())
-                + ", tls=" + encrypted
-                + ", transactions=" + openTransactions.size() + ", leases=" + leaseCount() + "]";
+        synchronized (lock) {
+            return "Session[" + sessionId + ", client=" + clientId
+                    + ", principal=" + (principal == null ? "(none)" : principal.name())
+                    + ", tls=" + encrypted
+                    + ", transactions=" + openTransactions.size() + ", leases=" + leaseCount() + "]";
+        }
     }
 }

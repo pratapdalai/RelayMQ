@@ -171,6 +171,14 @@ class SecurityIntegrationTest {
             assertEquals(ErrorCode.NOT_CONNECTED, errorCodeOf(client.send(put(ORDERS))));
             assertEquals(ErrorCode.NOT_CONNECTED,
                     errorCodeOf(client.send(Command.Get.immediate(ORDERS))));
+            // Every command that does not go through CommandHandler.handle has to repeat the check
+            // handle makes, so every one of them is named here. Without this an unauthenticated
+            // client could have a write evaluated -- and learn which queues it may not touch --
+            // before it had identified itself at all.
+            assertEquals(ErrorCode.NOT_CONNECTED, errorCodeOf(
+                    client.send(new Command.Ack(ORDERS, 1L, Command.NO_TRANSACTION))));
+            assertEquals(ErrorCode.NOT_CONNECTED,
+                    errorCodeOf(client.send(new Command.CommitTransaction(1L))));
         }
     }
 

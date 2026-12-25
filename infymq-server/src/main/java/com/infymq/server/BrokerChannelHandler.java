@@ -17,11 +17,14 @@ import java.util.logging.Logger;
  * Serves one connection.
  *
  * <p>One instance per channel, because it owns that connection's {@link Session}. Commands on a
- * channel are handled one at a time on a single executor thread, so the session needs no locking
- * and a client's commands take effect in the order it sent them.
+ * channel are <em>started</em> one at a time on a single executor thread, and in the order the
+ * client sent them. They do not all finish there: a parked {@code Get} and the three writes that
+ * cost a force are answered later, from whichever broker thread took the work up. {@link Session} is
+ * locked for that reason, and the ordering a client is entitled to is kept by each of those paths
+ * doing its session bookkeeping here, before it waits -- see {@link CommandHandler#acknowledgeAsync}.
  *
  * <p>This handler runs on a broker executor rather than on an event loop; see {@link InfyMqServer}.
- * Everything it calls blocks on disk.
+ * What it calls may block on disk, which is why it is not on an event loop.
  */
 public final class BrokerChannelHandler extends SimpleChannelInboundHandler<FrameCodec.CommandEnvelope> {
 

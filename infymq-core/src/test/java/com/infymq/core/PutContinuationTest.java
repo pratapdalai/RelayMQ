@@ -13,9 +13,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
@@ -56,65 +54,6 @@ class PutContinuationTest {
 
     @TempDir
     Path directory;
-
-    /**
-     * An executor that runs nothing until it is told to.
-     *
-     * <p>Standing in for the broker's thread pool, so that a test can look at the broker in the
-     * moment after a producer has gone and before the message has arrived.
-     */
-    private static final class Gate implements Executor {
-        private final Deque<Runnable> pending = new ArrayDeque<>();
-
-        @Override
-        public synchronized void execute(Runnable command) {
-            pending.add(command);
-            notifyAll();
-        }
-
-        synchronized int queued() {
-            return pending.size();
-        }
-
-        /** Waits for a task to arrive, then runs it. Fails the test rather than hanging for ever. */
-        void runNext() throws InterruptedException {
-            Runnable task;
-            synchronized (this) {
-                long deadline = System.currentTimeMillis() + 5_000;
-                while (pending.isEmpty()) {
-                    long left = deadline - System.currentTimeMillis();
-                    assertTrue(left > 0, "no apply was ever handed to the executor");
-                    wait(left);
-                }
-                task = pending.poll();
-            }
-            task.run();
-        }
-
-        /**
-         * Runs exactly {@code n} tasks, waiting for each.
-         *
-         * <p>Not "run what is queued": a put's apply is handed over only once the committer has
-         * forced its record, so at any instant the queue holds the applies that are ready and not
-         * the ones still at the disk. Draining what happens to be there leaves the rest written and
-         * unapplied, which is a broker that cannot shut down.
-         */
-        void runExactly(int n) throws InterruptedException {
-            for (int i = 0; i < n; i++) {
-                runNext();
-            }
-        }
-
-        /** Waits for {@code n} applies to be handed over, without running any of them. */
-        synchronized void awaitQueued(int n) throws InterruptedException {
-            long deadline = System.currentTimeMillis() + 5_000;
-            while (pending.size() < n) {
-                long left = deadline - System.currentTimeMillis();
-                assertTrue(left > 0, "only " + pending.size() + " of " + n + " applies arrived");
-                wait(left);
-            }
-        }
-    }
 
     private QueueManager open() throws IOException {
         return QueueManager.open(directory, WriteAheadLog.Config.durable(), Clock.systemUTC());
