@@ -35,6 +35,7 @@ public sealed interface Response {
     byte CODE_ERROR = (byte) 0x8F;
     byte CODE_VOTE = (byte) 0x90;
     byte CODE_LOG_MISMATCH = (byte) 0x91;
+    byte CODE_MEMBERSHIP = (byte) 0x92;
 
     byte code();
 
@@ -302,6 +303,42 @@ public sealed interface Response {
     }
 
     /** A follower has taken over, in a new epoch. */
+    /**
+     * What a membership change did, and what the cluster is now.
+     *
+     * <p>{@code succeeded} false is not an error response: a refusal -- "that broker is already a
+     * member", "this one is not the leader" -- comes back here with a reason, because the operator
+     * asking needs the current membership either way and an {@code Error} carries no membership.
+     * {@code detail} is written to be printed as it stands.
+     *
+     * <p>The two lists are {@code id@host:port} text rather than a structure, and that is a module
+     * boundary rather than laziness: the protocol knows nothing about the broker's own types and
+     * gains nothing by learning them for one command. This text is the same form the broker's
+     * consensus file uses, for the same reason -- it is read by people.
+     *
+     * @param members        the cluster as it now stands
+     * @param membersLeaving the configuration being left behind, non-empty only while a change is
+     *                       in flight and both lists must agree on everything
+     */
+    record Membership(boolean succeeded, String detail, java.util.List<String> members,
+                      java.util.List<String> membersLeaving) implements Response {
+
+        public Membership {
+            members = java.util.List.copyOf(members);
+            membersLeaving = java.util.List.copyOf(membersLeaving);
+        }
+
+        /** Whether a change is in flight, so every decision needs a majority of both lists. */
+        public boolean isJoint() {
+            return !membersLeaving.isEmpty();
+        }
+
+        @Override
+        public byte code() {
+            return CODE_MEMBERSHIP;
+        }
+    }
+
     record Promoted(long epoch, long nextSequence) implements Response {
         @Override
         public byte code() {

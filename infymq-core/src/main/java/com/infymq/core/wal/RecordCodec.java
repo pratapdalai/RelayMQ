@@ -1,5 +1,7 @@
 package com.infymq.core.wal;
 
+import com.infymq.core.Membership;
+
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -7,7 +9,9 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -33,6 +37,7 @@ public final class RecordCodec {
     static final byte TYPE_QUEUE_DELETE = 8;
     static final byte TYPE_EPOCH_BEGIN = 9;
     static final byte TYPE_DELIVERY_SETTLED = 10;
+    static final byte TYPE_MEMBERSHIP = 11;
 
     private RecordCodec() {
     }
@@ -111,6 +116,11 @@ public final class RecordCodec {
                     out.writeLong(r.epoch());
                     writeString(out, r.leaderId());
                 }
+                case LogRecord.MembershipChange r -> {
+                    out.writeByte(TYPE_MEMBERSHIP);
+                    writeMembers(out, r.membership().current());
+                    writeMembers(out, r.membership().previous());
+                }
             }
         } catch (IOException e) {
             throw new UncheckedIOException("encoding a record to a byte array cannot fail", e);
@@ -147,6 +157,11 @@ public final class RecordCodec {
                     throw new CorruptLogException("a delivery-settled record named no delivery");
                 }
                 yield new LogRecord.DeliverySettled(key);
+            }
+            case TYPE_MEMBERSHIP -> {
+                List<Membership.Member> current = readMembers(in);
+                List<Membership.Member> previous = readMembers(in);
+                yield new LogRecord.MembershipChange(new Membership(current, previous));
             }
             default -> throw new CorruptLogException("unknown record type " + type);
         };
@@ -243,6 +258,45 @@ public final class RecordCodec {
                     + " got " + tag.length);
         }
         return new DeliveryKey(sender, link, tag);
+    }
+
+    private static void writeMembers(DataOutputStream out, List<Membership.Member> members)
+            throws IOException {
+        out.writeInt(members.size());
+        for (Membership.Member member : members) {
+            writeString(out, member.id());
+            writeString(out, member.host());
+            out.writeInt(member.port());
+        }
+    }
+
+    /**
+     * Reads one of a membership record's two lists.
+     *
+     * <p>A member that does not survive its own constructor -- a blank id, a port outside the legal
+     * range -- is reported as a corrupt log rather than thrown as an argument error. By the time
+     * these bytes are being read they are not an argument: they came off a disk, and the question
+     * being answered is whether this log can be trusted, which is what {@link CorruptLogException}
+     * is for. Letting the constructor's own exception out would have replay fail with a message
+     * about a parameter nobody passed.
+     */
+    private static List<Membership.Member> readMembers(DataInputStream in) throws IOException {
+        int count = in.readInt();
+        if (count < 0) {
+            throw new CorruptLogException("negative member count " + count);
+        }
+        List<Membership.Member> members = new ArrayList<>(Math.min(count, 16));
+        for (int i = 0; i < count; i++) {
+            String id = readString(in);
+            String host = readString(in);
+            int port = in.readInt();
+            try {
+                members.add(new Membership.Member(id, host, port));
+            } catch (IllegalArgumentException e) {
+                throw new CorruptLogException("a membership record is unreadable: " + e.getMessage());
+            }
+        }
+        return members;
     }
 
     private static void writeString(DataOutputStream out, String value) throws IOException {

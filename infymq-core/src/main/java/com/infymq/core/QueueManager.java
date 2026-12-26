@@ -350,6 +350,15 @@ public final class QueueManager implements AutoCloseable {
     private String leaderId = "";
 
     /**
+     * Who is in the cluster, as the log last said.
+     *
+     * <p>Seeded from the consensus file before replay and then overwritten by any membership record
+     * the log still holds, which is the right order: the file is a mirror of a record that may since
+     * have been pruned, and the log is the authority wherever it still has something to say.
+     */
+    private Membership membership = Membership.NONE;
+
+    /**
      * The first sequence of each epoch, so the epoch of any record can be found.
      *
      * <p>One entry per leadership, which is a handful of numbers however long the broker runs. It is
@@ -429,6 +438,9 @@ public final class QueueManager implements AutoCloseable {
     // ----------------------------------------------------------------------------------------
 
     private void recover() throws IOException {
+        // Before replay, so that a membership record pruned away is not a membership forgotten; a
+        // later record in the surviving log simply replaces it.
+        membership = consensus.membership();
         if (consensus.epochFloorEpoch() > 0) {
             // Below the oldest surviving record nothing says which epoch it belongs to, because the
             // records that said were pruned away. The floor is what was written down instead.
@@ -451,6 +463,10 @@ public final class QueueManager implements AutoCloseable {
         // follower keeps its buffer instead, because its leader may yet commit.
         int abandoned = uncommitted.size();
         uncommitted.clear();
+
+        // The log may have carried the membership further than the file did -- the file is written
+        // after the record, so a crash between the two leaves the record as the only copy.
+        consensus.recordMembership(membership);
 
         nextMessageId = Math.max(nextMessageId, counters[2] + 1);
         transactions.resumeAfter(highestTxnId);
@@ -493,6 +509,13 @@ public final class QueueManager implements AutoCloseable {
                 // fact about the log at that position, not about what this broker currently
                 // believes, and the agreement check reads it as such.
                 epochStarts.put(sequence, begin.epoch());
+            }
+            case LogRecord.MembershipChange change -> {
+                // In force from the moment this broker holds the record, which is here. Not when it
+                // is committed: see LogRecord.MembershipChange for why the obvious order is the
+                // unsafe one. The mirror into the consensus file is written by whoever drove the
+                // apply, because this method cannot fail and writing a file can.
+                membership = change.membership();
             }
             case LogRecord.QueueDefine define -> applyQueueDefine(define);
             case LogRecord.QueuePurge purge -> {
@@ -2667,12 +2690,74 @@ public final class QueueManager implements AutoCloseable {
 
     /** What this queue manager is, and under whose authority. */
     public record ReplicationState(ReplicationRole role, long epoch, String leaderId,
-                                   long nextSequence) {
+                                   long nextSequence, Membership membership) {
+
+        /** The state of a broker whose membership nobody asked about. */
+        public ReplicationState(ReplicationRole role, long epoch, String leaderId,
+                long nextSequence) {
+            this(role, epoch, leaderId, nextSequence, Membership.NONE);
+        }
     }
 
     public ReplicationState replicationState() {
         synchronized (lock) {
-            return new ReplicationState(role, epoch, leaderId, log.nextSequence());
+            return new ReplicationState(role, epoch, leaderId, log.nextSequence(), membership);
+        }
+    }
+
+    /** Who is in the cluster, as this broker last heard. */
+    public Membership membership() {
+        synchronized (lock) {
+            return membership;
+        }
+    }
+
+    /**
+     * Adopts a membership this broker was configured with, having found none in its log.
+     *
+     * <p>The bootstrap, and the only way a membership is ever set other than by a record. A cluster
+     * has to start somewhere: the first brokers read each other's addresses out of a configuration
+     * file, because there is no log to read them from and no leader to ask. From the first
+     * membership record onwards the file is ignored, which is what makes the record authoritative --
+     * an operator who edits the file afterwards changes nothing, and that is the point of the
+     * milestone rather than a limitation of it.
+     *
+     * @return true if it was adopted, false if the log already said who is in the cluster
+     */
+    public boolean bootstrapMembership(Membership configured) throws IOException {
+        Objects.requireNonNull(configured, "configured");
+        synchronized (lock) {
+            requireOpen();
+            if (!membership.isEmpty() || configured.isEmpty()) {
+                return false;
+            }
+            membership = configured;
+            consensus.recordMembership(membership);
+            return true;
+        }
+    }
+
+    /**
+     * Writes a new membership to the log, putting it in force here as it lands.
+     *
+     * <p>Leader-only, and deliberately nothing more than one record: the <em>sequencing</em> of a
+     * change -- joint configuration first, then the destination, each waiting for the one before to
+     * be committed -- belongs to the broker that can see the replicas, not to the queue manager. What
+     * belongs here is that the record is written, forced, and in force in that order, and that it is
+     * ordered against the writes around it by the same sequence numbers as everything else.
+     *
+     * @return the sequence the record took, which is what a caller waits to see replicated
+     */
+    public long changeMembership(Membership next) throws IOException {
+        Objects.requireNonNull(next, "next");
+        synchronized (lock) {
+            requireOpen();
+            requireLeader("change the cluster's membership");
+            long sequence = log.append(new LogRecord.MembershipChange(next));
+            log.sync();
+            membership = next;
+            consensus.recordMembership(membership);
+            return sequence;
         }
     }
 
@@ -3020,6 +3105,11 @@ public final class QueueManager implements AutoCloseable {
             for (int i = 0; i < decoded.size(); i++) {
                 applyLogRecord(written.get(i), decoded.get(i));
             }
+            // After the batch, not inside it: applyLogRecord cannot fail and writing a file can, and
+            // a batch carrying two membership records should mirror the one that won rather than
+            // both in turn. The record is already durable, so the mirror lagging it by a moment
+            // costs nothing -- replay reads the log, which is ahead.
+            consensus.recordMembership(membership);
             nextMessageId = Math.max(nextMessageId, counters[2] + 1);
             transactions.resumeAfter(highestTxnId);
             return log.nextSequence();

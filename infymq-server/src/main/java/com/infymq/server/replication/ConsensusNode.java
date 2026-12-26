@@ -1,5 +1,6 @@
 package com.infymq.server.replication;
 
+import com.infymq.core.Membership;
 import com.infymq.core.QueueManager;
 import com.infymq.core.ReplicationRole;
 import com.infymq.core.StaleEpochException;
@@ -10,8 +11,10 @@ import com.infymq.protocol.Response;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -97,6 +100,16 @@ final class ConsensusNode implements AutoCloseable {
     private volatile String believedLeader = "";
     private volatile long lastLeaderContactMillis;
     private volatile long observedLeaderNextSequence = -1;
+
+    /**
+     * Run whenever this broker starts leading, on the loop's own thread.
+     *
+     * <p>There is one thing a new leader has to do that it cannot work out from the election: finish
+     * a membership change its predecessor left half done. The loop is the only thing that knows the
+     * moment leadership is taken, and the transition driver is the only thing that knows how to
+     * finish one, so the moment is handed over rather than either of them learning the other's job.
+     */
+    private volatile Runnable onLeadership = () -> { };
     private volatile String lastError = "";
     private volatile ReplicationLink current;
     private volatile long elections;
@@ -158,8 +171,44 @@ final class ConsensusNode implements AutoCloseable {
     }
 
     /** Tells the loop this broker has taken leadership some other way, such as a manual promotion. */
+    void onLeadership(Runnable action) {
+        this.onLeadership = action == null ? () -> { } : action;
+    }
+
     void assumedLeadership() {
         state = State.LEADER;
+        noteContact(config.brokerId());
+        closeLink();
+        announceLeadership();
+    }
+
+    /**
+     * Tells whoever is listening that this broker now leads, without letting them break the loop.
+     *
+     * <p>The callback writes records and waits for replicas, so it hands its own work to a thread of
+     * its own; what it must not do is throw into the consensus loop, which has nothing useful to do
+     * with an exception from somebody else's thread and would stop following or leading because of
+     * it.
+     */
+    private void announceLeadership() {
+        try {
+            onLeadership.run();
+        } catch (RuntimeException e) {
+            LOG.log(Level.WARNING, "a leadership listener failed", e);
+        }
+    }
+
+    /**
+     * Told that this broker has given up leadership for a reason outside the loop.
+     *
+     * <p>One reason: it removed itself from the cluster. The loop would find out for itself on its
+     * next pass -- {@code lead()} checks the manager's role -- but it would spend that pass believing
+     * it leads, and in the meantime it is a broker that is not a member answering as though it were.
+     * It is also no longer entitled to stand, which {@link #standingIsPossible} now says for itself.
+     */
+    void steppedDown() {
+        state = State.FOLLOWER;
+        believedLeader = "";
         noteContact(config.brokerId());
         closeLink();
     }
@@ -322,7 +371,7 @@ final class ConsensusNode implements AutoCloseable {
         if (!running || state != State.FOLLOWER) {
             return;
         }
-        if (config.electsItsLeader() && !hasLeaderContact()) {
+        if (config.electsItsLeader() && !hasLeaderContact() && standingIsPossible()) {
             state = State.CANDIDATE;
             return;
         }
@@ -518,14 +567,16 @@ final class ConsensusNode implements AutoCloseable {
             // Positions learned while following a different leader say nothing about what this one
             // has sent, so every replica proves itself again before it counts towards a write.
             registry.forgetAll();
+            registry.useMembership(membership(), config.brokerId());
             // The contact clock starts now. It was last set while this broker was following somebody
             // else, and a leader reads it as "when I last had a majority behind me" — so leaving it
             // alone means a new leader stands itself down before its replicas have had a chance to
             // fetch from it even once. The first three-broker run outside a test did exactly that.
             noteContact(config.brokerId());
             state = State.LEADER;
-            LOG.warning(() -> "elected leader of epoch " + contested + " by "
-                    + config.quorum() + " of " + config.peers().size());
+            Membership won = membership();
+            LOG.warning(() -> "elected leader of epoch " + contested + " by a majority of " + won);
+            announceLeadership();
         } catch (IOException | IllegalStateException e) {
             lastError = String.valueOf(e.getMessage());
             LOG.log(Level.SEVERE, "won the election but could not take leadership", e);
@@ -541,12 +592,16 @@ final class ConsensusNode implements AutoCloseable {
      * This broker's own vote is counted without being asked.
      */
     private boolean canvass(long epoch, QueueManager.LogPosition position, boolean preVote) {
-        List<ReplicationConfig.Peer> others = config.otherPeers();
+        Membership cluster = membership();
+        List<ReplicationConfig.Peer> others = otherPeers();
         if (others.isEmpty()) {
             return true;
         }
-        int needed = config.quorum();
-        int granted = 1;
+        // Who granted, not how many. A plain count cannot answer the question a joint configuration
+        // asks -- three of five can be a majority of both lists or of neither -- so the ids come back
+        // and Membership decides. This broker votes for itself by being in the set from the start.
+        Set<String> granted = new LinkedHashSet<>();
+        granted.add(config.brokerId());
 
         ExecutorService canvassers = Executors.newFixedThreadPool(others.size(), runnable -> {
             Thread worker = new Thread(runnable, "infymq-canvass-" + config.brokerId());
@@ -572,7 +627,7 @@ final class ConsensusNode implements AutoCloseable {
                 Response response = resultOf(answer);
                 if (response instanceof Response.Vote vote) {
                     if (vote.granted()) {
-                        granted++;
+                        granted.add(vote.voterId());
                     } else if (vote.epoch() > epoch) {
                         // Somebody is further ahead than the epoch being contested. Stand down and
                         // adopt it rather than keep asking; this election cannot be won.
@@ -588,10 +643,11 @@ final class ConsensusNode implements AutoCloseable {
             canvassers.shutdownNow();
         }
 
-        int total = granted;
-        LOG.fine(() -> (preVote ? "pre-vote" : "vote") + " for epoch " + epoch + ": " + total
-                + " of " + needed + " needed");
-        return granted >= needed;
+        boolean won = cluster.isDecidedBy(granted);
+        Set<String> counted = Set.copyOf(granted);
+        LOG.fine(() -> (preVote ? "pre-vote" : "vote") + " for epoch " + epoch + ": " + counted
+                + (won ? " is" : " is not") + " a majority of " + cluster);
+        return won;
     }
 
     private static Response resultOf(Future<Response> answer) {
@@ -644,17 +700,18 @@ final class ConsensusNode implements AutoCloseable {
         if (!running || state != State.LEADER || !config.electsItsLeader()) {
             return;
         }
-        int needed = config.quorum() - 1;
-        if (needed <= 0 || registry.inContact() >= needed) {
+        // The same question the write concern asks, asked of the same object, so a leader cannot be
+        // refusing writes for want of a majority while believing it still has one.
+        Membership cluster = membership();
+        if (registry.acceptingWrites()) {
             noteContact(config.brokerId());
             return;
         }
         if (sinceContactMillis() < config.electionTimeout().toMillis() * 2) {
             return;
         }
-        LOG.warning(() -> "standing down from epoch " + manager.epoch() + ": only "
-                + registry.inContact() + " of the " + needed
-                + " replica(s) a majority needs are in contact");
+        LOG.warning(() -> "standing down from epoch " + manager.epoch() + ": "
+                + registry.inContact() + " replica(s) in contact is not a majority of " + cluster);
         try {
             manager.demote("");
         } catch (IOException | IllegalStateException e) {
@@ -667,13 +724,36 @@ final class ConsensusNode implements AutoCloseable {
 
     // ----------------------------------------------------------------------------------------
 
+    /**
+     * The cluster this broker is counting against.
+     *
+     * <p>From the log, by way of the queue manager, not from the configuration -- which is the whole
+     * of the milestone in one method. The configuration is consulted only by
+     * {@link #adoptBootstrapMembership}, once, on a broker whose log has never held a membership
+     * record.
+     */
+    Membership membership() {
+        return manager.membership();
+    }
+
+    /** Every member of the cluster but this one, as something to connect to. */
+    private List<ReplicationConfig.Peer> otherPeers() {
+        List<ReplicationConfig.Peer> others = new ArrayList<>();
+        for (Membership.Member member : membership().voters()) {
+            if (!member.id().equals(config.brokerId())) {
+                others.add(ReplicationConfig.Peer.of(member));
+            }
+        }
+        return others;
+    }
+
     /** Where to fetch from next: the believed leader, or peers in turn until one redirects. */
     private ReplicationConfig.Peer nextTarget() {
         String believed = believedLeader;
         if (!believed.isEmpty() && !believed.equals(config.brokerId())) {
-            var peer = config.peer(believed);
-            if (peer.isPresent()) {
-                return peer.get();
+            Membership.Member member = membership().find(believed);
+            if (member != null) {
+                return ReplicationConfig.Peer.of(member);
             }
         }
         if (!config.electsItsLeader()) {
@@ -681,7 +761,13 @@ final class ConsensusNode implements AutoCloseable {
                     ? null
                     : new ReplicationConfig.Peer("leader", config.leaderHost(), config.leaderPort());
         }
-        List<ReplicationConfig.Peer> others = config.otherPeers();
+        List<ReplicationConfig.Peer> others = otherPeers();
+        if (others.isEmpty()) {
+            // No membership yet: a joining broker, which knows only the seeds it was given. It
+            // fetches from them exactly as it would from a member, and is redirected to the leader
+            // by the ordinary NOT_LEADER refusal; the membership record arrives with the log.
+            others = config.otherPeers();
+        }
         if (others.isEmpty()) {
             return null;
         }
@@ -717,6 +803,27 @@ final class ConsensusNode implements AutoCloseable {
         if (leaderId != null && !leaderId.isBlank()) {
             believedLeader = leaderId;
         }
+    }
+
+    /**
+     * Whether this broker is entitled to stand for election at all.
+     *
+     * <p>A broker whose log holds no membership record does not know who is in the cluster, and
+     * {@link Membership#isDecidedBy} answers "yes" for an empty cluster -- correctly, because a
+     * standalone broker decides everything alone. A joining broker reading that answer would win an
+     * election by itself while the cluster it is joining is still running, which is two leaders in
+     * one epoch. So the question is asked here instead, where the answer is "not until somebody has
+     * told me what the cluster is".
+     *
+     * <p>A broker removed from the cluster is in the same position from the other end: it holds a
+     * membership that no longer names it. It has the record, so it knows it is not a voter, and a
+     * broker that is not a voter cannot win -- the others will refuse it -- so standing would be a
+     * storm of refused elections rather than a safety problem. It is stopped here because a refused
+     * election still raises nobody's epoch but costs everybody a round of connections.
+     */
+    private boolean standingIsPossible() {
+        Membership cluster = membership();
+        return !cluster.isEmpty() && cluster.isVoter(config.brokerId());
     }
 
     private boolean hasLeaderContact() {

@@ -401,4 +401,134 @@ class ReplicationTest {
             assertEquals(200, follower.queueStats(ORDERS).orElseThrow().depth());
         }
     }
+
+    // ----------------------------------------------------------------------------------------
+    // The membership, which travels as a record like everything else
+    // ----------------------------------------------------------------------------------------
+
+    private static Membership cluster(String... ids) {
+        List<Membership.Member> members = new ArrayList<>();
+        int port = 7001;
+        for (String id : ids) {
+            members.add(new Membership.Member(id, "127.0.0.1", port++));
+        }
+        return Membership.of(members);
+    }
+
+    @Test
+    @DisplayName("a follower learns the membership from the log, not from its configuration")
+    void aFollowerLearnsTheMembershipFromTheLog() throws IOException {
+        Membership three = cluster("broker-1", "broker-2", "broker-3");
+        try (QueueManager leader = openLeader(); QueueManager follower = openFollower()) {
+            leader.beginEpoch("broker-1");
+            leader.changeMembership(three);
+            assertEquals(Membership.NONE, follower.membership(),
+                    "it has been told nothing yet, which is the state a joining broker starts in");
+
+            replicate(leader, follower);
+            assertEquals(three, follower.membership(),
+                    "which is the whole milestone: a broker that was never configured with the "
+                            + "cluster list ends up holding it, so adding a broker is one command "
+                            + "rather than an edit on every machine");
+        }
+    }
+
+    @Test
+    @DisplayName("a joint configuration arrives as a joint configuration")
+    void aJointConfigurationArrivesAsOne() throws IOException {
+        Membership three = cluster("broker-1", "broker-2", "broker-3");
+        try (QueueManager leader = openLeader(); QueueManager follower = openFollower()) {
+            leader.beginEpoch("broker-1");
+            leader.changeMembership(three);
+            leader.changeMembership(three.jointWith(three.with(
+                    new Membership.Member("broker-4", "127.0.0.1", 7004))));
+
+            replicate(leader, follower);
+            assertTrue(follower.membership().isJoint(),
+                    "a follower that read a joint configuration as a settled one would stop "
+                            + "requiring the old majority, which is the one thing the joint step "
+                            + "exists to keep requiring");
+            assertEquals(3, follower.membership().previous().size());
+            assertEquals(4, follower.membership().current().size());
+        }
+    }
+
+    @Test
+    @DisplayName("the membership survives a restart that replays the record")
+    void theMembershipSurvivesARestart() throws IOException {
+        Membership three = cluster("broker-1", "broker-2", "broker-3");
+        try (QueueManager leader = openLeader()) {
+            leader.beginEpoch("broker-1");
+            leader.changeMembership(three);
+        }
+        try (QueueManager reopened = openLeader()) {
+            assertEquals(three, reopened.membership());
+        }
+    }
+
+    @Test
+    @DisplayName("the membership survives a prune that deletes the record that carried it")
+    void theMembershipSurvivesAPruneThatDeletesItsRecord() throws IOException {
+        // The reason the consensus file mirrors it. Pruning deletes whole segments, and the record
+        // saying who is in the cluster is as deletable as any other; a broker that pruned past it
+        // and restarted would come back not knowing whom to count, which is a cluster that cannot
+        // elect anybody. Raft puts the configuration in its snapshots for exactly this reason.
+        Membership three = cluster("broker-1", "broker-2", "broker-3");
+        try (QueueManager leader = openLeader()) {
+            leader.beginEpoch("broker-1");
+            leader.changeMembership(three);
+            leader.defineQueue(QueueConfig.persistent(ORDERS));
+            for (int i = 0; i < 200; i++) {
+                leader.put(ORDERS, bytes("message " + i));
+            }
+            // Taken and acknowledged, so nothing pins the early records and the prune has work
+            // to do: an unacknowledged message holds every segment from its own onwards.
+            Optional<Message> next;
+            int acknowledged = 0;
+            while ((next = leader.get(ORDERS)).isPresent()) {
+                leader.acknowledge(ORDERS, next.get().id());
+                acknowledged++;
+            }
+            assertEquals(200, acknowledged);
+        }
+        try (QueueManager reopened = openLeader()) {
+            assertEquals(three, reopened.membership(), "before the prune");
+            reopened.pruneLog();
+            assertEquals(three, reopened.membership(), "after the prune");
+        }
+        try (QueueManager afterRestart = openLeader()) {
+            assertEquals(three, afterRestart.membership(),
+                    "and after a restart that can no longer read the record");
+        }
+    }
+
+    @Test
+    @DisplayName("a follower refuses to change the membership")
+    void aFollowerRefusesToChangeTheMembership() throws IOException {
+        try (QueueManager follower = openFollower()) {
+            assertThrows(NotLeaderException.class,
+                    () -> follower.changeMembership(cluster("broker-1", "broker-2")));
+        }
+    }
+
+    @Test
+    @DisplayName("a configured membership is adopted once and then never again")
+    void aConfiguredMembershipIsAdoptedOnce() throws IOException {
+        Membership configured = cluster("broker-1", "broker-2", "broker-3");
+        Membership changed = configured.with(new Membership.Member("broker-4", "127.0.0.1", 7004));
+        try (QueueManager leader = openLeader()) {
+            assertTrue(leader.bootstrapMembership(configured), "nothing in the log yet");
+            assertFalse(leader.bootstrapMembership(changed),
+                    "a second bootstrap is refused, because the log now says who is in the cluster "
+                            + "and a configuration file must not be able to overrule it");
+            assertEquals(configured, leader.membership());
+
+            leader.beginEpoch("broker-1");
+            leader.changeMembership(changed);
+            assertFalse(leader.bootstrapMembership(configured),
+                    "and editing the file after a real change still changes nothing");
+            assertEquals(changed, leader.membership());
+        }
+    }
+
 }

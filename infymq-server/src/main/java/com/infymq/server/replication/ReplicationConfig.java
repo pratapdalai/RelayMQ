@@ -1,5 +1,6 @@
 package com.infymq.server.replication;
 
+import com.infymq.core.Membership;
 import com.infymq.core.ReplicationRole;
 
 import java.nio.file.Path;
@@ -44,7 +45,12 @@ import java.util.logging.Logger;
  *                              for an unencrypted link
  * @param verifyLeaderHostname  whether the leader's certificate must name the host it is reached at
  * @param peers                 every broker in the cluster, this one included, when automatic
- *                              failover is configured; empty for a fixed-role deployment
+ *                              failover is configured; empty for a fixed-role deployment. Since
+ *                              milestone 27 this is the <em>bootstrap</em> list only: it is adopted
+ *                              on a broker whose log holds no membership record, and ignored
+ *                              afterwards. Editing it on a cluster that has run changes nothing,
+ *                              because who is in the cluster is a log record -- see
+ *                              {@link Membership}
  * @param electionTimeout       how long a follower goes without hearing from its leader before it
  *                              stands for election. Randomised per attempt, so two followers that
  *                              lost the same leader do not both stand at the same instant and split
@@ -77,6 +83,15 @@ public record ReplicationConfig(
      * counted as one, so a write could look replicated to two machines having reached one.
      */
     public record Peer(String id, String host, int port) {
+
+        /** The same broker as a membership member, which is the form the log keeps it in. */
+        public Membership.Member asMember() {
+            return new Membership.Member(id, host, port);
+        }
+
+        public static Peer of(Membership.Member member) {
+            return new Peer(member.id(), member.host(), member.port());
+        }
 
         public Peer {
             Objects.requireNonNull(id, "id");
@@ -291,6 +306,68 @@ public record ReplicationConfig(
     /** Whether this broker elects its own leader rather than being told which role to take. */
     public boolean electsItsLeader() {
         return !peers.isEmpty();
+    }
+
+    /**
+     * The membership to adopt if this broker's log holds none.
+     *
+     * <p>A cluster has to start somewhere, and the first brokers have no log to read each other out
+     * of and no leader to ask. This is that starting point and nothing more: the moment a membership
+     * record exists it wins, here and on every later restart. A broker joining an existing cluster
+     * therefore does not need a correct list at all -- it needs one entry, the broker it should ask.
+     */
+    public Membership bootstrapMembership() {
+        if (peers.isEmpty() || peer(brokerId).isEmpty()) {
+            // A list that does not name this broker is a list of brokers to *ask*, not a cluster to
+            // join -- see joining(). Adopting it would be this broker inventing a cluster it is not
+            // in, and in the worst case a cluster of one that elects itself while the real one is
+            // still running.
+            return Membership.NONE;
+        }
+        return Membership.of(peers.stream().map(Peer::asMember).toList());
+    }
+
+    /**
+     * A broker joining a cluster that already exists, told only where to find it.
+     *
+     * <p>The difference from {@link #cluster} is what this broker does before it has heard from
+     * anybody, and it is the whole reason the two are separate. A founding member adopts the
+     * configured list as the cluster: there is no log to read one from, and every founder adopts the
+     * same list, so they all compute the same majority. A joiner must not do that. Its list names
+     * brokers to ask, not a cluster, and if it adopted the list as a membership it would be a
+     * one-broker cluster that elects itself leader -- in the same epoch as the real one, which is the
+     * failure every other guarantee here rests on not happening.
+     *
+     * <p>So a joiner starts with <em>no</em> membership. It works through its seeds until one of them
+     * is the leader and serves it, and it does not vote or stand meanwhile, because it does not yet
+     * know what a majority is. An operator then adds it with {@code add-broker} on the leader;
+     * starting it is only half the job, and the half that does nothing on its own.
+     *
+     * <p><b>Name every broker you know of.</b> A refusal from a follower names the leader but not its
+     * address -- it is a string in a message, and the address lives in the membership, which is
+     * exactly what a joiner has not got yet. So a joiner seeded with one broker that turns out to be
+     * a follower has been told the leader's name and has no way to reach it, and will go on asking
+     * the only broker it can reach for as long as that broker is not the leader. Rotating through
+     * several seeds is what finds the leader, so the list is about reachability rather than about
+     * counting, and a stale entry in it costs one refused connection. This is what every Raft
+     * implementation asks for an initial peer list for, and it is the same reason.
+     *
+     * @param seeds brokers already in the cluster; give all of them that you know, because a seed
+     *              that is not the leader can only redirect by name and a joiner cannot resolve one
+     */
+    public static ReplicationConfig joining(String brokerId, List<Peer> seeds) {
+        List<Peer> members = List.copyOf(seeds);
+        if (members.isEmpty()) {
+            throw new IllegalArgumentException("a joining broker needs at least one broker to ask");
+        }
+        if (members.stream().anyMatch(peer -> peer.id().equals(brokerId))) {
+            throw new IllegalArgumentException("the seed list names this broker, '" + brokerId
+                    + "'; a joining broker lists the cluster it is asking, not itself. Use "
+                    + "cluster() to found a cluster and joining() to join one that exists.");
+        }
+        return new ReplicationConfig(ReplicationRole.FOLLOWER, brokerId, null, 0, 0,
+                DEFAULT_LEASE_TIMEOUT, DEFAULT_FETCH_WAIT, DEFAULT_BATCH_RECORDS,
+                DEFAULT_RETRY_DELAY, null, null, null, true, members, DEFAULT_ELECTION_TIMEOUT);
     }
 
     /** How many votes a candidate needs, its own included. */

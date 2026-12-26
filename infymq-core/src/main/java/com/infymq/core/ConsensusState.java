@@ -7,8 +7,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * The small amount of state a broker must remember that is <em>not</em> in its log.
@@ -30,6 +33,14 @@ import java.util.Map;
  * cannot say what epoch its oldest records belong to, and the log-agreement check between a leader
  * and a replica is exactly a question about that epoch. This is the same quantity Raft carries in a
  * snapshot as {@code lastIncludedTerm}, and it is needed here for the same reason.
+ *
+ * <p>The third is the <b>membership</b>, and it is here for the floor's reason rather than the
+ * vote's. The membership <em>is</em> replicated -- it is a log record, because every broker has to
+ * agree what a majority is -- but pruning deletes whole segments, and the record saying who is in
+ * the cluster is as deletable as any other. A broker that pruned past it and then restarted would
+ * come back not knowing whom to count. So the latest one is mirrored here, where nothing is ever
+ * pruned. Raft puts the configuration in its snapshots for exactly this reason; this file is what
+ * this broker has instead of a snapshot.
  *
  * <h2>Written whole, moved into place</h2>
  *
@@ -53,6 +64,7 @@ public final class ConsensusState {
     private String votedFor = NOBODY;
     private long epochFloorSequence;
     private long epochFloorEpoch;
+    private Membership membership = Membership.NONE;
 
     private ConsensusState(Path directory) {
         this.directory = directory;
@@ -89,7 +101,72 @@ public final class ConsensusState {
         state.votedFor = values.getOrDefault("votedFor", NOBODY);
         state.epochFloorSequence = parse(values, "epochFloorSequence", state.file);
         state.epochFloorEpoch = parse(values, "epochFloorEpoch", state.file);
+        state.membership = parseMembership(values, state.file);
         return state;
+    }
+
+    /**
+     * A membership as one line per list: {@code id@host:port} separated by commas, empty for none.
+     *
+     * <p>A format somebody can read, because this file is the one an operator opens when a cluster
+     * will not start, and "who does this broker think is in the cluster" is the question they are
+     * opening it to answer. It is not a general encoding: an id containing a comma would break it,
+     * which is why {@link #parseMembership} refuses what it cannot read rather than guessing. The
+     * log record is the authoritative copy and has a real encoding.
+     */
+    private static String format(List<Membership.Member> members) {
+        StringBuilder text = new StringBuilder();
+        for (Membership.Member member : members) {
+            if (!text.isEmpty()) {
+                text.append(',');
+            }
+            text.append(member.id()).append('@').append(member.host()).append(':')
+                    .append(member.port());
+        }
+        return text.toString();
+    }
+
+    private static Membership parseMembership(Map<String, String> values, Path file)
+            throws IOException {
+        List<Membership.Member> current = parseMembers(values.get("members"), file);
+        List<Membership.Member> previous = parseMembers(values.get("membersLeaving"), file);
+        if (current.isEmpty() && previous.isEmpty()) {
+            return Membership.NONE;
+        }
+        try {
+            return new Membership(current, previous);
+        } catch (IllegalArgumentException e) {
+            throw new IOException(file + " is not readable: " + e.getMessage());
+        }
+    }
+
+    private static List<Membership.Member> parseMembers(String value, Path file) throws IOException {
+        if (value == null || value.isBlank()) {
+            return List.of();
+        }
+        List<Membership.Member> members = new ArrayList<>();
+        for (String entry : value.split(",")) {
+            String trimmed = entry.strip();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            int at = trimmed.lastIndexOf('@');
+            int colon = trimmed.lastIndexOf(':');
+            if (at < 1 || colon < at + 2) {
+                throw new IOException(file + " is not readable: '" + trimmed
+                        + "' is not id@host:port. This file says who is in the cluster, so it is "
+                        + "refused rather than read as a smaller cluster than it names.");
+            }
+            try {
+                members.add(new Membership.Member(trimmed.substring(0, at),
+                        trimmed.substring(at + 1, colon),
+                        Integer.parseInt(trimmed.substring(colon + 1))));
+            } catch (IllegalArgumentException e) {
+                throw new IOException(file + " is not readable: '" + trimmed + "' names no usable "
+                        + "broker: " + e.getMessage());
+            }
+        }
+        return members;
     }
 
     private static long parse(Map<String, String> values, String key, Path file) throws IOException {
@@ -119,6 +196,11 @@ public final class ConsensusState {
 
     public long epochFloorEpoch() {
         return epochFloorEpoch;
+    }
+
+    /** The last membership this broker saw, or {@link Membership#NONE} if it has never seen one. */
+    public Membership membership() {
+        return membership;
     }
 
     /**
@@ -168,6 +250,24 @@ public final class ConsensusState {
         write();
     }
 
+    /**
+     * Mirrors the membership a log record just put in force.
+     *
+     * <p>Written on every change, which is a few times in a cluster's life, so the cost of forcing a
+     * small file is beside the point. Written <em>after</em> the record it mirrors is durable, not
+     * before: this file is a cache of something the log already says, and a crash between the two
+     * leaves the log as the authority, which replay reads anyway. The order that would be wrong is
+     * the one that lets this file claim a configuration the log has no record of.
+     */
+    public synchronized void recordMembership(Membership membership) throws IOException {
+        Objects.requireNonNull(membership, "membership");
+        if (membership.equals(this.membership)) {
+            return;
+        }
+        this.membership = membership;
+        write();
+    }
+
     private void write() throws IOException {
         Path temp = directory.resolve(TEMP_NAME);
         String contents = """
@@ -176,7 +276,10 @@ public final class ConsensusState {
                 votedFor=%s
                 epochFloorSequence=%d
                 epochFloorEpoch=%d
-                """.formatted(epoch, votedFor, epochFloorSequence, epochFloorEpoch);
+                members=%s
+                membersLeaving=%s
+                """.formatted(epoch, votedFor, epochFloorSequence, epochFloorEpoch,
+                        format(membership.current()), format(membership.previous()));
         Files.writeString(temp, contents, StandardCharsets.UTF_8,
                 StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING,
                 StandardOpenOption.WRITE);

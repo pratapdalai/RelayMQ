@@ -1,5 +1,6 @@
 package com.infymq.server.replication;
 
+import com.infymq.core.Membership;
 import com.infymq.core.QueueManager;
 import com.infymq.core.ReplicationRole;
 import com.infymq.protocol.Command;
@@ -7,6 +8,13 @@ import com.infymq.protocol.Response;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
@@ -132,12 +140,27 @@ public final class ReplicationService implements AutoCloseable {
             if (manager.role() == ReplicationRole.LEADER) {
                 manager.demote("");
             }
+            // The configuration is consulted exactly here and never again. A founding member adopts
+            // the list it was given; a joining one adopts nothing and waits to be told. From the
+            // first membership record onwards the log is the authority, which is what makes the
+            // cluster changeable without stopping it -- and what makes editing the file afterwards a
+            // no-op rather than a hazard.
+            boolean founded = manager.bootstrapMembership(config.bootstrapMembership());
+            Membership cluster = manager.membership();
+            registry.useMembership(cluster, config.brokerId());
             ConsensusNode consensus = new ConsensusNode(config, manager, registry);
+            consensus.onLeadership(this::finishInheritedChange);
             this.node = consensus;
             consensus.start();
-            LOG.info(() -> "broker " + config.brokerId() + " joined a cluster of "
-                    + config.peers().size() + "; a write must reach " + config.quorum()
-                    + " of them, this broker included");
+            if (cluster.isEmpty()) {
+                LOG.info(() -> "broker " + config.brokerId() + " is waiting to be added to a "
+                        + "cluster; it will fetch from " + config.otherPeers() + " and take no part "
+                        + "in an election until a membership record tells it what the cluster is");
+            } else {
+                LOG.info(() -> "broker " + config.brokerId()
+                        + (founded ? " founded " : " rejoined ") + "a cluster of " + cluster
+                        + "; a write must reach a majority of it, this broker included");
+            }
             return;
         }
         if (config.isFollower()) {
@@ -170,9 +193,18 @@ public final class ReplicationService implements AutoCloseable {
             return new Response.Vote(manager.epoch(), false, config.brokerId(),
                     "this broker is not a member of a cluster that elects its leader");
         }
-        if (config.peer(request.candidateId()).isEmpty()) {
+        Membership cluster = manager.membership();
+        if (cluster.isEmpty()) {
+            // This broker has not been told what the cluster is, so it cannot say whether the asker
+            // belongs to one. A joining broker is in this state until the leader ships it the
+            // membership record, and a vote it gave meanwhile would be a vote counted by brokers
+            // arriving at a majority it has no way to compute.
             return new Response.Vote(manager.epoch(), false, config.brokerId(),
-                    "'" + request.candidateId() + "' is not a member of this broker's cluster");
+                    "this broker does not yet know who is in the cluster");
+        }
+        if (!cluster.isVoter(request.candidateId())) {
+            return new Response.Vote(manager.epoch(), false, config.brokerId(),
+                    "'" + request.candidateId() + "' is not a member of " + cluster);
         }
         return consensus.vote(request);
     }
@@ -302,7 +334,7 @@ public final class ReplicationService implements AutoCloseable {
                 registry.minimumReplicas(),
                 consensusState,
                 manager.votedFor(),
-                config.peers().size(),
+                Math.max(manager.membership().voters().size(), config.peers().size()),
                 manager.lastEpoch(),
                 replicas);
     }
@@ -337,6 +369,360 @@ public final class ReplicationService implements AutoCloseable {
      *
      * @return the new epoch, or empty with a reason if the promotion was refused
      */
+    // ----------------------------------------------------------------------------------------
+    // Changing who is in the cluster
+    // ----------------------------------------------------------------------------------------
+
+    /**
+     * How long a joining broker is given to catch up before the change is refused.
+     *
+     * <p>Expressed in election timeouts rather than seconds, because the election timeout is already
+     * this cluster's own statement of what counts as a long time: it is how long a follower waits
+     * before deciding its leader is gone. A deployment that tightened it is a deployment on a fast
+     * network that expects things to happen quickly, and one that loosened it is the opposite. Fixed
+     * seconds here would be a second, unrelated opinion about the same network.
+     */
+    private long catchUpTimeoutMillis() {
+        return config.electionTimeout().toMillis() * 8;
+    }
+
+    /** How long each half of a change waits to be committed; see {@link #catchUpTimeoutMillis}. */
+    private long commitTimeoutMillis() {
+        return config.electionTimeout().toMillis() * 4;
+    }
+
+    /** What a membership change did, or why it did nothing. */
+    public record MembershipResult(boolean succeeded, String detail, Membership membership) {
+
+        static MembershipResult refused(String why) {
+            return new MembershipResult(false, why, Membership.NONE);
+        }
+    }
+
+    /**
+     * Runs the two halves of a membership change, one at a time.
+     *
+     * <p>A thread of its own because both halves wait: the first for the joint configuration to be
+     * committed, the second for the destination. Waiting is the one thing that must not happen on a
+     * broker thread -- a connection is pinned to one, so a change that blocked the thread its own
+     * replicas fetch on would wait for a commit it had made impossible. Single-threaded because only
+     * one change may be in flight; a second is refused rather than queued, since the second would be
+     * computed against a membership the first is in the middle of replacing.
+     */
+    private volatile ExecutorService transitions;
+
+    private final AtomicBoolean changing = new AtomicBoolean();
+
+    /**
+     * Adds a broker to the cluster.
+     *
+     * <p>The broker must already be running and fetching: a member is added to the configuration
+     * <em>after</em> it has caught up, never before. The reason is arithmetic rather than tidiness.
+     * Adding an empty broker to a cluster of three makes a majority three of four, and the new
+     * member holds nothing, so every write from that instant waits for a replica that is hours of
+     * log behind. The cluster would be correct and unavailable, which is the failure mode an
+     * operator is least likely to expect from a command that says "add".
+     */
+    public CompletableFuture<MembershipResult> addBroker(Membership.Member joining) {
+        MembershipResult unable = whyItCannotChange();
+        if (unable != null) {
+            return done(unable);
+        }
+        Membership cluster = manager.membership();
+        if (cluster.isVoter(joining.id())) {
+            return done(MembershipResult.refused(
+                    "'" + joining.id() + "' is already a member of " + cluster));
+        }
+        return change(cluster.with(joining), joining.id(), "adding " + joining);
+    }
+
+    /**
+     * Removes a broker from the cluster.
+     *
+     * <p>Including the leader itself, which is the case worth saying out loud: a leader that removes
+     * itself stays leader until the destination configuration is committed and then stands down, so
+     * the change it is making is carried out by the authority it is giving up. Doing it the other way
+     * round -- standing down first -- would leave the change half done with nobody who knows about it.
+     */
+    public CompletableFuture<MembershipResult> removeBroker(String leaving) {
+        MembershipResult unable = whyItCannotChange();
+        if (unable != null) {
+            return done(unable);
+        }
+        Membership cluster = manager.membership();
+        if (!cluster.isVoter(leaving)) {
+            return done(MembershipResult.refused(
+                    "'" + leaving + "' is not a member of " + cluster));
+        }
+        if (cluster.current().size() == 1) {
+            return done(MembershipResult.refused(
+                    "'" + leaving + "' is the only broker in the cluster; removing the last one is "
+                            + "a shutdown, not a membership change"));
+        }
+        return change(cluster.without(leaving), null, "removing '" + leaving + "'");
+    }
+
+    private static CompletableFuture<MembershipResult> done(MembershipResult result) {
+        return CompletableFuture.completedFuture(result);
+    }
+
+    /**
+     * Why this broker cannot change the membership at all, or null if it can.
+     *
+     * <p>Asked before anything about the particular broker being added or removed, because
+     * otherwise the answer is about the wrong thing: a standalone broker asked to remove
+     * {@code broker-2} would say that broker-2 is not a member, which is true and useless. What the
+     * operator needs to hear is that this broker has no membership to change.
+     */
+    private MembershipResult whyItCannotChange() {
+        if (!config.electsItsLeader()) {
+            return MembershipResult.refused(
+                    "this broker is not in a cluster that elects its leader, so it has no membership "
+                            + "to change; a fixed-role leader and follower are configured, not voted on");
+        }
+        if (manager.role() != ReplicationRole.LEADER) {
+            return MembershipResult.refused(
+                    "only the leader can change the membership, and this broker is a "
+                            + manager.role().name().toLowerCase(java.util.Locale.ROOT));
+        }
+        Membership cluster = manager.membership();
+        if (cluster.isEmpty()) {
+            return MembershipResult.refused("this broker does not yet know who is in the cluster, "
+                    + "so it cannot change it; it is waiting to be added to one");
+        }
+        if (cluster.isJoint()) {
+            return MembershipResult.refused("this cluster is already changing its membership: "
+                    + cluster + "; wait for that change to finish");
+        }
+        return null;
+    }
+
+    private CompletableFuture<MembershipResult> change(Membership destination, String catchUp,
+            String what) {
+        MembershipResult unable = whyItCannotChange();
+        if (unable != null) {
+            // Asked twice on purpose: once before the particular broker was considered, and again
+            // here, because leadership can be lost between the two and the second ask is the one
+            // immediately before a record is written.
+            return done(unable);
+        }
+        Membership cluster = manager.membership();
+        if (!changing.compareAndSet(false, true)) {
+            return done(MembershipResult.refused(
+                    "another membership change is already running on this broker"));
+        }
+        CompletableFuture<MembershipResult> answer = new CompletableFuture<>();
+        executor().execute(() -> {
+            try {
+                answer.complete(run(cluster, destination, catchUp, what));
+            } catch (Throwable e) {
+                LOG.log(Level.SEVERE, "membership change failed: " + what, e);
+                answer.complete(MembershipResult.refused(what + " failed: " + e));
+            } finally {
+                changing.set(false);
+            }
+        });
+        return answer;
+    }
+
+    private synchronized ExecutorService executor() {
+        if (transitions == null) {
+            transitions = Executors.newSingleThreadExecutor(runnable -> {
+                Thread worker = new Thread(runnable, "infymq-membership-" + config.brokerId());
+                worker.setDaemon(true);
+                return worker;
+            });
+        }
+        return transitions;
+    }
+
+    /**
+     * The change itself: catch up, joint, commit, destination, commit, stand down if removed.
+     *
+     * <p>Every step before the last is abortable and the last is not, which is the shape joint
+     * consensus has to have. Up to and including the joint record being committed, giving up leaves
+     * the cluster working under a rule both lists agree on. After the destination record is
+     * committed there is nothing to give up: the change has happened. The gap between the two is the
+     * one an operator should know about, and it is reported rather than hidden -- a leader that dies
+     * holding a committed joint configuration leaves its successor in it, and the successor finishes
+     * the change on its own.
+     */
+    private MembershipResult run(Membership from, Membership destination, String catchUp, String what)
+            throws IOException, InterruptedException {
+        LOG.warning(() -> "membership change: " + what + ", from " + from + " to " + destination);
+
+        if (catchUp != null) {
+            String behind = awaitCaughtUp(catchUp);
+            if (behind != null) {
+                return MembershipResult.refused(behind);
+            }
+        }
+
+        Membership joint = from.jointWith(destination);
+        long jointAt = appendMembership(joint, "joint configuration");
+        // The wait is the step, not a politeness before it. Writing the destination without it would
+        // let the new list alone decide things while brokers that never received the joint record
+        // were still deciding under the old one -- which is the pair of disjoint majorities this
+        // whole procedure exists to prevent, arrived at by a different route.
+        //
+        // No test fails when this wait is removed, and none can: in a run where nothing fails the
+        // joint record commits in milliseconds and both orders produce the same log. The difference
+        // shows only when a broker dies between the two records. Recorded in the README rather than
+        // papered over with a test that would pass either way.
+        if (!awaitCommitted(jointAt)) {
+            // The joint record is written and in force, and cannot be taken back by writing the old
+            // configuration again: that would itself be a membership change needing a majority of
+            // both lists, which is exactly what is not available. The cluster is correct in this
+            // state -- both lists must agree on everything, so nothing contradictory can be decided
+            // -- but it needs a majority of both to make progress, and an operator has to know.
+            return new MembershipResult(false, "the joint configuration " + joint
+                    + " was written but not committed within " + commitTimeoutMillis()
+                    + "ms. The cluster is safe and is still accepting writes that reach a majority "
+                    + "of both lists; it is not finished. Bring the missing brokers back, or promote "
+                    + "by hand once a majority of both lists is reachable.", joint);
+        }
+
+        long settledAt = appendMembership(destination, "new configuration");
+        if (!awaitCommitted(settledAt)) {
+            return new MembershipResult(false, "the new configuration " + destination
+                    + " was written but not committed within " + commitTimeoutMillis()
+                    + "ms; the cluster is now using it and the joint rule no longer applies, so this "
+                    + "is a report about replication lag rather than an incomplete change.",
+                    destination);
+        }
+
+        if (!destination.isVoter(config.brokerId())) {
+            // The last act of a leader that removed itself. Done after the destination is committed,
+            // so the cluster it is leaving already agrees that it has left.
+            LOG.warning(() -> "standing down: " + config.brokerId() + " is no longer a member of "
+                    + destination);
+            manager.demote("");
+            ConsensusNode loop = node;
+            if (loop != null) {
+                loop.steppedDown();
+            }
+        }
+        LOG.warning(() -> "membership change finished: the cluster is now " + destination);
+        return new MembershipResult(true, what + " finished; the cluster is now " + destination,
+                destination);
+    }
+
+    /**
+     * Finishes a membership change this broker inherited by being elected in the middle of one.
+     *
+     * <p>A joint configuration is a correct place for a cluster to sit and a poor place for it to
+     * stay: everything needs a majority of both lists, so the cluster tolerates fewer failures than
+     * either list alone would. The broker that started the change may be the one that died, so
+     * finishing it cannot be that broker's responsibility -- it belongs to whoever leads now, which
+     * is what this is. Nothing is decided here: the destination was decided when the joint record was
+     * written, and this writes the list that record already named.
+     *
+     * <p>Also where a new leader tells its registry what the cluster is, which is not the same
+     * question as what the election counted -- the election is over and the writes are what comes
+     * next.
+     */
+    private void finishInheritedChange() {
+        Membership cluster = manager.membership();
+        registry.useMembership(cluster, config.brokerId());
+        if (!cluster.isJoint()) {
+            return;
+        }
+        if (!changing.compareAndSet(false, true)) {
+            return;
+        }
+        Membership destination = Membership.of(cluster.current());
+        executor().execute(() -> {
+            try {
+                LOG.warning(() -> "elected into an unfinished membership change " + cluster
+                        + "; finishing it");
+                long settledAt = appendMembership(destination, "inherited new configuration");
+                if (!awaitCommitted(settledAt)) {
+                    LOG.warning(() -> "the inherited change to " + destination + " is written and in "
+                            + "force but not yet committed; it will commit as replicas catch up");
+                }
+                if (!destination.isVoter(config.brokerId())) {
+                    LOG.warning(() -> "standing down: " + config.brokerId()
+                            + " is not a member of " + destination);
+                    manager.demote("");
+                    ConsensusNode loop = node;
+                    if (loop != null) {
+                        loop.steppedDown();
+                    }
+                }
+            } catch (IOException | IllegalStateException e) {
+                LOG.log(Level.SEVERE, "could not finish the inherited membership change", e);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                changing.set(false);
+            }
+        });
+    }
+
+    private long appendMembership(Membership next, String which) throws IOException {
+        long sequence = manager.changeMembership(next);
+        registry.useMembership(next, config.brokerId());
+        LOG.info(() -> "wrote the " + which + " " + next + " at record " + sequence);
+        return sequence;
+    }
+
+    /**
+     * Waits until a majority -- under whatever rule is now in force -- holds everything up to here.
+     *
+     * <p>Registered rather than polled, and registered before the first check, so a position that
+     * advances between the two is caught by the registration instead of missed by it. This is the
+     * same bargain every write makes; the difference is that this caller has a thread to spare and
+     * so can afford to block on it.
+     */
+    private boolean awaitCommitted(long sequence) throws InterruptedException {
+        long through = sequence + 1;
+        CountDownLatch committed = new CountDownLatch(1);
+        Runnable release = committed::countDown;
+        registry.awaitReplication(through, release);
+        try {
+            if (registry.isReplicated(through)) {
+                return true;
+            }
+            return committed.await(commitTimeoutMillis(), TimeUnit.MILLISECONDS);
+        } finally {
+            registry.cancelWait(release);
+        }
+    }
+
+    /**
+     * Waits for a broker that is not yet a member to reach the end of this leader's log.
+     *
+     * <p>"The end" moves, so this asks for a position within one fetch batch of it rather than for
+     * equality, which a busy cluster would never grant. A broker that cannot get that close in half
+     * a minute is not going to be helped by being made a voter -- it would simply become a voter that
+     * holds up every write -- so the change is refused and says what the gap was.
+     *
+     * @return null if it caught up, or why it did not
+     */
+    private String awaitCaughtUp(String joining) throws InterruptedException {
+        long timeout = catchUpTimeoutMillis();
+        long deadline = System.currentTimeMillis() + timeout;
+        long seen = -1;
+        while (System.currentTimeMillis() < deadline) {
+            long end = manager.nextSequence();
+            seen = registry.positionOf(joining);
+            if (seen >= 0 && end - seen <= config.fetchBatchRecords()) {
+                return null;
+            }
+            Thread.sleep(50);
+        }
+        if (seen < 0) {
+            return "'" + joining + "' has never fetched from this broker, so it holds none of the "
+                    + "log and cannot be made a voter. Start it with a seed list naming this "
+                    + "cluster, check that it can authenticate with the replicate permission, and "
+                    + "try again.";
+        }
+        long behind = manager.nextSequence() - seen;
+        return "'" + joining + "' is still " + behind + " record(s) behind after "
+                + catchUpTimeoutMillis() + "ms. Adding it now would make every write wait for a "
+                + "broker that cannot keep up; let it catch up and try again.";
+    }
+
     public PromotionResult promote(boolean force) throws IOException {
         if (manager.role() == ReplicationRole.LEADER) {
             return PromotionResult.refused("this broker already leads epoch " + manager.epoch());
@@ -410,6 +796,10 @@ public final class ReplicationService implements AutoCloseable {
         if (consensus != null) {
             consensus.close();
             node = null;
+        }
+        ExecutorService transitions = this.transitions;
+        if (transitions != null) {
+            transitions.shutdownNow();
         }
     }
 }

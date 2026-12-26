@@ -100,6 +100,12 @@ public final class FrameCodec {
                 WireFormat.writeBoolean(out, c.preVote());
             }
             case Command.Promote c -> WireFormat.writeBoolean(out, c.force());
+            case Command.ChangeMembership c -> {
+                WireFormat.writeBoolean(out, c.add());
+                WireFormat.writeString(out, c.brokerId());
+                WireFormat.writeString(out, c.host());
+                out.writeInt(c.port());
+            }
             case Command.ReplicationStatus ignored -> { }
         }
         endFrame(out, lengthIndex);
@@ -181,6 +187,12 @@ public final class FrameCodec {
             case Response.Promoted r -> {
                 out.writeLong(r.epoch());
                 out.writeLong(r.nextSequence());
+            }
+            case Response.Membership r -> {
+                WireFormat.writeBoolean(out, r.succeeded());
+                WireFormat.writeString(out, r.detail());
+                writeStrings(out, r.members());
+                writeStrings(out, r.membersLeaving());
             }
             case Response.Vote r -> {
                 out.writeLong(r.epoch());
@@ -352,6 +364,26 @@ public final class FrameCodec {
                 WireFormat.require(in, 1, "promote.force");
                 yield new Command.Promote(WireFormat.readBoolean(in));
             }
+            case Command.CODE_CHANGE_MEMBERSHIP -> {
+                WireFormat.require(in, 1, "changeMembership.add");
+                boolean add = WireFormat.readBoolean(in);
+                String brokerId = WireFormat.readString(in, "changeMembership.brokerId");
+                String host = WireFormat.readString(in, "changeMembership.host");
+                WireFormat.require(in, Integer.BYTES, "changeMembership.port");
+                int port = in.readInt();
+                if (brokerId.isBlank()) {
+                    throw new ProtocolException("changeMembership: no broker id");
+                }
+                if (add && (host.isBlank() || port < 1 || port > 65535)) {
+                    // Only when adding: a removal names a broker that is already in the log with an
+                    // address of its own, and asking the operator to repeat it would be asking them
+                    // to get it right twice.
+                    throw new ProtocolException("changeMembership: adding '" + brokerId
+                            + "' needs the host and port the other brokers will reach it at, got '"
+                            + host + "':" + port);
+                }
+                yield new Command.ChangeMembership(add, brokerId, host, port);
+            }
             case Command.CODE_REPLICATION_STATUS -> new Command.ReplicationStatus();
             default -> throw new ProtocolException("unknown command code 0x"
                     + Integer.toHexString(type & 0xFF));
@@ -450,6 +482,14 @@ public final class FrameCodec {
             case Response.CODE_PROMOTED -> {
                 WireFormat.require(in, Long.BYTES * 2, "promoted.epoch");
                 yield new Response.Promoted(in.readLong(), in.readLong());
+            }
+            case Response.CODE_MEMBERSHIP -> {
+                WireFormat.require(in, 1, "membership.succeeded");
+                boolean succeeded = WireFormat.readBoolean(in);
+                String detail = WireFormat.readString(in, "membership.detail");
+                List<String> members = readStrings(in, "membership.members");
+                List<String> leaving = readStrings(in, "membership.membersLeaving");
+                yield new Response.Membership(succeeded, detail, members, leaving);
             }
             case Response.CODE_REPLICATION -> {
                 String role = WireFormat.readString(in, "replication.role");
@@ -557,4 +597,35 @@ public final class FrameCodec {
                     + Protocol.VERSION + ", got 0x" + Integer.toHexString(flags & 0xFF));
         }
     }
+
+    /**
+     * A bounded list of short strings, used for the two halves of a membership.
+     *
+     * <p>Bounded because every length on this wire is: a count read off a socket decides how many
+     * times a loop runs, and a decoder that trusts one can be made to allocate whatever a sender
+     * says. The cap is far above any cluster worth running and far below anything that costs
+     * memory.
+     */
+    private static final int MAX_MEMBERS = 1024;
+
+    private static void writeStrings(io.netty.buffer.ByteBuf out, List<String> values) {
+        out.writeInt(values.size());
+        for (String value : values) {
+            WireFormat.writeString(out, value);
+        }
+    }
+
+    private static List<String> readStrings(io.netty.buffer.ByteBuf in, String what) {
+        WireFormat.require(in, Integer.BYTES, what + ".count");
+        int count = in.readInt();
+        if (count < 0 || count > MAX_MEMBERS) {
+            throw new ProtocolException(what + ": implausible count " + count);
+        }
+        List<String> values = new ArrayList<>(Math.min(count, 16));
+        for (int i = 0; i < count; i++) {
+            values.add(WireFormat.readString(in, what));
+        }
+        return values;
+    }
+
 }

@@ -118,6 +118,21 @@ public final class AdminCli {
 
     private int dispatch(InfyMqClient client, Options options) {
         List<String> arguments = options.arguments();
+        // The two membership commands are the only ones whose exit status depends on what the broker
+        // answered rather than on whether it answered. A refusal -- "not the leader", "already a
+        // member" -- is a complete, correct answer that a script must still see as a failure, and the
+        // broker sends it as a result rather than as an error precisely so the membership comes with
+        // it. So these two return their own code and the rest share EXIT_OK below.
+        switch (options.command()) {
+            case "add-broker" -> {
+                return addBroker(client, options, arguments);
+            }
+            case "remove-broker" -> {
+                return removeBroker(client, options,
+                        requireArgument(arguments, 0, "broker id"));
+            }
+            default -> { }
+        }
         switch (options.command()) {
             case "queues" -> listQueues(client, options);
             case "queue" -> showQueue(client, options, requireArgument(arguments, 0, "queue name"));
@@ -323,6 +338,67 @@ public final class AdminCli {
      * will both accept writes, and the logs cannot be reconciled afterwards. The CLI cannot check
      * that the old leader is down, so it says what the operator has to check instead.
      */
+    private int addBroker(InfyMqClient client, Options options, List<String> arguments) {
+        String id = requireArgument(arguments, 0, "broker id");
+        String host = requireArgument(arguments, 1, "host the other brokers will reach it at");
+        int port = port(requireArgument(arguments, 2, "port"));
+        return reportChange(options, client.addBroker(id, host, port));
+    }
+
+    private static int port(String value) {
+        try {
+            int port = Integer.parseInt(value.strip());
+            if (port < 1 || port > 65535) {
+                throw new NumberFormatException(value);
+            }
+            return port;
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("'" + value + "' is not a port between 1 and 65535");
+        }
+    }
+
+    private int removeBroker(InfyMqClient client, Options options, String id) {
+        return reportChange(options, client.removeBroker(id));
+    }
+
+    /**
+     * Prints what a membership change did, succeeded or not.
+     *
+     * <p>A refusal exits non-zero but is not an error in the shape the rest of this tool uses: the
+     * broker answered, and its answer includes the membership, which is the thing an operator wants
+     * to see whether or not their change went through. So the membership is printed either way and
+     * the detail is printed as the broker wrote it.
+     */
+    private int reportChange(Options options, InfyMqClient.ClusterChange change) {
+        if (options.json()) {
+            out.println(Json.object(
+                    "succeeded", Json.bool(change.succeeded()),
+                    "detail", Json.string(change.detail()),
+                    "joint", Json.bool(change.isJoint()),
+                    "members", Json.array(change.members().stream().map(Json::string).toList()),
+                    "membersLeaving", Json.array(
+                            change.membersLeaving().stream().map(Json::string).toList())));
+        } else {
+            out.println(change.detail());
+            Table cluster = new Table("BROKER", "ROLE IN THE CHANGE");
+            for (String member : change.members()) {
+                cluster.row(member, change.isJoint() ? "staying or joining" : "member");
+            }
+            for (String member : change.membersLeaving()) {
+                if (!change.members().contains(member)) {
+                    cluster.row(member, "leaving");
+                }
+            }
+            cluster.print(out);
+            if (change.isJoint()) {
+                err.println("note: this cluster is half way through a membership change. Both lists "
+                        + "above must agree on every write and every election, so it tolerates "
+                        + "fewer failures than either alone until the change finishes.");
+            }
+        }
+        return change.succeeded() ? EXIT_OK : EXIT_FAILED;
+    }
+
     private void promote(InfyMqClient client, Options options) {
         InfyMqClient.Promotion promotion = client.promote(options.force());
         report(options, "promoted", "epoch", Long.toString(promotion.epoch()),
@@ -523,6 +599,11 @@ public final class AdminCli {
                   replication              this broker's role and how its replicas
                                            are keeping up
                   promote                  make this broker the leader of a new epoch
+                  add-broker ID HOST PORT   add a broker to the cluster, once it has
+                                           caught up; HOST and PORT are where the other
+                                           brokers will reach it
+                  remove-broker ID         stop the cluster counting a broker, this one
+                                           included
                   put QUEUE BODY           send a message, for a smoke test
                   get QUEUE                look at the next message
 

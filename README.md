@@ -448,6 +448,7 @@ redelivery count in two; `Protocol.VERSION` carries the full history.
 | `RequestVote(candidateId, epoch, lastSequence, lastEpoch, preVote)` | `Vote(epoch, granted, voterId, reason)` |
 | `Promote(force)` | `Promoted(epoch, nextSequence)`, or `Error(INVALID_ARGUMENT)` saying how far behind it is |
 | `ReplicationStatus` | `Replication(role, state, epoch, lastEpoch, leaderId, votedFor, clusterSize, …, replicas)` |
+| `ChangeMembership(add, brokerId, host, port)` | `Membership(succeeded, detail, members, membersLeaving)` — answered when the change is **committed**, and `succeeded: false` with the current membership for every refusal that is about the cluster rather than about the caller |
 
 Rules worth stating:
 
@@ -1535,9 +1536,21 @@ reload-security          re-read the user and policy files
 replication              this broker's role, who it thinks leads, and
                          how its replicas keep up
 promote                  make this broker the leader of a new epoch
+add-broker ID HOST PORT  add a broker to the cluster, once it has caught
+                         up; HOST and PORT are where the other brokers
+                         will reach it
+remove-broker ID         stop the cluster counting a broker, this one
+                         included
 put QUEUE BODY           send a message, for a smoke test
 get QUEUE                look at the next message
 ```
+
+The two membership commands are the only ones whose exit status depends on what the broker *said*
+rather than on whether it answered. "Not the leader", "already a member", "a change is already
+running" are complete and correct answers that a script must still see as failures, and the broker
+sends them as results rather than as errors precisely so the current membership comes back with them
+— an operator who asked needs to see where the cluster is either way. So those two print the
+membership whether or not the change happened, and exit non-zero when it did not.
 
 Aligned tables by default; `--json` prints one object per command for scripts, so nobody has to
 parse a table with `awk` and have it break the next time a column is added. Exit status is `0` for
@@ -1810,11 +1823,13 @@ candidate that collects a majority leads. Three rules carry the whole guarantee:
 - **A majority is a majority of the configured membership**, not of the brokers currently reachable.
   Counting the reachable ones would let a partition of two in a cluster of five elect a leader.
 
-Which is why membership is **static**. Every member is configured with the same list and so computes
-the same majority; a broker whose list differs computes a different one, and two different majorities
-can both be satisfied at once. Changing the membership of a running cluster safely takes joint
-consensus, and joint consensus is a second mechanism as subtle as the first. It is not here. Adding a
-broker means stopping the cluster, giving everybody the new list, and starting it again.
+Which is why every member has to agree on the list. A broker whose list differs computes a different
+majority, and two different majorities can both be satisfied at once -- two leaders in one epoch, the
+failure everything above rests on not happening. For seventeen milestones the answer to that was to
+make the list **static**: configure it identically everywhere, and change it by stopping the cluster.
+It is now a log record instead, replicated and ordered like every other, and changed in two steps so
+that the two lists are never both able to decide alone -- see [Changing who is in the
+cluster](#changing-who-is-in-the-cluster).
 
 **The fetch is the heartbeat.** There is no `AppendEntries`, no separate keepalive and no second
 clock. A follower that fetches successfully — even when the answer is an empty batch, parked and
@@ -1912,14 +1927,93 @@ same thing, by the same code.
 instrument: the cluster was about to do it anyway, and a forced promotion is the one way to lose an
 acknowledged write in a configuration designed not to.
 
+### Changing who is in the cluster
+
+The membership is a **log record**. That one sentence is most of the design: a record is replicated by
+the mechanism that already exists, ordered against the writes around it by the same sequence numbers,
+recovered by the same replay, and -- unlike a line in a configuration file -- there is a defined
+moment at which every broker has it. A configuration file offers no way to change something on five
+machines at once, which is why the only safe way to edit one was to stop all five.
+
+**A change takes two records, and the first one is the point.** Suppose a cluster of three becomes a
+cluster of five in a single step. There is no instant at which every broker learns of it, so for a
+while some are counting three and some are counting five. Two of the old three are a majority; three
+of the new five are a majority; and those two sets can share nobody. Two candidates can each be
+elected in the same epoch, each counting a majority of the list it happens to hold. So the change goes
+through a **joint** configuration first, naming both lists, in which every decision needs a majority
+of the old list *and* a majority of the new one. Nothing can be decided by one list alone, so no two
+decisions can contradict each other. Once that record is committed -- which by its own rule means a
+majority of both lists holds it -- the leader writes the new list on its own, and from then on only
+the new majority is needed. This is Raft's joint consensus, used in the published form rather than
+one of the smaller variants because the smaller ones have footnotes.
+
+**A configuration is in force the moment a broker holds the record, not when it is committed.** That
+looks like the wrong order and is the thing that makes the scheme safe. A broker that waited for the
+commit would still be counting the old majority while the leader counted the new one, and the commit
+it was waiting for would be computed under a rule the two of them did not share. The cost is that an
+uncommitted change can be undone by a leader that never saw it, which is the same thing that happens
+to any other uncommitted record and is handled by the same truncation.
+
+**A new broker catches up before it counts.** It is started, it fetches as a replica that is nobody's
+member, and only then is it added. The reason is arithmetic rather than tidiness: adding an empty
+broker to a cluster of three makes a majority three of four, and the new member holds nothing, so
+every write from that instant waits for a broker that is hours of log behind. The cluster would be
+correct and unavailable -- which is the failure mode an operator is least likely to expect from a
+command called `add-broker`. So the leader refuses to add a broker it has never heard from, and says
+what to check.
+
+**A joining broker adopts no membership at all.** Its configuration names brokers to *ask*, not a
+cluster to join, and the difference matters: a broker that adopted its seed list as a membership
+would be a cluster of one that elects itself leader, in the same epoch as the real one. So it starts
+with nothing, does not vote and does not stand, fetches from its seeds until one of them is the
+leader, and learns the membership from the record it is shipped. Give it every broker you know of,
+because a follower refusing a fetch can name the leader but not its address -- the address lives in
+the membership, which is exactly what a joiner has not got yet.
+
+**A leader can remove itself, and does it in that order.** It carries the change out and *then* stands
+down, because the change needs an authority to carry it out and giving that up first would leave it
+half done with nobody who knows about it. A removed broker is not stopped; it is no longer counted. It
+goes on fetching, and knows from the record that it is not a voter.
+
+**A leader elected in the middle of a change finishes it.** A joint configuration is a correct place
+for a cluster to sit and a poor place for it to stay, since everything needs a majority of both lists
+and it therefore tolerates fewer failures than either list alone. The broker that started the change
+may be the one that died, so finishing it belongs to whoever leads now. Nothing is decided at that
+point: the destination was decided when the joint record was written, and the new leader writes the
+list that record already named.
+
+**The membership is mirrored outside the log, for the reason the epoch floor is.** Pruning deletes
+whole segments, and the record saying who is in the cluster is as deletable as any other. A broker
+that pruned past it and restarted would come back not knowing whom to count, which is a cluster that
+cannot elect anybody. So the latest membership is written to the `consensus` file as well, where
+nothing is ever pruned — Raft puts the configuration in its snapshots for the same reason, and this
+file is what this broker has instead of snapshots. The log is still the authority wherever it has
+something to say, so the file is read *before* replay and whatever the log holds replaces it.
+
+```
+$ infymq-admin add-broker broker-4 10.0.0.4 7999
+adding broker-4@10.0.0.4:7999 finished; the cluster is now [broker-1@10.0.0.1:7999, ...]
+
+$ infymq-admin remove-broker broker-2
+removing 'broker-2' finished; the cluster is now [broker-1@10.0.0.1:7999, ...]
+```
+
+Both answer when the change is **committed**, which is two rounds of agreement later than a command
+usually answers. That is the honest moment to report, and it is why the command runs on a thread of
+its own: waiting is the one thing that must not happen on a broker thread, since a connection is
+pinned to one and a change that blocked the thread its own replicas fetch on would be waiting for a
+commit it had made impossible.
+
 ### What this is not
 
 **A cluster is safe against one failure at a time, not against a divided operator.** Two brokers
-given different peer lists compute different majorities and can both be elected; a broker started
-with `--role leader` beside a cluster that has elected one is a second leader by construction, and
-`promote --force` on a member will discard whatever the elected leader has that the promoted one does
-not. The consensus protects against brokers dying, not against being configured into contradiction.
-Give every member the same list, and let the cluster promote.
+given different peer lists when a cluster is *founded* compute different majorities and can both be
+elected; a broker started with `--role leader` beside a cluster that has elected one is a second
+leader by construction, and `promote --force` on a member will discard whatever the elected leader has
+that the promoted one does not. The consensus protects against brokers dying, not against being
+configured into contradiction. Give every founding member the same list, and let the cluster promote.
+After the founding the list is a log record and the file no longer decides anything, so this warning
+is about the first start and about a broker added with `add-broker`, not about every restart.
 
 **An election is not instant.** A failover costs the election timeout plus a round of votes — a few
 seconds with the default of three — and during it there is no leader, so writes are refused with
@@ -1930,6 +2024,14 @@ outage. Lowering the timeout buys a faster failover at the price of elections no
 so a fresh leader counts nobody until each follower has fetched from it once, and until then the
 write concern refuses. Winning an election and being able to serve a write are a second or two
 apart.
+
+**A joining broker cannot be given one seed and left to find the rest.** A follower refusing a fetch
+names the leader in its refusal but not the leader's address, because the address lives in the
+membership and a joiner has not got one yet. Seeded with a single broker that turns out to be a
+follower, it has been told a name it cannot resolve and will keep asking the only broker it can reach.
+Rotating through several seeds is what finds the leader, so name every broker you know of. Carrying
+the address in the refusal would fix it and would mean a second place where an address is authoritative,
+which is the thing this milestone was about removing.
 
 **There are no snapshots.** A broker whose log has been pruned past what a replica needs cannot ship
 it the gap, and the replica has to be reseeded from a copy of a data directory. That is a worse
@@ -2223,7 +2325,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 783 tests
+mvn test        # 836 tests
 mvn package
 ```
 
@@ -2253,7 +2355,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-783 tests, with the weight on the failure cases rather than the happy path. Every suite above
+836 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -2383,6 +2485,8 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, a follower refusing every client operation |
 | `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, pruned records refused with instructions, a parked fetch woken by a write, a write concern satisfied on a broker with **one** broker thread, and a commit held open until a replica has it — distinguished from an outright refusal by which of the two messages comes back, so the test cannot pass by the write never happening |
 | `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch. Also a follower made to believe a dead broker leads it -- by a real vote, the only way in from outside, since granting one counts as contact with the candidate -- which must find the live leader again before that leader loses its majority and stands down. Every wait in it re-asks who leads instead of being handed an answer, which is what it got wrong for three milestones: see [What the flaky election suite turned out to be](#what-the-flaky-election-suite-turned-out-to-be) |
+| `MembershipTest` | the arithmetic a membership change rests on, which is almost entirely one method: a set of brokers that is a majority of one list and not the other must decide **nothing**. The two disjoint majorities a single-step change would allow are written out as the arithmetic rather than as prose -- `{a,b}` carries under three and `{c,d,e}` under five, and under the joint configuration neither does -- plus a departing broker keeping its vote until the change commits, votes from brokers that are not members ignored rather than counted, and four being a poor cluster size |
+| `ClusterMembershipTest` | four brokers' worth of ports, three started, so there is always one to add. A fourth joining a cluster that is already serving; a broker nobody has heard from refused rather than made a voter every write waits for; a follower removed and no longer counted; a leader removing itself, carrying the change out and *then* standing down; the last broker refused because removing it is a shutdown; a joining broker refusing a vote because it does not yet know what a majority is -- and the two that say it is really joint consensus: the change read back **out of the log** as two records with the first naming both lists, because a safe change and an unsafe one look identical in a run where nothing fails; and a cluster grown from three to four then cut to two, where a write must be refused although the number it was configured with is still satisfied |
 | `BelievedLeaderTest` | what a follower concludes from a refused fetch, as a function so the fetch loop need not be stopped to be asked: a refusal naming somebody else is believed, one naming nobody clears the belief, and one naming the refusing broker itself clears it too -- that last being a real state, not a malformed message, and the one that otherwise loops for ever |
 | `AmqpCodecTest` | the AMQP type system, weighted towards *reading* encodings this codec does not write: every legal form of the same value, a compound whose size width comes from its constructor and not its value, arrays sharing one element constructor, a described array's descriptor written once, declared lengths bounds-checked before anything is allocated, and that a symbol array is written as an **array** and never a list |
 | `PerformativeCodecTest` | all nine performatives: a short field list being legal (absent is not zero), a long one ignored rather than refused, a `flow` distinguishing absent credit from no credit, capabilities in every shape a peer sends, a wrongly typed field refused *by position*, and a coordinator read and written back as a coordinator rather than as a target wearing a label — asserted on the bytes, because this codec would read its own mistake back perfectly |
@@ -2497,10 +2601,30 @@ walking the lease map could meet a `ConcurrentModificationException`. That is fi
 fails every run against the old version. It predates milestone 18 by seven milestones; the
 continuations only made it visible.
 
-Dynamic membership — adding or removing a broker without stopping the cluster — sits outside that
-list on purpose. It needs joint consensus, which is a second decision procedure as subtle as the
-first, and the cost of getting it wrong is the same cost: two majorities satisfied at once. A
-restart is a poor answer but it is a correct one.
+Dynamic membership — adding or removing a broker without stopping the cluster — sat outside that
+list for seventeen milestones, on the grounds that it needs joint consensus, which is a second
+decision procedure as subtle as the first. Milestone 27 is that procedure: see [Changing who is in
+the cluster](#changing-who-is-in-the-cluster). The membership is now a log record rather than a line
+in a configuration file, which is the whole of it — everything else follows from the fact that a
+record is replicated, ordered and recovered like any other, and a configuration file is none of
+those things.
+
+What the work actually turned out to be about was not the two-step procedure, which is short and
+follows the paper. It was everything that had been reading the membership out of the configuration
+file without saying so. A write concern expressed as "one replica" cannot notice that the cluster
+grew; an election that counts how many brokers said yes cannot answer the question a joint
+configuration asks, which is *which* ones; a leader standing itself down for want of a majority was
+comparing against a number computed at start-up. Each of those is a line or two, and each of them is
+the difference between a cluster that changes its membership and one that quietly stops agreeing
+about what a majority is. The mutation campaign found that the two halves of the write concern were
+covering for each other, which is the sort of thing a cluster test cannot see.
+
+The other half of the work was the new broker. Raft implementations ask for an initial peer list and
+it is tempting to read that as the cluster; a broker that did would be a cluster of one, electing
+itself leader of an epoch the real cluster is already using. So a joining broker adopts nothing,
+votes for nobody and stands for nothing until a membership record reaches it. A mutation that let it
+stand survived the first campaign, which is to say nothing was checking the most dangerous thing in
+the milestone, and the test that now does it starts a joiner with no cluster to reach at all.
 
 ### Known limits
 
@@ -2531,6 +2655,20 @@ restart is a poor answer but it is a correct one.
   first and waits five seconds for it, so this needs a disk that has stopped answering; what is left
   is the ordinary "may or may not have happened" of a failed put, and a producer that retries may
   duplicate.
+- **One of milestone 27's mutations survived, and it needs a failure at an exact instant.** The
+  driver waits for the joint configuration to be committed before it writes the destination, which is
+  what Raft requires; removing the wait breaks no test. It cannot: in any run where nothing fails,
+  the joint record commits in milliseconds and the two orders produce the same log. The difference
+  only shows when a broker dies between the two records, and arranging that at the right instant
+  needs a hook into the driver that nothing else would use. The wait is kept, commented with what it
+  is for, on the same no-failing-test-to-show basis as the body-read check further down this list.
+- **Two more of milestone 27's survived together, and that is the finding.** The write concern is
+  checked twice -- `acceptingWrites` before a write is attempted, `isReplicated` after it is written
+  -- and making either one ignore the membership broke nothing, because the other still enforced it.
+  The cluster test that was written for this watched a write be refused and could not say which check
+  refused it. They are separate properties, so they are now asserted separately and directly in
+  `ReplicaRegistryTest`, which kills both. Redundancy between two checks is worth having; a test
+  suite that cannot tell them apart is not.
 - **One of milestone 19's mutations survived, and it is a redundancy rather than a gap.** An AMQP
   continuation re-posts itself onto the connection's own executor, and replacing that with
   `Runnable::run` breaks no test — because the queue manager already completes every one of these

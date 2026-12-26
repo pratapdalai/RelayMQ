@@ -1,5 +1,7 @@
 package com.infymq.core.wal;
 
+import com.infymq.core.Membership;
+
 import java.util.Map;
 
 /**
@@ -112,6 +114,35 @@ public sealed interface LogRecord {
 
     /** All records sharing this transaction id are now durable and must be applied. */
     record TxnCommit(long txnId) implements LogRecord {
+    }
+
+    /**
+     * The cluster's membership changed at this point in the log.
+     *
+     * <p>In the log rather than in a configuration file because it decides what a majority is, and
+     * every broker has to agree about that or two of them can each win the same election. See
+     * {@link Membership} for why one such record is never enough and a change is written as two.
+     *
+     * <p>A configuration takes effect the moment a broker <em>holds</em> this record, not when it is
+     * committed. That looks wrong and is the thing that makes the scheme safe: a broker that waited
+     * for the commit would still be counting the old majority while the leader counted the new one,
+     * and the commit it was waiting for would be computed under a rule the two of them did not share.
+     * The cost is that an uncommitted change can be undone by a leader that never saw it, which
+     * replay handles the same way it handles any other truncated record.
+     */
+    record MembershipChange(Membership membership) implements LogRecord {
+
+        public MembershipChange {
+            if (membership == null || membership.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "a membership record must name at least one broker");
+            }
+        }
+
+        @Override
+        public long txnId() {
+            return AUTOCOMMIT;
+        }
     }
 
     /** All records sharing this transaction id must be discarded. */

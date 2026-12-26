@@ -353,4 +353,56 @@ class AdminCliTest {
         assertNotEquals("", errors(), "the operator must be told something");
         assertTrue(errors().startsWith("infymq-admin:"), errors());
     }
+
+    // ----------------------------------------------------------------------------------------
+    // Changing the cluster
+    // ----------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("a standalone broker refuses to change a membership it does not have")
+    void aStandaloneBrokerRefusesToChangeItsMembership() {
+        // Which is the honest answer rather than an error: this broker answered, and what it said is
+        // that there is nothing here to change. A fixed-role pair is configured, not voted on.
+        assertNotEquals(0, cli("add-broker", "broker-2", "127.0.0.1", "7999"),
+                "a refusal has to show up in the exit status or a script will not see it");
+        assertTrue(output().contains("not in a cluster that elects"), output());
+    }
+
+    @Test
+    @DisplayName("a refused change still prints the membership, and as parseable JSON")
+    void aRefusedChangeStillPrintsTheMembership() {
+        assertNotEquals(0, cli("--json", "remove-broker", "broker-2"));
+        String json = output();
+        assertTrue(json.contains("\"succeeded\":false"), json);
+        assertTrue(json.contains("\"members\""), json);
+        assertTrue(json.contains("\"joint\""), json);
+    }
+
+    @Test
+    @DisplayName("adding a broker needs an id, a host and a port")
+    void addingABrokerNeedsAnIdAHostAndAPort() {
+        assertNotEquals(0, cli("add-broker"));
+        assertTrue(errors().contains("broker id"), errors());
+        assertNotEquals(0, cli("add-broker", "broker-2"));
+        assertTrue(errors().contains("reach it at"), errors());
+        assertNotEquals(0, cli("add-broker", "broker-2", "127.0.0.1"));
+        assertTrue(errors().contains("port"), errors());
+    }
+
+    @Test
+    @DisplayName("a port that is not a port is refused before the broker is troubled")
+    void aPortThatIsNotAPortIsRefused() {
+        assertNotEquals(0, cli("add-broker", "broker-2", "127.0.0.1", "70000"));
+        assertTrue(errors().contains("between 1 and 65535"), errors());
+        assertNotEquals(0, cli("add-broker", "broker-2", "127.0.0.1", "not-a-port"));
+        assertTrue(errors().contains("between 1 and 65535"), errors());
+    }
+
+    @Test
+    @DisplayName("removing a broker needs to say which one")
+    void removingABrokerNeedsToSayWhichOne() {
+        assertNotEquals(0, cli("remove-broker"));
+        assertTrue(errors().contains("broker id"), errors());
+    }
+
 }

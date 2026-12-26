@@ -34,6 +34,7 @@ public sealed interface Command {
     byte CODE_REPLICATION_STATUS = 0x13;
     byte CODE_REQUEST_VOTE = 0x14;
     byte CODE_RELEASE = 0x15;
+    byte CODE_CHANGE_MEMBERSHIP = 0x16;
 
     /** Transaction id meaning "not part of a transaction", matching the log's convention. */
     long NO_TRANSACTION = 0L;
@@ -405,6 +406,44 @@ public sealed interface Command {
         @Override
         public byte code() {
             return CODE_REQUEST_VOTE;
+        }
+    }
+
+    /**
+     * Adds a broker to the cluster, or removes one.
+     *
+     * <p>Taken only by the leader, and only by a cluster that elects its own leader: a fixed-role
+     * pair has no membership to change, because which broker leads is configured rather than agreed.
+     * The change is carried out as two log records -- see the broker's {@code Membership} -- and the
+     * answer comes back when both are committed, which is later than a command usually answers and is
+     * the honest moment to report.
+     *
+     * <p>{@code host} and {@code port} say where the new broker is reached, and are what every other
+     * member will use: the address travels in the log so that adding a broker is one command on one
+     * machine rather than an edit on all of them. They are ignored when removing.
+     */
+    record ChangeMembership(boolean add, String brokerId, String host, int port)
+            implements Command {
+
+        public ChangeMembership {
+            if (brokerId == null || brokerId.isBlank()) {
+                throw new IllegalArgumentException("changeMembership needs a broker id");
+            }
+            host = host == null ? "" : host;
+        }
+
+        /** Removes a broker, which needs no address. */
+        public static ChangeMembership remove(String brokerId) {
+            return new ChangeMembership(false, brokerId, "", 0);
+        }
+
+        public static ChangeMembership add(String brokerId, String host, int port) {
+            return new ChangeMembership(true, brokerId, host, port);
+        }
+
+        @Override
+        public byte code() {
+            return CODE_CHANGE_MEMBERSHIP;
         }
     }
 

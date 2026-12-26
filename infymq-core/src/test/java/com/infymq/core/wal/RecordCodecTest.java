@@ -1,17 +1,21 @@
 package com.infymq.core.wal;
 
+import com.infymq.core.Membership;
+
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Round-trips every record type, including the awkward encodings. */
 class RecordCodecTest {
@@ -156,4 +160,75 @@ class RecordCodecTest {
 
         assertThrows(CorruptLogException.class, () -> RecordCodec.decode(bogus, 0, bogus.length));
     }
+
+    // ----------------------------------------------------------------------------------------
+    // The membership, which decides what a majority is
+    // ----------------------------------------------------------------------------------------
+
+    private static Membership.Member broker(String id, int port) {
+        return new Membership.Member(id, "10.0.0." + port % 200, port);
+    }
+
+    @Test
+    @DisplayName("a settled membership round-trips with its addresses")
+    void aSettledMembershipRoundTrips() throws IOException {
+        Membership cluster = Membership.of(List.of(
+                broker("broker-1", 7001), broker("broker-2", 7002), broker("broker-3", 7003)));
+        LogRecord.MembershipChange back = (LogRecord.MembershipChange)
+                roundTrip(new LogRecord.MembershipChange(cluster));
+        assertEquals(cluster, back.membership());
+        assertEquals(7002, back.membership().find("broker-2").port(),
+                "the address travels in the log, which is what makes add-broker one command on one "
+                        + "machine rather than an edit on all of them");
+    }
+
+    @Test
+    @DisplayName("a joint membership round-trips as two lists, not one")
+    void aJointMembershipRoundTrips() throws IOException {
+        Membership joint = Membership.of(List.of(broker("a", 7001), broker("b", 7002)))
+                .jointWith(Membership.of(List.of(
+                        broker("a", 7001), broker("b", 7002), broker("c", 7003))));
+        LogRecord.MembershipChange back = (LogRecord.MembershipChange)
+                roundTrip(new LogRecord.MembershipChange(joint));
+        assertTrue(back.membership().isJoint(),
+                "a joint configuration read back as a settled one would be a cluster that had "
+                        + "quietly stopped requiring the old majority");
+        assertEquals(joint, back.membership());
+    }
+
+    @Test
+    @DisplayName("a membership naming nobody is refused at the constructor")
+    void aMembershipNamingNobodyIsRefused() {
+        assertThrows(IllegalArgumentException.class,
+                () -> new LogRecord.MembershipChange(Membership.NONE));
+    }
+
+    @Test
+    @DisplayName("a membership record with an impossible port is a corrupt log, not a bad argument")
+    void aMembershipWithAnImpossiblePortIsCorrupt() throws IOException {
+        byte[] encoded = RecordCodec.encode(new LogRecord.MembershipChange(
+                Membership.of(List.of(broker("a", 7001)))));
+        // The record ends with the count of the list being left behind, which is zero here, so the
+        // only member's port is the four bytes before that. Zero is not a port, and a record that
+        // says it is came off a disk rather than out of a caller, so the question being answered is
+        // whether this log can be trusted.
+        for (int i = 5; i <= 8; i++) {
+            encoded[encoded.length - i] = 0;
+        }
+        CorruptLogException e = assertThrows(CorruptLogException.class,
+                () -> RecordCodec.decode(encoded, 0, encoded.length));
+        assertTrue(e.getMessage().contains("unreadable"), e.getMessage());
+    }
+
+    @Test
+    @DisplayName("a membership record claiming a negative number of members is refused")
+    void aNegativeMemberCountIsRefused() throws IOException {
+        byte[] encoded = RecordCodec.encode(new LogRecord.MembershipChange(
+                Membership.of(List.of(broker("a", 7001)))));
+        // The count is the four bytes straight after the one-byte discriminator.
+        encoded[1] = (byte) 0xFF;
+        assertThrows(CorruptLogException.class,
+                () -> RecordCodec.decode(encoded, 0, encoded.length));
+    }
+
 }

@@ -86,6 +86,13 @@ final class CommandDispatcher implements AutoCloseable {
         if (command instanceof Command.CommitTransaction commit) {
             return whenReplicated(commands.commitAsync(session, commit, applies), commit);
         }
+        // Not a disk force but a pair of them, each followed by a wait for a majority. It answers
+        // when the cluster has actually changed, which is the only answer worth giving an operator,
+        // and it holds no broker thread meanwhile -- the change runs on a thread of its own and this
+        // is the future it completes.
+        if (command instanceof Command.ChangeMembership change) {
+            return commands.changeMembership(session, change);
+        }
         return CompletableFuture.completedFuture(commands.handle(session, command));
     }
 

@@ -1,6 +1,7 @@
 package com.infymq.server;
 
 import com.infymq.core.NotLeaderException;
+import com.infymq.core.Membership;
 import com.infymq.core.QueueManager;
 import com.infymq.core.queue.Message;
 import com.infymq.core.queue.QueueConfig;
@@ -141,6 +142,13 @@ public final class CommandHandler {
                 case Command.Promote c -> promote(session, c);
                 case Command.ReplicationStatus ignored -> replicationStatus(session);
                 case Command.RequestVote c -> requestVote(session, c);
+                // Answered by changeMembership, which the dispatcher calls instead of this: the
+                // change waits for two commits and so cannot be an answer this method returns. The
+                // case is here because the switch is exhaustive over a sealed interface, and that
+                // exhaustiveness is the thing that makes adding a command to the protocol fail to
+                // compile until somebody has decided what the broker does with it.
+                case Command.ChangeMembership ignored -> new Response.Error(ErrorCode.INTERNAL_ERROR,
+                        "a membership change must be dispatched, not handled inline");
             };
         } catch (IOException | RuntimeException e) {
             // Every checked and unchecked failure these commands raise, sorted into an answer by
@@ -834,6 +842,58 @@ public final class CommandHandler {
      * they are the leader. Nothing in this broker prevents that, and the README says so plainly;
      * what this command does is make sure it takes a deliberate act by somebody with admin rights.
      */
+    /**
+     * Adds a broker to the cluster, or removes one, answering when the change is finished.
+     *
+     * <p>{@link Permission#ADMIN} on the broker itself, the same gate as promotion and for a sharper
+     * version of the same reason: this command decides what a majority is. Somebody who can add
+     * brokers can add enough of them to outvote the ones holding the data.
+     *
+     * <p>Answers a future because the change takes two commits. Every refusal that is about the
+     * cluster rather than about the caller -- not the leader, already a member, already changing --
+     * comes back as a {@link Response.Membership} with {@code succeeded} false and the membership as
+     * it stands, because an operator who asked needs to see where things are either way. An
+     * {@code Error} is reserved for the caller being wrong: no permission, or an address that cannot
+     * be a broker.
+     */
+    CompletableFuture<Response> changeMembership(Session session, Command.ChangeMembership c) {
+        try {
+            requirePermission(session, Permission.ADMIN, Protocol.BROKER_TARGET);
+        } catch (RuntimeException e) {
+            return CompletableFuture.completedFuture(refusalFor(c, e));
+        }
+        Audit.administered(session.sessionId(), session.principal(),
+                c.add() ? "add-broker" : "remove-broker", Protocol.BROKER_TARGET,
+                c.add() ? c.brokerId() + " at " + c.host() + ":" + c.port() : c.brokerId());
+
+        CompletableFuture<ReplicationService.MembershipResult> change;
+        if (c.add()) {
+            Membership.Member joining;
+            try {
+                joining = new Membership.Member(c.brokerId(), c.host(), c.port());
+            } catch (IllegalArgumentException e) {
+                return CompletableFuture.completedFuture(
+                        new Response.Error(ErrorCode.INVALID_ARGUMENT, e.getMessage()));
+            }
+            change = replication.addBroker(joining);
+        } else {
+            change = replication.removeBroker(c.brokerId());
+        }
+        return change.thenApply(result -> {
+            Membership now = manager.membership();
+            if (!result.succeeded()) {
+                Audit.refused(session.sessionId(), session.remoteAddress(),
+                        "membership change refused: " + result.detail());
+            }
+            return new Response.Membership(result.succeeded(), result.detail(),
+                    describe(now.current()), describe(now.previous()));
+        });
+    }
+
+    private static List<String> describe(List<Membership.Member> members) {
+        return members.stream().map(Membership.Member::toString).toList();
+    }
+
     private Response promote(Session session, Command.Promote c) throws IOException {
         requirePermission(session, Permission.ADMIN, Protocol.BROKER_TARGET);
         ReplicationService.PromotionResult result = replication.promote(c.force());

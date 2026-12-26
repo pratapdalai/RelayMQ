@@ -1,11 +1,14 @@
 package com.infymq.server.replication;
 
+import com.infymq.core.Membership;
 import com.infymq.protocol.Response;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -34,6 +37,22 @@ import java.util.concurrent.ConcurrentHashMap;
  * messages: the broker pins each connection to one of its threads, so a put that blocked waiting for
  * a replica could be sitting on the very thread that connection's fetches arrive on. The write was
  * replicated; the client was told it was not.
+ *
+ * <h2>A number, or a majority</h2>
+ *
+ * <p>There are two rules here and which one applies depends on how the cluster is configured. A
+ * fixed-role deployment -- a leader told it is the leader, with followers told where to find it --
+ * counts replicas: {@code minimumReplicas} of them, whoever they are, because there is no cluster
+ * list and no election for a count to have to agree with. A cluster that elects its own leader
+ * instead asks {@link Membership#isDecidedBy}, which counts <em>which</em> brokers rather than how
+ * many.
+ *
+ * <p>The difference matters only while the membership is changing, and that is exactly when it
+ * matters most. During a joint configuration a write must reach a majority of the list being left
+ * behind <em>and</em> a majority of the list being moved to, and no single number expresses that:
+ * three replicas out of five can be a majority of both lists or of neither, depending on which
+ * three. Counting would let a write be acknowledged that a successor elected under the other list
+ * had never seen.
  */
 public final class ReplicaRegistry {
 
@@ -43,6 +62,19 @@ public final class ReplicaRegistry {
 
     private final int minimumReplicas;
     private final long leaseTimeoutMillis;
+
+    /**
+     * The cluster this leader is counting against, or {@link Membership#NONE} to count by number.
+     *
+     * <p>Volatile and replaced wholesale rather than mutated: it changes when a membership record is
+     * applied, which happens on whichever thread drove that apply, and it is read on every fetch and
+     * every write by all the others. A membership is a small immutable value, so publishing a new
+     * one is a single reference write and a reader sees one configuration or the next, never half.
+     */
+    private volatile Membership membership = Membership.NONE;
+
+    /** This broker's own name, which counts towards a majority without being a replica. */
+    private volatile String leaderId = "";
 
     private final Map<String, Replica> replicas = new ConcurrentHashMap<>();
 
@@ -58,6 +90,25 @@ public final class ReplicaRegistry {
         }
         this.minimumReplicas = minimumReplicas;
         this.leaseTimeoutMillis = leaseTimeoutMillis;
+    }
+
+    /**
+     * Tells this registry which cluster it is counting against.
+     *
+     * <p>Called when a membership record takes effect, and with {@link Membership#NONE} for a
+     * deployment that has no cluster list. Any write already waiting is re-examined immediately
+     * afterwards, because a change can satisfy one: a cluster of five becoming a cluster of three
+     * lowers what a majority is, and a write that was one replica short is suddenly replicated. The
+     * alternative is a write that waits for a majority that no longer exists.
+     */
+    public void useMembership(Membership membership, String leaderId) {
+        this.membership = membership == null ? Membership.NONE : membership;
+        this.leaderId = leaderId == null ? "" : leaderId;
+        releaseSatisfiedWaiters();
+    }
+
+    public Membership membership() {
+        return membership;
     }
 
     /**
@@ -120,10 +171,35 @@ public final class ReplicaRegistry {
      * statement of the guarantee is in the README.
      */
     public boolean acceptingWrites() {
+        Membership cluster = membership;
+        if (!cluster.isEmpty()) {
+            return cluster.isDecidedBy(idsInContact());
+        }
         if (minimumReplicas == 0) {
             return true;
         }
         return inContact() >= minimumReplicas;
+    }
+
+    /**
+     * The brokers this leader has heard from within the lease, itself included.
+     *
+     * <p>Itself included because a leader is a member of its own cluster and holds everything it has
+     * written; leaving it out would make a cluster of three need both its replicas, which is not a
+     * majority of three but all of it.
+     */
+    private Set<String> idsInContact() {
+        long now = System.currentTimeMillis();
+        Set<String> ids = new LinkedHashSet<>();
+        if (!leaderId.isEmpty()) {
+            ids.add(leaderId);
+        }
+        for (Replica replica : replicas.values()) {
+            if (now - replica.lastContactMillis() <= leaseTimeoutMillis) {
+                ids.add(replica.id());
+            }
+        }
+        return ids;
     }
 
     /** How many replicas have been heard from within the lease. */
@@ -138,9 +214,40 @@ public final class ReplicaRegistry {
         return count;
     }
 
+    /**
+     * How far one replica has got, or -1 if it has never fetched.
+     *
+     * <p>Asked about a broker that is not yet a member, to decide whether it is close enough to the
+     * end of the log to be made one. The distinction between "behind" and "never seen" matters to
+     * whoever is asking: the first is a broker to wait for and the second is a broker that cannot
+     * reach this one, which is a different problem with a different fix.
+     */
+    public long positionOf(String replicaId) {
+        Replica replica = replicas.get(replicaId);
+        return replica == null ? -1 : replica.acknowledgedSequence();
+    }
+
     /** Whether enough replicas already hold everything below {@code sequence}. */
     public boolean isReplicated(long sequence) {
+        Membership cluster = membership;
+        if (!cluster.isEmpty()) {
+            return cluster.isDecidedBy(idsAtLeast(sequence));
+        }
         return minimumReplicas == 0 || replicasAtLeast(sequence) >= minimumReplicas;
+    }
+
+    /** The brokers that hold everything below {@code sequence}, this leader included. */
+    private Set<String> idsAtLeast(long sequence) {
+        Set<String> ids = new LinkedHashSet<>();
+        if (!leaderId.isEmpty()) {
+            ids.add(leaderId);
+        }
+        for (Replica replica : replicas.values()) {
+            if (replica.acknowledgedSequence() >= sequence) {
+                ids.add(replica.id());
+            }
+        }
+        return ids;
     }
 
     /**

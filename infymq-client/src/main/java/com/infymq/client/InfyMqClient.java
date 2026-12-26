@@ -840,6 +840,63 @@ public final class InfyMqClient implements AutoCloseable {
     public record Promotion(long epoch, long nextSequence) {
     }
 
+    /**
+     * Adds a broker to the cluster.
+     *
+     * <p>Sent to the leader, and only useful on a cluster that elects its own leader. The broker
+     * being added must already be running and fetching from the cluster: it is made a voter after it
+     * has caught up, never before, because a voter that holds nothing is a voter every write has to
+     * wait for.
+     *
+     * <p>This call does not return until the change is committed, which takes two rounds of
+     * agreement and can therefore take seconds. A refusal -- not the leader, already a member, a
+     * change already running -- comes back as a result with {@code succeeded} false and the current
+     * membership, not as an exception: the operator wants to see where the cluster is either way.
+     *
+     * @param host the address the <em>other brokers</em> will reach it at, which need not be the one
+     *             this client used to reach anybody
+     */
+    public ClusterChange addBroker(String brokerId, String host, int port) {
+        return clusterChange(Command.ChangeMembership.add(brokerId, host, port));
+    }
+
+    /**
+     * Removes a broker from the cluster, the leader itself included.
+     *
+     * <p>A leader asked to remove itself carries out the change and then stands down, in that order,
+     * because the change needs an authority to carry it out and giving that up first would leave it
+     * half done. Removing a broker does not stop it; it stops the others counting it.
+     */
+    public ClusterChange removeBroker(String brokerId) {
+        return clusterChange(Command.ChangeMembership.remove(brokerId));
+    }
+
+    private ClusterChange clusterChange(Command.ChangeMembership command) {
+        Response.Membership answer = expect(send(command), Response.Membership.class);
+        return new ClusterChange(answer.succeeded(), answer.detail(), answer.members(),
+                answer.membersLeaving());
+    }
+
+    /**
+     * What a membership change did, and what the cluster is now.
+     *
+     * <p>{@code membersLeaving} is empty unless the change stopped half way, in which case the
+     * cluster is in a joint configuration: correct, still serving, and needing a majority of both
+     * lists for anything. {@code detail} is written to be shown to a person as it stands.
+     */
+    public record ClusterChange(boolean succeeded, String detail, List<String> members,
+                                List<String> membersLeaving) {
+
+        public ClusterChange {
+            members = List.copyOf(members);
+            membersLeaving = List.copyOf(membersLeaving);
+        }
+
+        public boolean isJoint() {
+            return !membersLeaving.isEmpty();
+        }
+    }
+
     /** Checks the broker is answering. */
     public void ping() {
         expect(send(new Command.Ping()), Response.Pong.class);

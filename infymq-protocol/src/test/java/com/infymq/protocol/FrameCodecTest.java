@@ -371,4 +371,64 @@ class FrameCodecTest {
         assertEquals(ErrorCode.INTERNAL_ERROR, decoded.errorCode());
         assertEquals("oops", decoded.message());
     }
+
+    // ----------------------------------------------------------------------------------------
+    // Changing the cluster's membership
+    // ----------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("a membership change round-trips in both directions")
+    void aMembershipChangeRoundTrips() {
+        Command.ChangeMembership add = Command.ChangeMembership.add("broker-4", "10.0.0.4", 7999);
+        assertEquals(add, roundTrip(add));
+        Command.ChangeMembership remove = Command.ChangeMembership.remove("broker-4");
+        assertEquals(remove, roundTrip(remove));
+
+        Response.Membership settled = new Response.Membership(true, "the cluster is now three",
+                List.of("broker-1@h:1", "broker-2@h:2", "broker-3@h:3"), List.of());
+        assertEquals(settled, roundTrip(settled));
+        Response.Membership joint = new Response.Membership(false, "half way",
+                List.of("broker-1@h:1", "broker-2@h:2"), List.of("broker-1@h:1", "broker-3@h:3"));
+        assertEquals(joint, roundTrip(joint));
+        assertTrue(((Response.Membership) roundTrip(joint)).isJoint(),
+                "a joint answer read back as settled would tell an operator the change had finished");
+    }
+
+    @Test
+    @DisplayName("adding a broker with no address is refused on the wire")
+    void addingABrokerWithNoAddressIsRefused() {
+        // The decoder checks this rather than trusting the sender, because the address is what every
+        // other broker will use to reach the new member: one that arrived blank would be written
+        // into the log and shipped to brokers that then could not connect to anybody.
+        ByteBuf frame = encodedCommand(new Command.ChangeMembership(true, "broker-4", "", 0));
+        ProtocolException e = assertThrows(ProtocolException.class,
+                () -> FrameCodec.decodeCommand(frame));
+        assertTrue(e.getMessage().contains("host and port"), e.getMessage());
+    }
+
+    @Test
+    @DisplayName("removing a broker needs no address")
+    void removingABrokerNeedsNoAddress() {
+        // The other half of the same check. A removal names a broker that is already in the log with
+        // an address of its own, and asking the operator to repeat it would be asking them to get it
+        // right twice -- with the second copy ignored.
+        assertEquals(Command.ChangeMembership.remove("broker-4"),
+                roundTrip(Command.ChangeMembership.remove("broker-4")));
+    }
+
+    @Test
+    @DisplayName("a membership claiming a huge number of brokers is refused before it is allocated")
+    void anImplausibleMemberCountIsRefused() {
+        ByteBuf frame = encodedResponse(
+                new Response.Membership(true, "ok", List.of("broker-1@h:1"), List.of()));
+        // The member count is the four bytes after the correlation id, the response code, the
+        // succeeded flag and the detail string. Claim a list nobody could have sent: a decoder that
+        // trusted it would size a collection from a number off a socket.
+        int at = frame.readerIndex() + Integer.BYTES + 1 + 1 + Integer.BYTES + "ok".length();
+        frame.setInt(at, Integer.MAX_VALUE);
+        ProtocolException e = assertThrows(ProtocolException.class,
+                () -> FrameCodec.decodeResponse(frame));
+        assertTrue(e.getMessage().contains("implausible count"), e.getMessage());
+    }
+
 }
