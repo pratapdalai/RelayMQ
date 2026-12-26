@@ -178,6 +178,8 @@ class SecurityIntegrationTest {
             assertEquals(ErrorCode.NOT_CONNECTED, errorCodeOf(
                     client.send(new Command.Ack(ORDERS, 1L, Command.NO_TRANSACTION))));
             assertEquals(ErrorCode.NOT_CONNECTED,
+                    errorCodeOf(client.send(new Command.Nack(ORDERS, 1L))));
+            assertEquals(ErrorCode.NOT_CONNECTED,
                     errorCodeOf(client.send(new Command.CommitTransaction(1L))));
         }
     }

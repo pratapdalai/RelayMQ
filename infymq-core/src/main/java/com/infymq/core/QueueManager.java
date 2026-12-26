@@ -1719,6 +1719,90 @@ public final class QueueManager implements AutoCloseable {
     }
 
     /**
+     * The answer to a return, and the wait for its record, as two separate things.
+     *
+     * <p>Shaped like {@link Acknowledgement} and for the same reason: whether there was anything to
+     * return is known before the disk is involved, and a caller with bookkeeping of its own -- a
+     * session holding the lease -- must be able to act on that answer without waiting. Only the wait
+     * is deferred.
+     *
+     * @param returned false if the message was not in flight, so there was nothing to return
+     * @param durable  completes when the redelivery record is on the disk; already complete when
+     *                 there was nothing to write
+     */
+    public record Returned(boolean returned, CompletableFuture<Void> durable) {
+
+        public Returned {
+            Objects.requireNonNull(durable, "durable");
+        }
+    }
+
+    /**
+     * Returns a message a consumer reported it could not process, without holding this thread while
+     * the record is forced.
+     *
+     * <p>The last of the forcing writes to be split at the disk. What it writes is a redelivery
+     * record -- the same record a rollback writes for each message it hands back -- and what that
+     * record carries is the backout count {@code maxRedelivery} is measured against. The message
+     * goes back on the queue only once that record is down, which is the order that matters: a
+     * message redelivered with its count lost would be retried past its limit, and a poison message
+     * is exactly the one that must not be.
+     *
+     * <p>A message that has been tried too often is dead-lettered instead, and that path writes more
+     * than one record -- the acknowledgement off the source queue and the arrival on the dead letter
+     * queue share an internal transaction. They are appended together and the wait is for the
+     * commit record that closes it, so the move is still atomic: recovery can never see the message
+     * on both queues or on neither.
+     *
+     * <p>A non-persistent queue writes nothing and is applied on the calling thread.
+     *
+     * @param applyOn where the in-memory half runs once the record is durable
+     * @throws IllegalArgumentException if the queue does not exist
+     */
+    public Returned negativeAcknowledgeAsync(String queueName, long messageId, Executor applyOn)
+            throws IOException {
+        Objects.requireNonNull(applyOn, "applyOn");
+        PendingReturn planned;
+        synchronized (lock) {
+            requireOpen();
+            requireLeader("return a message");
+            MessageQueue queue = requireQueue(queueName);
+            if (queue.peekInFlight(messageId).isEmpty()) {
+                return new Returned(false, CompletableFuture.completedFuture(null));
+            }
+            planned = planReturn(queue, messageId, Message::withOneMoreRedelivery);
+            if (planned.sequence() < 0) {
+                // Nothing was written, so there is nothing to wait for and nothing to hand over.
+                //
+                // Clarity rather than correctness, and mutation testing says so: breaking this
+                // branch breaks no test, because settleWhenDurable would take its own already-durable
+                // path for a sequence of -1 (isDurable compares forcedBefore > sequence, and
+                // forcedBefore is never negative) and apply on this thread anyway. Kept because
+                // falling through would count a write in flight and finish it one line later for no
+                // reason, and because a reader should not have to know that -1 happens to be durable.
+                applyReturn(planned);
+                return new Returned(true, CompletableFuture.completedFuture(null));
+            }
+            logWritesInFlight++;
+        }
+        return new Returned(true, settleWhenDurable(planned.sequence(), () -> {
+            completeReturn(planned);
+            return (Void) null;
+        }, failure -> abortLoggedWrite(), applyOn));
+    }
+
+    /** Moves a returned message once its records are on the disk. */
+    private void completeReturn(PendingReturn planned) {
+        synchronized (lock) {
+            try {
+                applyReturn(planned);
+            } finally {
+                finishLogWrite();
+            }
+        }
+    }
+
+    /**
      * Returns a message whose consumer went away without saying anything about it.
      *
      * <p>What a server calls when a connection drops, a link is torn down, or a hold for a

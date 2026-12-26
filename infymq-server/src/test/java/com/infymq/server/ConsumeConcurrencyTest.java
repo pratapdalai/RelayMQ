@@ -4,6 +4,7 @@ import com.infymq.core.QueueManager;
 import com.infymq.core.queue.QueueConfig;
 import com.infymq.core.wal.WriteAheadLog;
 import com.infymq.protocol.Command;
+import com.infymq.protocol.ErrorCode;
 import com.infymq.protocol.Response;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -21,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -139,6 +141,87 @@ class ConsumeConcurrencyTest {
             }
             assertEquals(0, manager.queueStats(ORDERS).orElseThrow().inFlight());
             assertEquals(messages, manager.queueStats(ORDERS).orElseThrow().totalAcknowledged());
+        }
+    }
+
+    @Test
+    @DisplayName("one broker thread answers five hundred rejections pipelined down one connection")
+    void aPipelineOfRejectionsSharesItsForces() throws Exception {
+        try (TestClient client = connect("rejecter")) {
+            int messages = 500;
+            List<Long> ids = leaseAll(client, messages);
+            List<Command> commands = new ArrayList<>(messages);
+            for (long id : ids) {
+                commands.add(new Command.Nack(ORDERS, id));
+            }
+            long forcesBefore = manager.forceCount();
+
+            Map<Integer, Response> answers = exchange(client, commands);
+
+            long forces = manager.forceCount() - forcesBefore;
+            assertTrue(forces < messages / 4,
+                    "five hundred pipelined rejections on one broker thread should share their "
+                            + "forces, but this run used " + forces + " of them");
+
+            for (Response response : answers.values()) {
+                assertInstanceOf(Response.Ok.class, response, String.valueOf(response));
+            }
+            assertEquals(0, manager.queueStats(ORDERS).orElseThrow().inFlight());
+            assertEquals(messages, manager.queueStats(ORDERS).orElseThrow().depth(),
+                    "and every rejected message is back on the queue");
+        }
+    }
+
+    @Test
+    @DisplayName("rejecting a message whose queue has been deleted is refused, not dropped")
+    void aRejectionForADeletedQueueIsRefused() throws Exception {
+        // The one way the queue manager's unknown-queue refusal is reachable from here: the session
+        // still remembers the lease, so the ownership check passes, and only then does the queue
+        // turn out to be gone. It has to come back as a refusal the client can read -- a failed
+        // future would leave the client's request unanswered and its session holding a lease for a
+        // queue that no longer exists.
+        try (TestClient client = connect("deleted-queue-nack")) {
+            long id = leaseAll(client, 1).get(0);
+            manager.deleteQueue(ORDERS);
+
+            Response answer = client.send(new Command.Nack(ORDERS, id));
+
+            Response.Error error = assertInstanceOf(Response.Error.class, answer,
+                    "a rejection naming a queue that has gone must be answered: " + answer);
+            assertEquals(ErrorCode.UNKNOWN_QUEUE, error.errorCode(),
+                    "and classified, not handed back as a failed future: a future that fails reaches "
+                            + "the wire as INTERNAL_ERROR, which tells a client nothing it can act on");
+            assertFalse(error.message().contains("java.lang"),
+                    "nor should the client be shown the name of a Java class: " + error.message());
+        }
+    }
+
+    @Test
+    @DisplayName("nothing pipelined behind a rejection can undo it either")
+    void nothingPipelinedBehindARejectionCanUndoIt() throws Exception {
+        // The same window as the acknowledgement's, and the same answer. Between a rejection being
+        // forced and being applied, the queue manager still has the message in flight -- so a
+        // release pipelined behind it would pass the ownership check and hand the message back with
+        // its backout count untouched, quietly undoing the count the client had just asked for.
+        try (TestClient client = connect("late-release-nack")) {
+            long id = leaseAll(client, 1).get(0);
+
+            int nackId = client.sendWithoutWaiting(new Command.Nack(ORDERS, id));
+            int releaseId = client.sendWithoutWaiting(new Command.Release(ORDERS, id));
+
+            Map<Integer, Response> answers = new HashMap<>();
+            for (int i = 0; i < 2; i++) {
+                TestClient.Received received = client.receive();
+                answers.put(received.correlationId(), received.response());
+            }
+
+            assertInstanceOf(Response.Ok.class, answers.get(nackId), "the rejection stands");
+            assertInstanceOf(Response.Error.class, answers.get(releaseId),
+                    "and the release behind it must be refused, not allowed to undo it");
+            assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth());
+            assertEquals(1, manager.get(ORDERS).orElseThrow().redeliveryCount(),
+                    "the failed attempt is counted, which is the whole difference between a "
+                            + "rejection and a release");
         }
     }
 

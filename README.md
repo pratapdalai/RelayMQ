@@ -268,8 +268,8 @@ demand, each verified against its frame's checksum, each byte-identical.
 
 ### Writes that do not wait
 
-Four commands cost a disk force: a put, an acknowledgement, the commit of a transaction and its
-rollback. Each is
+Five commands cost a disk force: a put, an acknowledgement, a consumer's rejection, the commit of a
+transaction and its rollback. Each is
 the same three steps — append the record under the lock, force it, apply the change in memory under
 the lock again. The force is the slow one, and until milestone 17 the calling thread sat through it.
 That put a hard ceiling on the broker — a pool of sixteen threads could have sixteen writes at the
@@ -289,8 +289,8 @@ return the thread               force()
                                                            answer the client
 ```
 
-`putAsync`, `acknowledgeAsync`, `commitAsync` and `rollbackAsync` each do the first step and register
-with
+`putAsync`, `acknowledgeAsync`, `negativeAcknowledgeAsync`, `commitAsync` and `rollbackAsync` each do
+the first step and register with
 `WriteAheadLog.awaitDurable`, which calls back when a force has covered the record. Nothing about
 any of the three guarantees moves. A message becomes visible to consumers only once its record is
 durable; a message leaves memory only once the record acknowledging it is durable; and a
@@ -1247,8 +1247,8 @@ built to be given, hold the continuations in a queue they run by hand, and look 
 the transfer is taken, `writesInFlight` is 1, the queue is still empty, and **no disposition has been
 written**. Then the continuation runs and all three change together.
 
-Six writes were converted and one was not; it is named in [Known limits](#known-limits). Three
-things about the six are worth stating:
+All seven of the listener's writes are now converted — six in milestone 19 and the rejection in 21.
+Four things about them are worth stating:
 
 - **A range is answered once.** A receiver may settle fifty deliveries in one disposition, and the
   reply is one frame however many of them had to reach the disk. The waits are collected and
@@ -1258,6 +1258,13 @@ things about the six are worth stating:
   at all; an acknowledgement inside a transaction is made durable by the commit and has nothing of
   its own to wait for. Both are answered inline, on the frame's own thread, with no hand-off. The
   code asks the futures whether they are already done rather than tracking which branch it took.
+- **A rejection's record goes down before the message goes back.** A `released` outcome and a
+  `rejected` one look alike on the wire and are opposites here: a release writes nothing, and a
+  rejection writes the backout count that decides when this message is poison. Reverse the order and
+  a message redelivered after a crash has lost the attempt that failed — and the message a crash
+  redelivers is, by definition, the one that crashed the consumer. The same wait covers a rejection
+  that ends in a dead-letter move instead of a requeue: that writes three records under an internal
+  transaction, and the wait is for the commit record closing it, so the move stays all-or-nothing.
 - **A claim is filed before the wait, not in the continuation.** This is the bug the conversion
   introduced and the one the mutation testing found. A sender does not have to wait for a
   disposition before giving up a delivery tag it no longer cares about, so the frame that releases
@@ -2048,6 +2055,12 @@ batching is asserted rather than benchmarked — `theReturnsShareOneForce` puts 
 a rollback and counts **one** force — because a force count is a fact and a throughput figure on this
 laptop is a mood.
 
+A consumer's rejection has no table of its own. It is the acknowledgement's mechanism with a
+different record in it, and the figure that would be in the table is already asserted:
+`aPipelineOfRejectionsSharesItsForces` sends five hundred rejections down one connection to a broker
+with one broker thread and fails if they cost more than a hundred and twenty-five forces, where
+blocking would cost five hundred. A fourth near-identical table would say less than that sentence.
+
 The commit rows took two attempts to mean anything, and the first attempt is worth recording. Built
 the obvious way — open a transaction, put ten messages into it, commit, repeat — the table barely
 moved: 937 commits a second blocking against 1,138 at 1,024 in flight, with `PER FSYNC` stuck near
@@ -2067,7 +2080,7 @@ no flush runs at 65,000 to 110,000 puts a second through it. Breaking it up is w
 something else makes it the limit, and nothing does yet.
 
 **The write path is no longer what bounds this broker; the wire path is.** All four forcing writes
-give their thread back on the native listener, and six of the seven do on the AMQP one, so the
+give their thread back on the native listener, and so do all of the AMQP listener's, so the
 remaining limit on a client's throughput is framing, the round trip, and how many commands it is
 willing to have outstanding. A client that waits for each acknowledgement before sending the next
 gets none of this, by its own choice — see [Known limits](#known-limits).
@@ -2102,8 +2115,10 @@ column at 1.0, 8.2, 4.0, 12.3, 3.9 and 30.6. The throughput moves by a factor of
 everywhere in this file; 1.0 and 4.0 do not move, because they are the mechanism rather than the
 disk.
 
-One AMQP write still blocks, and it is listed in [Known limits](#known-limits) rather than hidden in
-this table: a `rejected` disposition forces a redelivery record on the connection's thread.
+Every forcing write on the AMQP listener now gives its thread back. The one that did not until
+milestone 21 — a `rejected` or `delivery-failed` disposition, which forces a redelivery record — is
+the subject of that milestone; what remains blocking there is the rollback a *teardown* performs, for
+a reason given in [Known limits](#known-limits).
 
 ## Using the core directly
 
@@ -2137,7 +2152,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 736 tests
+mvn test        # 750 tests
 mvn package
 ```
 
@@ -2167,7 +2182,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-736 tests, with the weight on the failure cases rather than the happy path. Every suite above
+750 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -2190,6 +2205,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `PutContinuationTest` | the put that gives its thread back, with the apply driven by hand so the window between "the producer has gone" and "the message is on the queue" can be looked at: the thread returned before the message is deliverable, nothing visible before it is durable, two thousand puts in flight from one thread, a thousand puts costing far fewer than a thousand forces, a delete made to wait for a put it must not overtake, `close` waiting for an unapplied put, a refused apply undone rather than left pinned, and -- the promise itself -- every put answered before a kill still there after it |
 | `AckContinuationTest` | the acknowledgement that gives its thread back, which runs the opposite way round from the put: a message must not leave memory *before* its record is down. The apply is driven by hand so the window can be inspected — the thread returned while the message is still held, the answer known before the disk, a lapsed lease refused on the caller's thread for no force at all, a transactional acknowledgement settled at once because its commit owns its durability, an unknown queue thrown rather than failed through the future, five hundred in flight from one thread sharing their forces, a delete made to wait and `close` made to wait, a refused apply undone — and the promise itself, an acknowledgement forced but never applied still honoured after a kill |
 | `CommitContinuationTest` | the sharpest line in the broker, crossed by a different thread: a transaction's puts and acknowledgements all take effect at the instant its commit record is durable, and never half of them. Before the apply runs the transaction looks entirely uncommitted on every queue it touched; after it, all of it is there. Plus a commit forced but unapplied replaying in full after a kill, an uncommitted one leaving nothing, a transaction with nothing logged committing on the calling thread with no force, an unknown transaction thrown rather than failed through the future, two hundred commits in flight, and `close` waiting for one that has not applied |
+| `NackContinuationTest` | the consumer's rejection, where the ordering is the easiest of the five to get backwards: what it writes is the backout count, so the message must go back on the queue only *after* that record is down -- the message a crash redelivers is, by definition, the one that crashed the consumer. The thread returned while the message is still in flight and still undeliverable, a kill in that window still returning it with the attempt counted, a lapsed lease refused on the caller's thread for no force at all, a non-persistent queue applied inline because it writes nothing, an unknown queue thrown rather than failed through the future, five hundred rejections in flight sharing their forces, `close` waiting for an unapplied one, a lease lapsing inside the window where returning twice would duplicate -- and the branch no other continuation has: a rejection past its limit dead-letters instead, which writes three records under an internal transaction, and the wait is for the commit that closes it, so the move is still visible nowhere or everywhere |
 | `RollbackContinuationTest` | the write whose force was paying for something other than its own record: the abort record needs none, because replay drops an uncommitted transaction at the end of the log, and the force is really for the redelivery records a rollback writes for the messages it hands back. So the assertions are about counting -- fifty returned messages costing **one** force between them where they used to cost fifty-one, serially -- plus the thread returned before the messages come back, puts and returns taking effect together, a transaction that wrote nothing settling inline with no force and no executor, an unknown transaction thrown rather than failed through the future, the records down before the apply so a kill still returns them with their counts advanced, the blocking path forcing before it returns, `close` waiting for an unapplied rollback, and the race the wider window created: a lease lapsing between the decision and the apply, where requeueing twice would put one message on a queue twice |
 | `AmqpContinuationTest` | the AMQP writes that give their thread back, which no client can observe: a connection driven frame by frame with its continuations held in a queue, so the window between "the transfer was taken" and "the disposition was written" can be looked at. A transfer accepted only once it is durable and two hundred of them at the disk at once; a refused transfer rejected on the spot with no wait at all; a discharge accepted only once the commit record is down; a disposition confirmed only once the acknowledgement is, and a fifty-delivery range answered with one frame rather than fifty; a release and a transactional settlement answered inline because neither forces anything of its own; a sender giving up its delivery tag *inside* the window and not being left holding a claim; accepted transfers surviving a kill; a disconnect in the window neither undoing the write nor writing to a connection that has gone — and, checked after every test, that every frame was written by the connection's own thread |
 | `AppliesAreNotStarvedTest` | the deadlock that sat in this broker for two milestones: a purge, a delete and a close each wait for every record to be applied, by blocking the thread they are on, so an apply scheduled onto that same pool waits for the thread that waits for it. Each test pipelines the wholesale operation immediately behind a write, on a broker with **one** broker thread — behind a put, a delete behind a put, behind an acknowledgement, behind a commit, a shutdown behind fifty puts, and a purge behind two hundred AMQP transfers, which is the one that says the two listeners must not share a pool. They are written to fail by hanging, because a wait that swallows interrupts cannot be broken by `@Timeout` |
@@ -2269,7 +2285,7 @@ way — against somebody else's implementation, early.
 
 What is left is no longer a feature list. The pieces of work the measurements pointed at are done:
 the paged message store in milestone 16, the put continuation in 17, the acknowledgement and commit
-continuations in 18, the AMQP listener in 19 — where the conversion turned up both a deadlock that
+continuations in 18, the rejection in 21, the AMQP listener in 19 — where the conversion turned up both a deadlock that
 had been in the broker since 17 and a lost delivery claim, neither of which any existing test could
 see — and the rollback in 20, which turned out to be a batching problem wearing a threading problem's
 clothes: its abort record never needed forcing, and the redelivery records that did were being forced
@@ -2364,13 +2380,12 @@ restart is a poor answer but it is a correct one.
   rollback, whose two rows swapped places between runs. What the rollback did gain unconditionally is
   not a threading win at all: batching its redelivery records took a transaction of ten from eleven
   serial forces down to one, on the blocking path as much as the continuation.
-- **One AMQP write still blocks, and it is named.** Six of the seven are converted: a transfer, a
-  transfer into a transaction, a discharge that commits, a discharge that rolls back, an accepted
-  disposition, and the acknowledgement behind a pre-settled delivery. The one that is not is a
-  `rejected` or `delivery-failed` disposition, which forces a redelivery record through
-  `negativeAcknowledge`. The queue manager has no continuation for that one, so it is core work
-  rather than AMQP work, and it is the path a consumer takes when it has already failed to process a
-  message — the last one worth making fast. It is commented where it sits.
+- **Housekeeping still forces once per message it reclaims.** The lapsed-lease sweep and the
+  teardown paths return messages through `abandon`, which shares the same two halves as everything
+  else but has no continuation of its own — so a sweep that reclaims fifty leases pays fifty forces,
+  one after another, on the housekeeping thread. Nothing is waiting on that thread, which is why it
+  was left; the fix is the same planning pass a rollback already does, applied across a sweep. It is
+  the last caller of the return path that pays per message.
 - **A rollback during an AMQP teardown still blocks, on purpose.** A detach, an end or a dropped
   connection rolls back whatever that session had open, and then hands back the link's deliveries —
   which are the same messages a rollback returns. Nobody is waiting for an answer on those paths, so

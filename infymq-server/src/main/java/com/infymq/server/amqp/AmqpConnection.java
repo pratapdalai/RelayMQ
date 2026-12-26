@@ -2007,7 +2007,7 @@ public final class AmqpConnection {
                 link.inFlight.remove(Long.valueOf(delivery.messageId()));
             }
             if (outcome.isAccepted()) {
-                // The one branch here that costs a force, and so the one that waits.
+                // One of the two branches here that cost a force, and so one of the two that wait.
                 return manager.acknowledgeAsync(delivery.queue(), delivery.messageId(),
                         LogRecord.AUTOCOMMIT, self).durable();
             }
@@ -2021,14 +2021,11 @@ public final class AmqpConnection {
                 // the message is retried, and a consumer that keeps saying this eventually sends it
                 // to the dead letter queue rather than looping on it forever.
                 //
-                // Still blocking: this appends a redelivery record and forces it, and the queue
-                // manager has no continuation for it, so the thread waits here. Returning an
-                // already-finished wait is not a claim that nothing was forced -- it is the truthful
-                // statement that by the time this returns there is nothing left to wait for. A
-                // rejection is the path a consumer takes when something has already gone wrong, so
-                // it is the last of these worth making fast; see the README's known limits.
-                manager.negativeAcknowledge(delivery.queue(), delivery.messageId());
-                return COMPLETED;
+                // The redelivery record is forced before the message goes back, which is the order
+                // that matters: a message redelivered with its backout count lost would be retried
+                // past its limit, and a poison message is exactly the one that must not be.
+                return manager.negativeAcknowledgeAsync(delivery.queue(), delivery.messageId(), self)
+                        .durable();
             }
             // released, or a modified that does not blame the consumer. Back on the queue with the
             // redelivery count untouched: the consumer said it did not take the message, not that

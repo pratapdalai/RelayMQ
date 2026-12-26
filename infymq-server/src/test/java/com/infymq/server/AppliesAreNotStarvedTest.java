@@ -204,6 +204,24 @@ class AppliesAreNotStarvedTest {
     }
 
     @Test
+    @DisplayName("a purge pipelined behind a rejection does not starve its apply")
+    void aPurgeBehindARejection() throws Exception {
+        try (TestClient client = connect("nack-purger")) {
+            manager.put(ORDERS, bytes("one"));
+            Response.Delivered delivered = assertInstanceOf(Response.Delivered.class,
+                    client.send(Command.Get.immediate(ORDERS)));
+
+            Map<Integer, Response> answers = exchange(client, List.of(
+                    new Command.Nack(ORDERS, delivered.messageId()),
+                    new Command.PurgeQueue(ORDERS)));
+
+            assertEquals(2, answers.size());
+            assertTrue(answers.values().stream().anyMatch(r -> r instanceof Response.Ok),
+                    "the rejection must be answered: " + answers.values());
+        }
+    }
+
+    @Test
     @DisplayName("a purge pipelined behind a commit does not starve the commit's apply")
     void aPurgeBehindACommit() throws Exception {
         try (TestClient client = connect("commit-purger")) {

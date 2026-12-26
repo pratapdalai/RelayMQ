@@ -71,7 +71,7 @@ final class CommandDispatcher implements AutoCloseable {
                 && session.isConnected()) {
             return fetchAndWait(session, fetch);
         }
-        // The three commands whose cost is a disk force rather than a lookup. Each is written
+        // The four commands whose cost is a disk force rather than a lookup. Each is written
         // without holding this thread across that force; the wait for replicas, where there is one,
         // is chained on to the answer rather than wrapped around it.
         if (command instanceof Command.Put put) {
@@ -79,6 +79,9 @@ final class CommandDispatcher implements AutoCloseable {
         }
         if (command instanceof Command.Ack ack) {
             return commands.acknowledgeAsync(session, ack, applies);
+        }
+        if (command instanceof Command.Nack nack) {
+            return commands.negativeAcknowledgeAsync(session, nack, applies);
         }
         if (command instanceof Command.CommitTransaction commit) {
             return whenReplicated(commands.commitAsync(session, commit, applies), commit);

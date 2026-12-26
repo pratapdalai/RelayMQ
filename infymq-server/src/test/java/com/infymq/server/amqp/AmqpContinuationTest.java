@@ -10,6 +10,7 @@ import com.infymq.amqp.message.AmqpMessage;
 import com.infymq.amqp.message.DeliveryState;
 import com.infymq.amqp.transport.Terminus;
 import com.infymq.amqp.message.Transactions;
+import com.infymq.amqp.transport.AmqpError;
 import com.infymq.amqp.transport.AmqpFraming;
 import com.infymq.amqp.transport.Performative;
 import com.infymq.amqp.transport.PerformativeCodec;
@@ -561,6 +562,38 @@ class AmqpContinuationTest {
         assertEquals(forcesBefore, manager.forceCount(), "and nothing was forced");
         assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth(),
                 "the message went back on the queue");
+    }
+
+    @Test
+    @DisplayName("a rejection is confirmed only once its redelivery record is durable")
+    void aRejectionWaitsForItsRedeliveryRecord() throws Exception {
+        manager.put(ORDERS, "order-1".getBytes(StandardCharsets.UTF_8));
+        attachConsumer(1);
+        long delivery = driver.all(Performative.Transfer.class).get(0).deliveryId().longValue();
+        driver.clear();
+
+        pending(new Performative.Disposition(Boolean.TRUE, UInt.of(delivery), UInt.of(delivery),
+                Boolean.FALSE, DeliveryState.rejected(
+                        AmqpError.of(AmqpError.INTERNAL_ERROR, "this consumer could not take it")),
+                null));
+
+        // Unlike a release, a rejection writes something: the backout count that decides when this
+        // message is poison. So the message goes back only once that record is down, and nothing is
+        // said to the consumer before it.
+        assertEquals(1, connection.writesInFlight(),
+                "the redelivery record is at the disk and the thread has been given back");
+        assertTrue(driver.all(Performative.Disposition.class).isEmpty(),
+                "and the rejection is not confirmed before it");
+        assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth(),
+                "the message must not be deliverable again before its count is down");
+
+        connectionThread.settle(connection);
+
+        assertEquals(1, driver.all(Performative.Disposition.class).size(),
+                "and then the rejection is confirmed");
+        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth());
+        assertEquals(1, manager.get(ORDERS).orElseThrow().redeliveryCount(),
+                "with the failed attempt counted, which is what a rejection means");
     }
 
     @Test

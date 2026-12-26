@@ -476,11 +476,63 @@ public final class CommandHandler {
     }
 
     private Response negativeAcknowledge(Session session, Command.Nack c) throws IOException {
+        Response refusal = refuseNack(session, c);
+        if (refusal != null) {
+            return refusal;
+        }
+        boolean applied = manager.negativeAcknowledge(c.queue(), c.messageId());
+        return recordNack(session, c, applied);
+    }
+
+    /**
+     * Returns a message without holding this thread while its redelivery record is forced.
+     *
+     * <p>The same shape as {@link #acknowledgeAsync}, and the same reason: a nack costs a force per
+     * message, so a consumer reporting failures one at a time held a broker thread at the disk for
+     * each one. What is written is the backout count, and the message goes back on the queue only
+     * once that is down -- a redelivery that lost its count would be retried past its limit.
+     *
+     * <p>The session's lease records move here, on the calling thread, before the wait. A
+     * {@code Release} pipelined behind a nack must not be allowed to hand back a message whose
+     * return is already on the disk, and that is only true if the lease is gone before anything
+     * waits. See {@link #acknowledgeAsync} for the rest of that argument; it is the same one.
+     *
+     * @param applyOn where the in-memory half runs once the record is on the disk
+     */
+    CompletableFuture<Response> negativeAcknowledgeAsync(Session session, Command.Nack c,
+                                                        Executor applyOn) {
+        if (!session.isConnected()) {
+            // The check handle makes, repeated because this command no longer goes through handle.
+            return CompletableFuture.completedFuture(new Response.Error(ErrorCode.NOT_CONNECTED,
+                    "send Connect before any other command"));
+        }
+        try {
+            Response refusal = refuseNack(session, c);
+            if (refusal != null) {
+                return CompletableFuture.completedFuture(refusal);
+            }
+            QueueManager.Returned returned =
+                    manager.negativeAcknowledgeAsync(c.queue(), c.messageId(), applyOn);
+            Response recorded = recordNack(session, c, returned.returned());
+            return returned.durable().handle((ignored, failure) -> failure == null
+                    ? recorded
+                    : refusalFor(c, unwrap(failure)));
+        } catch (IOException | RuntimeException e) {
+            return CompletableFuture.completedFuture(refusalFor(c, e));
+        }
+    }
+
+    /** What a nack must satisfy before anything is written, or null if it may go ahead. */
+    private Response refuseNack(Session session, Command.Nack c) {
         requirePermission(session, Permission.CONSUME, c.queue());
         if (!session.holdsLease(c.queue(), c.messageId())) {
             return notYourLease(c.queue(), c.messageId());
         }
-        boolean applied = manager.negativeAcknowledge(c.queue(), c.messageId());
+        return null;
+    }
+
+    /** Gives up the session's lease and says what the return decided. Shared by both paths. */
+    private Response recordNack(Session session, Command.Nack c, boolean applied) {
         session.removeLease(c.queue(), c.messageId());
         if (!applied) {
             return new Response.Error(ErrorCode.LEASE_LAPSED,
