@@ -533,6 +533,34 @@ class AmqpConsumerRecoveryTest {
     }
 
     @Test
+    @DisplayName("a suspension released for good costs one force, not one per delivery")
+    void releasingASuspensionForcesOnce() throws IOException {
+        // The other way a hold ends, and the same batch: twenty deliveries kept for a link, then a
+        // closing detach under that link's name saying nobody will ever ask for them. The broker's
+        // own sweep, when a hold simply runs out, calls the same method -- which is why there is one
+        // method and one test rather than two of each.
+        for (int i = 0; i < 20; i++) {
+            put("order-" + i);
+        }
+        consume(20);
+        AmqpConnection first = connection;
+        assertEquals(20, delivered().size(), "a prefetch of twenty, all of it out");
+
+        connect(CONTAINER);
+        attach(heldSource(null));
+        first.onDisconnect();
+        assertEquals(20, manager.heldDeliveryCount(), "all twenty are being kept for the link");
+        long forcesBefore = manager.forceCount();
+
+        detach(true);
+
+        assertEquals(1, manager.forceCount() - forcesBefore,
+                "twenty redelivery records, one force");
+        assertEquals(0, manager.heldDeliveryCount(), "nothing is kept for a link that is gone");
+        assertEquals(20, depth(), "and every message is back where another consumer can have it");
+    }
+
+    @Test
     @DisplayName("the hold the broker granted is echoed back, not the one that was asked for")
     void theGrantedHoldIsEchoedBack() throws IOException {
         attach(heldSource(UInt.of(30)));
@@ -695,6 +723,35 @@ class AmqpConsumerRecoveryTest {
         // goes back like one -- not held again, because nothing on this connection ever sent it.
         assertEquals(0, manager.heldDeliveryCount());
         assertEquals(1, depth(), "a message nobody is working on belongs on the queue");
+    }
+
+    @Test
+    @DisplayName("a link suspending mid-resend keeps what it sent and gives back what it did not")
+    void suspendingMidResendReturnsWhatWasNeverSent() throws IOException {
+        // The case with one foot in each half of a link's state, and nothing covered it: a
+        // reattached consumer is handed three deliveries back, credit arrives for one of them, and
+        // then the connection goes again. The one that went out is in flight and may be held for
+        // another attach; the two that never left are the broker's again, and if they are not put
+        // back they sit in flight with nobody holding them until their leases lapse.
+        put("order-1");
+        put("order-2");
+        put("order-3");
+        consume(10);
+        assertEquals(3, delivered().size());
+        connection.onDisconnect();
+        assertEquals(3, manager.heldDeliveryCount(), "all three are being kept for the link");
+
+        connect(CONTAINER);
+        attach(heldSource(null));
+        assertEquals(3, attachEcho().unsettled().size(), "and all three are offered back");
+        grant(1);
+        assertEquals(1, delivered().size(), "credit for one, so one goes out");
+        connection.onDisconnect();
+
+        assertEquals(1, manager.heldDeliveryCount(),
+                "only the resent delivery is being held for a link that may come back");
+        assertEquals(2, depth(), "the two that were never resent belong on the queue");
+        assertEquals(1, inFlight(), "and nothing else is in flight");
     }
 
     @Test

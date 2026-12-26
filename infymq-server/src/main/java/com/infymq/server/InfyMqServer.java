@@ -324,15 +324,10 @@ public final class InfyMqServer implements AutoCloseable {
         }
         LOG.fine(() -> "gave up holding " + expired.size()
                 + " delivery/deliveries for links that did not come back");
-        for (AmqpLinkRegistry.HeldDelivery delivery : expired) {
-            try {
-                // The consumer never came back and never said anything, which is an abandonment
-                // rather than a failure: see QueueManager.abandon.
-                manager.abandon(delivery.queue(), delivery.messageId());
-            } catch (IOException | RuntimeException e) {
-                LOG.log(Level.FINE, "could not return held message " + delivery.messageId(), e);
-            }
-        }
+        // The consumer never came back and never said anything, which is an abandonment rather
+        // than a failure: see QueueManager.abandonAll. The same call a closing detach makes, so
+        // that a hold ending has one implementation however it ends.
+        AmqpConnection.releaseHeld(manager, expired);
     }
 
     private void runHousekeeping() {

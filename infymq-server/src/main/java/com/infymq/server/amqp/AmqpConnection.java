@@ -1159,7 +1159,7 @@ public final class AmqpConnection {
                 // Nothing of this link survives, so nothing may be kept for it. AMQP's own rule,
                 // and the one that bounds the holding: a client that says it will never resume
                 // cannot leave messages nobody else can have.
-                releaseHeld(suspendedLinks.forget(
+                releaseHeld(manager, suspendedLinks.forget(
                         new AmqpLinkRegistry.LinkId(containerId, link.name)));
             }
             link.releaseEverything(!closedForGood);
@@ -2210,21 +2210,25 @@ public final class AmqpConnection {
                 partial.release();
                 partial = null;
             }
+            List<Long> going = new ArrayList<>(toResume.size() + inFlight.size());
             for (Resumed pending : toResume) {
                 // Handed back at attach and never resent, because credit ran out or the connection
                 // went again. It is an ordinary in-flight message now and goes back like one.
-                returnToQueue(pending.message().id());
+                going.add(pending.message().id());
             }
             toResume.clear();
 
             if (mayHold && resumable && !inFlight.isEmpty()) {
+                // The resumed ones still go back -- suspending keeps the in-flight deliveries, and
+                // these are no longer among them. Two batches rather than one, because the two
+                // halves of this link's state are going to different places.
+                returnToQueue(going);
                 suspend();
                 return;
             }
-            for (Long messageId : inFlight.keySet()) {
-                returnToQueue(messageId);
-            }
+            going.addAll(inFlight.keySet());
             inFlight.clear();
+            returnToQueue(going);
         }
 
         /**
@@ -2251,19 +2255,26 @@ public final class AmqpConnection {
             LOG.fine(() -> "link '" + name + "' of container '" + containerId + "' suspended, "
                     + held.size() + " delivery/deliveries kept for " + hold.toSeconds() + "s");
             // Anything a previous suspension of this same link was holding is now unreachable.
-            releaseHeld(suspendedLinks.suspend(new AmqpLinkRegistry.LinkId(containerId, name),
-                    held, hold, System.currentTimeMillis()));
+            releaseHeld(manager, suspendedLinks.suspend(
+                    new AmqpLinkRegistry.LinkId(containerId, name), held, hold,
+                    System.currentTimeMillis()));
         }
 
-        private void returnToQueue(long messageId) {
+        /** Hands this link's deliveries back in one batch, which is one force for all of them. */
+        private void returnToQueue(List<Long> messageIds) {
+            if (messageIds.isEmpty()) {
+                return;
+            }
             try {
-                // Abandoned rather than rejected: this consumer never said anything about the
-                // message. Its connection went, or its link did, and a client with a large prefetch
+                // Abandoned rather than rejected: this consumer never said anything about these
+                // messages. Its connection went, or its link did, and a client with a large prefetch
                 // loses messages it had not looked at along with the one it was working on.
-                manager.abandon(queue, messageId);
+                manager.abandonAll(messageIds.stream()
+                        .map(id -> new QueueManager.Abandonment(queue, id))
+                        .toList());
             } catch (IOException | RuntimeException e) {
-                LOG.log(Level.FINE, "could not return message " + messageId
-                        + " on link '" + name + "'", e);
+                LOG.log(Level.FINE, "could not return " + messageIds.size()
+                        + " message(s) on link '" + name + "'", e);
             }
         }
     }
@@ -2283,14 +2294,26 @@ public final class AmqpConnection {
     private record Resumed(Binary tag, Message message) {
     }
 
-    /** Puts back messages that were being held for a link nothing can resume any more. */
-    private void releaseHeld(List<AmqpLinkRegistry.HeldDelivery> held) {
-        for (AmqpLinkRegistry.HeldDelivery delivery : held) {
-            try {
-                manager.abandon(delivery.queue(), delivery.messageId());
-            } catch (IOException | RuntimeException e) {
-                LOG.log(Level.FINE, "could not return held message " + delivery.messageId(), e);
-            }
+    /**
+     * Puts back messages that were being held for a link nothing can resume any more.
+     *
+     * <p>Static and shared because a hold ends without its link coming back in two different
+     * places: a closing detach says it never will, which this class sees, and the hold simply runs
+     * out, which the broker's own sweep sees. Both hand back the same thing and must hand it back
+     * the same way -- as one batch, for one force. They were two loops in two classes, which is two
+     * chances to drift back to one force per message and two tests to write; now there is one of
+     * each.
+     */
+    public static void releaseHeld(QueueManager manager, List<AmqpLinkRegistry.HeldDelivery> held) {
+        if (held.isEmpty()) {
+            return;
+        }
+        try {
+            manager.abandonAll(held.stream()
+                    .map(d -> new QueueManager.Abandonment(d.queue(), d.messageId()))
+                    .toList());
+        } catch (IOException | RuntimeException e) {
+            LOG.log(Level.FINE, "could not return " + held.size() + " held message(s)", e);
         }
     }
 

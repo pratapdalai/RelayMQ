@@ -20,11 +20,13 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * Acknowledgements and commits in flight at once, against a broker with almost no threads.
@@ -111,6 +113,42 @@ class ConsumeConcurrencyTest {
             ids.add(delivered.messageId());
         }
         return ids;
+    }
+
+    private static void awaitTrue(String what, BooleanSupplier condition) throws InterruptedException {
+        long deadline = System.nanoTime() + 10_000_000_000L;
+        while (System.nanoTime() < deadline) {
+            if (condition.getAsBoolean()) {
+                return;
+            }
+            Thread.sleep(20);
+        }
+        fail("timed out waiting for " + what);
+    }
+
+    @Test
+    @DisplayName("a consumer dropping its socket hands back two hundred leases for one force")
+    void aDepartingConsumerSharesOneForce() throws Exception {
+        // The disconnect is the batch's real caller, and the only one that can be driven from
+        // outside the broker. A client holds as many messages as its prefetch allows, so the size
+        // of a teardown is a client's decision, not the broker's -- and every one of those returns
+        // used to append its record and force it on the spot, under the queue manager's lock, with
+        // this broker's one thread and everything behind it waiting.
+        int messages = 200;
+        long forcesBefore;
+        try (TestClient client = connect("consumer")) {
+            leaseAll(client, messages);
+            assertEquals(messages, manager.queueStats(ORDERS).orElseThrow().inFlight(),
+                    "the client is holding every message before it goes");
+            forcesBefore = manager.forceCount();
+        }
+
+        awaitTrue("the departed consumer's messages to come back",
+                () -> manager.queueStats(ORDERS).orElseThrow().depth() == messages);
+        assertEquals(1, manager.forceCount() - forcesBefore,
+                "two hundred redelivery records, one force");
+        assertEquals(0, manager.queueStats(ORDERS).orElseThrow().inFlight(),
+                "and nothing is still in flight for a connection that has gone");
     }
 
     @Test

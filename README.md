@@ -366,6 +366,28 @@ directly rather than inferring it from a throughput figure, which milestone 20 s
 carry a batching claim. What it buys is that a broker with many queues of short-lived messages stops
 spending its housekeeping tick in `fsync` while holding each queue's lock in turn.
 
+The teardown paths are the same messages from the other end, and they are the worse half. A sweep
+reclaims the leases of a consumer that went away quietly; a teardown is the broker *noticing* — a
+dropped socket, a detached link, a hold running out — and handing back everything that consumer was
+holding at once. How much that is, is the client's decision and not the broker's: a consumer holds
+as many messages as its prefetch allows, and Qpid's JMS client asks for a thousand by default. One
+record and one force per message made a client's disconnect into a thousand sequential `fsync`s,
+taken under the queue manager's lock with every other operation on the broker waiting behind them.
+So `abandonAll` takes the whole set, plans it, forces once and applies it, and the four callers that
+used to loop — a native session disconnecting, an AMQP link releasing, a closing detach giving up a
+suspension, and the sweep of holds that ran out — each hand it one batch.
+
+It takes the set rather than returning them one at a time for a reason beyond the force count, and
+it is the one thing that makes the batch more than a loop with the `fsync` hoisted out of it. A
+teardown hands back deliveries the broker may no longer have: a queue deleted under a leaseholder,
+or a lease that lapsed a moment before the socket dropped. Each of those used to be one caught
+exception per message, logged and stepped over. Inside a batch, letting one through would throw away
+every other message in the same teardown — so `abandonAll` skips what it cannot find and says how
+many it actually handed back, and it is the only method in the queue manager that does not refuse
+what it was asked about. What it still cannot survive is an unwritable log, and there the order of
+the two halves is the whole guarantee: the records are appended and forced before any queue moves,
+so a force that throws leaves the broker exactly as it found it.
+
 A fifth thing applies only to the two writes a *session* has bookkeeping for:
 
 - **The session's records move before the wait, not in the continuation.** An acknowledgement takes
@@ -2168,7 +2190,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 759 tests
+mvn test        # 773 tests
 mvn package
 ```
 
@@ -2198,7 +2220,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-759 tests, with the weight on the failure cases rather than the happy path. Every suite above
+773 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -2224,6 +2246,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `NackContinuationTest` | the consumer's rejection, where the ordering is the easiest of the five to get backwards: what it writes is the backout count, so the message must go back on the queue only *after* that record is down -- the message a crash redelivers is, by definition, the one that crashed the consumer. The thread returned while the message is still in flight and still undeliverable, a kill in that window still returning it with the attempt counted, a lapsed lease refused on the caller's thread for no force at all, a non-persistent queue applied inline because it writes nothing, an unknown queue thrown rather than failed through the future, five hundred rejections in flight sharing their forces, `close` waiting for an unapplied one, a lease lapsing inside the window where returning twice would duplicate -- and the branch no other continuation has: a rejection past its limit dead-letters instead, which writes three records under an internal transaction, and the wait is for the commit that closes it, so the move is still visible nowhere or everywhere |
 | `RollbackContinuationTest` | the write whose force was paying for something other than its own record: the abort record needs none, because replay drops an uncommitted transaction at the end of the log, and the force is really for the redelivery records a rollback writes for the messages it hands back. So the assertions are about counting -- fifty returned messages costing **one** force between them where they used to cost fifty-one, serially -- plus the thread returned before the messages come back, puts and returns taking effect together, a transaction that wrote nothing settling inline with no force and no executor, an unknown transaction thrown rather than failed through the future, the records down before the apply so a kill still returns them with their counts advanced, the blocking path forcing before it returns, `close` waiting for an unapplied rollback, and the race the wider window created: a lease lapsing between the decision and the apply, where requeueing twice would put one message on a queue twice |
 | `SweepBatchingTest` | the housekeeping tick, where the assertions are force counts because there is nothing else to measure: expiries and lapsed leases on one queue sharing a force, ten queues sharing a force, a sweep that found nothing forcing nothing, the sweep `get` does costing one force rather than two, a non-persistent queue writing nothing at all, a sweep whose returns dead-letter still batching, and the two that are not about batching -- the abandonment counts down before the messages come back, so a kill in the window cannot lose them, and an expired message's pin released with it, without which a queue of short-lived messages grows a log it can never prune while reporting a depth of zero |
+| `AbandonBatchingTest` | the other end of the same path: everything a departing consumer was holding, handed back together. Fifty deliveries for one force and fifty across ten queues for one force, because one client consumes from whatever queues it likes; the abandonment counts on the disk before the messages are visible again, so a kill cannot hand back work with the attempt uncounted; an abandonment counted as an abandonment and not a backout, however many arrive at once; a non-persistent queue writing nothing; an empty batch asking the log for nothing and -- the one deliberate hole in this class's deny-by-default manners -- not being refused by a follower either, because a client disconnecting from a replica holds nothing and must not raise on its way out. Then the two that make it a batch rather than a loop: a delivery whose queue was deleted, and a lease that lapsed first, each skipped rather than costing the other forty-nine |
 | `AmqpContinuationTest` | the AMQP writes that give their thread back, which no client can observe: a connection driven frame by frame with its continuations held in a queue, so the window between "the transfer was taken" and "the disposition was written" can be looked at. A transfer accepted only once it is durable and two hundred of them at the disk at once; a refused transfer rejected on the spot with no wait at all; a discharge accepted only once the commit record is down; a disposition confirmed only once the acknowledgement is, and a fifty-delivery range answered with one frame rather than fifty; a release and a transactional settlement answered inline because neither forces anything of its own; a sender giving up its delivery tag *inside* the window and not being left holding a claim; accepted transfers surviving a kill; a disconnect in the window neither undoing the write nor writing to a connection that has gone — and, checked after every test, that every frame was written by the connection's own thread |
 | `AppliesAreNotStarvedTest` | the deadlock that sat in this broker for two milestones: a purge, a delete and a close each wait for every record to be applied, by blocking the thread they are on, so an apply scheduled onto that same pool waits for the thread that waits for it. Each test pipelines the wholesale operation immediately behind a write, on a broker with **one** broker thread — behind a put, a delete behind a put, behind an acknowledgement, behind a commit, a shutdown behind fifty puts, and a purge behind two hundred AMQP transfers, which is the one that says the two listeners must not share a pool. They are written to fail by hanging, because a wait that swallows interrupts cannot be broken by `@Timeout` |
 | `ConsumeConcurrencyTest` | the consuming half of `PutConcurrencyTest`, over a socket against a broker with **one** broker thread: five hundred pipelined acknowledgements and two hundred pipelined commits sharing their forces — asserted on the force count, because blocking would cost one each — work answered from behind a batch, and the two windows that decide where a session's bookkeeping happens: a `Release` pipelined behind an acknowledgement refused rather than allowed to undo it, and a `Put` pipelined behind a commit refused rather than allowed to join it |
@@ -2397,13 +2420,16 @@ restart is a poor answer but it is a correct one.
   rollback, whose two rows swapped places between runs. What the rollback did gain unconditionally is
   not a threading win at all: batching its redelivery records took a transaction of ten from eleven
   serial forces down to one, on the blocking path as much as the continuation.
-- **The teardown paths still force once per message they hand back.** The housekeeping sweep no
-  longer does — it plans every queue and forces once — but `abandon`, which a detach, an end or a
-  dropped connection calls to give the link's deliveries back, still writes and forces one record per
-  message. A session holding fifty leases therefore pays fifty serial forces as it goes away. Nobody
-  is waiting for an answer on a teardown, which is why it was left, and the fix is the planning pass
-  the sweep and the rollback already have; it is also the path a client cannot reach, so its cost
-  shows up as a slow disconnect rather than as latency anyone measures.
+- **Nothing tests that the broker's sweep of expired holds hands anything back.** A suspended AMQP
+  link whose hold runs out is given up by `InfyMqServer.sweepSuspendedLinks`, and mutation testing
+  says no test anywhere notices if that call hands back nothing at all: making a hold run out inside
+  a test needs the suspension's clock, and both the registry and the sweep read
+  `System.currentTimeMillis()` directly rather than the clock the queue manager was given. So the
+  path is reasoned about rather than asserted. Two things make it less bad than it sounds, and
+  neither makes it fine: the hold's deliveries are reclaimed anyway when their leases lapse, a
+  minute or so later, and the one line of it that could be got at — how the messages are handed back
+  — is now literally the same method a closing detach calls, which `AmqpConsumerRecoveryTest` does
+  cover. The fix is to thread the broker's clock through the link registry.
 - **A rollback during an AMQP teardown still blocks, on purpose.** A detach, an end or a dropped
   connection rolls back whatever that session had open, and then hands back the link's deliveries —
   which are the same messages a rollback returns. Nobody is waiting for an answer on those paths, so

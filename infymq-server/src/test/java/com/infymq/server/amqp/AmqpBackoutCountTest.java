@@ -242,6 +242,27 @@ class AmqpBackoutCountTest {
     }
 
     @Test
+    @DisplayName("a lost prefetch comes back for one force, not one per delivery")
+    void aLostPrefetchComesBackForOneForce() throws IOException {
+        // The same case again, counting what it costs rather than what it counts. Each of these
+        // returns writes a record carrying the abandonment count, and each used to force it on the
+        // spot -- so the broker answered a dropped socket with one fsync per message the client had
+        // asked for, in a loop, holding the queue manager's lock throughout.
+        for (int i = 0; i < 20; i++) {
+            put("order-" + i);
+        }
+        grant(20);
+        assertEquals(20, driver.transfers.size());
+        long forcesBefore = manager.forceCount();
+
+        connection.onDisconnect();
+
+        assertEquals(1, manager.forceCount() - forcesBefore,
+                "twenty redelivery records, one force");
+        assertEquals(20, depth(), "and every message is back");
+    }
+
+    @Test
     @DisplayName("reconnecting many times does not dead-letter an untouched message")
     void repeatedReconnectionDoesNotDeadLetterUntouchedWork() throws IOException {
         put("never-looked-at");

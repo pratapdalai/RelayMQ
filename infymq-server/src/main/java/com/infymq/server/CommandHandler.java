@@ -976,16 +976,19 @@ public final class CommandHandler {
                         + " for departing session " + session.sessionId(), e);
             }
         }
-        for (Session.Lease lease : session.leases()) {
-            try {
-                // Abandoned, not rejected. This client said nothing about these messages -- its
-                // socket went -- and the broker does not know whether it had even looked at them.
-                manager.abandon(lease.queue(), lease.messageId());
-            } catch (IOException | RuntimeException e) {
-                LOG.log(Level.WARNING, "could not return message " + lease.messageId()
-                        + " on " + lease.queue() + " from departing session "
-                        + session.sessionId() + "; its lease will lapse instead", e);
-            }
+        // Abandoned, not rejected. This client said nothing about these messages -- its socket
+        // went -- and the broker does not know whether it had even looked at them. All of them in
+        // one call, because a session's prefetch decides how many there are: a consumer holding a
+        // thousand used to make its own disconnect into a thousand serial forces.
+        List<QueueManager.Abandonment> held = session.leases().stream()
+                .map(lease -> new QueueManager.Abandonment(lease.queue(), lease.messageId()))
+                .toList();
+        try {
+            manager.abandonAll(held);
+        } catch (IOException | RuntimeException e) {
+            LOG.log(Level.WARNING, "could not return " + held.size()
+                    + " message(s) from departing session " + session.sessionId()
+                    + "; their leases will lapse instead", e);
         }
         LOG.info(() -> "session " + session.sessionId() + " (" + session.clientId() + ") disconnected");
     }

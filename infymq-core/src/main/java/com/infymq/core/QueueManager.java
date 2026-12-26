@@ -18,6 +18,7 @@ import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -1802,25 +1803,90 @@ public final class QueueManager implements AutoCloseable {
     }
 
     /**
-     * Returns a message whose consumer went away without saying anything about it.
+     * One delivery a departing consumer was holding, named so a batch of them can be handed back.
+     *
+     * <p>A queue name per delivery rather than per batch because the callers do not have them
+     * grouped: a session's leases, or a connection's, span whatever queues that client was
+     * consuming from, and making the caller group them would only move this loop somewhere less
+     * careful.
+     */
+    public record Abandonment(String queue, long messageId) {
+
+        public Abandonment {
+            Objects.requireNonNull(queue, "queue");
+        }
+    }
+
+    /**
+     * Returns messages whose consumer went away without saying anything about them.
      *
      * <p>What a server calls when a connection drops, a link is torn down, or a hold for a
-     * reattaching link runs out. The message goes back for another attempt and its abandonment
-     * count advances, but its backout count does not -- nobody reported a failure, and the broker
-     * must not invent one on their behalf. See {@link #returnAbandoned}.
+     * reattaching link runs out. Each message goes back for another attempt and its abandonment
+     * count advances, but its backout count does not, and the distinction is the whole reason this
+     * is not {@code negativeAcknowledge}: the broker does not know the same thing in the two cases.
+     * A rejection is a consumer reporting a failure; a dropped connection is the broker hearing
+     * nothing, and it cannot tell a delivery that failed from one that was never looked at. A
+     * consumer with a thousand-message prefetch loses its whole buffer when its socket drops, and
+     * counting those as a thousand failed attempts would dead-letter work nobody had touched --
+     * which is exactly what this broker used to do. Not free either, though: an abandonment is
+     * still counted, against a much larger limit, because a consumer that crashes on the same
+     * message every time it starts would otherwise keep its queue stopped for good.
      *
-     * @return false if the message was not in flight, so there was nothing to return
+     * <p>Takes the whole set because every caller has one. A client holds as many messages as its
+     * prefetch allows, and when its socket goes they all come back at the same instant; handing
+     * them back one at a time appended a record and forced it per message, serially, under this
+     * class's lock. A consumer with a thousand-message prefetch therefore made its own disconnect
+     * into a thousand sequential {@code fsync}s with the whole broker queued behind them -- the
+     * same shape of problem the housekeeping sweep had, from the other end of the same path. The
+     * records are now appended together, forced once, and applied together.
+     *
+     * <p>Unlike most of this class it does not refuse what it cannot find. A delivery whose queue
+     * has been deleted, or whose lease lapsed just before this ran, is skipped rather than thrown
+     * over, because the callers are teardown paths with nothing to tell and nobody to tell it to:
+     * every one of them used to catch exactly those two cases per message and log them at
+     * {@code FINE}. What they could not do is survive an unwritable log, and that they still
+     * cannot -- an {@link IOException} here means the whole batch is undecided and in memory
+     * nothing has moved.
+     *
+     * @return how many messages were actually handed back, which is at most the number asked for
      */
-    public boolean abandon(String queueName, long messageId) throws IOException {
+    public int abandonAll(Collection<Abandonment> deliveries) throws IOException {
+        if (deliveries.isEmpty()) {
+            return 0;
+        }
         synchronized (lock) {
             requireOpen();
-            requireLeader("return a message");
-            MessageQueue queue = requireQueue(queueName);
-            if (queue.peekInFlight(messageId).isEmpty()) {
-                return false;
+            requireLeader("return messages");
+
+            List<PendingReturn> planned = new ArrayList<>(deliveries.size());
+            boolean logged = false;
+            for (Abandonment delivery : deliveries) {
+                MessageQueue queue = queues.get(delivery.queue());
+                if (queue == null || queue.peekInFlight(delivery.messageId()).isEmpty()) {
+                    continue;
+                }
+                PendingReturn one =
+                        planReturn(queue, delivery.messageId(), Message::withOneMoreAbandonment);
+                planned.add(one);
+                logged |= one.sequence() >= 0;
             }
-            returnAbandoned(queue, messageId);
-            return true;
+            // Two mutations survive here and both are recorded rather than chased. Hard-coding the
+            // flag to true breaks no test, because syncThrough returns without touching the disk
+            // when everything is already forced -- so the flag saves a call and not a force, and it
+            // is kept for the same reason it is kept in planSweep: a teardown on non-persistent
+            // queues should not be asking the log for anything. Moving the apply up into the
+            // planning loop breaks no test either, because this method holds the lock across both
+            // halves, so no other thread can see the half-applied state and a crash in the window
+            // takes the whole process with it. The one divergence is the one the javadoc claims: if
+            // the force throws, the order below is what leaves the queues as they were. Provoking
+            // that needs a log that fails on demand, which this broker has no way to build.
+            if (logged) {
+                log.sync();
+            }
+            for (PendingReturn one : planned) {
+                applyReturn(one);
+            }
+            return planned.size();
         }
     }
 
@@ -2374,24 +2440,6 @@ public final class QueueManager implements AutoCloseable {
      */
     private void returnForRedelivery(MessageQueue queue, long messageId) throws IOException {
         returnToQueue(queue, messageId, Message::withOneMoreRedelivery);
-    }
-
-    /**
-     * Puts a message back because the consumer holding it went away without saying anything.
-     *
-     * <p>Separate from {@link #returnForRedelivery} because the broker does not know the same thing
-     * in the two cases. A rejection is a consumer reporting a failure; a dropped connection or a
-     * lapsed lease is the broker hearing nothing, and it cannot tell a delivery that failed from one
-     * that was never looked at. A consumer with a thousand-message prefetch loses its whole buffer
-     * when its socket drops, and counting those as a thousand failed attempts would dead-letter work
-     * nobody had touched -- which is exactly what this broker used to do.
-     *
-     * <p>Not free, though: it is still counted, against a much larger limit, because a consumer that
-     * crashes on the same message every time it starts would otherwise keep its queue stopped for
-     * good.
-     */
-    private void returnAbandoned(MessageQueue queue, long messageId) throws IOException {
-        returnToQueue(queue, messageId, Message::withOneMoreAbandonment);
     }
 
     /**

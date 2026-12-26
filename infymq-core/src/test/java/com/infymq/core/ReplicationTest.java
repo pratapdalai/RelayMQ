@@ -152,6 +152,14 @@ class ReplicationTest {
                     () -> follower.defineQueue(QueueConfig.persistent("OTHER")));
             assertThrows(NotLeaderException.class, () -> follower.purgeQueue(ORDERS));
             assertThrows(NotLeaderException.class, follower::pruneLog);
+            assertThrows(NotLeaderException.class,
+                    () -> follower.abandonAll(List.of(new QueueManager.Abandonment(ORDERS, 1))));
+
+            // The one exception, and it is deliberate: handing back nothing is not a write. A
+            // client disconnecting from a replica holds no leases -- it was never given any -- and
+            // the broker's teardown path must not raise on its way out for a batch that is empty.
+            assertEquals(0, follower.abandonAll(List.of()),
+                    "a teardown with nothing to hand back is not an operation at all");
 
             // Statistics are served: an operator has to be able to ask a replica how it is doing.
             assertEquals(1, follower.queueStats(ORDERS).orElseThrow().depth());
