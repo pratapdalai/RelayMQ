@@ -1828,6 +1828,23 @@ fetching from the candidate it voted for, and if that candidate lost, the refusa
 discovery falls out of the two paths that already existed, rather than being a third one that can be
 missed or arrive late.
 
+**But a belief about the leadership is a hint, not a fact.** Discovery costing nothing is what lets a
+follower prefer the broker it last believed led over every other peer, and the rotation through those
+peers only happens while no name is written down. So a preference that never expires is a trap, and
+two shapes of it were found here by reading the code after a flaky test sent me through it. In the
+first, the believed leader cannot be reached at all: the follower asks a dead port, every connect
+fails, its contact clock lapses, it stands for an election the live leader refuses, it backs off, and
+it asks the same dead port again. It never asks anybody who could tell it the truth -- and the leader
+it stopped answering, left with no replica in contact, stands itself down after twice the election
+timeout. One follower looking the wrong way costs a working cluster its leadership, and the test that
+reproduces it shows exactly that: the stranded follower ends up leading epoch 3. In the second, a
+`NOT_LEADER` refusal names *the refusing broker itself*, which is not a lie -- replay takes `leaderId`
+from the `EpochBegin` record, so an ex-leader that is restarted comes up as a follower still naming
+itself until it has fetched from somebody. Believing that answer sends the follower straight back to
+the broker that just turned it away, which answers the same way, for ever, with neither able to break
+the loop because each is reporting the truth as it holds it. Both clear the name instead. Being wrong
+about that costs one round trip, to a peer that refuses with the right name.
+
 **Which is what sets the election timeout.** Because nothing is pushed, a follower learns of a new
 leader only by fetching from it, so the timeout has to cover a fetch cycle, an election, and whatever
 the machine is doing besides — and the cost of getting it wrong is not a stall but a second election.
@@ -2206,7 +2223,7 @@ core like this skips the protocol entirely; most applications want `infymq-clien
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 777 tests
+mvn test        # 783 tests
 mvn package
 ```
 
@@ -2236,7 +2253,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-777 tests, with the weight on the failure cases rather than the happy path. Every suite above
+783 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -2244,7 +2261,7 @@ written to agree with. Two suites go further and run somebody else's client agai
 
 ### What the flaky election suite turned out to be
 
-`ClusterElectionTest` failed about one run in twelve for three milestones, a different one of its ten
+`ClusterElectionTest` failed about one run in twelve for three milestones, a different one of its
 tests each time, and each failure was investigated and set aside as "timing". It was timing, but not
 the broker's.
 
@@ -2344,7 +2361,8 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise -- and costing it nothing to do so, six looks at a message whose limit is two with the dead letter queue still empty afterwards -- a prune that removed nothing explaining why, and `info` showing the body cache and its hit rate |
 | `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, a follower refusing every client operation |
 | `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, pruned records refused with instructions, a parked fetch woken by a write, a write concern satisfied on a broker with **one** broker thread, and a commit held open until a replica has it — distinguished from an outright refusal by which of the two messages comes back, so the test cannot pass by the write never happening |
-| `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch. Every wait in it re-asks who leads instead of being handed an answer, which is what it got wrong for three milestones: see [What the flaky election suite turned out to be](#what-the-flaky-election-suite-turned-out-to-be) |
+| `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch. Also a follower made to believe a dead broker leads it -- by a real vote, the only way in from outside, since granting one counts as contact with the candidate -- which must find the live leader again before that leader loses its majority and stands down. Every wait in it re-asks who leads instead of being handed an answer, which is what it got wrong for three milestones: see [What the flaky election suite turned out to be](#what-the-flaky-election-suite-turned-out-to-be) |
+| `BelievedLeaderTest` | what a follower concludes from a refused fetch, as a function so the fetch loop need not be stopped to be asked: a refusal naming somebody else is believed, one naming nobody clears the belief, and one naming the refusing broker itself clears it too -- that last being a real state, not a malformed message, and the one that otherwise loops for ever |
 | `AmqpCodecTest` | the AMQP type system, weighted towards *reading* encodings this codec does not write: every legal form of the same value, a compound whose size width comes from its constructor and not its value, arrays sharing one element constructor, a described array's descriptor written once, declared lengths bounds-checked before anything is allocated, and that a symbol array is written as an **array** and never a list |
 | `PerformativeCodecTest` | all nine performatives: a short field list being legal (absent is not zero), a long one ignored rather than refused, a `flow` distinguishing absent credit from no credit, capabilities in every shape a peer sends, a wrongly typed field refused *by position*, and a coordinator read and written back as a coordinator rather than as a target wearing a label — asserted on the bytes, because this codec would read its own mistake back perfectly |
 | `AmqpFramingTest` | the frame header, including an extended header actually sent — `DOFF` is a word count, and a decoder that assumes the body starts at byte 8 passes every other test; heartbeats, a frame smaller than its own header, the three protocol headers, and that a SASL init never prints its password |

@@ -709,6 +709,92 @@ class ClusterElectionTest {
         }
     }
 
+    @Test
+    @DisplayName("a follower stops believing in a leader it cannot reach")
+    void aFollowerStopsBelievingInALeaderItCannotReach() throws Exception {
+        startAll();
+        Broker leader = awaitLeaderAcceptingWrites();
+        awaitFollowersKnowLeader(leader);
+
+        Broker serving = leader;
+        List<Broker> followers = brokers.values().stream().filter(b -> b != serving).toList();
+        Broker gone = followers.get(0);
+        Broker voter = followers.get(1);
+        kill(gone);
+
+        // Granting a real vote counts as contact with the candidate, which is the only way to make
+        // a broker believe in a particular leader from outside it. So the voter comes out of this
+        // believing that a broker which is no longer there is the one serving it -- the state a
+        // follower lands in for real when its leader dies during an election it was helping decide.
+        //
+        // It also leaves the voter an epoch ahead of the live leader, which is an artefact of the
+        // injection and not of the fault. That is why nothing is written below: the voter would
+        // refuse a batch stamped with the earlier epoch, which is correct and is a different test.
+        // An idle leader answers a caught-up replica with no records at all, and those it takes.
+        long before = voter.manager().epoch();
+        try (TestClient client = connect(voter, "replica", new String(SECRET))) {
+            QueueManager.LogPosition position = voter.manager().logPosition();
+            Response response = client.send(new Command.RequestVote(
+                    gone.id(), before + 1, position.nextSequence(), position.lastEpoch(), false));
+            Response.Vote vote = assertInstanceOf(Response.Vote.class, response);
+            assertTrue(vote.granted(),
+                    "this test has no premise unless the vote is granted: " + vote.reason());
+        }
+        assertEquals(gone.id(), voter.manager().votedFor(),
+                "the voter must have voted for the broker that is gone");
+
+        // Long enough that contact left over from before the vote cannot satisfy the wait below: the
+        // voter dropped its link the moment it granted, so a broker that never came back is a second
+        // stale by now, and one that did come back has been fetching for most of that second.
+        Thread.sleep(ELECTION_TIMEOUT.toMillis());
+
+        // The fix, stated as what the cluster can still do. A follower that keeps asking a dead port
+        // asks nobody who could tell it the truth, and the leader it stopped answering is left with
+        // no replica in contact at all -- so it loses the majority it needs and stands down, and one
+        // follower looking the wrong way has cost a healthy cluster its leadership.
+        awaitReplicaBackInContact(serving, voter);
+
+        try (TestClient client = connect(serving, "operator", "operator-password")) {
+            Response response = client.send(new Command.ReplicationStatus());
+            Response.Replication state = assertInstanceOf(Response.Replication.class, response);
+            assertEquals("leader", state.role(), "nothing here should have unseated the leader");
+            assertTrue(state.acceptingWrites(),
+                    "a leader with a replica in contact can still acknowledge a write; " + states());
+        }
+    }
+
+    /**
+     * Waits until {@code leader} has heard from {@code replica} recently, as the leader reports it.
+     *
+     * <p>Asked of the leader rather than the replica on purpose. What a stranded follower has lost is
+     * not a belief -- it still has one, which is the trouble -- but its place in the majority, and
+     * only the broker counting that majority can say whether it is back.
+     */
+    private void awaitReplicaBackInContact(Broker leader, Broker replica) throws Exception {
+        long deadline = System.currentTimeMillis() + 15_000;
+        String last = "nothing at all";
+        while (System.currentTimeMillis() < deadline) {
+            try (TestClient client = connect(leader, "operator", "operator-password")) {
+                Response response = client.send(new Command.ReplicationStatus());
+                if (response instanceof Response.Replication state) {
+                    last = state.role() + " with replicas " + state.replicas();
+                    Optional<Response.ReplicaPosition> seen = state.replicas().stream()
+                            .filter(position -> position.replicaId().equals(replica.id()))
+                            .findFirst();
+                    if ("leader".equals(state.role()) && seen.isPresent()
+                            && seen.get().millisSinceContact() < 1_000) {
+                        return;
+                    }
+                }
+            } catch (IOException e) {
+                last = "unreachable: " + e.getMessage();
+            }
+            Thread.sleep(50);
+        }
+        throw new AssertionError(leader.id() + " never heard from " + replica.id() + " again; it saw "
+                + last + "; " + states());
+    }
+
     /** The id of a cluster member that is neither of these two, for a vote asked in its name. */
     private String leaderlessMember(Broker leader, Broker voter) {
         Optional<ReplicationConfig.Peer> other = peers.stream()

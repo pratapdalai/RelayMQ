@@ -294,6 +294,27 @@ final class ConsensusNode implements AutoCloseable {
         } catch (IOException e) {
             lastError = target + ": " + e.getMessage();
             LOG.log(Level.FINE, () -> "could not fetch from " + target + ": " + e.getMessage());
+            // The guard survives dropping -- clearing unconditionally here passes every test, and
+            // on inspection it would be no worse: nextTarget returns the believed leader whenever
+            // that name resolves to a peer, so a failed fetch is a failed fetch against the believed
+            // leader in every case where there is one to lose. The name could name a broker outside
+            // the configuration, since a RequestVote carries whatever candidate id a caller puts in
+            // it and granting one counts as contact -- and in that case the rotation is already
+            // running and clearing the junk name is the better answer. The guard is kept because it
+            // says what the clearing is for, not because it changes what happens.
+            if (target.id().equals(believedLeader)) {
+                // Stop believing in a broker that cannot be reached at all, because nextTarget
+                // returns the believed leader ahead of everything else and the rotation through the
+                // other peers never happens while a name is sitting there. A broker whose leader
+                // died while it was not looking otherwise asks a dead port for ever: the connect
+                // fails, the contact clock lapses, it stands for an election the live leader
+                // refuses, it backs off, and it asks the same dead port again. It never asks anybody
+                // who could tell it the truth, and the leader it abandoned loses its majority and
+                // stands down -- so one follower looking the wrong way costs the cluster its
+                // leadership. Being wrong here costs one round trip instead: the next peer it asks
+                // refuses with NOT_LEADER and names whoever actually leads.
+                believedLeader = "";
+            }
         } finally {
             current = null;
         }
@@ -357,12 +378,17 @@ final class ConsensusNode implements AutoCloseable {
         if (error.errorCode() == ErrorCode.NOT_LEADER) {
             // The answer names the leader when the broker knows one, which is how a member that was
             // down during an election finds its way without anybody announcing anything.
-            String named = leaderNamedIn(error.message());
-            if (!named.isEmpty() && !named.equals(target.id())) {
-                believedLeader = named;
+            // Assigned, not conditionally assigned. An earlier shape of this wrote the name down
+            // when there was one and cleared the belief when the refusal named nobody, which reads
+            // like two cases and is one: the answer to "who should this broker believe in now" is
+            // whatever leaderToBelieveAfter returned, including nothing. Written as a branch, the
+            // half that clears is a mutation no test here caught -- a follower that kept believing
+            // in a broker which had just refused to serve it and named no successor would go
+            // straight back to that broker, which would refuse it again, for ever.
+            String named = leaderToBelieveAfter(error.message(), target.id());
+            believedLeader = named;
+            if (!named.isEmpty()) {
                 LOG.info(() -> target.id() + " is not the leader; '" + named + "' is");
-            } else if (named.isEmpty()) {
-                believedLeader = "";
             }
             return false;
         }
@@ -715,6 +741,23 @@ final class ConsensusNode implements AutoCloseable {
 
     private int readTimeoutMillis() {
         return (int) (config.fetchWait().toMillis() + READ_TIMEOUT_MARGIN_MILLIS);
+    }
+
+    /**
+     * Who to believe in after {@code target} has refused a fetch, or nothing.
+     *
+     * <p>Nothing covers two cases that look different and are not. A refusal that names nobody is a
+     * broker that does not know who leads; a refusal that names <em>the refusing broker itself</em>
+     * is a broker whose record of the leadership has not caught up with its role, which happens for
+     * real -- replay sets {@code leaderId} from the {@code EpochBegin} record, so an ex-leader that
+     * is restarted comes up as a follower naming itself until it has fetched from somebody. Both
+     * answers say the same thing about where to go next, which is "somewhere else". Believing the
+     * second would have a follower ask the same broker the same question for ever, and the broker
+     * answering it cannot break the loop either, because it is telling the truth as it has it.
+     */
+    static String leaderToBelieveAfter(String refusal, String target) {
+        String named = leaderNamedIn(refusal);
+        return named.equals(target) ? "" : named;
     }
 
     /** Who a {@code NOT_LEADER} refusal named, if it named anybody. */
