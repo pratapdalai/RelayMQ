@@ -1219,8 +1219,7 @@ public final class QueueManager implements AutoCloseable {
             requireLeader("deliver a message");
             MessageQueue queue = requireQueue(queueName);
             long now = clock.millis();
-            discardExpired(queue, now);
-            reclaimLapsedLeases(queue, now);
+            sweep(queue, now);
             taken = queue.poll(now, queue.config().visibilityTimeoutMillis());
             if (taken.isEmpty() || taken.get().hasResidentBody()) {
                 return taken;
@@ -2125,11 +2124,27 @@ public final class QueueManager implements AutoCloseable {
                 // runs housekeeping on a timer and a role change should not start logging failures.
                 return 0;
             }
-            long now = clock.millis();
-            int reclaimed = 0;
+            // Planned across every queue and forced once for the lot. A broker with fifty queues
+            // whose consumers all went at the same time pays one force for the sweep, not one per
+            // queue and not one per message -- and since this whole method holds the lock, that is
+            // also how long everything else waits.
+            //
+            // One clock reading for the whole sweep, so that a queue visited late is not judged
+            // against a later instant than one visited early.
+            long sweptAt = clock.millis();
+            List<Swept> swept = new ArrayList<>();
+            boolean logged = false;
             for (MessageQueue queue : List.copyOf(queues.values())) {
-                discardExpired(queue, now);
-                reclaimed += reclaimLapsedLeases(queue, now);
+                Swept one = planSweep(queue, sweptAt);
+                swept.add(one);
+                logged |= one.logged();
+            }
+            if (logged) {
+                log.sync();
+            }
+            int reclaimed = 0;
+            for (Swept one : swept) {
+                reclaimed += applySweep(one);
             }
             return reclaimed;
         }
@@ -2263,28 +2278,91 @@ public final class QueueManager implements AutoCloseable {
         }
     }
 
-    private int reclaimLapsedLeases(MessageQueue queue, long now) throws IOException {
+    /**
+     * One queue's worth of a sweep: decided and written, not yet applied.
+     *
+     * @param expired messages already off the ready set, whose acknowledgement records are written
+     *                and whose bookkeeping has still to be forgotten
+     * @param returns lapsed leases planned by {@link #planReturn}
+     * @param logged  whether anything was appended, and so whether a force is owed
+     */
+    private record Swept(List<Long> expired, List<PendingReturn> returns, boolean logged) {
+
+        static final Swept NOTHING = new Swept(List.of(), List.of(), false);
+    }
+
+    /**
+     * Decides what one sweep of a queue does and writes it down, forcing nothing.
+     *
+     * <p>Split from {@link #applySweep} so that a sweep costs one force rather than one per message.
+     * It used to cost one each, and a sweep is the one place where "one per message" is not a
+     * figure of speech: a consumer with a thousand-message prefetch that drops its socket leaves a
+     * thousand leases to lapse at the same instant, and every one of them was appending a record and
+     * forcing it on its own, in a loop, under this class's lock. Both callers hold that lock across
+     * the whole sweep -- housekeeping does, and so does {@code get} -- so those forces were not only
+     * slow, they were slow with every other operation on the broker waiting behind them.
+     *
+     * <p>Expiries are the one thing here that touches memory before its record is written, because
+     * {@code removeExpired} both finds and removes them. That order is safe for this case and only
+     * this case: an expired message whose acknowledgement is lost in a crash comes back on replay,
+     * is found to be expired again, and is removed again. Nothing else in a sweep is self-healing
+     * that way, which is why nothing else is done here.
+     */
+    private Swept planSweep(MessageQueue queue, long now) throws IOException {
+        List<Message> expired = queue.removeExpired(now);
         // A delivery being held for a link that may come back is reclaimed by this same path when
         // its hold runs out; see MessageQueue.Lease for why it is not treated differently.
         List<Long> lapsed = queue.lapsedLeaseIds(now);
+        if (expired.isEmpty() && lapsed.isEmpty()) {
+            return Swept.NOTHING;
+        }
+
+        boolean logged = false;
+        List<Long> expiredIds = new ArrayList<>(expired.size());
+        for (Message message : expired) {
+            if (queue.config().persistent()) {
+                log.append(new LogRecord.Ack(LogRecord.AUTOCOMMIT, queue.name(), message.id()));
+                logged = true;
+            }
+            expiredIds.add(message.id());
+        }
+
+        List<PendingReturn> returns = new ArrayList<>(lapsed.size());
         for (long messageId : lapsed) {
             // Abandoned, not failed. A lease that runs out is the broker hearing nothing, and under
             // a large prefetch it is the commonest way to hear nothing: messages sit in a consumer's
             // buffer while it works through the ones in front, and their leases lapse without the
             // application ever seeing them.
-            returnAbandoned(queue, messageId);
+            PendingReturn planned = planReturn(queue, messageId, Message::withOneMoreAbandonment);
+            returns.add(planned);
+            logged |= planned.sequence() >= 0;
         }
-        return lapsed.size();
+        // The flag saves a call, not a force, and mutation testing says so: hard-coding it to true
+        // breaks no test, because syncThrough returns without touching the disk when everything is
+        // already forced. Kept because a sweep of non-persistent queues should not be asking the log
+        // to do anything at all, and because the alternative leaves a reader wondering whether it
+        // forces.
+        return new Swept(expiredIds, returns, logged);
     }
 
-    private void discardExpired(MessageQueue queue, long now) throws IOException {
-        for (Message message : queue.removeExpired(now)) {
-            if (queue.config().persistent()) {
-                log.append(new LogRecord.Ack(LogRecord.AUTOCOMMIT, queue.name(), message.id()));
-                log.sync();
-            }
-            unpin(message.id());
+    /** Applies what {@link #planSweep} decided, its records already on the disk. */
+    private int applySweep(Swept swept) {
+        for (long messageId : swept.expired()) {
+            unpin(messageId);
         }
+        for (PendingReturn planned : swept.returns()) {
+            applyReturn(planned);
+        }
+        return swept.returns().size();
+    }
+
+    /** Sweeps one queue, forcing once for all of it. Holds {@code lock}, as both callers do. */
+    private int sweep(MessageQueue queue, long now) throws IOException {
+        Swept swept = planSweep(queue, now);
+        if (swept.logged()) {
+            log.sync();
+        }
+        return applySweep(swept);
     }
 
     /**
