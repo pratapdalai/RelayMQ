@@ -316,18 +316,27 @@ public final class InfyMqServer implements AutoCloseable {
      * being held for, so a link reattaching later is told the truth rather than handed a delivery
      * somebody else now has.
      */
+    /**
+     * The registry of suspended AMQP links, for the test that covers the housekeeping sweep.
+     *
+     * <p>Package-private, and not part of this broker's surface. Filing a suspension any other way
+     * means a real AMQP client asking for a hold and then dropping, which is a great deal of
+     * machinery for asserting one line of scheduling -- that the tick gives up the holds that have
+     * run out. Mutation testing had that line as the only survivor of this change.
+     */
+    AmqpLinkRegistry suspendedLinks() {
+        return suspendedLinks;
+    }
+
     private void sweepSuspendedLinks() {
-        List<AmqpLinkRegistry.HeldDelivery> expired =
-                suspendedLinks.sweep(System.currentTimeMillis());
-        if (expired.isEmpty()) {
-            return;
+        // The consumer never came back and never said anything, which is an abandonment rather than
+        // a failure: see QueueManager.abandonAll. The work is in AmqpConnection because a closing
+        // detach does the same two things to the same registry; this is only the schedule.
+        int gaveUp = AmqpConnection.sweepExpiredHolds(manager, suspendedLinks);
+        if (gaveUp > 0) {
+            LOG.fine(() -> "gave up holding " + gaveUp
+                    + " delivery/deliveries for links that did not come back");
         }
-        LOG.fine(() -> "gave up holding " + expired.size()
-                + " delivery/deliveries for links that did not come back");
-        // The consumer never came back and never said anything, which is an abandonment rather
-        // than a failure: see QueueManager.abandonAll. The same call a closing detach makes, so
-        // that a hold ending has one implementation however it ends.
-        AmqpConnection.releaseHeld(manager, expired);
     }
 
     private void runHousekeeping() {

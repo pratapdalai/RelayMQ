@@ -1048,7 +1048,7 @@ public final class AmqpConnection {
          */
         private Map<Object, Object> resumeHeldDeliveries(LinkState link) throws IOException {
             List<AmqpLinkRegistry.HeldDelivery> kept = suspendedLinks.resume(
-                    new AmqpLinkRegistry.LinkId(containerId, link.name), System.currentTimeMillis());
+                    new AmqpLinkRegistry.LinkId(containerId, link.name), manager.clock().millis());
             if (kept.isEmpty()) {
                 return null;
             }
@@ -2257,7 +2257,7 @@ public final class AmqpConnection {
             // Anything a previous suspension of this same link was holding is now unreachable.
             releaseHeld(manager, suspendedLinks.suspend(
                     new AmqpLinkRegistry.LinkId(containerId, name), held, hold,
-                    System.currentTimeMillis()));
+                    manager.clock().millis()));
         }
 
         /** Hands this link's deliveries back in one batch, which is one force for all of them. */
@@ -2292,6 +2292,30 @@ public final class AmqpConnection {
 
     /** A delivery handed back to the link that had it, waiting on credit to go out again. */
     private record Resumed(Binary tag, Message message) {
+    }
+
+    /**
+     * Gives up the suspensions whose hold has run out, and hands back whatever they were holding.
+     *
+     * <p>The broker's housekeeping calls this, and it is here rather than there because it is the
+     * same pair of steps a closing detach takes, against the same registry, on the same clock.
+     *
+     * <p>Nearly always it hands back nothing, and that is not a bug. A held delivery's lease in the
+     * core carries the same deadline as the suspension here, the core's own sweep runs first in the
+     * housekeeping tick, and it returns the message as an ordinary lapsed lease -- so by the time
+     * this runs there is usually nothing in flight left to return and {@code abandonAll} skips it
+     * all. What is left is this registry's own record of who the deliveries were being kept for,
+     * which the core knows nothing about and which has to go, or a link reattaching later is told it
+     * can resume a delivery somebody else now has. The release stays because the two deadlines are
+     * computed in two places and nothing but arithmetic keeps them equal: if this one ever runs out
+     * first, these messages are in flight with nobody holding them until their leases lapse.
+     *
+     * @return how many deliveries were being held by the suspensions it gave up
+     */
+    public static int sweepExpiredHolds(QueueManager manager, AmqpLinkRegistry registry) {
+        List<AmqpLinkRegistry.HeldDelivery> expired = registry.sweep(manager.clock().millis());
+        releaseHeld(manager, expired);
+        return expired.size();
     }
 
     /**

@@ -1551,6 +1551,20 @@ public final class QueueManager implements AutoCloseable {
         }
     }
 
+    /**
+     * The clock this broker measures deadlines against.
+     *
+     * <p>Published because the queue manager is not the only thing holding one. A suspended AMQP
+     * link's hold is written down twice -- here, as the deadline on the delivery's lease, and in the
+     * server's link registry, as the deadline on the suspension -- and the two have to run out
+     * together. Reading the system clock in one place and an injected one in the other meant they
+     * only agreed when the injected one happened to be the system clock, which is to say everywhere
+     * except a test. That is also why the link registry's half of a hold could not be tested at all.
+     */
+    public Clock clock() {
+        return clock;
+    }
+
     /** How many deliveries are being held for consumers that have gone, across every queue. */
     public int heldDeliveryCount() {
         synchronized (lock) {

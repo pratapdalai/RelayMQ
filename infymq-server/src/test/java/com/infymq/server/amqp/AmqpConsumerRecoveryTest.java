@@ -533,6 +533,74 @@ class AmqpConsumerRecoveryTest {
     }
 
     @Test
+    @DisplayName("the housekeeping sweep gives up a hold that ran out, and the core has the messages")
+    void theSweepGivesUpAHoldThatRanOut() throws IOException {
+        // What happens in production, in the order it happens in. The core's housekeeping runs first
+        // in the tick and reclaims the lapsed leases, because a held delivery's lease carries the
+        // same deadline as the suspension; by the time the link sweep runs, the messages are already
+        // back and all that is left for it is this registry's record of who they were being kept
+        // for. So it gives up the suspension and asks the log for nothing at all.
+        for (int i = 0; i < 20; i++) {
+            put("order-" + i);
+        }
+        consume(20);
+        connection.onDisconnect();
+        assertEquals(1, suspendedLinks.suspendedLinkCount());
+        clock.advance(Duration.ofSeconds(61));
+        assertEquals(20, manager.runHousekeeping(), "the core reclaims every lapsed hold");
+        long forcesBefore = manager.forceCount();
+
+        assertEquals(20, AmqpConnection.sweepExpiredHolds(manager, suspendedLinks));
+
+        assertEquals(0, suspendedLinks.suspendedLinkCount(),
+                "nothing may be kept for a link whose hold has run out");
+        assertEquals(forcesBefore, manager.forceCount(),
+                "the messages were already back, so there was nothing left to write");
+        assertEquals(20, depth());
+    }
+
+    @Test
+    @DisplayName("a sweep that gets there before the core hands the messages back itself")
+    void theSweepHandsBackWhatTheCoreHasNotYetReclaimed() throws IOException {
+        // The same hold running out, with the core's sweep not yet run -- which is what the release
+        // in the link sweep is insurance against. The two deadlines are computed in two places, and
+        // if this one ever runs out first these messages are in flight with nobody holding them. One
+        // force for the lot of them, as every other teardown gets.
+        for (int i = 0; i < 20; i++) {
+            put("order-" + i);
+        }
+        consume(20);
+        connection.onDisconnect();
+        clock.advance(Duration.ofSeconds(61));
+        assertEquals(20, inFlight(), "the core has not swept yet, so they are all still in flight");
+        long forcesBefore = manager.forceCount();
+
+        assertEquals(20, AmqpConnection.sweepExpiredHolds(manager, suspendedLinks));
+
+        assertEquals(20, depth(), "every message is back on the queue");
+        assertEquals(0, inFlight());
+        assertEquals(1, manager.forceCount() - forcesBefore,
+                "twenty redelivery records, one force");
+        assertEquals(0, suspendedLinks.suspendedLinkCount());
+    }
+
+    @Test
+    @DisplayName("a hold that has not run out is left exactly where it is")
+    void theSweepLeavesALiveHoldAlone() throws IOException {
+        put("order-1");
+        consume(10);
+        connection.onDisconnect();
+        clock.advance(Duration.ofSeconds(30));
+
+        assertEquals(0, AmqpConnection.sweepExpiredHolds(manager, suspendedLinks),
+                "half way through a sixty-second hold is not the end of it");
+
+        assertEquals(1, suspendedLinks.suspendedLinkCount());
+        assertEquals(1, manager.heldDeliveryCount(), "and the delivery is still being kept");
+        assertEquals(0, depth());
+    }
+
+    @Test
     @DisplayName("a suspension released for good costs one force, not one per delivery")
     void releasingASuspensionForcesOnce() throws IOException {
         // The other way a hold ends, and the same batch: twenty deliveries kept for a link, then a
@@ -685,9 +753,10 @@ class AmqpConsumerRecoveryTest {
         connect(CONTAINER);
         attach(heldSource(null));
 
-        // The link registry still knows this link suspended -- its own hold is kept against wall
-        // time -- but the delivery is no longer the broker's to hand back, and saying otherwise
-        // would have the client wait for a delivery that is already somebody else's.
+        // Both halves of the hold are measured against the same clock now, so the registry's own
+        // record has run out too and it reports nothing. It would report nothing even if it had not:
+        // the delivery is no longer the broker's to hand back, and saying otherwise would have the
+        // client wait for a delivery that is already somebody else's.
         assertNull(attachEcho().unsettled(), "nothing may be reported that cannot be resumed");
 
         grant(10);
