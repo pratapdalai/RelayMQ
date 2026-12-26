@@ -1,0 +1,408 @@
+package com.relaymq.client.admin;
+
+import com.relaymq.client.ClientConfig;
+import com.relaymq.client.RelayMqClient;
+import com.relaymq.client.QueueDefinition;
+import com.relaymq.core.QueueManager;
+import com.relaymq.core.wal.WriteAheadLog;
+import com.relaymq.server.RelayMqServer;
+import com.relaymq.server.ServerConfig;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.net.ServerSocket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.time.Clock;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * The administration tool, run in process against a real broker.
+ *
+ * <p>Driven through {@link AdminCli#run} rather than {@code main} so that the exit status can be
+ * checked without starting a JVM per case. A command line tool that can only be tested by launching
+ * one tends to go untested, and then the day someone needs it in a hurry is the day its argument
+ * parsing turns out to be wrong.
+ */
+class AdminCliTest {
+
+    private static final String ORDERS = "ORDERS";
+
+    @TempDir
+    Path dataDirectory;
+
+    private QueueManager manager;
+    private RelayMqServer server;
+    private int port;
+
+    private ByteArrayOutputStream out;
+    private ByteArrayOutputStream err;
+
+    @BeforeEach
+    void startBroker() throws Exception {
+        try (ServerSocket probe = new ServerSocket(0)) {
+            port = probe.getLocalPort();
+        }
+        manager = QueueManager.open(dataDirectory, WriteAheadLog.Config.durable(), Clock.systemUTC());
+        server = RelayMqServer.start(manager, ServerConfig.ephemeral().withPort(port));
+        out = new ByteArrayOutputStream();
+        err = new ByteArrayOutputStream();
+    }
+
+    @AfterEach
+    void stopBroker() throws Exception {
+        if (server != null) {
+            server.close();
+        }
+        if (manager != null) {
+            manager.close();
+        }
+    }
+
+    /** Runs the tool with the host and port already filled in. */
+    private int cli(String... arguments) {
+        String[] full = new String[arguments.length + 4];
+        full[0] = "--host";
+        full[1] = "127.0.0.1";
+        full[2] = "--port";
+        full[3] = Integer.toString(port);
+        System.arraycopy(arguments, 0, full, 4, arguments.length);
+        return new AdminCli(new PrintStream(out, true, StandardCharsets.UTF_8),
+                new PrintStream(err, true, StandardCharsets.UTF_8)).run(full);
+    }
+
+    private String output() {
+        return out.toString(StandardCharsets.UTF_8);
+    }
+
+    private String errors() {
+        return err.toString(StandardCharsets.UTF_8);
+    }
+
+    private RelayMqClient client() {
+        return RelayMqClient.connect(ClientConfig.of("127.0.0.1", port, "test"));
+    }
+
+    @Test
+    @DisplayName("define, queues and queue all agree with each other")
+    void definesAndLists() {
+        assertEquals(0, cli("define", ORDERS, "--dlq", "ORDERS.DLQ", "--max-redelivery", "3"));
+        assertTrue(output().contains("defined persistent queue ORDERS"), output());
+
+        out.reset();
+        assertEquals(0, cli("queues"));
+        String table = output();
+        assertTrue(table.contains("QUEUE"), table);
+        assertTrue(table.contains(ORDERS), table);
+        assertTrue(table.contains("persistent"), table);
+        assertTrue(table.contains("HELD"), "an operator needs to see what is being held: " + table);
+
+        out.reset();
+        assertEquals(0, cli("queue", ORDERS));
+        assertTrue(output().contains("depth"), output());
+        assertTrue(output().contains("held for consumers"), output());
+    }
+
+    @Test
+    @DisplayName("an empty broker says so rather than printing an empty table")
+    void anEmptyBrokerSaysSo() {
+        assertEquals(0, cli("queues"));
+
+        assertTrue(output().contains("no queues"), output());
+    }
+
+    @Test
+    @DisplayName("put and get round-trip a message from the command line")
+    void putAndGet() {
+        cli("define", ORDERS);
+        out.reset();
+
+        assertEquals(0, cli("put", ORDERS, "hello from the cli"));
+        assertTrue(output().contains("put message 1 on ORDERS"), output());
+
+        out.reset();
+        assertEquals(0, cli("get", ORDERS, "--ack"));
+        assertTrue(output().contains("hello from the cli"), output());
+
+        // Consumed, so the queue is empty again.
+        out.reset();
+        assertEquals(0, cli("get", ORDERS));
+        assertTrue(output().contains("is empty"), output());
+    }
+
+    @Test
+    @DisplayName("get puts the message back unless told to consume it")
+    void getDoesNotConsumeByDefault() {
+        cli("define", ORDERS);
+        cli("put", ORDERS, "still needed");
+        out.reset();
+
+        assertEquals(0, cli("get", ORDERS));
+        assertTrue(output().contains("returned to the queue"), output());
+
+        // And the real consumer can still have it.
+        try (RelayMqClient client = client()) {
+            assertEquals("still needed", client.receive(ORDERS).orElseThrow().bodyAsString());
+        }
+    }
+
+    @Test
+    @DisplayName("browsing a queue does not spend the message's tolerance for poison")
+    void browsingCostsTheMessageNothing() {
+        // A limit of two, so that the third look would dead-letter the message if looking counted.
+        cli("define", ORDERS, "--dlq", "ORDERS.DLQ", "--max-redelivery", "2");
+        cli("define", "ORDERS.DLQ");
+        cli("put", ORDERS, "still needed");
+
+        for (int look = 1; look <= 6; look++) {
+            out.reset();
+            assertEquals(0, cli("get", ORDERS), "look " + look + ": " + errors());
+            assertTrue(output().contains("still needed"), "look " + look + ": " + output());
+            assertTrue(output().contains("redelivered 0 time(s)"),
+                    "look " + look + " must not report a failure nobody reported: " + output());
+            assertFalse(output().contains("abandoned"),
+                    "look " + look + " must not report an abandonment either: " + output());
+        }
+
+        out.reset();
+        assertEquals(0, cli("queue", "ORDERS.DLQ"));
+        assertTrue(output().contains("depth               0"),
+                "six looks at a message must not dead-letter it: " + output());
+    }
+
+    @Test
+    @DisplayName("purge empties a queue and reports the count")
+    void purgeReportsTheCount() {
+        cli("define", ORDERS);
+        cli("put", ORDERS, "one");
+        cli("put", ORDERS, "two");
+        out.reset();
+
+        assertEquals(0, cli("purge", ORDERS));
+
+        assertTrue(output().contains("purged 2 message(s) from ORDERS"), output());
+        assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("delete removes the queue")
+    void deleteRemovesTheQueue() {
+        cli("define", ORDERS);
+        cli("put", ORDERS, "doomed");
+        out.reset();
+
+        assertEquals(0, cli("delete", ORDERS));
+
+        assertTrue(output().contains("deleted ORDERS and 1 message(s)"), output());
+        assertTrue(manager.queueNames().isEmpty());
+    }
+
+    @Test
+    @DisplayName("info reports the broker, and warns that the connection is in the clear")
+    void infoReportsTheBroker() {
+        cli("define", ORDERS);
+        cli("put", ORDERS, "waiting");
+        out.reset();
+        err.reset();
+
+        assertEquals(0, cli("info"));
+
+        String report = output();
+        assertTrue(report.contains("protocol"), report);
+        assertTrue(report.contains("messages waiting"), report);
+        assertTrue(report.contains("log size"), report);
+        assertTrue(report.contains("body cache"),
+                "a delivery can cost a disk read, so the cache belongs in the operator's view: "
+                        + report);
+        assertTrue(report.contains("hit rate"), report);
+        assertTrue(errors().contains("not encrypted"),
+                "an unencrypted admin session is worth saying out loud: " + errors());
+    }
+
+    @Test
+    @DisplayName("a prune that removes nothing explains why")
+    void anUnproductivePruneExplainsItself() {
+        cli("define", ORDERS);
+        cli("put", ORDERS, "never acknowledged");
+        out.reset();
+
+        assertEquals(0, cli("prune"));
+
+        String report = output();
+        assertTrue(report.contains("nothing to remove"), report);
+        assertTrue(report.contains("oldest record still needed"),
+                "a prune that did nothing should say what is holding the log: " + report);
+    }
+
+    @Test
+    @DisplayName("--json prints one parseable object per command")
+    void jsonOutputIsMachineReadable() {
+        cli("define", ORDERS);
+        cli("put", ORDERS, "one");
+        out.reset();
+
+        assertEquals(0, cli("--json", "queues"));
+
+        String json = output().strip();
+        assertTrue(json.startsWith("[{") && json.endsWith("}]"), json);
+        assertTrue(json.contains("\"queue\":\"ORDERS\""), json);
+        assertTrue(json.contains("\"depth\":1"), json);
+        assertTrue(json.contains("\"persistent\":true"), json);
+        assertTrue(json.contains("\"held\":0"), json);
+    }
+
+    @Test
+    @DisplayName("a queue name with a quote in it cannot break the JSON")
+    void jsonEscapesWhatTheBrokerReturns() {
+        // The broker will take this name, so the tool has to handle getting it back. A name is data,
+        // not something a formatter may assume is well behaved.
+        try (RelayMqClient client = client()) {
+            client.defineQueue(QueueDefinition.persistent("WEIRD\"NAME"));
+        }
+        out.reset();
+
+        assertEquals(0, cli("--json", "queues"));
+
+        assertTrue(output().contains("\"WEIRD\\\"NAME\""),
+                "the quote should be escaped, not emitted raw: " + output());
+    }
+
+    @Test
+    @DisplayName("the broker's refusal is reported with its code, and exits non-zero")
+    void brokerRefusalsExitNonZero() {
+        int status = cli("queue", "NO.SUCH.QUEUE");
+
+        assertEquals(1, status);
+        assertTrue(errors().contains("UNKNOWN_QUEUE"), errors());
+    }
+
+    @Test
+    @DisplayName("a command line that makes no sense exits differently from a refusal")
+    void usageErrorsAreDistinguishable() {
+        assertEquals(2, cli("--nonsense"), "an unknown option is a usage error");
+        assertEquals(2, cli("purge"), "a missing queue name is a usage error");
+        assertEquals(2, cli(), "no command at all is a usage error");
+        assertTrue(errors().contains("queue name"), errors());
+    }
+
+    @Test
+    @DisplayName("--help works without a broker to talk to")
+    void helpNeedsNoBroker() {
+        int status = new AdminCli(new PrintStream(out, true, StandardCharsets.UTF_8),
+                new PrintStream(err, true, StandardCharsets.UTF_8))
+                .run(new String[]{"--help"});
+
+        assertEquals(0, status);
+        assertTrue(output().contains("relaymq-admin"), output());
+        assertTrue(output().contains("reload-security"), output());
+        // The one thing the help must promise, because it is a security property of the tool.
+        assertTrue(output().contains("never taken on the command line"), output());
+    }
+
+    @Test
+    @DisplayName("replication reports a standalone broker as a leader with no replicas")
+    void replicationReportsAStandaloneBroker() {
+        int status = cli("replication");
+
+        assertEquals(0, status);
+        assertTrue(output().contains("leader"), output());
+        assertTrue(output().contains("no replica has fetched from this broker"), output());
+    }
+
+    @Test
+    @DisplayName("replication --json names every field a monitor would scrape")
+    void replicationJsonIsComplete() {
+        int status = cli("--json", "replication");
+
+        assertEquals(0, status);
+        String json = output();
+        for (String field : new String[]{"\"role\"", "\"epoch\"", "\"leaderId\"",
+                "\"nextSequence\"", "\"acceptingWrites\"", "\"minimumReplicas\"",
+                "\"replicas\""}) {
+            assertTrue(json.contains(field), field + " missing from " + json);
+        }
+    }
+
+    @Test
+    @DisplayName("promoting a broker that already leads is refused, and says so")
+    void promotingALeaderIsRefused() {
+        int status = cli("promote");
+
+        assertEquals(1, status);
+        assertTrue(errors().contains("already leads"), errors());
+    }
+
+    @Test
+    @DisplayName("a broker that is not there is a failure, not a crash")
+    void anAbsentBrokerIsReportedPlainly() throws Exception {
+        server.close();
+        server = null;
+
+        int status = cli("info");
+
+        assertEquals(1, status);
+        assertNotEquals("", errors(), "the operator must be told something");
+        assertTrue(errors().startsWith("relaymq-admin:"), errors());
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Changing the cluster
+    // ----------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("a standalone broker refuses to change a membership it does not have")
+    void aStandaloneBrokerRefusesToChangeItsMembership() {
+        // Which is the honest answer rather than an error: this broker answered, and what it said is
+        // that there is nothing here to change. A fixed-role pair is configured, not voted on.
+        assertNotEquals(0, cli("add-broker", "broker-2", "127.0.0.1", "7999"),
+                "a refusal has to show up in the exit status or a script will not see it");
+        assertTrue(output().contains("not in a cluster that elects"), output());
+    }
+
+    @Test
+    @DisplayName("a refused change still prints the membership, and as parseable JSON")
+    void aRefusedChangeStillPrintsTheMembership() {
+        assertNotEquals(0, cli("--json", "remove-broker", "broker-2"));
+        String json = output();
+        assertTrue(json.contains("\"succeeded\":false"), json);
+        assertTrue(json.contains("\"members\""), json);
+        assertTrue(json.contains("\"joint\""), json);
+    }
+
+    @Test
+    @DisplayName("adding a broker needs an id, a host and a port")
+    void addingABrokerNeedsAnIdAHostAndAPort() {
+        assertNotEquals(0, cli("add-broker"));
+        assertTrue(errors().contains("broker id"), errors());
+        assertNotEquals(0, cli("add-broker", "broker-2"));
+        assertTrue(errors().contains("reach it at"), errors());
+        assertNotEquals(0, cli("add-broker", "broker-2", "127.0.0.1"));
+        assertTrue(errors().contains("port"), errors());
+    }
+
+    @Test
+    @DisplayName("a port that is not a port is refused before the broker is troubled")
+    void aPortThatIsNotAPortIsRefused() {
+        assertNotEquals(0, cli("add-broker", "broker-2", "127.0.0.1", "70000"));
+        assertTrue(errors().contains("between 1 and 65535"), errors());
+        assertNotEquals(0, cli("add-broker", "broker-2", "127.0.0.1", "not-a-port"));
+        assertTrue(errors().contains("between 1 and 65535"), errors());
+    }
+
+    @Test
+    @DisplayName("removing a broker needs to say which one")
+    void removingABrokerNeedsToSayWhichOne() {
+        assertNotEquals(0, cli("remove-broker"));
+        assertTrue(errors().contains("broker id"), errors());
+    }
+
+}

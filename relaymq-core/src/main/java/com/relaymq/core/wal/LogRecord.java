@@ -1,0 +1,216 @@
+package com.relaymq.core.wal;
+
+import com.relaymq.core.Membership;
+
+import java.util.Map;
+
+/**
+ * A single logical entry in the write-ahead log.
+ *
+ * <p>Every state change to a persistent queue is expressed as one of these records and is durable
+ * on disk <em>before</em> the change becomes visible in memory. Recovery is therefore a pure replay:
+ * the in-memory queue state is always a deterministic function of the log.
+ *
+ * <p>Records carrying a {@code txnId} of {@link #AUTOCOMMIT} take effect the moment they are read
+ * during replay. Any other {@code txnId} buffers the record until a matching
+ * {@link TxnCommit} is seen; a {@link TxnRollback} — or the end of the log — discards it.
+ */
+public sealed interface LogRecord {
+
+    /** Transaction id reserved for records that are not part of an explicit transaction. */
+    long AUTOCOMMIT = 0L;
+
+    /** The transaction this record belongs to, or {@link #AUTOCOMMIT}. */
+    long txnId();
+
+    /**
+     * A message was enqueued. The body is owned by the record and must not be mutated by callers.
+     *
+     * <p>{@code deliveryKey} is the sender's own name for this delivery, or null if it gave none.
+     * It rides <em>inside</em> this record rather than in one of its own, and that is the whole
+     * reason the mechanism works: a crash between storing a message and recording how to recognise
+     * its resend would leave the broker holding a message it could no longer identify, which is
+     * exactly the duplicate the key exists to prevent. One record cannot be half written.
+     */
+    record Put(
+            long txnId,
+            long messageId,
+            String queue,
+            byte priority,
+            long enqueueTime,
+            long expiryTime,
+            int redeliveryCount,
+            Map<String, String> properties,
+            byte[] body,
+            DeliveryKey deliveryKey,
+            int abandonedCount) implements LogRecord {
+
+        /** A put no sender claimed, which is every put that did not come in over a recovering link. */
+        public Put(long txnId, long messageId, String queue, byte priority, long enqueueTime,
+                   long expiryTime, int redeliveryCount, Map<String, String> properties,
+                   byte[] body) {
+            this(txnId, messageId, queue, priority, enqueueTime, expiryTime, redeliveryCount,
+                    properties, body, null, 0);
+        }
+
+        /** A claimed put of a message that has never been abandoned, which is almost every one. */
+        public Put(long txnId, long messageId, String queue, byte priority, long enqueueTime,
+                   long expiryTime, int redeliveryCount, Map<String, String> properties,
+                   byte[] body, DeliveryKey deliveryKey) {
+            this(txnId, messageId, queue, priority, enqueueTime, expiryTime, redeliveryCount,
+                    properties, body, deliveryKey, 0);
+        }
+    }
+
+    /**
+     * A sender gave up its claim on a delivery, so the broker may forget the key.
+     *
+     * <p>Needed because a delivery tag is only unique among a link's <em>unsettled</em> deliveries:
+     * once settled, a sender is free to use the tag again, and a broker still holding the old entry
+     * would answer the next genuine message with 'already have it' and silently drop it.
+     *
+     * <p>Unlike the put, this one is safe to lose. A crash between the sender settling and this
+     * record reaching disk leaves the key in place, so on recovery the broker still reports the
+     * delivery as unsettled, the sender settles it again, and the record is written again. Doing
+     * the same thing twice costs nothing; the alternative — inferring settlement — costs a message.
+     */
+    record DeliverySettled(DeliveryKey deliveryKey) implements LogRecord {
+        @Override
+        public long txnId() {
+            return AUTOCOMMIT;
+        }
+    }
+
+    /**
+     * A message was consumed and acknowledged, and may be dropped from the queue.
+     */
+    record Ack(long txnId, String queue, long messageId) implements LogRecord {
+    }
+
+    /**
+     * A delivery attempt failed or its lease expired, so the message returned to the ready set with
+     * an incremented count. Persisted so that a broker restart cannot reset a poison message's
+     * backout count and send it round the redelivery loop forever.
+     */
+    /**
+     * A message went back on its queue for another attempt, with the counts it goes back with.
+     *
+     * <p>Both counts travel together because a return advances exactly one of them and recovery has
+     * to know which: a message whose consumer vanished must not come back looking as though a
+     * consumer had failed at it.
+     */
+    record Redeliver(String queue, long messageId, int redeliveryCount, int abandonedCount)
+            implements LogRecord {
+
+        /** A return written before abandonment was counted separately. */
+        public Redeliver(String queue, long messageId, int redeliveryCount) {
+            this(queue, messageId, redeliveryCount, 0);
+        }
+        @Override
+        public long txnId() {
+            return AUTOCOMMIT;
+        }
+    }
+
+    /** All records sharing this transaction id are now durable and must be applied. */
+    record TxnCommit(long txnId) implements LogRecord {
+    }
+
+    /**
+     * The cluster's membership changed at this point in the log.
+     *
+     * <p>In the log rather than in a configuration file because it decides what a majority is, and
+     * every broker has to agree about that or two of them can each win the same election. See
+     * {@link Membership} for why one such record is never enough and a change is written as two.
+     *
+     * <p>A configuration takes effect the moment a broker <em>holds</em> this record, not when it is
+     * committed. That looks wrong and is the thing that makes the scheme safe: a broker that waited
+     * for the commit would still be counting the old majority while the leader counted the new one,
+     * and the commit it was waiting for would be computed under a rule the two of them did not share.
+     * The cost is that an uncommitted change can be undone by a leader that never saw it, which
+     * replay handles the same way it handles any other truncated record.
+     */
+    record MembershipChange(Membership membership) implements LogRecord {
+
+        public MembershipChange {
+            if (membership == null || membership.isEmpty()) {
+                throw new IllegalArgumentException(
+                        "a membership record must name at least one broker");
+            }
+        }
+
+        @Override
+        public long txnId() {
+            return AUTOCOMMIT;
+        }
+    }
+
+    /** All records sharing this transaction id must be discarded. */
+    record TxnRollback(long txnId) implements LogRecord {
+    }
+
+    /**
+     * A new leader took over at this point in the log.
+     *
+     * <p>Written as the first record of every leadership, so the log says who wrote what and when
+     * authority changed. Two things rest on it: a replica can tell whether a stream of records comes
+     * from the leader it believes in or from one that has been superseded, and an operator reading a
+     * recovered log can see where a failover happened.
+     *
+     * <p>Epochs only ever increase. A record stream claiming an epoch below the highest a replica
+     * has seen comes from a leader that no longer is one, and is refused rather than applied.
+     */
+    record EpochBegin(long epoch, String leaderId) implements LogRecord {
+        @Override
+        public long txnId() {
+            return AUTOCOMMIT;
+        }
+    }
+
+    /**
+     * Every message on a queue was discarded by an administrator.
+     *
+     * <p>One record, whatever the depth. The alternative — an acknowledgement per message — would
+     * make purging a deep queue cost as much as filling it did, and would be the slowest operation
+     * in the broker precisely when someone is reaching for it to recover from a flood.
+     *
+     * <p>Replay is ordered, so this needs no watermark: whatever was put before it is cleared, and
+     * whatever was put after it is not.
+     */
+    record QueuePurge(String queue) implements LogRecord {
+        @Override
+        public long txnId() {
+            return AUTOCOMMIT;
+        }
+    }
+
+    /** A queue and everything on it was removed. */
+    record QueueDelete(String queue) implements LogRecord {
+        @Override
+        public long txnId() {
+            return AUTOCOMMIT;
+        }
+    }
+
+    /** A queue was created, along with the configuration it was created with. */
+    record QueueDefine(
+            String queue,
+            int maxRedelivery,
+            int maxAbandoned,
+            String deadLetterQueue,
+            long visibilityTimeoutMillis) implements LogRecord {
+
+        /**
+         * {@code maxAbandoned} of a queue defined before that limit existed.
+         *
+         * <p>A sentinel rather than the default itself, because the default lives with the rest of a
+         * queue's settings and this package is the layer underneath those. Whoever replays the
+         * record substitutes the current default; this says only that the log does not know.
+         */
+        public static final int UNRECORDED = -1;
+        @Override
+        public long txnId() {
+            return AUTOCOMMIT;
+        }
+    }
+}

@@ -1,4 +1,4 @@
-# INFYMQ
+# RelayMQ
 
 A durable, transactional message queuing broker.
 
@@ -86,17 +86,17 @@ needing exactly-once deduplicate on `Message.id()`, which is stable across redel
 ```
   application                                any AMQP 1.0 client
        |                                     (qpid-jms, proton, ...)
-  jakarta.jms interfaces      infymq-jms              |
+  jakarta.jms interfaces      relaymq-jms              |
   Connection / Session / Producer / Consumer          |
        |                                              |
-  InfyMqClient / ClientTransaction    infymq-client    |
+  RelayMqClient / ClientTransaction    relaymq-client    |
   reconnection, correlation, session epoch            |
   SslContext: trust, hostname verification            |
        |                                              |
       TLS over TCP  : 7999                 TLS over TCP  : 5672
        v                                              v
    ----------------------------------------------------------------
-                   InfyMqServer                       infymq-server
+                   RelayMqServer                       relaymq-server
                    acceptors / IO / broker pools
                    SslHandler first in both pipelines
    ----------------------------------------------------------------
@@ -106,7 +106,7 @@ needing exactly-once deduplicate on `Message.id()`, which is stable across redel
        |                Response/     sessions, links,   SASL, message
        |                Credentials   credit             sections
        |                                |                      |
-       |              infymq-protocol   |            infymq-amqp
+       |              relaymq-protocol   |            relaymq-amqp
        |                                |
   CommandHandler + Session        AmqpMessageMapping
   (principal)                     projection or encoded bytes
@@ -117,7 +117,7 @@ needing exactly-once deduplicate on `Message.id()`, which is stable across redel
           PBKDF2 user file, role rules          one gate, both ports
                        |
                        v
-                  QueueManager                         infymq-core
+                  QueueManager                         relaymq-core
          (one lock, log-before-apply, recovery)
               |              |             |
      MessageQueue     TransactionManager   WriteAheadLog
@@ -127,12 +127,12 @@ needing exactly-once deduplicate on `Message.id()`, which is stable across redel
                                     framing, CRC32C, torn tails
 ```
 
-Six modules, in dependency order: `infymq-core` knows nothing of the network, `infymq-protocol` and
-`infymq-amqp` know nothing of the broker — each is a codec and nothing else, depending only on
-Netty's buffers — `infymq-server` joins them, `infymq-client` speaks the native protocol, and
-`infymq-jms` maps Jakarta Messaging onto the client. Each depends only on the ones above it.
+Six modules, in dependency order: `relaymq-core` knows nothing of the network, `relaymq-protocol` and
+`relaymq-amqp` know nothing of the broker — each is a codec and nothing else, depending only on
+Netty's buffers — `relaymq-server` joins them, `relaymq-client` speaks the native protocol, and
+`relaymq-jms` maps Jakarta Messaging onto the client. Each depends only on the ones above it.
 
-`infymq-amqp` holds no listener on purpose. A protocol module that knew how to serve itself would be
+`relaymq-amqp` holds no listener on purpose. A protocol module that knew how to serve itself would be
 a protocol module that depended on the broker, and the broker already depends on it.
 
 **Everything durable is written and forced before it is visible.** In-memory state is never ahead
@@ -141,7 +141,7 @@ of disk. Disk ahead of memory is fine and is exactly what recovery resolves.
 ### On-disk format
 
 ```
-segment   magic "INFYMQ\0\0" (8) | formatVersion (4) | baseSequence (8)
+segment   magic "RelayMQ\0\0" (8) | formatVersion (4) | baseSequence (8)
 frame     payloadLength (4) | crc32c (4) | type + payload (payloadLength)
 ```
 
@@ -307,7 +307,7 @@ Four things make that work:
 
 - **Somebody has to force.** A registered waiter has no thread at the disk by definition, so if every
   producer registered and returned there would be nobody left to call `fsync`. One thread —
-  `infymq-wal-commit` — does it, and it calls the same `syncThrough` a blocking producer calls rather
+  `relaymq-wal-commit` — does it, and it calls the same `syncThrough` a blocking producer calls rather
   than forcing directly, so there is exactly one piece of code deciding when and what to force. A
   blocking put and the committer serialise through the same monitor: whichever arrives first forces,
   and the other finds the work done. Both paths therefore still work — which is what let the AMQP
@@ -407,7 +407,7 @@ including those rows.
 
 ## Wire protocol
 
-A framed, versioned binary protocol of INFYMQ's own. Own protocol first so the format is ours to
+A framed, versioned binary protocol of RelayMQ's own. Own protocol first so the format is ours to
 evolve; AMQP 1.0 comes later for interoperability.
 
 ```
@@ -550,12 +550,12 @@ single broker thread, where any such wait is a certain deadlock rather than a co
 
 ```bash
 mvn -q package
-java -cp "infymq-server/target/classes:infymq-protocol/target/classes:infymq-core/target/classes:$(cat cp.txt)" \
-     com.infymq.server.Launcher --data ./infymq-data --port 7999
+java -cp "relaymq-server/target/classes:relaymq-protocol/target/classes:relaymq-core/target/classes:$(cat cp.txt)" \
+     com.relaymq.server.Launcher --data ./relaymq-data --port 7999
 ```
 
 ```
-  --data DIR      data directory (default: ./infymq-data)
+  --data DIR      data directory (default: ./relaymq-data)
   --port N        TCP port, 0 for any free port (default: 7999)
   --amqp-port N   TCP port for AMQP 1.0, 0 for any free port, or 'off'
                   (default: 5672, the port IANA assigns to AMQP)
@@ -604,20 +604,20 @@ ClientConfig config = ClientConfig.of("broker.internal", 7999, "orders-service")
 ```java
 ClientConfig config = ClientConfig.of("localhost", 7999, "orders-service");
 
-try (InfyMqClient client = InfyMqClient.connect(config)) {
+try (RelayMqClient client = RelayMqClient.connect(config)) {
     client.defineQueueIfAbsent(QueueDefinition.persistent("ORDERS"));
 
     // Durable on return.
     client.put("ORDERS", "order-4711");
 
     // Wait up to five seconds for work.
-    InfyMqMessage order = client.receive("ORDERS", Duration.ofSeconds(5)).orElseThrow();
+    RelayMqMessage order = client.receive("ORDERS", Duration.ofSeconds(5)).orElseThrow();
     process(order);
     client.acknowledge(order);
 
     // Consume one message and produce another as a single atomic step.
     try (ClientTransaction txn = client.beginTransaction()) {
-        InfyMqMessage next = client.get("ORDERS").orElseThrow();
+        RelayMqMessage next = client.get("ORDERS").orElseThrow();
         txn.acknowledge(next);
         txn.put("SHIPPING", shipmentFor(next));
         txn.commit();
@@ -681,11 +681,11 @@ life of the client rather than for one handshake.
 
 ## Using JMS
 
-`infymq-jms` is a Jakarta Messaging 3.1 provider, so an application written against `jakarta.jms`
-runs on INFYMQ without knowing what is underneath it.
+`relaymq-jms` is a Jakarta Messaging 3.1 provider, so an application written against `jakarta.jms`
+runs on RelayMQ without knowing what is underneath it.
 
 ```java
-ConnectionFactory factory = new InfyMqConnectionFactory("localhost", 7999);
+ConnectionFactory factory = new RelayMqConnectionFactory("localhost", 7999);
 
 try (Connection connection = factory.createConnection()) {
     Session session = connection.createSession(Session.SESSION_TRANSACTED);
@@ -702,18 +702,18 @@ try (Connection connection = factory.createConnection()) {
 ```
 
 A queue has to exist before JMS can use it; JMS has no way to create one, so define queues with
-`infymq-client` or the broker's own configuration first.
+`relaymq-client` or the broker's own configuration first.
 
 Against a secured broker, `createConnection(userName, password)` works as the specification intends,
 and a factory can carry credentials for every connection it makes:
 
 ```java
-ConnectionFactory factory = new InfyMqConnectionFactory("broker.internal", 7999)
+ConnectionFactory factory = new RelayMqConnectionFactory("broker.internal", 7999)
         .withTls(ClientTlsConfig.trusting(Path.of("ca.crt")))
         .withCredentials("warehouse", password);
 ```
 
-A refusal arrives as `JMSSecurityException` with the error code `INFYMQ-SECURITY`, whether it was the
+A refusal arrives as `JMSSecurityException` with the error code `RelayMQ-SECURITY`, whether it was the
 credentials or the policy that refused — so an application can tell "you may not" from "that did not
 work" without reading the message. The specification hands passwords over as a `String`, which is in
 the string pool before the provider is called and cannot be taken back out;
@@ -728,7 +728,7 @@ another provider.
 
 ### What is refused, and why
 
-Refused with a `JMSException` carrying `INFYMQ-UNSUPPORTED` and a sentence saying why — never
+Refused with a `JMSException` carrying `RelayMQ-UNSUPPORTED` and a sentence saying why — never
 silently ignored, because an application that is told nothing assumes it got what it asked for.
 
 | Not supported | Why |
@@ -744,16 +744,16 @@ silently ignored, because an application that is told nothing assumes it got wha
 
 ### Delivery mode against a per-queue store
 
-JMS picks persistence per message; INFYMQ fixes it per queue. The two meet like this:
+JMS picks persistence per message; RelayMQ fixes it per queue. The two meet like this:
 
 - `NON_PERSISTENT` to a persistent queue is **accepted**. Being stored more durably than asked for
   harms nobody and the specification permits it.
-- `PERSISTENT` to a non-persistent queue is **refused**, with `INFYMQ-DURABILITY`. Accepting it
+- `PERSISTENT` to a non-persistent queue is **refused**, with `RelayMQ-DURABILITY`. Accepting it
   would lose messages on a restart that the sender was told would survive one.
 
 ### Where the lease shows through
 
-INFYMQ leases a message and expects the acknowledgement before the lease lapses, so each JMS
+RelayMQ leases a message and expects the acknowledgement before the lease lapses, so each JMS
 acknowledge mode becomes a policy for when that acknowledgement is sent:
 
 | Mode | When the broker is told |
@@ -791,7 +791,7 @@ specification allows — so they are a reasonable expectation and not a claim. I
 work, that is a defect here until shown otherwise.
 
 ```bash
-java ... com.infymq.server.Launcher --data ./infymq-data --port 7999 --amqp-port 5672
+java ... com.relaymq.server.Launcher --data ./relaymq-data --port 7999 --amqp-port 5672
 ```
 
 ```java
@@ -913,7 +913,7 @@ told apart, or a consumer shutting down takes a queue's worth of messages to the
 its way out and the operator finds them with nothing in any log to say why. The native protocol had
 no way to express it — `negativeAcknowledge` always advanced the count — so `QueueManager.release`
 was added for this, and in version 10 a native `Release` command to reach it. Until then only AMQP
-clients could say it, and the gap had already cost something: `infymq-admin get QUEUE` without
+clients could say it, and the gap had already cost something: `relaymq-admin get QUEUE` without
 `--ack` handed the message back with a nack, so **six looks at a message dead-lettered it** at the
 default limit of five. Browsing is not consuming, and it is not failing either.
 
@@ -951,7 +951,7 @@ one it does not know. So a message carries two counts:
 | **abandonment** | a dropped connection, a torn-down link, a lease or a consumer hold that ran out | `maxAbandoned`, 100 | the message went out and nothing came back, which may mean nothing at all |
 
 Either limit dead-letters, and a dead-lettered message is annotated with both
-(`INFYMQ_RedeliveryCount`, `INFYMQ_AbandonedCount`), because *which* limit was reached is the first
+(`RELAYMQ_RedeliveryCount`, `RELAYMQ_AbandonedCount`), because *which* limit was reached is the first
 question an operator asks: consumers keep failing at this message, or consumers keep vanishing while
 holding it. Those have different causes and different fixes.
 
@@ -988,7 +988,7 @@ The prefetch is real — the broker hands over all fifty every time — and the 
 is shown climbs past the limit of two while nothing is dead-lettered. The broker's own view says why:
 
 ```
-$ infymq-admin get ORDERS
+$ relaymq-admin get ORDERS
 message 1 on ORDERS (priority 4, redelivered 0 time(s), abandoned 7 time(s))
 ```
 
@@ -1016,7 +1016,7 @@ has to be resolved on the path of every put and every acknowledgement.
 The mapping onto the broker's own local transactions is direct. A `declare` opens one and the txn-id
 handed back is the broker's own transaction number, eight bytes big endian, which is readable in a
 frame trace and is none of a client's business. A `discharge` commits or rolls back. Underneath, an
-AMQP transaction is the same transaction the native protocol and `infymq-jms` use, with the same
+AMQP transaction is the same transaction the native protocol and `relaymq-jms` use, with the same
 log-before-apply rule: the commit record is forced to disk before the work becomes visible, so a
 commit a client was told about has survived whatever happened next.
 
@@ -1108,7 +1108,7 @@ sent again, and a tag missing from it never landed and must be.
   broker ever took the delivery. An unbounded index is therefore an unbounded log, so there is a
   ceiling — 10,000 by default — past which a claimed put is refused with
   `amqp:resource-limit-exceeded`. Refused rather than quietly forgetting the oldest claim: forgetting
-  a claim is how duplicates get in. `infymq-admin info` reports **claimed deliveries** for the same
+  a claim is how duplicates get in. `relaymq-admin info` reports **claimed deliveries** for the same
   reason, since a figure that will not come down is the explanation for a prune that reclaims
   nothing.
 - **A closing detach forgets the link's claims; a dropped connection keeps them.** That is exactly
@@ -1224,8 +1224,8 @@ which is why that direction is durable. The asymmetry is the point, not an overs
 - **At most a thousand links are held at once**, and past that the oldest suspension is given up
   rather than the newest refused: refusing would punish the link that is behaving in order to
   protect the one that left.
-- **Held deliveries are counted where an operator looks.** `infymq-admin queues` has a `HELD`
-  column and `infymq-admin queue NAME` a `held for consumers` row, because in flight with nobody
+- **Held deliveries are counted where an operator looks.** `relaymq-admin queues` has a `HELD`
+  column and `relaymq-admin queue NAME` a `held for consumers` row, because in flight with nobody
   holding it is exactly what a leaked lease looks like, and that is the first thing an operator
   would try to fix.
 
@@ -1248,9 +1248,9 @@ read `depth 0, in-flight 3, held 3`; sixty seconds later — its own stated hold
 against the abandonment count rather than the backout count, since nobody reported a failure — which
 is the ordinary lapsed-lease path and the one that ends at the dead letter queue.
 
-### How an AMQP message lives in an INFYMQ queue
+### How an AMQP message lives in an RelayMQ queue
 
-An INFYMQ message is a body and a map of string to string. An AMQP message is a sequence of
+An RelayMQ message is a body and a map of string to string. An AMQP message is a sequence of
 described sections over a type system. Something has to give, and there are two honest answers:
 keep the sender's bytes and hand them back unchanged, which loses nothing but leaves a native
 consumer holding an opaque blob; or project the message into the map, which keeps the queue readable
@@ -1262,7 +1262,7 @@ application properties flattened into the map under their own names, AMQP's own 
 else is stored as its encoding and marked, and is readable only over AMQP.
 
 ```
-$ infymq-admin get ORDERS                 # a message sent by qpid-jms
+$ relaymq-admin get ORDERS                 # a message sent by qpid-jms
 message 1 on ORDERS (priority 4, redelivered 0 time(s))
 order-1
 ```
@@ -1390,7 +1390,7 @@ certificate.
 
 ```bash
 # One line per user. The file never holds a password, only a PBKDF2 hash of one.
-java -cp infymq-server.jar com.infymq.server.security.PasswordTool warehouse producer,consumer \
+java -cp relaymq-server.jar com.relaymq.server.security.PasswordTool warehouse producer,consumer \
     >> users.txt
 
 cat > policy.txt <<'RULES'
@@ -1401,7 +1401,7 @@ operator:ORDERS.*:admin,put,consume,browse
 auditor:ORDERS.*:browse
 RULES
 
-java -cp infymq-server.jar com.infymq.server.Launcher \
+java -cp relaymq-server.jar com.relaymq.server.Launcher \
     --bind 0.0.0.0 \
     --users users.txt --policy policy.txt \
     --tls-cert server.crt --tls-key server.key
@@ -1478,7 +1478,7 @@ believe is encrypted.
 **The client verifies the hostname, and that is not Netty's default.** An `SslContext` built for a
 client checks that the certificate chains to a trusted authority and, by default, nothing about
 *which* server it belongs to — so any certificate from any trusted authority satisfies it.
-`InfyMqClient` sets the endpoint identification algorithm by hand for that reason.
+`RelayMqClient` sets the endpoint identification algorithm by hand for that reason.
 `ClientTlsConfig.insecurelySkippingHostnameVerification()` exists for certificates issued to an
 address rather than a name, and says what it costs in its own name.
 
@@ -1502,7 +1502,7 @@ unusable, or insecure, in practice. All are reported as a sentence, not a stack 
 
 ### The audit log
 
-Under its own logger name, `com.infymq.audit`, so it can be routed somewhere with a different
+Under its own logger name, `com.relaymq.audit`, so it can be routed somewhere with a different
 retention from ordinary operational noise. It records authentications, authentication failures with
 the broker's own specific reason, authorization denials, and refused handshakes. It never takes a
 credential.
@@ -1519,7 +1519,7 @@ WARNING denied session=2a04f0cc principal=warehouse permission=admin queue=ORDER
 ### The administration CLI
 
 ```bash
-java -cp "...:$(cat cp.txt)" com.infymq.client.admin.AdminCli \
+java -cp "...:$(cat cp.txt)" com.relaymq.client.admin.AdminCli \
      --host broker.internal --port 7999 --user opsadmin \
      --tls-trust ca.crt info
 ```
@@ -1683,8 +1683,8 @@ including itself — that list is what each of them counts a majority against.
 
 ```bash
 # The same three flags on all three brokers, only --broker-id differing.
-echo "$REPLICA_PASSWORD" | java -cp ... com.infymq.server.Launcher \
-  --data /var/lib/infymq/qm1 --port 7999 \
+echo "$REPLICA_PASSWORD" | java -cp ... com.relaymq.server.Launcher \
+  --data /var/lib/relaymq/qm1 --port 7999 \
   --users users.txt --policy policy.txt --tls-certificate cert.pem --tls-key key.pem \
   --peer broker-1@mq1.example:7999 \
   --peer broker-2@mq2.example:7999 \
@@ -1699,7 +1699,7 @@ cluster: 'broker-1' of 3 (broker-1@mq1.example:7999, broker-2@mq2.example:7999,
 ```
 
 ```
-$ infymq-admin --user operator replication
+$ relaymq-admin --user operator replication
 FIELD             VALUE
 ----------------  ------------------------
 role              leader
@@ -2003,7 +2003,7 @@ that wants its own fencing agent to decide — IBM MQ's own RDQM is arranged tha
 choosing who runs and MQ replicating. In that mode nobody elects anybody and failover is a command:
 
 ```
-$ infymq-admin --port 7992 --user operator promote
+$ relaymq-admin --port 7992 --user operator promote
 this broker now leads epoch 2; its log ends at 25
 note: make sure the previous leader is stopped or cannot be reached by clients.
       Two brokers that both lead will both accept writes.
@@ -2095,10 +2095,10 @@ membership into the log as well, next to the epoch and the queue definitions. A 
 not knowing whom to count would be a vote short of the majority its cluster needs.
 
 ```
-$ infymq-admin add-broker broker-4 10.0.0.4 7999
+$ relaymq-admin add-broker broker-4 10.0.0.4 7999
 adding broker-4@10.0.0.4:7999 finished; the cluster is now [broker-1@10.0.0.1:7999, ...]
 
-$ infymq-admin remove-broker broker-2
+$ relaymq-admin remove-broker broker-2
 removing 'broker-2' finished; the cluster is now [broker-1@10.0.0.1:7999, ...]
 ```
 
@@ -2424,7 +2424,7 @@ try (QueueManager manager = QueueManager.open(Path.of("data/qm1"))) {
 
 Call `runHousekeeping()` on a timer to reclaim lapsed leases and drop expired messages. It takes
 the clock as a constructor argument so tests drive expiry exactly instead of sleeping. Embedding the
-core like this skips the protocol entirely; most applications want `infymq-client` instead.
+core like this skips the protocol entirely; most applications want `relaymq-client` instead.
 
 ## Building
 
@@ -2447,13 +2447,13 @@ on the disk.
 
 ```bash
 # The core write path: producers against the queue manager, no sockets.
-java -cp "...:$(cat cp.txt)" com.infymq.server.bench.Throughput [messages] [bodyBytes]
+java -cp "...:$(cat cp.txt)" com.relaymq.server.bench.Throughput [messages] [bodyBytes]
 
 # End to end: real clients, real sockets, a real broker.
-java -cp "...:$(cat cp.txt)" com.infymq.client.bench.WireThroughput [perClient] [bodyBytes]
+java -cp "...:$(cat cp.txt)" com.relaymq.client.bench.WireThroughput [perClient] [bodyBytes]
 
 # The AMQP listener, driven by Qpid's own client: how many transfers one thread has at the disk.
-java -cp "...:$(cat cp.txt)" com.infymq.server.bench.AmqpThroughput [messages] [bodyBytes]
+java -cp "...:$(cat cp.txt)" com.relaymq.server.bench.AmqpThroughput [messages] [bodyBytes]
 ```
 
 All three print records-per-flush beside throughput, which is the figure to compare across machines: it
@@ -2462,7 +2462,7 @@ describes how well writes are being collected rather than how fast this particul
 ## Tests
 
 836 tests, with the weight on the failure cases rather than the happy path. Every suite above
-`infymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
+`relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
 [Interoperability is tested, not asserted](#interoperability-is-tested-not-asserted).
@@ -2572,7 +2572,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `SessionTest` | what one connection remembers it is holding, tested directly because the broker-wide message id counter means no sequence of commands can present a session with the same id on two queues — plus eight threads using one session at once, and a transaction resolved on one thread while another works, which is the pair that fails every run against the unlocked version this class used to be |
 | `ServerIntegrationTest` | real sockets: ordering per connection, malformed frames, what a disconnect releases |
 | `LongPollTest` | parked requests: delivery on arrival, timeout, disconnect, two consumers on one queue, no leaked waiters |
-| `InfyMqClientTest` | pipelining, correlation, timeouts, statistics |
+| `RelayMqClientTest` | pipelining, correlation, timeouts, statistics |
 | `ClientTransactionTest` | isolation between clients, rollback on an unresolved close |
 | `ClientReconnectionTest` | a broker killed mid-flight: session epoch, refused stale work, held messages returned |
 | `ReconnectPolicyTest` | backoff arithmetic, including the bounds |
@@ -2657,7 +2657,7 @@ reaches `maxRedelivery`. What is left on the AMQP side is distributed transactio
 different piece of work again.
 
 Milestone 15 was three small corrections that the previous two turned up, and each one is the same
-shape: a broker that was blaming the wrong party. `infymq-admin get` handed a message back with a
+shape: a broker that was blaming the wrong party. `relaymq-admin get` handed a message back with a
 nack, so browsing spent a message's tolerance for poison — a native `Release` fixed that. A JMS
 session closing handed its untouched messages back by letting their leases lapse, which is correct
 but slow, so it now releases them outright, except the ones a listener actually failed on. And every
@@ -2876,7 +2876,7 @@ AMQP 1.0, specifically. Each of these is refused with a reason rather than ignor
 - **A message that does not fit the projection is readable only over AMQP.** It is kept byte for
   byte and comes back to an AMQP receiver unchanged, but a native consumer or the administration CLI
   reading that queue gets the encoded message rather than a body. Which shapes those are is listed
-  under [How an AMQP message lives in an INFYMQ queue](#how-an-amqp-message-lives-in-an-infymq-queue).
+  under [How an AMQP message lives in an RelayMQ queue](#how-an-amqp-message-lives-in-an-relaymq-queue).
 - **`max-message-size` is advertised but not enforced.** A fragmented message is capped at 16 MiB in
   assembly, which bounds the memory a single delivery can take but is not the limit the broker told
   the client about.
@@ -2955,4 +2955,4 @@ Security, specifically:
   reports the connection stopped.
 - The provider has not been run against the Jakarta Messaging TCK; the suites here are our own.
 - A replicated broker has no JMS-visible notion of failover: a client whose broker is promoted away
-  reconnects as a new session, and `InfyMqConnectionFactory` takes one address, not a list.
+  reconnects as a new session, and `RelayMqConnectionFactory` takes one address, not a list.

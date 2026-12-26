@@ -1,0 +1,2350 @@
+package com.relaymq.server.amqp;
+
+import com.relaymq.amqp.codec.AmqpDecodeException;
+import com.relaymq.amqp.codec.Binary;
+import com.relaymq.amqp.codec.Described;
+import com.relaymq.amqp.codec.Symbol;
+import com.relaymq.amqp.codec.UByte;
+import com.relaymq.amqp.codec.UInt;
+import com.relaymq.amqp.codec.ULong;
+import com.relaymq.amqp.codec.UShort;
+import com.relaymq.amqp.message.AmqpMessage;
+import com.relaymq.amqp.message.DeliveryState;
+import com.relaymq.amqp.message.Transactions;
+import com.relaymq.amqp.transport.AmqpError;
+import com.relaymq.amqp.transport.AmqpFraming;
+import com.relaymq.amqp.transport.Performative;
+import com.relaymq.amqp.transport.PerformativeCodec;
+import com.relaymq.amqp.transport.SaslPerformative;
+import com.relaymq.amqp.transport.Terminus;
+import com.relaymq.core.QueueManager;
+import com.relaymq.core.wal.DeliveryKey;
+import com.relaymq.core.queue.Message;
+import com.relaymq.core.wal.LogRecord;
+import com.relaymq.protocol.Credentials;
+import com.relaymq.server.security.AccessPolicy;
+import com.relaymq.server.security.AuthenticationException;
+import com.relaymq.server.security.Audit;
+import com.relaymq.server.security.Permission;
+import com.relaymq.server.security.Principal;
+import com.relaymq.server.security.SecurityConfig;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Objects;
+import java.util.OptionalLong;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.logging.Level;
+import java.util.logging.Logger;
+
+/**
+ * One AMQP 1.0 connection, and everything it may ask of the broker.
+ *
+ * <h2>The three scopes</h2>
+ *
+ * <p>AMQP nests three things where the RelayMQ protocol has one. A <b>connection</b> is the socket
+ * and the security context. A <b>session</b> is a window of delivery ids, numbered independently of
+ * every other session. A <b>link</b> is one direction of flow between a client and a queue, with its
+ * own credit. A client may open several sessions on a connection and several links on a session, and
+ * none of them may interfere with another: that is most of what this class is.
+ *
+ * <h2>Who blocks where</h2>
+ *
+ * <p>Every method here runs on a broker thread, pinned to this channel for its life, because they
+ * call into {@link QueueManager} and a put blocks on {@code fsync}. Nothing here may be called from
+ * an I/O thread. The one exception is {@link #onQueueActivity}, which is called from whichever
+ * thread put a message and does nothing but hand the news across — see its comment.
+ *
+ * <h2>Credit</h2>
+ *
+ * <p>AMQP does not let a sender send until the receiver has said how much it will take. For a
+ * consumer that means the broker holds messages back until a {@code flow} grants credit, and sends
+ * at most that many before stopping, which is the thing this protocol has that the RelayMQ one does
+ * not: a slow consumer exerts backpressure by simply not granting more. For a producer it means
+ * this broker grants a fixed window and tops it up as each message becomes durable, so a producer
+ * can have several writes in flight but not an unbounded number.
+ *
+ * <h2>Transactions</h2>
+ *
+ * <p>A client attaches a link whose target is a {@code coordinator} and sends {@code declare} and
+ * {@code discharge} to it as messages; work joins a transaction through the {@code state} field of
+ * a {@code transfer} or a {@code disposition}. See {@link Transactions}. A transaction maps onto one
+ * of the queue manager's own, so a commit over AMQP and a commit over the native protocol are the
+ * same operation on the same log, and nothing downstream can tell which protocol wrote what.
+ *
+ * <p>Every transaction still open when its coordinator detaches, its session ends, or its connection
+ * goes is <em>rolled back</em>. One left open would hold messages nobody can see for as long as the
+ * broker ran.
+ *
+ * <h2>What this deliberately does not do</h2>
+ *
+ * <p>No distributed transactions: a {@code declare} carrying a {@code global-id} is refused rather
+ * than treated as a local one, because a client that enlisted this broker in a two-phase commit and
+ * was told nothing would believe its commit was coordinated. No dynamic nodes, no link resumption,
+ * no filters. See the README.
+ */
+public final class AmqpConnection {
+
+    private static final Logger LOG = Logger.getLogger(AmqpConnection.class.getName());
+
+    /** What this broker calls itself in an {@code open}. */
+    public static final String CONTAINER_ID = "relaymq-broker";
+
+    /** Largest frame this broker will accept or send. */
+    public static final int MAX_FRAME_SIZE = 65_536;
+
+    /** How many transfer frames a session will accept before refreshing its window. */
+    private static final int SESSION_WINDOW = 2_048;
+
+    /** How much credit a producer link is granted, and topped back up to. */
+    private static final int PRODUCER_CREDIT = 100;
+
+    /**
+     * The most claimed deliveries reported in one attach.
+     *
+     * <p>An attach is one frame, and a map of a thousand 32-byte tags with their outcomes is
+     * already a third of it. Past this the {@code incomplete-unsettled} flag says there are more.
+     */
+    private static final int MAX_UNSETTLED_IN_ATTACH = 500;
+
+    /** How long a resumable link's deliveries are kept when its source names no timeout. */
+    private static final Duration DEFAULT_HOLD = Duration.ofSeconds(60);
+
+    /**
+     * The longest a link's deliveries are kept, whatever it asks for.
+     *
+     * <p>A held delivery is a message no other consumer can have, so an unbounded hold is a queue
+     * that can be stopped by one client walking away. AMQP's {@code never} expiry policy means the
+     * terminus outlives everything, which no broker can honour literally; what it is honoured as is
+     * 'for as long as this broker is willing', and this is that. The granted timeout is echoed back
+     * in the attach, so a client is told what it actually got.
+     */
+    private static final Duration MAX_HOLD = Duration.ofMinutes(10);
+
+    /** How long this broker waits for a frame before declaring the peer gone. */
+    private static final long IDLE_TIMEOUT_MILLIS = 60_000;
+
+    /** Where this broker writes its frames. Separated from Netty so this can be driven by a test. */
+    public interface Output {
+
+        ByteBufAllocator alloc();
+
+        void write(ByteBuf frame);
+
+        void flush();
+
+        /** Closes once everything already written has gone out. */
+        void closeWhenFlushed();
+
+        /**
+         * Tells the frame decoder that the next bytes inbound are a protocol header, not a frame.
+         *
+         * <p>Part of this interface rather than something the channel handler works out afterwards,
+         * because it has to happen before the SASL outcome is written: a client answers the outcome
+         * with the header, and a decoder still in frame mode reads {@code "AMQP"} as a length.
+         */
+        void expectProtocolHeader();
+    }
+
+    private final QueueManager manager;
+    private final SecurityConfig security;
+    private final Output out;
+    private final boolean encrypted;
+    private final String remoteAddress;
+    private final String connectionId = UUID.randomUUID().toString();
+
+    private final Executor self;
+
+    private Principal principal;
+    private String containerId = "(unidentified)";
+
+    /** Writes registered with the log and not yet answered; see {@link #writesInFlight()}. */
+    private int writesInFlight;
+
+    /** Links suspended across this whole broker, not just this connection; see the constructor. */
+    private final AmqpLinkRegistry suspendedLinks;
+
+    private boolean saslOffered;
+    private boolean saslComplete;
+    private boolean headerExchanged;
+    private boolean opened;
+    private boolean closing;
+    private boolean closed;
+
+    private int remoteMaxFrameSize = AmqpFraming.MIN_MAX_FRAME_SIZE;
+    private long remoteIdleTimeoutMillis;
+
+    private final Map<Integer, SessionState> sessions = new LinkedHashMap<>();
+
+    public AmqpConnection(QueueManager manager, SecurityConfig security, Output out,
+                          boolean encrypted, String remoteAddress) {
+        this(manager, security, out, encrypted, remoteAddress, new AmqpLinkRegistry(),
+                Runnable::run);
+    }
+
+    public AmqpConnection(QueueManager manager, SecurityConfig security, Output out,
+                          boolean encrypted, String remoteAddress, AmqpLinkRegistry links) {
+        this(manager, security, out, encrypted, remoteAddress, links, Runnable::run);
+    }
+
+    /**
+     * @param links links suspended by connections that have gone, shared across every connection on
+     *              this broker. It has to outlive the connection, because resuming a link is by
+     *              definition something a <em>different</em> connection does.
+     * @param self  this connection's own thread -- the one its frames are handled on. Every
+     *              continuation is run here and nowhere else, which is what lets all the state in
+     *              this class stay unsynchronised; see the class comment.
+     */
+    public AmqpConnection(QueueManager manager, SecurityConfig security, Output out,
+                          boolean encrypted, String remoteAddress, AmqpLinkRegistry links,
+                          Executor self) {
+        this.manager = manager;
+        this.security = security;
+        this.out = out;
+        this.encrypted = encrypted;
+        this.remoteAddress = remoteAddress == null ? "(unknown)" : remoteAddress;
+        this.suspendedLinks = links;
+        this.self = Objects.requireNonNull(self, "self");
+    }
+
+    /**
+     * How many writes this connection has at the disk and has not finished answering.
+     *
+     * <p>Counted on this connection's own thread, incremented when a write is registered and
+     * decremented when its continuation has run, so it is exact rather than a sample. Exists so a
+     * test can tell "nothing is outstanding" from "the answer has not arrived yet", which from
+     * outside look identical and are the difference between a passing test and a flaky one.
+     */
+    public int writesInFlight() {
+        return writesInFlight;
+    }
+
+    /**
+     * Runs the in-memory half of a write, and whatever this connection owes its client for it.
+     *
+     * <p>{@code applyOn} for every asynchronous write this connection makes, which means the apply
+     * and the frames that answer it happen in one task on this connection's own thread. Two things
+     * fall out of that and both are the point. The state in this class -- links, credit, delivery
+     * maps, open transactions -- is never touched by a second thread, so it needs no locking, which
+     * for a state machine this size is the difference between a change that is reviewable and one
+     * that is not. And the frames a continuation writes cannot interleave with the frames another
+     * one writes, because there is only ever one of these running.
+     *
+     * <p>It is safe to run an apply on this thread only because nothing an AMQP connection does
+     * waits for an apply. A purge, a delete and a close do wait, by blocking the thread they are on,
+     * which is why the native side runs its applies on a pool of their own -- see
+     * {@link com.relaymq.server.RelayMqServer}. Those are administrative commands and arrive on the
+     * native listener, never here, and AMQP channels are given an executor group of their own so
+     * that no native connection shares a thread with one. Put an apply-waiting operation on this
+     * path and that reasoning fails with it.
+     */
+    private void continueOnOwnThread(Runnable work) {
+        // The hand-off is belt and braces, and mutation testing says so: replacing it with
+        // Runnable::run breaks no test. The queue manager completes every one of these futures from
+        // inside the task it posted to this same executor, so the continuation would already be on
+        // the right thread. Kept anyway, for two reasons. Nothing in that class's contract promises
+        // it -- it is an implementation detail of how a write is scheduled, and this class's
+        // thread-confinement is not something to rest on an implementation detail of another. And
+        // there is one case where it does not hold: when this executor refuses the apply because the
+        // broker is shutting down, the failure is completed on the log's forcing thread. Then this
+        // execute throws there, the answer is dropped, and the link state is left alone -- which is
+        // the right outcome, because a shutting-down broker touching link state from the forcing
+        // thread is worse than a client not hearing about a write it will have to ask about anyway.
+        self.execute(() -> {
+            writesInFlight--;
+            if (closed) {
+                // The connection went while this was at the disk. The write itself stands -- it is
+                // on the log either way -- but there is nobody left to send a disposition to, and
+                // the link state it would touch has already been handed back.
+                return;
+            }
+            try {
+                work.run();
+                out.flush();
+            } catch (RuntimeException e) {
+                LOG.log(Level.WARNING, "an AMQP write could not be answered", e);
+            }
+        });
+    }
+
+    /** A wait that is already over, for the branches that write nothing or force nothing. */
+    private static final CompletableFuture<Void> COMPLETED = CompletableFuture.completedFuture(null);
+
+    /** Whether every one of these waits was over before it was looked at. */
+    private static boolean settledAlready(List<CompletableFuture<Void>> waits) {
+        for (CompletableFuture<Void> wait : waits) {
+            if (!wait.isDone()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Registers a write as outstanding. Must be followed by exactly one continuation. */
+    private void noteWriteInFlight() {
+        writesInFlight++;
+    }
+
+    /**
+     * The message of the real failure behind a future's wrapper.
+     *
+     * <p>A {@link CompletableFuture} reports a failure wrapped in a {@code CompletionException}, and
+     * reading that wrapper's own message would tell a client the name of a Java class instead of
+     * what went wrong with its message.
+     */
+    private static String rootMessage(Throwable failure) {
+        Throwable root = failure instanceof java.util.concurrent.CompletionException
+                && failure.getCause() != null
+                ? failure.getCause()
+                : failure;
+        return String.valueOf(root.getMessage());
+    }
+
+    public String connectionId() {
+        return connectionId;
+    }
+
+    /** Milliseconds between heartbeats this broker should send, or 0 if the peer asked for none. */
+    public long heartbeatPeriodMillis() {
+        // Half the peer's timeout. A heartbeat sent exactly at the timeout arrives after it on any
+        // network with jitter, which is a connection dropped for being idle while it was not.
+        return remoteIdleTimeoutMillis <= 0 ? 0 : Math.max(1_000, remoteIdleTimeoutMillis / 2);
+    }
+
+    /** How long this broker will wait for a frame before giving up on the peer. */
+    public long idleTimeoutMillis() {
+        return IDLE_TIMEOUT_MILLIS;
+    }
+
+    public boolean isClosed() {
+        return closed;
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Protocol header
+    // ----------------------------------------------------------------------------------------
+
+    /**
+     * Handles the eight-byte protocol header that opens every AMQP connection.
+     *
+     * <p>Three headers are legal here and they mean different things: {@code AMQP 3.1.0.0} asks to
+     * negotiate SASL first, {@code AMQP 0.1.0.0} asks to go straight to {@code open}, and
+     * {@code AMQP 2.1.0.0} asks for TLS inside the protocol. The reply to a header this broker will
+     * not accept is the header it <em>will</em>, followed by a close: that is how a client learns it
+     * must authenticate, and it is why a client that skips SASL on a broker with a user store gets
+     * a usable error instead of silence.
+     */
+    public void onProtocolHeader(byte[] header) {
+        if (header[0] != 'A' || header[1] != 'M' || header[2] != 'Q' || header[3] != 'P') {
+            refuseHeader(AmqpFraming.AMQP_PROTOCOL_HEADER, "not an AMQP protocol header");
+            return;
+        }
+        int protocol = header[4] & 0xFF;
+        if (header[5] != 1 || header[6] != 0 || header[7] != 0) {
+            refuseHeader(AmqpFraming.AMQP_PROTOCOL_HEADER,
+                    "unsupported AMQP version " + (header[5] & 0xFF) + "." + (header[6] & 0xFF)
+                            + "." + (header[7] & 0xFF));
+            return;
+        }
+
+        switch (protocol) {
+            case 3 -> {
+                if (saslComplete) {
+                    refuseHeader(AmqpFraming.AMQP_PROTOCOL_HEADER,
+                            "SASL has already been negotiated on this connection");
+                    return;
+                }
+                writeBytes(AmqpFraming.SASL_PROTOCOL_HEADER);
+                saslOffered = true;
+                // Only SASL frames follow this, until the outcome; the decoder is in frame mode
+                // already, so there is nothing to flip here -- said explicitly because the
+                // symmetry with the outcome is the part that is easy to get wrong.
+                sendSasl(new SaslPerformative.Mechanisms(mechanisms()));
+                out.flush();
+            }
+            case 0 -> {
+                if (!saslComplete && security.authenticator().requiresCredentials()) {
+                    // The client wants to skip authentication on a broker that has a user store.
+                    // Answering with the SASL header tells it what it must do instead; answering
+                    // with the AMQP header and then refusing every attach would not.
+                    Audit.refused(connectionId, remoteAddress,
+                            "AMQP connection tried to skip SASL on a broker that requires credentials");
+                    refuseHeader(AmqpFraming.SASL_PROTOCOL_HEADER,
+                            "this broker requires SASL authentication");
+                    return;
+                }
+                if (!saslComplete) {
+                    acceptPrincipal(Principal.anonymous(), "ANONYMOUS (no SASL layer)");
+                }
+                writeBytes(AmqpFraming.AMQP_PROTOCOL_HEADER);
+                headerExchanged = true;
+                out.flush();
+            }
+            case 2 -> refuseHeader(AmqpFraming.AMQP_PROTOCOL_HEADER,
+                    "this broker does not negotiate TLS inside AMQP; connect to a TLS listener "
+                            + "instead, which encrypts from the first byte");
+            default -> refuseHeader(AmqpFraming.AMQP_PROTOCOL_HEADER,
+                    "unknown protocol id " + protocol);
+        }
+    }
+
+    private void refuseHeader(byte[] reply, String why) {
+        LOG.fine(() -> "refusing AMQP connection from " + remoteAddress + ": " + why);
+        writeBytes(reply);
+        out.flush();
+        closed = true;
+        out.closeWhenFlushed();
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // SASL
+    // ----------------------------------------------------------------------------------------
+
+    private List<Symbol> mechanisms() {
+        // PLAIN only when the connection is encrypted, or when an operator has explicitly accepted
+        // plaintext passwords: offering it otherwise invites a client to put a password on the wire
+        // in the clear, and a mechanism list is the only place a client looks before doing so.
+        if (!security.authenticator().requiresCredentials()) {
+            return List.of(Symbol.of("ANONYMOUS"));
+        }
+        if (encrypted || security.allowPasswordsOverPlaintext()) {
+            return List.of(Symbol.of("PLAIN"), Symbol.of("ANONYMOUS"));
+        }
+        return List.of(Symbol.of("ANONYMOUS"));
+    }
+
+    /** Handles one SASL frame. */
+    public void onSaslPerformative(SaslPerformative performative) {
+        if (!saslOffered) {
+            closeWithError(AmqpError.of(AmqpError.NOT_ALLOWED,
+                    "a SASL frame arrived before the SASL protocol header"));
+            return;
+        }
+        if (!(performative instanceof SaslPerformative.Init init)) {
+            closeWithError(AmqpError.of(AmqpError.NOT_ALLOWED,
+                    "this broker is the SASL server and does not accept "
+                            + performative.getClass().getSimpleName()));
+            return;
+        }
+
+        String mechanism = init.mechanism() == null ? "" : init.mechanism().value();
+        Credentials credentials;
+        try {
+            credentials = switch (mechanism) {
+                case "PLAIN" -> plainCredentials(init.initialResponse());
+                case "ANONYMOUS" -> Credentials.anonymous();
+                default -> throw new AuthenticationException(
+                        "unsupported SASL mechanism '" + mechanism + "'");
+            };
+        } catch (AuthenticationException e) {
+            failSasl(e);
+            return;
+        }
+
+        if (credentials instanceof Credentials.Password && !encrypted
+                && !security.allowPasswordsOverPlaintext()) {
+            failSasl(new AuthenticationException(
+                    "PLAIN offered over an unencrypted connection from " + remoteAddress));
+            return;
+        }
+
+        try {
+            Principal authenticated = security.authenticator().authenticate(credentials);
+            acceptPrincipal(authenticated, mechanism.isEmpty() ? "ANONYMOUS" : mechanism);
+            saslComplete = true;
+            // Before the outcome, not after: the client replies to it with the second protocol
+            // header, and that reply can be read while this thread is still here. See
+            // AmqpFrameDecoder.
+            out.expectProtocolHeader();
+            sendSasl(SaslPerformative.Outcome.of(SaslPerformative.Outcome.OK));
+            out.flush();
+        } catch (AuthenticationException e) {
+            failSasl(e);
+        } finally {
+            if (credentials instanceof Credentials.Password password) {
+                password.clear();
+            }
+        }
+    }
+
+    /**
+     * Pulls a user name and password out of a PLAIN initial response.
+     *
+     * <p>The format is {@code authzid NUL authcid NUL password}. The authorization identity is
+     * ignored rather than honoured: honouring it would be letting one account act as another, which
+     * this broker has no notion of, and ignoring it silently is better than accepting it as the
+     * user name, which would let a client choose which account it was checked against.
+     */
+    private Credentials plainCredentials(Binary response) throws AuthenticationException {
+        if (response == null || response.length() == 0) {
+            throw new AuthenticationException("PLAIN with no initial response");
+        }
+        byte[] bytes = response.bytes();
+        int first = indexOfNul(bytes, 0);
+        int second = first < 0 ? -1 : indexOfNul(bytes, first + 1);
+        if (first < 0 || second < 0) {
+            throw new AuthenticationException("malformed PLAIN initial response");
+        }
+        String username = new String(bytes, first + 1, second - first - 1, StandardCharsets.UTF_8);
+        char[] password = new String(bytes, second + 1, bytes.length - second - 1,
+                StandardCharsets.UTF_8).toCharArray();
+        if (username.isBlank()) {
+            throw new AuthenticationException("PLAIN with a blank user name");
+        }
+        return Credentials.password(username, password);
+    }
+
+    private static int indexOfNul(byte[] bytes, int from) {
+        for (int i = from; i < bytes.length; i++) {
+            if (bytes[i] == 0) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private void failSasl(AuthenticationException why) {
+        // The reason goes to the audit log; the client is told only that it failed. A client that
+        // learns which half of a credential was wrong learns which user names exist.
+        Audit.authenticationFailed(connectionId, remoteAddress, why.getMessage());
+        sendSasl(SaslPerformative.Outcome.of(SaslPerformative.Outcome.AUTH_FAILED));
+        out.flush();
+        closed = true;
+        out.closeWhenFlushed();
+    }
+
+    private void acceptPrincipal(Principal authenticated, String mechanism) {
+        this.principal = authenticated;
+        LOG.fine(() -> "AMQP connection from " + remoteAddress + " authenticated as "
+                + authenticated.name() + " over " + mechanism);
+        Audit.authenticated(connectionId, remoteAddress, authenticated, encrypted);
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Performatives
+    // ----------------------------------------------------------------------------------------
+
+    /** Handles one AMQP frame body on one channel. */
+    public void onPerformative(int channel, Performative performative, ByteBuf payload) {
+        if (closed) {
+            return;
+        }
+        try {
+            dispatch(channel, performative, payload);
+        } catch (AmqpDecodeException e) {
+            closeWithError(AmqpError.of(AmqpError.DECODE_ERROR, e.getMessage()));
+        } catch (IOException e) {
+            LOG.log(Level.WARNING, "AMQP connection " + connectionId + " failed on storage", e);
+            closeWithError(AmqpError.of(AmqpError.INTERNAL_ERROR,
+                    "the broker could not complete the operation: " + e.getMessage()));
+        } catch (RuntimeException e) {
+            LOG.log(Level.WARNING, "AMQP connection " + connectionId + " failed unexpectedly", e);
+            closeWithError(AmqpError.of(AmqpError.INTERNAL_ERROR, String.valueOf(e.getMessage())));
+        }
+    }
+
+    private void dispatch(int channel, Performative performative, ByteBuf payload)
+            throws IOException {
+        if (!opened && !(performative instanceof Performative.Open)) {
+            closeWithError(AmqpError.of(AmqpError.NOT_ALLOWED,
+                    "the first performative on a connection must be open, not "
+                            + performative.getClass().getSimpleName()));
+            return;
+        }
+        switch (performative) {
+            case Performative.Open open -> onOpen(open);
+            case Performative.Begin begin -> onBegin(channel, begin);
+            case Performative.Close close -> onClose(close);
+            case Performative.Attach attach -> session(channel).onAttach(attach);
+            case Performative.Flow flow -> session(channel).onFlow(flow);
+            case Performative.Transfer transfer -> session(channel).onTransfer(transfer, payload);
+            case Performative.Disposition disposition -> session(channel).onDisposition(disposition);
+            case Performative.Detach detach -> session(channel).onDetach(detach);
+            case Performative.End end -> onEnd(channel, end);
+        }
+    }
+
+    private void onOpen(Performative.Open open) {
+        if (opened) {
+            closeWithError(AmqpError.of(AmqpError.NOT_ALLOWED, "this connection is already open"));
+            return;
+        }
+        opened = true;
+        containerId = open.containerId() == null ? "(unnamed)" : open.containerId();
+        remoteMaxFrameSize = open.maxFrameSize() == null
+                ? AmqpFraming.MIN_MAX_FRAME_SIZE
+                : (int) Math.min(Integer.MAX_VALUE, open.maxFrameSize().longValue());
+        if (remoteMaxFrameSize < AmqpFraming.MIN_MAX_FRAME_SIZE) {
+            closeWithError(AmqpError.of(AmqpError.FRAME_SIZE_TOO_SMALL,
+                    "a max-frame-size of " + remoteMaxFrameSize + " is below the minimum of "
+                            + AmqpFraming.MIN_MAX_FRAME_SIZE));
+            return;
+        }
+        remoteIdleTimeoutMillis = open.idleTimeOutMillis() == null
+                ? 0 : open.idleTimeOutMillis().longValue();
+
+        LOG.fine(() -> "AMQP container '" + containerId + "' opened from " + remoteAddress
+                + " as " + (principal == null ? "(nobody)" : principal.name()));
+
+        send(0, new Performative.Open(CONTAINER_ID, null, UInt.of(MAX_FRAME_SIZE),
+                UShort.of(255), UInt.of(IDLE_TIMEOUT_MILLIS), null, null,
+                null, null, Map.of(
+                        Symbol.of("product"), "RelayMQ",
+                        Symbol.of("version"), com.relaymq.server.BrokerVersion.VERSION)));
+        out.flush();
+    }
+
+    private void onBegin(int channel, Performative.Begin begin) {
+        if (sessions.containsKey(channel)) {
+            closeWithError(AmqpError.of(AmqpError.NOT_ALLOWED,
+                    "channel " + channel + " already carries a session"));
+            return;
+        }
+        SessionState session = new SessionState(channel, begin);
+        sessions.put(channel, session);
+        send(channel, new Performative.Begin(UShort.of(channel), UInt.ZERO,
+                UInt.of(SESSION_WINDOW), UInt.of(SESSION_WINDOW), UInt.of(255),
+                null, null, null));
+        out.flush();
+    }
+
+    private void onEnd(int channel, Performative.End end) {
+        SessionState session = sessions.remove(channel);
+        if (session == null) {
+            closeWithError(AmqpError.of(AmqpError.NOT_ALLOWED,
+                    "channel " + channel + " carries no session to end"));
+            return;
+        }
+        session.releaseEverything();
+        send(channel, new Performative.End(null));
+        out.flush();
+    }
+
+    private void onClose(Performative.Close close) {
+        if (close.error() != null) {
+            LOG.fine(() -> "AMQP container '" + containerId + "' closed with "
+                    + close.error().condition() + ": " + close.error().description());
+        }
+        releaseEverything();
+        send(0, new Performative.Close(null));
+        out.flush();
+        closed = true;
+        out.closeWhenFlushed();
+    }
+
+    private SessionState session(int channel) {
+        SessionState session = sessions.get(channel);
+        if (session == null) {
+            throw new IllegalStateException("channel " + channel + " carries no session");
+        }
+        return session;
+    }
+
+    /**
+     * Ends the connection with an error.
+     *
+     * <p>Everything this connection held goes back on its queues first. A connection closed on a
+     * protocol error is exactly the case where messages would otherwise sit leased until their
+     * visibility timeouts lapsed, for no reason anyone could see.
+     */
+    public void closeWithError(AmqpError error) {
+        if (closed) {
+            return;
+        }
+        LOG.fine(() -> "closing AMQP connection from " + remoteAddress + ": "
+                + error.condition() + " " + error.description());
+        releaseEverything();
+        if (opened) {
+            send(0, new Performative.Close(error));
+        }
+        out.flush();
+        closed = true;
+        closing = true;
+        out.closeWhenFlushed();
+    }
+
+    /**
+     * Called when the socket has gone.
+     *
+     * <p>Hands back everything this connection had in flight, rather than waiting for leases to
+     * lapse. A client that vanishes mid-delivery must not leave its messages invisible for a
+     * visibility timeout; the timeout is the backstop, not the mechanism.
+     */
+    public void onDisconnect() {
+        closed = true;
+        releaseEverything();
+    }
+
+    private void releaseEverything() {
+        for (SessionState session : sessions.values()) {
+            session.releaseEverything();
+        }
+        sessions.clear();
+    }
+
+    /**
+     * Tells this connection a queue has messages.
+     *
+     * <p>Called from whichever thread put the message, with the queue manager's lock held, so it
+     * does no work: the caller of this method is responsible for having arrived on this channel's
+     * own executor. See {@link AmqpChannelHandler}.
+     */
+    public void onQueueActivity(String queue) {
+        if (closed) {
+            return;
+        }
+        for (SessionState session : List.copyOf(sessions.values())) {
+            session.pump(queue);
+        }
+        out.flush();
+    }
+
+    /** Pushes whatever credit allows on every link, for instance after a reconnect or a flow. */
+    public void pumpAll() {
+        if (closed) {
+            return;
+        }
+        for (SessionState session : List.copyOf(sessions.values())) {
+            session.pump(null);
+        }
+        out.flush();
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Frame writing
+    // ----------------------------------------------------------------------------------------
+
+    private void send(int channel, Performative performative) {
+        ByteBuf frame = out.alloc().buffer(64);
+        try {
+            int size = AmqpFraming.beginFrame(frame, AmqpFraming.TYPE_AMQP, channel);
+            PerformativeCodec.write(frame, performative);
+            AmqpFraming.endFrame(frame, size);
+        } catch (RuntimeException e) {
+            frame.release();
+            throw e;
+        }
+        out.write(frame);
+    }
+
+    private void sendSasl(SaslPerformative performative) {
+        ByteBuf frame = out.alloc().buffer(64);
+        try {
+            int size = AmqpFraming.beginFrame(frame, AmqpFraming.TYPE_SASL, 0);
+            SaslPerformative.write(frame, performative);
+            AmqpFraming.endFrame(frame, size);
+        } catch (RuntimeException e) {
+            frame.release();
+            throw e;
+        }
+        out.write(frame);
+    }
+
+    private void writeBytes(byte[] bytes) {
+        ByteBuf buffer = out.alloc().buffer(bytes.length);
+        buffer.writeBytes(bytes);
+        out.write(buffer);
+    }
+
+    /** Writes an empty frame, which is AMQP's heartbeat. */
+    public void sendHeartbeat() {
+        if (closed || !opened) {
+            return;
+        }
+        ByteBuf frame = out.alloc().buffer(AmqpFraming.FRAME_HEADER_BYTES);
+        AmqpFraming.writeHeartbeat(frame);
+        out.write(frame);
+        out.flush();
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Sessions
+    // ----------------------------------------------------------------------------------------
+
+    /**
+     * One session: a window of delivery ids and the links inside it.
+     *
+     * <p>Delivery ids are per session and are {@linkplain UInt serial numbers}, so they wrap. The
+     * windows are what keep a session from being flooded: this broker advertises one and refreshes
+     * it as transfers arrive, and respects the peer's before sending.
+     */
+    private final class SessionState {
+
+        private final int channel;
+        private final Map<Long, LinkState> links = new LinkedHashMap<>();
+
+        /**
+         * Handles whose attach this broker refused.
+         *
+         * <p>A refusal is an attach followed by a detach, and a well-behaved client answers with a
+         * detach of its own -- for a handle this broker never attached. Treating that as a protocol
+         * error would mean every refused link took the whole connection down with it, so the client
+         * would see "not-allowed: handle 0 is not attached" instead of the reason its queue was
+         * actually refused. Remembered rather than simply tolerating any unknown handle, because a
+         * detach for a handle that was never mentioned is still a client that has lost its place.
+         */
+        private final Set<Long> refused = new LinkedHashSet<>();
+
+        private long nextOutgoingId;
+        private long incomingWindow = SESSION_WINDOW;
+        private long nextIncomingId;
+        private long remoteIncomingWindow;
+
+        /** Deliveries this broker has sent and the peer has not yet settled. */
+        private final Map<Long, Outgoing> unsettled = new LinkedHashMap<>();
+
+        /**
+         * Transactions open on this session: the client's id against the queue manager's own.
+         *
+         * <p>Per session rather than per connection, which is the narrower of the two readings the
+         * specification allows and the one this broker tells clients about: it offers
+         * {@code amqp:local-transactions} and not {@code amqp:multi-ssns-per-txn}, so a transaction
+         * declared here cannot be used from another session. Keyed by {@link Binary}, which has
+         * value equality — an array would make every lookup miss.
+         */
+        private final Map<Binary, Long> transactions = new LinkedHashMap<>();
+
+        SessionState(int channel, Performative.Begin begin) {
+            this.channel = channel;
+            this.nextIncomingId = begin.nextOutgoingId() == null
+                    ? 0 : begin.nextOutgoingId().longValue();
+            this.remoteIncomingWindow = begin.incomingWindow() == null
+                    ? 0 : begin.incomingWindow().longValue();
+        }
+
+        // -- links -------------------------------------------------------------------------
+
+        void onAttach(Performative.Attach attach) throws IOException {
+            long handle = attach.handle() == null ? 0 : attach.handle().longValue();
+            if (links.containsKey(handle)) {
+                closeWithError(AmqpError.of(AmqpError.NOT_ALLOWED,
+                        "handle " + handle + " is already attached on this session"));
+                return;
+            }
+            boolean clientIsReceiver = attach.isReceiver();
+            Terminus terminus = clientIsReceiver ? attach.source() : attach.target();
+            Terminus other = clientIsReceiver ? attach.target() : attach.source();
+
+            if (attach.target() != null && attach.target().isCoordinator()) {
+                attachCoordinator(attach, handle);
+                return;
+            }
+            if (terminus != null && terminus.isDynamic()) {
+                refuseAttach(attach, AmqpError.of(AmqpError.NOT_IMPLEMENTED,
+                        "this broker does not create nodes on demand; a dynamic "
+                                + (clientIsReceiver ? "source" : "target")
+                                + " cannot be honoured, and attaching it would give you a link to "
+                                + "a queue that does not exist"));
+                return;
+            }
+
+            String queue = terminus == null ? null : terminus.address();
+            if (queue == null || queue.isBlank()) {
+                refuseAttach(attach, AmqpError.of(AmqpError.INVALID_FIELD,
+                        "the " + (clientIsReceiver ? "source" : "target")
+                                + " address is the queue to use, and this attach gave none"));
+                return;
+            }
+            if (manager.queueStats(queue).isEmpty()) {
+                refuseAttach(attach, AmqpError.of(AmqpError.NOT_FOUND,
+                        "there is no queue named '" + queue + "' on this broker"));
+                return;
+            }
+            Permission needed = clientIsReceiver ? Permission.CONSUME : Permission.PUT;
+            if (!security.policy().isAllowed(principal, needed, queue)) {
+                Audit.denied(connectionId, principal, needed, queue);
+                refuseAttach(attach, AmqpError.of(AmqpError.UNAUTHORIZED_ACCESS,
+                        "not authorized to " + needed.name().toLowerCase(java.util.Locale.ROOT)
+                                + " on '" + queue + "'"));
+                return;
+            }
+
+            LinkState link = new LinkState(handle, attach.name(), queue, clientIsReceiver,
+                    settleMode(attach.sendSettleMode()));
+            link.twoPhase = secondMode(attach.receiveSettleMode());
+            if (clientIsReceiver) {
+                link.resumable = keepsItsDeliveries(terminus);
+                link.hold = grantedHold(terminus);
+            }
+            links.put(handle, link);
+
+            Map<Object, Object> resumed = clientIsReceiver
+                    ? resumeHeldDeliveries(link)
+                    : link.twoPhase ? heldDeliveries(link) : null;
+            send(channel, new Performative.Attach(attach.name(), attach.handle(),
+                    clientIsReceiver ? Boolean.FALSE : Boolean.TRUE,
+                    UByte.of(link.senderSettled ? 1 : 0),
+                    UByte.of(link.twoPhase ? 1 : 0),
+                    clientIsReceiver ? grantedTerminus(link, terminus) : other,
+                    clientIsReceiver ? other : grantedTerminus(link, terminus),
+                    resumed == null || resumed.isEmpty() ? null : resumed,
+                    link.incompleteUnsettled ? Boolean.TRUE : null,
+                    clientIsReceiver ? UInt.ZERO : null,
+                    ULong.of(MAX_FRAME_SIZE * 16L),
+                    null, null, null));
+
+            if (!clientIsReceiver) {
+                // This broker is the receiver, so nothing arrives until it says how much it will
+                // take. Granted here rather than lazily: a producer that attached and then waited
+                // for a flow that never came would simply hang.
+                link.credit = PRODUCER_CREDIT;
+                sendFlow(link, false);
+            }
+            out.flush();
+            if (clientIsReceiver) {
+                pump(queue);
+            }
+        }
+
+        /**
+         * Attaches a transaction coordinator.
+         *
+         * <p>No permission is checked, and that is a decision rather than an omission. A transaction
+         * by itself touches no queue: it is the puts and acknowledgements inside it that do, and
+         * each of those arrives on a link that was authorized when it was attached. A permission on
+         * the coordinator would grant nothing and could only be forgotten.
+         */
+        private void attachCoordinator(Performative.Attach attach, long handle) {
+            if (attach.isReceiver()) {
+                refuseAttach(attach, AmqpError.of(AmqpError.INVALID_FIELD,
+                        "a coordinator belongs in the target of a sending link; this attach put one "
+                                + "where a source belongs, and there is nothing to receive from it"));
+                return;
+            }
+            LinkState link = new LinkState(handle, attach.name(), null, false, false);
+            link.isCoordinator = true;
+            links.put(handle, link);
+
+            send(channel, new Performative.Attach(attach.name(), attach.handle(),
+                    Boolean.TRUE, UByte.of(0), UByte.of(0),
+                    attach.source(),
+                    Terminus.coordinator(List.of(Transactions.LOCAL_TRANSACTIONS)),
+                    null, null, null, null, null, null, null));
+
+            // Credit, as for any other sending link: a declare is a message, and a client given
+            // none would wait for a flow that never came.
+            link.credit = PRODUCER_CREDIT;
+            sendFlow(link, false);
+            out.flush();
+        }
+
+        /**
+         * Attaches a link and immediately detaches it with the reason.
+         *
+         * <p>This is how AMQP says no to a link. The echoed attach carries a null terminus, which
+         * is the spec's way of saying the node was not what the client asked for, and the detach
+         * carries the error a human will read.
+         */
+        private void refuseAttach(Performative.Attach attach, AmqpError error) {
+            boolean clientIsReceiver = attach.isReceiver();
+            refused.add(attach.handle() == null ? 0L : attach.handle().longValue());
+            send(channel, new Performative.Attach(attach.name(), attach.handle(),
+                    clientIsReceiver ? Boolean.FALSE : Boolean.TRUE,
+                    attach.sendSettleMode(), attach.receiveSettleMode(),
+                    null, null, null, null,
+                    clientIsReceiver ? UInt.ZERO : null,
+                    null, null, null, null));
+            send(channel, new Performative.Detach(attach.handle(), Boolean.TRUE, error));
+            out.flush();
+        }
+
+        /**
+         * Whether a terminus asked for its unsettled state to outlive a restart.
+         *
+         * <p>AMQP grades a terminus's durability: 0 nothing, 1 its configuration, 2 its unsettled
+         * state as well. Only 2 is a claim about deliveries.
+         */
+        private boolean wantsDurableUnsettledState(Terminus terminus) {
+            return terminus != null && terminus.durable() != null
+                    && terminus.durable().longValue() == 2;
+        }
+
+        /**
+         * Whether a source asked for its deliveries to be kept when its connection goes.
+         *
+         * <p>AMQP's expiry policies are {@code link-detach}, {@code session-end},
+         * {@code connection-close} and {@code never}, and the default is {@code session-end}. A
+         * dropped connection satisfies the first three, so under any of them the terminus expires
+         * and its deliveries go back on the queue -- which is this broker's behaviour and has been
+         * since the AMQP listener existed. Only {@code never} asks to be waited for.
+         *
+         * <p>So the default is unchanged and nothing is held unless a client said so. That matters
+         * more than it looks: Qpid's client prefetches a thousand messages by default, and a broker
+         * that kept every dropped link's prefetch would answer a flaky network by making its queues
+         * stop moving.
+         */
+        private boolean keepsItsDeliveries(Terminus terminus) {
+            return terminus != null && Terminus.EXPIRY_NEVER.equals(terminus.expiryPolicy());
+        }
+
+        /** How long this broker will actually keep them, which is not always what was asked. */
+        private Duration grantedHold(Terminus terminus) {
+            if (terminus == null || !keepsItsDeliveries(terminus)) {
+                return Duration.ZERO;
+            }
+            if (terminus.timeoutSeconds() == null || terminus.timeoutSeconds().longValue() == 0) {
+                return DEFAULT_HOLD;
+            }
+            Duration asked = Duration.ofSeconds(terminus.timeoutSeconds().longValue());
+            return asked.compareTo(MAX_HOLD) > 0 ? MAX_HOLD : asked;
+        }
+
+        /**
+         * The terminus echoed back, carrying the hold this broker actually granted.
+         *
+         * <p>Echoing the client's own number back would be the easy thing and the wrong one: a
+         * client that asked to be waited for an hour and is told 'yes' would plan around an hour.
+         * AMQP has the sender state what it will do, and this is where that is done.
+         */
+        private Terminus grantedTerminus(LinkState link, Terminus terminus) {
+            if (terminus == null) {
+                return null;
+            }
+            UInt durable = terminus.durable();
+            if (terminus.isSource() && wantsDurableUnsettledState(terminus)) {
+                // The source asked that its unsettled state outlive a restart. It will not: a
+                // delivery this broker sent and never heard about goes back on the queue when the
+                // hold runs out, and after a restart there is no hold at all. Echoed back as 1 --
+                // the node and its configuration are durable, its unsettled state is not -- which
+                // is AMQP's own way of answering, and better than refusing the link: the client can
+                // still consume, still resume within a connection's lifetime, and is told in the
+                // field whose purpose is to say so what it did not get.
+                durable = UInt.of(1);
+            }
+            UInt timeout = link.resumable ? UInt.of(link.hold.toSeconds()) : terminus.timeoutSeconds();
+            if (durable == terminus.durable() && timeout == terminus.timeoutSeconds()) {
+                return terminus;
+            }
+            return new Terminus(terminus.isSource(), terminus.address(), durable,
+                    terminus.expiryPolicy(), timeout, terminus.dynamic(),
+                    terminus.dynamicNodeProperties(), terminus.distributionMode(),
+                    terminus.filter(), terminus.defaultOutcome(), terminus.outcomes(),
+                    terminus.capabilities());
+        }
+
+        /**
+         * Takes back the deliveries kept for a reattaching link, and reports them by tag.
+         *
+         * <p>This is link recovery in the consuming direction. Each delivery is handed back to the
+         * link that had it -- same message, same tag -- rather than offered to another consumer, so
+         * a consumer that lost its connection mid-work resumes instead of starting again, and the
+         * queue behind it does not move on without it.
+         *
+         * <p>A delivery the core no longer holds is dropped rather than reported: its hold ran out
+         * and the message is back on the queue, so saying otherwise would have the client wait for a
+         * delivery that is already somebody else's.
+         */
+        private Map<Object, Object> resumeHeldDeliveries(LinkState link) throws IOException {
+            List<AmqpLinkRegistry.HeldDelivery> kept = suspendedLinks.resume(
+                    new AmqpLinkRegistry.LinkId(containerId, link.name), manager.clock().millis());
+            if (kept.isEmpty()) {
+                return null;
+            }
+            Map<Object, Object> report = new LinkedHashMap<>();
+            for (AmqpLinkRegistry.HeldDelivery held : kept) {
+                Optional<Message> message = manager.resumeDelivery(held.queue(), held.messageId());
+                if (message.isEmpty()) {
+                    LOG.fine(() -> "link '" + link.name + "' asked for delivery " + held.tag()
+                            + " but its hold had run out; the message has gone back on the queue");
+                    continue;
+                }
+                link.toResume.add(new Resumed(held.tag(), message.get()));
+                // Make room above it, so no delivery invented on this link from here on can be
+                // given the tag of one the client is already holding.
+                link.nextTag = Math.max(link.nextTag, tagNumber(held.tag()) + 1);
+                // No outcome: this broker handed the message over and never heard how it went, which
+                // is exactly what it is about to ask again.
+                report.put(held.tag(), null);
+            }
+            if (report.isEmpty()) {
+                return null;
+            }
+            LOG.fine(() -> "link '" + link.name + "' of container '" + containerId + "' resumed with "
+                    + report.size() + " delivery/deliveries still open");
+            return report;
+        }
+
+        /** 0 first -- settle on accepting; 1 second -- settle once the sender has. */
+        private boolean secondMode(UByte receiveSettleMode) {
+            return receiveSettleMode != null && receiveSettleMode.intValue() == 1;
+        }
+
+        /**
+         * The deliveries this broker is already holding for a link, as an attach's unsettled map.
+         *
+         * <p>This is the whole of link recovery from the client's side: it reattaches a link it had
+         * before, and this map is the answer to 'which of my sends arrived'. A tag listed here must
+         * not be sent again; a tag missing from it never landed, and must be.
+         *
+         * <p>Every entry's state is {@code accepted}, because this broker only holds a claim for a
+         * delivery it took. There is no middle state to report: it stored the message or it did not.
+         */
+        private Map<Object, Object> heldDeliveries(LinkState link) {
+            List<DeliveryKey> held = manager.unsettledDeliveries(containerId, link.name);
+            if (held.isEmpty()) {
+                return null;
+            }
+            Map<Object, Object> map = new LinkedHashMap<>();
+            for (DeliveryKey key : held) {
+                if (map.size() >= MAX_UNSETTLED_IN_ATTACH) {
+                    // The map has to fit in a frame. Saying so is part of the protocol: the client
+                    // reattaches and asks again rather than assuming this is all of them.
+                    link.incompleteUnsettled = true;
+                    break;
+                }
+                map.put(new Binary(key.tag()), DeliveryState.ACCEPTED);
+            }
+            LOG.fine(() -> "link '" + link.name + "' of container '" + containerId + "' resumed with "
+                    + map.size() + " delivery/deliveries already held");
+            return map;
+        }
+
+        private boolean settleMode(UByte sendSettleMode) {
+            // 0 unsettled, 1 settled, 2 mixed. Unsettled unless the peer insists on settled: a
+            // settled transfer is at-most-once, and choosing that for a client that said 'mixed'
+            // would be choosing to lose its messages on a dropped connection.
+            return sendSettleMode != null && sendSettleMode.intValue() == 1;
+        }
+
+        void onDetach(Performative.Detach detach) {
+            long handle = detach.handle() == null ? 0 : detach.handle().longValue();
+            LinkState link = links.remove(handle);
+            if (link == null) {
+                if (refused.remove(handle)) {
+                    // The client is answering a refusal of ours. Nothing to detach, and nothing
+                    // wrong: this broker closed the link when it refused it.
+                    return;
+                }
+                closeWithError(AmqpError.of(AmqpError.NOT_ALLOWED,
+                        "handle " + handle + " is not attached on this session"));
+                return;
+            }
+            if (link.isCoordinator) {
+                // The resource that was holding the transactions has gone. Rolled back rather than
+                // left open: there is no longer any link on which a discharge could arrive.
+                rollbackEverything("its coordinator was detached");
+            }
+            if (link.twoPhase && Boolean.TRUE.equals(detach.closed())) {
+                // Closed, not suspended. The client has said it will never resume this link, so the
+                // claims it left behind can never be asked about, and keeping them would pin log
+                // records nothing can release. A detach that does *not* close says the opposite,
+                // and so does a connection that simply drops -- those keep their claims, which is
+                // the whole point of the mechanism.
+                try {
+                    int forgotten = manager.forgetDeliveries(containerId, link.name);
+                    if (forgotten > 0) {
+                        LOG.fine(() -> "link '" + link.name + "' of container '" + containerId
+                                + "' was closed, forgetting " + forgotten + " claimed delivery/ies");
+                    }
+                } catch (IOException | RuntimeException e) {
+                    LOG.log(Level.FINE, "could not forget the claims of link '" + link.name + "'", e);
+                }
+            }
+            link.awaitingSettlement.clear();
+            link.claimsBeingWritten.clear();
+            boolean closedForGood = Boolean.TRUE.equals(detach.closed());
+            if (closedForGood && link.clientIsReceiver) {
+                // Nothing of this link survives, so nothing may be kept for it. AMQP's own rule,
+                // and the one that bounds the holding: a client that says it will never resume
+                // cannot leave messages nobody else can have.
+                releaseHeld(manager, suspendedLinks.forget(
+                        new AmqpLinkRegistry.LinkId(containerId, link.name)));
+            }
+            link.releaseEverything(!closedForGood);
+            send(channel, new Performative.Detach(detach.handle(), detach.closed(), null));
+            out.flush();
+        }
+
+        // -- flow --------------------------------------------------------------------------
+
+        void onFlow(Performative.Flow flow) {
+            if (flow.nextIncomingId() != null) {
+                remoteIncomingWindow = flow.nextIncomingId().longValue()
+                        + orZero(flow.incomingWindow()) - nextOutgoingId;
+            } else {
+                remoteIncomingWindow = orZero(flow.incomingWindow());
+            }
+
+            if (flow.handle() == null) {
+                // A session-level flow: a window update and nothing more.
+                if (Boolean.TRUE.equals(flow.echo())) {
+                    sendSessionFlow();
+                }
+                pump(null);
+                return;
+            }
+            LinkState link = links.get(flow.handle().longValue());
+            if (link == null) {
+                // A flow for a link that has gone. Not an error: the detach and the flow crossed.
+                return;
+            }
+            if (link.clientIsReceiver) {
+                // The peer is telling this broker how much it will take. delivery-count is the
+                // peer's view of how many have gone; credit counts from there, so the two together
+                // say where the window now ends regardless of what crossed on the wire.
+                long peerDeliveryCount = flow.deliveryCount() == null
+                        ? link.deliveryCount : flow.deliveryCount().longValue();
+                link.credit = peerDeliveryCount + orZero(flow.linkCredit()) - link.deliveryCount;
+                link.drain = Boolean.TRUE.equals(flow.drain());
+                // pumpLink finishes a drain itself when the queue runs dry, which is where the
+                // remaining credit is consumed and the peer told it has reached the end.
+                pump(link.queue);
+                out.flush();
+            } else if (Boolean.TRUE.equals(flow.echo())) {
+                sendFlow(link, true);
+                out.flush();
+            }
+        }
+
+        private void sendSessionFlow() {
+            send(channel, new Performative.Flow(UInt.of(nextIncomingId), UInt.of(incomingWindow),
+                    UInt.of(nextOutgoingId), UInt.of(SESSION_WINDOW),
+                    null, null, null, null, null, null, null));
+            out.flush();
+        }
+
+        private void sendFlow(LinkState link, boolean includeDrain) {
+            send(channel, new Performative.Flow(UInt.of(nextIncomingId), UInt.of(incomingWindow),
+                    UInt.of(nextOutgoingId), UInt.of(SESSION_WINDOW),
+                    UInt.of(link.handle), UInt.of(link.deliveryCount),
+                    UInt.of(Math.max(0, link.credit)),
+                    link.clientIsReceiver ? UInt.of(available(link)) : null,
+                    includeDrain && link.drain ? Boolean.TRUE : null, null, null));
+        }
+
+        private long available(LinkState link) {
+            return manager.queueStats(link.queue)
+                    .map(stats -> (long) stats.depth())
+                    .orElse(0L);
+        }
+
+        private long orZero(UInt value) {
+            return value == null ? 0 : value.longValue();
+        }
+
+        // -- delivery ----------------------------------------------------------------------
+
+        /**
+         * Sends what credit and the session window allow.
+         *
+         * @param queue the queue that just became busy, or null to pump every link
+         */
+        void pump(String queue) {
+            for (LinkState link : List.copyOf(links.values())) {
+                if (!link.clientIsReceiver) {
+                    continue;
+                }
+                if (queue != null && !queue.equals(link.queue)) {
+                    continue;
+                }
+                pumpLink(link);
+            }
+        }
+
+        private void pumpLink(LinkState link) {
+            while (link.credit > 0 && remoteIncomingWindow > 0 && !closed && !closing) {
+                if (!link.toResume.isEmpty()) {
+                    // Before anything new. These are deliveries this consumer already has open, and
+                    // handing it fresh work while its own unfinished deliveries wait would be a poor
+                    // reading of what it asked for when it said the link could be resumed.
+                    Resumed resumed = link.toResume.remove(0);
+                    deliver(link, resumed.message(), resumed.tag());
+                    continue;
+                }
+                Optional<Message> next;
+                try {
+                    next = manager.get(link.queue);
+                } catch (IOException e) {
+                    LOG.log(Level.WARNING, "could not read " + link.queue + " for AMQP delivery", e);
+                    return;
+                } catch (IllegalArgumentException e) {
+                    // The queue was deleted out from under the link.
+                    send(channel, new Performative.Detach(UInt.of(link.handle), Boolean.TRUE,
+                            AmqpError.of(AmqpError.NOT_FOUND, e.getMessage())));
+                    links.remove(link.handle);
+                    return;
+                } catch (IllegalStateException e) {
+                    // Leadership was lost. Nothing more goes out on this connection.
+                    closeWithError(AmqpError.of(AmqpError.CONNECTION_FORCED, e.getMessage()));
+                    return;
+                }
+                if (next.isEmpty()) {
+                    if (link.drain && link.credit > 0) {
+                        link.deliveryCount += link.credit;
+                        link.credit = 0;
+                        sendFlow(link, true);
+                    }
+                    return;
+                }
+                deliver(link, next.get());
+            }
+        }
+
+        private void deliver(LinkState link, Message message) {
+            deliver(link, message, null);
+        }
+
+        /**
+         * Writes one delivery.
+         *
+         * @param existingTag the tag this delivery already went out under, when it is being resumed
+         *                    rather than sent for the first time. It has to be the same tag: that is
+         *                    what tells the consumer this is the delivery it is already holding and
+         *                    not a second copy of the message. The delivery <em>id</em> is new,
+         *                    because ids are numbered within a session and the old session is gone.
+         */
+        private void deliver(LinkState link, Message message, Binary existingTag) {
+            long deliveryId = nextOutgoingId;
+            byte[] encoded = AmqpMessageMapping.toWire(message);
+            boolean resume = existingTag != null;
+            byte[] tag = resume ? existingTag.bytes() : deliveryTag(link.nextTag++);
+
+            if (!link.senderSettled) {
+                unsettled.put(deliveryId,
+                        new Outgoing(link.handle, link.queue, message.id(), new Binary(tag)));
+                link.inFlight.put(Long.valueOf(message.id()), new Binary(tag));
+            }
+            sendTransfer(link, deliveryId, tag, encoded, link.senderSettled, resume);
+            link.deliveryCount++;
+            link.credit--;
+            nextOutgoingId++;
+            remoteIncomingWindow--;
+
+            if (link.senderSettled) {
+                // At-most-once, because the client asked for it: the message is gone from the queue
+                // the moment it is written to the socket, and a connection that drops in between
+                // loses it. Acknowledged here so the broker's view matches that.
+                //
+                // Nothing waits for this one. The transfer has already gone out and no frame is owed
+                // in answer, so there is no client-visible event to hold back -- which is exactly
+                // what at-most-once means. Giving the thread back still matters, because a consumer
+                // draining a queue this way would otherwise pay a force per message on it.
+                try {
+                    CompletableFuture<Void> settled = manager.acknowledgeAsync(
+                            link.queue, message.id(), LogRecord.AUTOCOMMIT, self).durable();
+                    noteWriteInFlight();
+                    settled.whenComplete((ignored, failure) -> continueOnOwnThread(() -> {
+                        if (failure != null) {
+                            LOG.log(Level.WARNING, "could not settle a pre-settled AMQP delivery",
+                                    failure);
+                        }
+                    }));
+                } catch (IOException | RuntimeException e) {
+                    LOG.log(Level.WARNING, "could not settle a pre-settled AMQP delivery", e);
+                }
+            }
+        }
+
+        private byte[] deliveryTag(long number) {
+            return new byte[]{
+                    (byte) (number >>> 24), (byte) (number >>> 16),
+                    (byte) (number >>> 8), (byte) number};
+        }
+
+        /**
+         * The number a tag this broker minted was made from, or -1 for anything else.
+         *
+         * <p>Only this broker's own four-byte tags can collide with the ones it is about to invent,
+         * so a tag of any other shape needs no room made for it.
+         */
+        private long tagNumber(Binary tag) {
+            byte[] bytes = tag.bytes();
+            if (bytes.length != 4) {
+                return -1;
+            }
+            return ((long) (bytes[0] & 0xFF) << 24) | ((bytes[1] & 0xFF) << 16)
+                    | ((bytes[2] & 0xFF) << 8) | (bytes[3] & 0xFF);
+        }
+
+        /**
+         * Writes one delivery, splitting it across frames if it does not fit in one.
+         *
+         * <p>A peer's {@code max-frame-size} is a hard limit, not a hint: a frame over it is a
+         * connection error at the far end. The split is on the encoded message's bytes, with
+         * {@code more} set on every frame but the last, and the delivery id and tag on the first —
+         * the continuation frames carry the handle and nothing else they need not.
+         */
+        private void sendTransfer(LinkState link, long deliveryId, byte[] tag, byte[] body,
+                                  boolean settled, boolean resume) {
+            int offset = 0;
+            boolean first = true;
+            while (true) {
+                int room = remoteMaxFrameSize - AmqpFraming.FRAME_HEADER_BYTES
+                        - transferHeaderBytes(first, tag);
+                if (room <= 0) {
+                    closeWithError(AmqpError.of(AmqpError.FRAME_SIZE_TOO_SMALL,
+                            "a max-frame-size of " + remoteMaxFrameSize
+                                    + " leaves no room for a transfer's own header"));
+                    return;
+                }
+                int remaining = body.length - offset;
+                boolean last = remaining <= room;
+                int chunk = last ? remaining : room;
+
+                ByteBuf frame = out.alloc().buffer(chunk + 64);
+                try {
+                    int size = AmqpFraming.beginFrame(frame, AmqpFraming.TYPE_AMQP, channel);
+                    PerformativeCodec.write(frame, new Performative.Transfer(
+                            UInt.of(link.handle),
+                            first ? UInt.of(deliveryId) : null,
+                            first ? new Binary(tag) : null,
+                            first ? UInt.ZERO : null,
+                            first && settled ? Boolean.TRUE : null,
+                            last ? null : Boolean.TRUE,
+                            null, null,
+                            first && resume ? Boolean.TRUE : null,
+                            null, null));
+                    frame.writeBytes(body, offset, chunk);
+                    AmqpFraming.endFrame(frame, size);
+                } catch (RuntimeException e) {
+                    frame.release();
+                    throw e;
+                }
+                out.write(frame);
+
+                offset += chunk;
+                first = false;
+                if (last) {
+                    return;
+                }
+            }
+        }
+
+        /** A generous upper bound on a transfer performative's own encoded length. */
+        private int transferHeaderBytes(boolean first, byte[] tag) {
+            return first ? 48 + tag.length : 24;
+        }
+
+        // -- incoming ----------------------------------------------------------------------
+
+        void onTransfer(Performative.Transfer transfer, ByteBuf payload) throws IOException {
+            nextIncomingId++;
+            incomingWindow--;
+            if (incomingWindow <= SESSION_WINDOW / 2) {
+                incomingWindow = SESSION_WINDOW;
+                sendSessionFlow();
+            }
+
+            long handle = transfer.handle() == null ? 0 : transfer.handle().longValue();
+            LinkState link = links.get(handle);
+            if (link == null) {
+                closeWithError(AmqpError.of(AmqpError.NOT_ALLOWED,
+                        "a transfer arrived for handle " + handle + ", which is not attached"));
+                return;
+            }
+            if (link.clientIsReceiver) {
+                closeWithError(AmqpError.of(AmqpError.NOT_ALLOWED,
+                        "a transfer arrived on link '" + link.name
+                                + "', on which this broker is the sender"));
+                return;
+            }
+
+            if (transfer.isAborted()) {
+                // The sender gave up partway. The partial message is dropped and the credit given
+                // back; nothing is stored, and no disposition is owed for a delivery that was
+                // withdrawn.
+                link.partial = null;
+                link.partialDeliveryId = -1;
+                link.partialState = null;
+                link.partialTag = null;
+                link.partialResume = false;
+                replenish(link);
+                return;
+            }
+
+            if (transfer.deliveryId() != null) {
+                link.partialDeliveryId = transfer.deliveryId().longValue();
+                link.partialSettled = transfer.isSettled();
+                // Which transaction this delivery belongs to, if any. Only on the first frame: the
+                // continuations of a fragmented message carry the handle and nothing else.
+                link.partialState = transfer.state();
+                link.partialTag = transfer.deliveryTag();
+                link.partialResume = Boolean.TRUE.equals(transfer.resume());
+            }
+            if (link.partial == null) {
+                link.partial = out.alloc().buffer(payload.readableBytes() + 64);
+            }
+            link.partial.writeBytes(payload);
+
+            if (transfer.hasMore()) {
+                if (link.partial.readableBytes() > MAX_FRAME_SIZE * 256) {
+                    closeWithError(AmqpError.of(AmqpError.RESOURCE_LIMIT_EXCEEDED,
+                            "a fragmented message exceeded " + (MAX_FRAME_SIZE * 256) + " bytes"));
+                    return;
+                }
+                return;
+            }
+
+            ByteBuf assembled = link.partial;
+            link.partial = null;
+            long deliveryId = link.partialDeliveryId;
+            boolean presettled = link.partialSettled;
+            Object state = link.partialState;
+            Binary tag = link.partialTag;
+            boolean resume = link.partialResume;
+            link.partialState = null;
+            link.partialTag = null;
+            link.partialResume = false;
+            try {
+                if (link.isCoordinator) {
+                    coordinate(link, assembled, deliveryId, presettled);
+                } else {
+                    store(link, assembled, deliveryId, presettled, state, tag, resume);
+                }
+            } finally {
+                assembled.release();
+            }
+            replenish(link);
+        }
+
+        private void store(LinkState link, ByteBuf assembled, long deliveryId, boolean presettled,
+                           Object state, Binary tag, boolean resume) throws IOException {
+            DeliveryKey claim = claimOf(link, tag);
+            if (claim != null) {
+                OptionalLong already = manager.recordedDelivery(claim);
+                if (already.isPresent()) {
+                    // This exact delivery is already here. Answered without decoding the body,
+                    // which is not only cheaper: a sender resuming a delivery purely to settle it
+                    // is allowed to send no body at all, and decoding one would reject the very
+                    // frame that was about to resolve it.
+                    LOG.fine(() -> "link '" + link.name + "' re-sent delivery " + claim
+                            + ", already stored as message " + already.getAsLong());
+                    link.awaitingSettlement.put(deliveryId, claim);
+                    settle(deliveryId, presettled, DeliveryState.ACCEPTED, false);
+                    return;
+                }
+                if (resume) {
+                    // Resuming something this broker never had. Stored as new rather than refused:
+                    // the alternative is to drop a message on the sender's word that it already sent
+                    // it, and a message wrongly stored twice is recoverable where one dropped is not.
+                    LOG.fine(() -> "link '" + link.name + "' resumed delivery " + claim
+                            + ", which this broker does not hold; treating it as new");
+                }
+            }
+
+            byte[] encoded = new byte[assembled.readableBytes()];
+            assembled.getBytes(assembled.readerIndex(), encoded);
+
+            AmqpMessage decoded;
+            try {
+                decoded = AmqpMessage.decode(assembled);
+            } catch (AmqpDecodeException e) {
+                // The frame was well formed and the message inside it was not. That is the sender's
+                // mistake, not a framing failure, so the delivery is rejected and the connection
+                // stays up.
+                reject(deliveryId, presettled, AmqpError.of(AmqpError.DECODE_ERROR,
+                        "the message could not be decoded: " + e.getMessage()));
+                return;
+            }
+
+            Binary txnId = Transactions.txnIdOf(state);
+            long txn = LogRecord.AUTOCOMMIT;
+            if (txnId != null) {
+                Long open = transactions.get(txnId);
+                if (open == null) {
+                    reject(deliveryId, presettled, AmqpError.of(Transactions.UNKNOWN_ID,
+                            "this transfer names transaction " + txnId
+                                    + ", which is not open on this session"));
+                    return;
+                }
+                txn = open;
+            }
+
+            AmqpMessageMapping.Stored stored = AmqpMessageMapping.toStored(encoded, decoded);
+            CompletableFuture<Long> accepted;
+            try {
+                accepted = manager.putAsync(link.queue, stored.body(),
+                        stored.putOptions(txn, claim), self);
+            } catch (IllegalArgumentException e) {
+                reject(deliveryId, presettled, AmqpError.of(AmqpError.NOT_FOUND, e.getMessage()));
+                return;
+            } catch (IllegalStateException e) {
+                // Includes the ceiling on claimed deliveries, which is a resource limit and reads
+                // as one: a sender that never settles is told, rather than quietly cut off.
+                reject(deliveryId, presettled, AmqpError.of(
+                        claim != null && e.getMessage() != null && e.getMessage().contains("unsettled")
+                                ? AmqpError.RESOURCE_LIMIT_EXCEEDED
+                                : AmqpError.NOT_ALLOWED,
+                        e.getMessage()));
+                return;
+            }
+            if (claim != null) {
+                // Recorded before the wait, not in the continuation. A sender may settle this
+                // delivery the moment it is accepted, and the disposition saying so arrives on this
+                // same thread: a claim filed later would be filed after the frame that gives it up,
+                // and the broker would hold a claim nobody will ever release.
+                link.awaitingSettlement.put(deliveryId, claim);
+                link.claimsBeingWritten.put(deliveryId, Boolean.FALSE);
+            }
+
+            Object outcome = txnId == null
+                    ? DeliveryState.ACCEPTED
+                    : Transactions.transactionalState(txnId, DeliveryState.ACCEPTED);
+            noteWriteInFlight();
+            accepted.whenComplete((id, failure) -> continueOnOwnThread(() -> {
+                if (failure != null) {
+                    // The record did not reach the disk, so the message did not happen. Said as a
+                    // rejection rather than dropped: a sender told nothing waits for this delivery
+                    // for as long as it is willing to.
+                    if (claim != null) {
+                        link.awaitingSettlement.remove(deliveryId);
+                        link.claimsBeingWritten.remove(deliveryId);
+                    }
+                    reject(deliveryId, presettled, AmqpError.of(AmqpError.INTERNAL_ERROR,
+                            "this broker could not store the message: " + rootMessage(failure)));
+                    return;
+                }
+                // Accepted only now, and now is once the record is on the disk -- the same line the
+                // blocking put drew by returning, crossed by the same thread that would have been
+                // waiting at it. Inside a transaction the outcome is wrapped in the transactional
+                // state, which is how the client is told the broker took the message *into the
+                // transaction* rather than onto the queue, provisional until the discharge.
+                settle(deliveryId, presettled, outcome, claim == null);
+                if (Boolean.TRUE.equals(link.claimsBeingWritten.remove(deliveryId))) {
+                    // The sender gave the tag up while this was at the disk. Now there is a claim
+                    // to give up, so now it is given up -- the frame that asked for it is long gone.
+                    releaseClaim(link, deliveryId);
+                }
+            }));
+        }
+
+        /**
+         * Gives up one claim the sender has settled, logging rather than throwing if the disk will
+         * not take it.
+         *
+         * <p>Separate because it is reached from a continuation, which has no caller left to throw
+         * an {@link IOException} at. Losing this record costs one redundant round trip on the next
+         * attach and nothing else, which is why the queue manager only flushes it.
+         */
+        private void releaseClaim(LinkState link, long deliveryId) {
+            DeliveryKey claim = link.awaitingSettlement.remove(deliveryId);
+            if (claim == null) {
+                return;
+            }
+            try {
+                manager.settleDelivery(claim);
+            } catch (IOException e) {
+                LOG.log(Level.WARNING, "a sender settled delivery " + deliveryId
+                        + " but its claim could not be released", e);
+            }
+        }
+
+        /**
+         * The name this delivery is claimed under, or null if this link does not claim deliveries.
+         *
+         * <p>Three things have to be true. The link must settle in two phases, because otherwise
+         * there is no interval in which a claim could be asked about. The sender must have given a
+         * tag, because that is the name. And the tag must be a legal length -- a check that belongs
+         * here rather than in the core, which is given keys and does not negotiate them.
+         */
+        private DeliveryKey claimOf(LinkState link, Binary tag) {
+            if (!link.twoPhase || tag == null || tag.length() == 0
+                    || tag.length() > DeliveryKey.MAX_TAG_BYTES) {
+                return null;
+            }
+            return DeliveryKey.of(containerId, link.name, tag.bytes());
+        }
+
+        // -- the coordinator ---------------------------------------------------------------
+
+        /**
+         * Handles a message sent to a coordinator: a declare or a discharge.
+         *
+         * <p>Both are answered by the {@code disposition} for the message that carried them, which
+         * is why a pre-settled one cannot be honoured: the client has asked a question and then
+         * declined to hear the answer, and a transaction declared into that silence would be one
+         * nobody could ever discharge.
+         */
+        private void coordinate(LinkState link, ByteBuf assembled, long deliveryId,
+                                boolean presettled) throws IOException {
+            if (presettled) {
+                detachWithError(link, AmqpError.of(AmqpError.INVALID_FIELD,
+                        "a message to a coordinator was pre-settled, so its answer -- the "
+                                + "transaction id, or the result of the discharge -- could not be "
+                                + "delivered to anyone"));
+                return;
+            }
+            Transactions.Request request;
+            try {
+                request = Transactions.readRequest(AmqpMessage.decode(assembled));
+            } catch (AmqpDecodeException e) {
+                reject(deliveryId, false,
+                        AmqpError.of(AmqpError.DECODE_ERROR, e.getMessage()));
+                return;
+            }
+            switch (request) {
+                case Transactions.Declare declare -> declare(declare, deliveryId);
+                case Transactions.Discharge discharge -> discharge(discharge, deliveryId);
+            }
+        }
+
+        private void declare(Transactions.Declare declare, long deliveryId) {
+            if (declare.globalId() != null) {
+                reject(deliveryId, false, AmqpError.of(AmqpError.NOT_IMPLEMENTED,
+                        "this broker does not take part in distributed transactions, so it cannot "
+                                + "honour the global transaction id " + declare.globalId()
+                                + "; declare a local transaction instead"));
+                return;
+            }
+            long open;
+            try {
+                open = manager.beginTransaction();
+            } catch (IllegalStateException e) {
+                // Not the leader, or closing. Refused on the link rather than fatally: the client
+                // can reconnect to whoever is the leader now.
+                reject(deliveryId, false, AmqpError.of(AmqpError.NOT_ALLOWED, e.getMessage()));
+                return;
+            }
+            Binary txnId = Transactions.txnId(open);
+            transactions.put(txnId, open);
+            LOG.fine(() -> "AMQP container '" + containerId + "' declared transaction " + txnId);
+            settle(deliveryId, false, Transactions.declared(txnId));
+        }
+
+        private void discharge(Transactions.Discharge discharge, long deliveryId)
+                throws IOException {
+            Long open = transactions.remove(discharge.txnId());
+            if (open == null) {
+                // Removed before this, or never declared here. Named rather than ignored: a client
+                // that discharged twice has lost track of its own state and should be told.
+                reject(deliveryId, false, AmqpError.of(Transactions.UNKNOWN_ID,
+                        "no transaction " + discharge.txnId() + " is open on this session"));
+                return;
+            }
+            if (discharge.isFail()) {
+                CompletableFuture<Void> rolledBack;
+                try {
+                    rolledBack = manager.rollbackAsync(open, self);
+                } catch (IllegalStateException | IllegalArgumentException e) {
+                    reject(deliveryId, false, AmqpError.of(Transactions.ROLLBACK, e.getMessage()));
+                    return;
+                }
+                if (rolledBack.isDone() && !rolledBack.isCompletedExceptionally()) {
+                    // Nothing was written, so there is nothing to wait for: a transaction that only
+                    // read, or only touched non-persistent queues. Answered on this thread, with the
+                    // timing it always had.
+                    settle(deliveryId, false, DeliveryState.ACCEPTED);
+                    return;
+                }
+                noteWriteInFlight();
+                rolledBack.whenComplete((ignored, failure) -> continueOnOwnThread(() -> {
+                    if (failure != null) {
+                        // The abort record did not reach the disk. Said as a rollback rather than an
+                        // internal error because it is still true: a transaction whose abort record
+                        // was lost is discarded by replay anyway, so the client's transaction is as
+                        // rolled back as it asked to be. What may be wrong is the backout count on
+                        // the messages it handed back, and no client can do anything with that.
+                        LOG.log(Level.WARNING, "an AMQP rollback did not reach the disk; the "
+                                + "transaction is still discarded, but a returned message may be "
+                                + "tried once more than its limit allows", failure);
+                    }
+                    settle(deliveryId, false, DeliveryState.ACCEPTED);
+                }));
+                return;
+            }
+
+            CompletableFuture<Void> committed;
+            try {
+                committed = manager.commitAsync(open, self);
+            } catch (IllegalStateException | IllegalArgumentException e) {
+                // The transaction did not resolve the way the client asked. amqp:transaction:
+                // rollback is the condition for exactly that, and is more use to a client than an
+                // internal error, because it says what state the transaction is now in.
+                reject(deliveryId, false, AmqpError.of(Transactions.ROLLBACK, e.getMessage()));
+                return;
+            }
+            noteWriteInFlight();
+            committed.whenComplete((ignored, failure) -> continueOnOwnThread(() -> {
+                if (failure != null) {
+                    reject(deliveryId, false, AmqpError.of(Transactions.ROLLBACK,
+                            "the commit record did not reach the disk, so the transaction did not "
+                                    + "commit: " + rootMessage(failure)));
+                    return;
+                }
+                // Accepted, not 'declared': what is being accepted here is the discharge message,
+                // and for a commit it is accepted only once the commit record is forced. The
+                // transaction's puts become visible and its acknowledgements take effect at that
+                // same instant, so this frame and that moment are the same moment.
+                settle(deliveryId, false, DeliveryState.ACCEPTED);
+            }));
+        }
+
+        /**
+         * Rolls back every transaction still open on this session.
+         *
+         * <p>Failures are logged and dropped. This runs on the paths where something has already
+         * gone -- a detach, an end, a dropped connection -- and there is nobody left to tell.
+         *
+         * <p>Blocking on purpose, where a discharge that rolls back is not. Nobody is waiting for
+         * an answer here, so there is no latency to win; and the caller goes on to hand back this
+         * link's open deliveries, which are the very messages a rollback puts back. Deferring the
+         * rollback would let those two run in either order against the same in-flight messages. One
+         * thread held during a teardown is a cheap way not to have to reason about that.
+         */
+        private void rollbackEverything(String why) {
+            if (transactions.isEmpty()) {
+                return;
+            }
+            transactions.forEach((txnId, open) -> {
+                LOG.fine(() -> "rolling back AMQP transaction " + txnId + " because " + why);
+                try {
+                    manager.rollback(open);
+                } catch (IOException | RuntimeException e) {
+                    LOG.log(Level.FINE, "could not roll back transaction " + txnId, e);
+                }
+            });
+            transactions.clear();
+        }
+
+        private void reject(long deliveryId, boolean presettled, AmqpError error) {
+            if (presettled) {
+                // Nothing to tell the sender: it settled on the way out and is not listening.
+                LOG.fine(() -> "dropping a pre-settled AMQP delivery: " + error.description());
+                return;
+            }
+            settle(deliveryId, false, DeliveryState.rejected(error));
+        }
+
+        /** Tells the sender what became of one delivery it sent, and settles it. */
+        private void settle(long deliveryId, boolean presettled, Object state) {
+            settle(deliveryId, presettled, state, true);
+        }
+
+        /**
+         * Answers one incoming delivery.
+         *
+         * <p>{@code settled} is the difference between the two settlement modes. Saying settled ends
+         * the delivery here and now, and the broker forgets it. Saying unsettled keeps the delivery
+         * open until the sender gives it up, which is what leaves something for a resend to be
+         * recognised against -- and is the only reason a sender ever gets a second chance.
+         */
+        private void settle(long deliveryId, boolean presettled, Object state, boolean settled) {
+            if (presettled) {
+                return;
+            }
+            send(channel, new Performative.Disposition(Boolean.TRUE, UInt.of(deliveryId),
+                    UInt.of(deliveryId), settled ? Boolean.TRUE : Boolean.FALSE, state, null));
+        }
+
+        /**
+         * Closes one link with a reason, leaving the connection and its other links alone.
+         *
+         * <p>For a client that has misused a link rather than the protocol. Taking the connection
+         * down would also take down every other session and link on it, which for one bad attach on
+         * one session is a punishment the other work did nothing to earn.
+         */
+        private void detachWithError(LinkState link, AmqpError error) {
+            links.remove(link.handle);
+            if (link.isCoordinator) {
+                rollbackEverything("its coordinator was detached: " + error.description());
+            }
+            link.releaseEverything();
+            send(channel, new Performative.Detach(UInt.of(link.handle), Boolean.TRUE, error));
+            out.flush();
+        }
+
+        private void replenish(LinkState link) {
+            link.deliveryCount++;
+            link.credit--;
+            if (link.credit <= PRODUCER_CREDIT / 2) {
+                link.credit = PRODUCER_CREDIT;
+                sendFlow(link, false);
+            }
+            out.flush();
+        }
+
+        // -- dispositions ------------------------------------------------------------------
+
+        /**
+         * Applies a receiver's verdict on deliveries it was sent.
+         *
+         * <p>A disposition covers a <em>range</em> of delivery ids, so one frame can settle a
+         * thousand messages, which is most of why AMQP is faster than a protocol that acknowledges
+         * one at a time.
+         */
+        void onDisposition(Performative.Disposition disposition) throws IOException {
+            if (Boolean.TRUE.equals(disposition.role())) {
+                // From a receiver's point of view this broker is the sender; a disposition with
+                // role=receiver is about deliveries this broker sent.
+                long first = disposition.first() == null ? 0 : disposition.first().longValue();
+                long last = disposition.last() == null ? first : disposition.last().longValue();
+
+                Binary txnId = Transactions.txnIdOf(disposition.state());
+                Long transaction = txnId == null ? null : transactions.get(txnId);
+                if (txnId != null && transaction == null) {
+                    // The client acknowledged into a transaction this session does not have. The
+                    // session is ended rather than the disposition ignored: ignoring it would leave
+                    // the client believing its acknowledgement was pending in a transaction, and
+                    // ending the session hands every message it was holding back to the queues.
+                    endSession(AmqpError.of(Transactions.UNKNOWN_ID,
+                            "a disposition named transaction " + txnId
+                                    + ", which is not open on this session"));
+                    return;
+                }
+
+                DeliveryState.Outcome outcome = DeliveryState.outcomeOf(disposition.state());
+                // One disposition can settle a whole range, and each acknowledgement in it costs a
+                // force. The deliveries leave this session's own books here, on this thread and in
+                // the order they were named; only the waiting for the disk is collected up.
+                List<CompletableFuture<Void>> waits = new ArrayList<>();
+                for (long id = first; id <= last; id++) {
+                    Outgoing delivery = unsettled.remove(id);
+                    if (delivery == null) {
+                        continue;
+                    }
+                    if (transaction != null && outcome.isAccepted()) {
+                        waits.add(acknowledgeInTransaction(delivery, transaction));
+                    } else {
+                        // Not accepted, so not transactional work however it was labelled. A
+                        // release or a rejection says the consumer is not taking the message, and
+                        // making that wait for a commit would hold a message back from every other
+                        // consumer for as long as the client kept its transaction open.
+                        waits.add(apply(delivery, outcome));
+                    }
+                }
+
+                Runnable answer = () -> {
+                    if (!disposition.isSettled()) {
+                        // The receiver wants this broker to settle; by now it has.
+                        send(channel, new Performative.Disposition(Boolean.FALSE,
+                                disposition.first(), disposition.last(), Boolean.TRUE,
+                                disposition.state(), null));
+                    }
+                    pump(null);
+                };
+
+                // Answered here when nothing had to wait, which is every release, every rejection
+                // and every acknowledgement inside a transaction -- a transactional one is made
+                // durable by its commit and has nothing of its own to wait for. Those keep the
+                // timing they always had.
+                if (settledAlready(waits)) {
+                    answer.run();
+                    out.flush();
+                    return;
+                }
+                // The settlement this broker sends back must not claim more than the disk has. One
+                // continuation for the whole range rather than one per delivery, because the frame
+                // that answers it is one frame.
+                noteWriteInFlight();
+                CompletableFuture.allOf(waits.toArray(new CompletableFuture[0]))
+                        .whenComplete((ignored, failure) -> continueOnOwnThread(() -> {
+                            if (failure != null) {
+                                // The record did not reach the disk, so the message is still in
+                                // flight and will be redelivered when its lease lapses. The
+                                // disposition is still sent: the client asked this broker to settle
+                                // and at-least-once is what it was promised.
+                                LOG.log(Level.WARNING, "an AMQP settlement did not reach the disk; "
+                                        + "its message will be redelivered", failure);
+                            }
+                            answer.run();
+                        }));
+                return;
+            }
+
+            // role=sender: the client is talking about deliveries it sent to this broker. In the
+            // default settlement mode there is nothing to say -- the broker settled on accepting --
+            // and this is where a two-phase sender gives up its claim.
+            if (!disposition.isSettled()) {
+                // Not a settlement, so nothing has changed. A sender restating an outcome for a
+                // delivery this broker already accepted has told it nothing new.
+                return;
+            }
+            long first = disposition.first() == null ? 0 : disposition.first().longValue();
+            long last = disposition.last() == null ? first : disposition.last().longValue();
+            int released = 0;
+            for (long id = first; id <= last; id++) {
+                for (LinkState link : links.values()) {
+                    if (link.claimsBeingWritten.containsKey(id)) {
+                        // Inside the window: the claim is not registered yet, so there is nothing
+                        // here to settle. Remembered instead, and settled by the continuation that
+                        // registers it. Counted as released because to the sender it is.
+                        link.claimsBeingWritten.put(id, Boolean.TRUE);
+                        released++;
+                        break;
+                    }
+                    DeliveryKey claim = link.awaitingSettlement.remove(id);
+                    if (claim != null) {
+                        // The sender will not ask about this delivery again, so the broker can stop
+                        // being able to answer -- which frees the tag for reuse and unpins the log.
+                        manager.settleDelivery(claim);
+                        released++;
+                        break;
+                    }
+                }
+            }
+            if (released > 0) {
+                int count = released;
+                LOG.fine(() -> "container '" + containerId + "' settled " + count
+                        + " claimed delivery/deliveries");
+            }
+        }
+
+        /**
+         * Turns one outcome into one broker action.
+         *
+         * <p>The four outcomes are four different things and are not interchangeable.
+         * {@code accepted} is done with. {@code released} is 'I did not take this', and must leave
+         * the redelivery count alone or a consumer that releases everything would dead-letter the
+         * whole queue. {@code rejected} and a {@code modified} that says delivery failed are 'I
+         * tried and could not', which is what the redelivery count is counting.
+         */
+        private CompletableFuture<Void> apply(Outgoing delivery, DeliveryState.Outcome outcome)
+                throws IOException {
+            LinkState link = links.get(delivery.handle());
+            if (link != null) {
+                link.inFlight.remove(Long.valueOf(delivery.messageId()));
+            }
+            if (outcome.isAccepted()) {
+                // One of the two branches here that cost a force, and so one of the two that wait.
+                return manager.acknowledgeAsync(delivery.queue(), delivery.messageId(),
+                        LogRecord.AUTOCOMMIT, self).durable();
+            }
+            if (outcome.deliveryFailed() || outcome.undeliverableHere()) {
+                // negativeAcknowledge advances the redelivery count and dead-letters the message
+                // once it has been tried too often, which is what a rejection means.
+                //
+                // undeliverable-here is folded in here rather than honoured exactly. The outcome
+                // asks that this consumer not see the message again, and this broker has no notion
+                // of per-consumer routing, so the closest true thing it can do is count the attempt:
+                // the message is retried, and a consumer that keeps saying this eventually sends it
+                // to the dead letter queue rather than looping on it forever.
+                //
+                // The redelivery record is forced before the message goes back, which is the order
+                // that matters: a message redelivered with its backout count lost would be retried
+                // past its limit, and a poison message is exactly the one that must not be.
+                return manager.negativeAcknowledgeAsync(delivery.queue(), delivery.messageId(), self)
+                        .durable();
+            }
+            // released, or a modified that does not blame the consumer. Back on the queue with the
+            // redelivery count untouched: the consumer said it did not take the message, not that
+            // it tried and failed, and counting the two the same would let a client that releases
+            // its prefetch on shutdown dead-letter the queue behind it.
+            // release writes nothing at all -- a lease is a memory idea, and a crash redelivers
+            // the message anyway -- so there is no disk here to wait for.
+            manager.release(delivery.queue(), delivery.messageId());
+            return COMPLETED;
+        }
+
+        /**
+         * Acknowledges a delivery inside a transaction.
+         *
+         * <p>The message stays in flight in the queue manager until the commit, and a rollback hands
+         * it back for redelivery. Dropped from this session's own in-flight list now, though,
+         * because the queue manager owns its fate from here: a disconnect must not try to return a
+         * message a transaction is already holding.
+         */
+        private CompletableFuture<Void> acknowledgeInTransaction(Outgoing delivery, long transaction)
+                throws IOException {
+            LinkState link = links.get(delivery.handle());
+            if (link != null) {
+                link.inFlight.remove(Long.valueOf(delivery.messageId()));
+            }
+            // Returns an already-finished wait: a transactional acknowledgement is made durable by
+            // its commit, so it has no force of its own to sit behind.
+            return manager.acknowledgeAsync(delivery.queue(), delivery.messageId(), transaction,
+                    self).durable();
+        }
+
+        /** Ends this session with an error, handing back everything it held. */
+        private void endSession(AmqpError error) {
+            LOG.fine(() -> "ending AMQP session on channel " + channel + ": "
+                    + error.condition() + " " + error.description());
+            releaseEverything();
+            sessions.remove(channel);
+            send(channel, new Performative.End(error));
+            out.flush();
+        }
+
+        void releaseEverything() {
+            // Transactions first. A rollback returns the messages they were holding, and doing it
+            // after the links were cleared would mean rolling back into links that no longer exist.
+            rollbackEverything("its session ended");
+            for (LinkState link : links.values()) {
+                // A session ending satisfies the default expiry policy, but a link that asked for
+                // 'never' outlives it -- which is the whole of what that policy says.
+                link.releaseEverything(true);
+            }
+            links.clear();
+            unsettled.clear();
+        }
+    }
+
+    /** One link: a direction, a queue, and the credit that governs it. */
+    private final class LinkState {
+
+        private final long handle;
+        private final String name;
+        private final String queue;
+        private final boolean clientIsReceiver;
+        private final boolean senderSettled;
+
+        /** Whether this link is a transaction coordinator rather than a link to a queue. */
+        private boolean isCoordinator;
+
+        private long deliveryCount;
+        private long credit;
+        private boolean drain;
+
+        /**
+         * Messages sent on this link and not yet settled, by the tag each went out under.
+         *
+         * <p>A map rather than a set because a disconnect now has two possible answers: hand the
+         * messages back to the queue, or keep them for this link and report them by tag if it
+         * reattaches. The second needs the tags.
+         */
+        private final Map<Long, Binary> inFlight = new LinkedHashMap<>();
+
+        /**
+         * Whether this link's deliveries are kept for it when its connection goes.
+         *
+         * <p>Off unless the client's source asked for it, and that default is the important half.
+         * A held delivery is a message no other consumer can have, so a broker that held them for
+         * every link that ever dropped would answer a bad afternoon on the network by making the
+         * queue stop moving. A client that wants the guarantee says so, and pays for it knowingly.
+         */
+        private boolean resumable;
+
+        /** How long this link's deliveries are kept once its connection has gone. */
+        private Duration hold = Duration.ZERO;
+
+        /** Deliveries kept for this link and not yet resent, oldest first. */
+        private final List<Resumed> toResume = new ArrayList<>();
+
+        /**
+         * The number the next delivery tag this broker invents on this link is made from.
+         *
+         * <p>Per link, and not the delivery id, although the two look interchangeable and were.
+         * A delivery id is numbered within a <em>session</em>; a delivery tag has to be unique among
+         * a <em>link's</em> unsettled deliveries, which is a different scope and a longer-lived one.
+         * Minting tags from ids works right up until a resumed delivery brings an old tag back: its
+         * number is one the new session's ids will reach again, and the second delivery to carry it
+         * would be a delivery the client cannot tell apart from the one it is already holding.
+         *
+         * <p>So resuming moves this past every tag it hands back. See {@link #resumeHeldDeliveries}.
+         */
+        private long nextTag;
+
+        /** A message arriving across several frames. */
+        private ByteBuf partial;
+        private long partialDeliveryId = -1;
+        private boolean partialSettled;
+
+        /** The {@code state} off the delivery's first frame: which transaction it belongs to. */
+        private Object partialState;
+
+        /** The tag off the delivery's first frame, which is what a resend is recognised by. */
+        private Binary partialTag;
+
+        /** Whether the first frame said this delivery is a resend of one already sent. */
+        private boolean partialResume;
+
+        /**
+         * Whether this link settles in two phases, which is the only mode a resend can be caught in.
+         *
+         * <p>In the default mode the broker settles an incoming delivery the moment it accepts it,
+         * which leaves nothing to recognise a resend by: the sender's claim and the broker's memory
+         * of it end in the same instant. {@code second} keeps the claim open until the sender gives
+         * it up, and that gap is the entire mechanism.
+         */
+        private boolean twoPhase;
+
+        /** Whether the claims reported on attach were more than one frame could hold. */
+        private boolean incompleteUnsettled;
+
+        /**
+         * Deliveries accepted on this link and not yet given up by the sender, by delivery id.
+         *
+         * <p>Only the id-to-key mapping is here; the claim itself is in the log, which is why it
+         * survives this object, this connection, and the broker.
+         */
+        private final Map<Long, DeliveryKey> awaitingSettlement = new LinkedHashMap<>();
+
+        /**
+         * Claimed deliveries whose record is still at the disk, and whether the sender has already
+         * given the tag up, by delivery id.
+         *
+         * <p>This exists only because a transfer is now answered after its record is durable rather
+         * than before. A sender does not have to wait for that answer to settle a delivery it has
+         * stopped caring about, so the frame giving the claim up can arrive before the claim is
+         * registered -- and settling a claim the broker does not hold yet does nothing at all, which
+         * would leave a claim that pins the log and burns its tag for the life of the link. A
+         * settlement that lands inside the window is remembered here and made when the record
+         * applies, which is the first moment there is anything to settle.
+         */
+        private final Map<Long, Boolean> claimsBeingWritten = new LinkedHashMap<>();
+
+        LinkState(long handle, String name, String queue, boolean clientIsReceiver,
+                  boolean senderSettled) {
+            this.handle = handle;
+            this.name = name == null ? "(unnamed)" : name;
+            this.queue = queue;
+            this.clientIsReceiver = clientIsReceiver;
+            this.senderSettled = senderSettled;
+        }
+
+        void releaseEverything() {
+            releaseEverything(false);
+        }
+
+        /**
+         * Gives up this link's open deliveries.
+         *
+         * @param mayHold whether the link might still come back. True when a connection drops or a
+         *                link is suspended; false when it is closed for good or refused, because
+         *                then there is nobody left to hold anything for.
+         */
+        void releaseEverything(boolean mayHold) {
+            if (partial != null) {
+                partial.release();
+                partial = null;
+            }
+            List<Long> going = new ArrayList<>(toResume.size() + inFlight.size());
+            for (Resumed pending : toResume) {
+                // Handed back at attach and never resent, because credit ran out or the connection
+                // went again. It is an ordinary in-flight message now and goes back like one.
+                going.add(pending.message().id());
+            }
+            toResume.clear();
+
+            if (mayHold && resumable && !inFlight.isEmpty()) {
+                // The resumed ones still go back -- suspending keeps the in-flight deliveries, and
+                // these are no longer among them. Two batches rather than one, because the two
+                // halves of this link's state are going to different places.
+                returnToQueue(going);
+                suspend();
+                return;
+            }
+            going.addAll(inFlight.keySet());
+            inFlight.clear();
+            returnToQueue(going);
+        }
+
+        /**
+         * Keeps this link's deliveries for it rather than putting them back on the queue.
+         *
+         * <p>What a consumer that asked to be resumed gets: the messages stay exactly where they
+         * are, nobody else is offered them, and if the link reattaches within its hold it is handed
+         * the very same deliveries under the very same tags.
+         */
+        private void suspend() {
+            List<AmqpLinkRegistry.HeldDelivery> held = new ArrayList<>();
+            for (Map.Entry<Long, Binary> delivery : inFlight.entrySet()) {
+                try {
+                    if (manager.holdDelivery(queue, delivery.getKey(), hold)) {
+                        held.add(new AmqpLinkRegistry.HeldDelivery(
+                                delivery.getValue(), queue, delivery.getKey()));
+                    }
+                } catch (IOException | RuntimeException e) {
+                    LOG.log(Level.FINE, "could not hold message " + delivery.getKey()
+                            + " on link '" + name + "'", e);
+                }
+            }
+            inFlight.clear();
+            LOG.fine(() -> "link '" + name + "' of container '" + containerId + "' suspended, "
+                    + held.size() + " delivery/deliveries kept for " + hold.toSeconds() + "s");
+            // Anything a previous suspension of this same link was holding is now unreachable.
+            releaseHeld(manager, suspendedLinks.suspend(
+                    new AmqpLinkRegistry.LinkId(containerId, name), held, hold,
+                    manager.clock().millis()));
+        }
+
+        /** Hands this link's deliveries back in one batch, which is one force for all of them. */
+        private void returnToQueue(List<Long> messageIds) {
+            if (messageIds.isEmpty()) {
+                return;
+            }
+            try {
+                // Abandoned rather than rejected: this consumer never said anything about these
+                // messages. Its connection went, or its link did, and a client with a large prefetch
+                // loses messages it had not looked at along with the one it was working on.
+                manager.abandonAll(messageIds.stream()
+                        .map(id -> new QueueManager.Abandonment(queue, id))
+                        .toList());
+            } catch (IOException | RuntimeException e) {
+                LOG.log(Level.FINE, "could not return " + messageIds.size()
+                        + " message(s) on link '" + name + "'", e);
+            }
+        }
+    }
+
+    /**
+     * A delivery this broker sent and is waiting to hear about.
+     *
+     * <p>The tag is kept because a resumed delivery has to go out under the <em>same</em> tag it
+     * had the first time -- that is how the consumer recognises it as the delivery it already
+     * holds. The delivery id, by contrast, is new: ids are numbered within a session, and the
+     * session is gone.
+     */
+    private record Outgoing(long handle, String queue, long messageId, Binary tag) {
+    }
+
+    /** A delivery handed back to the link that had it, waiting on credit to go out again. */
+    private record Resumed(Binary tag, Message message) {
+    }
+
+    /**
+     * Gives up the suspensions whose hold has run out, and hands back whatever they were holding.
+     *
+     * <p>The broker's housekeeping calls this, and it is here rather than there because it is the
+     * same pair of steps a closing detach takes, against the same registry, on the same clock.
+     *
+     * <p>Nearly always it hands back nothing, and that is not a bug. A held delivery's lease in the
+     * core carries the same deadline as the suspension here, the core's own sweep runs first in the
+     * housekeeping tick, and it returns the message as an ordinary lapsed lease -- so by the time
+     * this runs there is usually nothing in flight left to return and {@code abandonAll} skips it
+     * all. What is left is this registry's own record of who the deliveries were being kept for,
+     * which the core knows nothing about and which has to go, or a link reattaching later is told it
+     * can resume a delivery somebody else now has. The release stays because the two deadlines are
+     * computed in two places and nothing but arithmetic keeps them equal: if this one ever runs out
+     * first, these messages are in flight with nobody holding them until their leases lapse.
+     *
+     * @return how many deliveries were being held by the suspensions it gave up
+     */
+    public static int sweepExpiredHolds(QueueManager manager, AmqpLinkRegistry registry) {
+        List<AmqpLinkRegistry.HeldDelivery> expired = registry.sweep(manager.clock().millis());
+        releaseHeld(manager, expired);
+        return expired.size();
+    }
+
+    /**
+     * Puts back messages that were being held for a link nothing can resume any more.
+     *
+     * <p>Static and shared because a hold ends without its link coming back in two different
+     * places: a closing detach says it never will, which this class sees, and the hold simply runs
+     * out, which the broker's own sweep sees. Both hand back the same thing and must hand it back
+     * the same way -- as one batch, for one force. They were two loops in two classes, which is two
+     * chances to drift back to one force per message and two tests to write; now there is one of
+     * each.
+     */
+    public static void releaseHeld(QueueManager manager, List<AmqpLinkRegistry.HeldDelivery> held) {
+        if (held.isEmpty()) {
+            return;
+        }
+        try {
+            manager.abandonAll(held.stream()
+                    .map(d -> new QueueManager.Abandonment(d.queue(), d.messageId()))
+                    .toList());
+        } catch (IOException | RuntimeException e) {
+            LOG.log(Level.FINE, "could not return " + held.size() + " held message(s)", e);
+        }
+    }
+
+    @Override
+    public String toString() {
+        return "AmqpConnection[" + connectionId + ", container=" + containerId
+                + ", principal=" + (principal == null ? "(none)" : principal.name())
+                + ", tls=" + encrypted + ", sessions=" + sessions.size() + "]";
+    }
+}

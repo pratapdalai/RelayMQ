@@ -1,0 +1,339 @@
+package com.relaymq.jms;
+
+import jakarta.jms.BytesMessage;
+import jakarta.jms.Connection;
+import jakarta.jms.DeliveryMode;
+import jakarta.jms.JMSException;
+import jakarta.jms.JMSSecurityException;
+import jakarta.jms.Message;
+import jakarta.jms.MessageConsumer;
+import jakarta.jms.MessageNotWriteableException;
+import jakarta.jms.MessageProducer;
+import jakarta.jms.Queue;
+import jakarta.jms.Session;
+import jakarta.jms.TextMessage;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** What an application sends and receives through the JMS interfaces. */
+class JmsMessagingTest extends JmsTestBase {
+
+    @Test
+    @DisplayName("a text message survives the round trip")
+    void textRoundTrip() throws Exception {
+        definePersistent("orders");
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Queue orders = session.createQueue("orders");
+            session.createProducer(orders).send(session.createTextMessage("order 42"));
+
+            Message received = session.createConsumer(orders).receive(5_000);
+            assertNotNull(received, "the message should have been delivered");
+            assertEquals("order 42", ((TextMessage) received).getText());
+            assertEquals("order 42", received.getBody(String.class));
+        }
+    }
+
+    @Test
+    @DisplayName("a byte body keeps every primitive it was given")
+    void bytesRoundTrip() throws Exception {
+        definePersistent("blobs");
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Queue blobs = session.createQueue("blobs");
+
+            BytesMessage sent = session.createBytesMessage();
+            sent.writeBoolean(true);
+            sent.writeInt(7);
+            sent.writeLong(-9_000_000_000L);
+            sent.writeDouble(2.5);
+            sent.writeUTF("tail");
+            session.createProducer(blobs).send(sent);
+
+            BytesMessage received = (BytesMessage) session.createConsumer(blobs).receive(5_000);
+            assertNotNull(received);
+            assertTrue(received.readBoolean());
+            assertEquals(7, received.readInt());
+            assertEquals(-9_000_000_000L, received.readLong());
+            assertEquals(2.5, received.readDouble());
+            assertEquals("tail", received.readUTF());
+        }
+    }
+
+    @Test
+    @DisplayName("a message with no body type marker arrives as a byte message")
+    void foreignBodyBecomesBytes() throws Exception {
+        definePersistent("raw");
+        admin.put("raw", "written by the raw client");
+
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Message received = session.createConsumer(session.createQueue("raw")).receive(5_000);
+            assertNotNull(received);
+            assertTrue(received instanceof BytesMessage, "nothing is lost by reading it as bytes");
+            byte[] body = received.getBody(byte[].class);
+            assertEquals("written by the raw client", new String(body));
+        }
+    }
+
+    @Test
+    @DisplayName("the provider sets the headers it owns")
+    void providerSetsHeaders() throws Exception {
+        definePersistent("headers");
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Queue queue = session.createQueue("headers");
+            TextMessage sent = session.createTextMessage("body");
+
+            long before = System.currentTimeMillis();
+            MessageProducer producer = session.createProducer(queue);
+            producer.send(sent, DeliveryMode.PERSISTENT, 7, 60_000);
+
+            assertTrue(sent.getJMSMessageID().startsWith("ID:"),
+                    "the specification requires the ID: prefix, got " + sent.getJMSMessageID());
+            assertEquals(7, sent.getJMSPriority());
+            assertEquals(DeliveryMode.PERSISTENT, sent.getJMSDeliveryMode());
+            assertTrue(sent.getJMSTimestamp() >= before);
+            assertTrue(sent.getJMSExpiration() >= before + 60_000);
+            assertEquals(queue, sent.getJMSDestination());
+
+            Message received = session.createConsumer(queue).receive(5_000);
+            assertNotNull(received);
+            assertEquals(sent.getJMSMessageID(), received.getJMSMessageID(),
+                    "the id the sender was given must be the id the receiver sees");
+            assertEquals(7, received.getJMSPriority());
+            assertEquals(DeliveryMode.PERSISTENT, received.getJMSDeliveryMode());
+            assertFalse(received.getJMSRedelivered());
+        }
+    }
+
+    @Test
+    @DisplayName("properties and the headers that travel as properties come back")
+    void propertiesRoundTrip() throws Exception {
+        definePersistent("props");
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Queue queue = session.createQueue("props");
+            Queue replies = session.createQueue("replies");
+
+            TextMessage sent = session.createTextMessage("body");
+            sent.setStringProperty("customer", "acme");
+            sent.setIntProperty("attempt", 3);
+            sent.setBooleanProperty("urgent", true);
+            sent.setJMSCorrelationID("corr-1");
+            sent.setJMSType("Order");
+            sent.setJMSReplyTo(replies);
+            session.createProducer(queue).send(sent);
+
+            Message received = session.createConsumer(queue).receive(5_000);
+            assertNotNull(received);
+            assertEquals("acme", received.getStringProperty("customer"));
+            assertEquals(3, received.getIntProperty("attempt"));
+            assertTrue(received.getBooleanProperty("urgent"));
+            assertEquals("corr-1", received.getJMSCorrelationID());
+            assertEquals("Order", received.getJMSType());
+            assertEquals(replies, received.getJMSReplyTo());
+
+            assertFalse(received.propertyExists(AbstractJmsMessage.PROPERTY_BODY_TYPE),
+                    "the provider's own markers must not show up as application properties");
+            assertFalse(received.propertyExists("JMSCorrelationID"));
+        }
+    }
+
+    @Test
+    @DisplayName("a received message is read-only until its body is cleared")
+    void receivedMessageIsReadOnly() throws Exception {
+        definePersistent("readonly");
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Queue queue = session.createQueue("readonly");
+            session.createProducer(queue).send(session.createTextMessage("original"));
+
+            TextMessage received = (TextMessage) session.createConsumer(queue).receive(5_000);
+            assertNotNull(received);
+            assertThrows(MessageNotWriteableException.class, () -> received.setText("changed"));
+            assertThrows(MessageNotWriteableException.class,
+                    () -> received.setStringProperty("new", "value"));
+
+            received.clearBody();
+            received.setText("changed");
+            assertEquals("changed", received.getText());
+        }
+    }
+
+    @Test
+    @DisplayName("higher priority is delivered first")
+    void priorityOrdersDelivery() throws Exception {
+        definePersistent("priority");
+        Connection connection = openConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Queue queue = session.createQueue("priority");
+            MessageProducer producer = session.createProducer(queue);
+            producer.send(session.createTextMessage("low"), DeliveryMode.PERSISTENT, 1, 0);
+            producer.send(session.createTextMessage("high"), DeliveryMode.PERSISTENT, 9, 0);
+            producer.send(session.createTextMessage("middle"), DeliveryMode.PERSISTENT, 5, 0);
+
+            connection.start();
+            MessageConsumer consumer = session.createConsumer(queue);
+            assertEquals("high", ((TextMessage) consumer.receive(5_000)).getText());
+            assertEquals("middle", ((TextMessage) consumer.receive(5_000)).getText());
+            assertEquals("low", ((TextMessage) consumer.receive(5_000)).getText());
+        }
+    }
+
+    @Test
+    @DisplayName("a persistent send to a queue that will not keep it is refused")
+    void persistentSendToNonPersistentQueueIsRefused() throws Exception {
+        defineNonPersistent("volatile-queue");
+        Connection connection = openConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Queue queue = session.createQueue("volatile-queue");
+            MessageProducer producer = session.createProducer(queue);
+
+            JMSException refusal = assertThrows(JMSException.class,
+                    () -> producer.send(session.createTextMessage("important")));
+            assertEquals(JmsSupport.CODE_DURABILITY, refusal.getErrorCode());
+            assertTrue(refusal.getMessage().contains("non-persistent"), refusal.getMessage());
+
+            // The sender is told, rather than being given a false promise, and nothing was stored.
+            assertEquals(0, stats("volatile-queue").depth());
+        }
+    }
+
+    @Test
+    @DisplayName("a non-persistent send to a durable queue is accepted")
+    void nonPersistentSendToPersistentQueueIsAccepted() throws Exception {
+        definePersistent("durable-queue");
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Queue queue = session.createQueue("durable-queue");
+            MessageProducer producer = session.createProducer(queue);
+            producer.setDeliveryMode(DeliveryMode.NON_PERSISTENT);
+            producer.send(session.createTextMessage("best effort"));
+
+            Message received = session.createConsumer(queue).receive(5_000);
+            assertNotNull(received, "being stored more durably than asked for harms nobody");
+            assertEquals(DeliveryMode.NON_PERSISTENT, received.getJMSDeliveryMode());
+        }
+    }
+
+    @Test
+    @DisplayName("an empty queue gives nothing, and says so promptly")
+    void emptyQueueReturnsNothing() throws Exception {
+        definePersistent("empty");
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            MessageConsumer consumer = session.createConsumer(session.createQueue("empty"));
+            assertNull(consumer.receiveNoWait());
+
+            long start = System.nanoTime();
+            assertNull(consumer.receive(300));
+            Duration waited = Duration.ofNanos(System.nanoTime() - start);
+            assertTrue(waited.toMillis() >= 250,
+                    "receive must wait the time it was given, waited " + waited.toMillis() + "ms");
+            assertTrue(waited.toMillis() < 4_000,
+                    "and must not wait much longer, waited " + waited.toMillis() + "ms");
+        }
+    }
+
+    @Test
+    @DisplayName("nothing is delivered until the connection is started")
+    void stoppedConnectionDeliversNothing() throws Exception {
+        definePersistent("gated");
+        Connection connection = openConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Queue queue = session.createQueue("gated");
+            session.createProducer(queue).send(session.createTextMessage("waiting"));
+
+            MessageConsumer consumer = session.createConsumer(queue);
+            assertNull(consumer.receiveNoWait(), "a stopped connection delivers nothing");
+            assertNull(consumer.receive(300));
+            assertEquals(1, stats("gated").depth(), "the message is still on the queue");
+
+            connection.start();
+            Message received = consumer.receive(5_000);
+            assertNotNull(received, "starting the connection releases delivery");
+            assertEquals("waiting", ((TextMessage) received).getText());
+
+            connection.stop();
+            session.createProducer(queue).send(session.createTextMessage("held again"));
+            assertNull(consumer.receive(300), "stopping holds delivery back again");
+        }
+    }
+
+    @Test
+    @DisplayName("a message from another provider is copied rather than refused")
+    void foreignMessageIsCopied() throws Exception {
+        definePersistent("foreign");
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Queue queue = session.createQueue("foreign");
+
+            ForeignTextMessage foreign = new ForeignTextMessage("from elsewhere");
+            foreign.setStringProperty("origin", "another provider");
+            session.createProducer(queue).send(foreign);
+
+            assertTrue(foreign.getJMSMessageID().startsWith("ID:"),
+                    "the sender's own message must come back with the headers we assigned");
+
+            TextMessage received = (TextMessage) session.createConsumer(queue).receive(5_000);
+            assertNotNull(received);
+            assertEquals("from elsewhere", received.getText());
+            assertEquals("another provider", received.getStringProperty("origin"));
+        }
+    }
+
+    @Test
+    @DisplayName("a password is refused on an unencrypted connection")
+    void passwordNeedsEncryption() {
+        // The test broker is plaintext, which is the configuration in which sending a password
+        // would hand it to anything on the path. The broker refuses rather than verify a credential
+        // it has just helped leak.
+        JMSSecurityException refusal = assertThrows(JMSSecurityException.class,
+                () -> factory.createConnection("admin", "secret"));
+        assertTrue(refusal.getMessage().contains("unencrypted connection"), refusal.getMessage());
+        assertEquals(JmsSupport.CODE_SECURITY, refusal.getErrorCode());
+    }
+
+    @Test
+    @DisplayName("what the provider cannot do, it refuses with a reason")
+    void unsupportedFeaturesExplainThemselves() throws Exception {
+        Connection connection = openConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Queue queue = session.createQueue("anything");
+
+            assertRefused(() -> session.createTopic("events"), "topic");
+            assertRefused(() -> session.createConsumer(queue, "attempt > 3"), "selector");
+            assertRefused(() -> session.createBrowser(queue), "leasing");
+            assertRefused(session::createObjectMessage, "deserialisation");
+            assertRefused(session::createMapMessage, "BytesMessage");
+            assertRefused(session::createTemporaryQueue, "connection");
+            assertRefused(() -> session.createDurableConsumer(null, "sub"), "topic");
+            assertRefused(() -> session.createProducer(queue).setDeliveryDelay(1_000), "scheduled");
+
+            assertThrows(jakarta.jms.JMSRuntimeException.class, factory::createContext);
+        }
+    }
+
+    private static void assertRefused(ThrowingCall call, String expectedInReason) {
+        JMSException refusal = assertThrows(JMSException.class, call::run);
+        assertEquals(JmsSupport.CODE_UNSUPPORTED, refusal.getErrorCode(),
+                "an unsupported feature should carry the unsupported code: " + refusal.getMessage());
+        assertTrue(refusal.getMessage().contains(expectedInReason),
+                "the refusal should say why; got: " + refusal.getMessage());
+    }
+
+    @FunctionalInterface
+    private interface ThrowingCall {
+        void run() throws Exception;
+    }
+}

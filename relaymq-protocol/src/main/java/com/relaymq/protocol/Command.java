@@ -1,0 +1,470 @@
+package com.relaymq.protocol;
+
+import java.util.Arrays;
+import java.util.Map;
+import java.util.Objects;
+
+/**
+ * A request from a client.
+ *
+ * <p>Each variant maps to one queue manager operation. The wire codes are fixed: a new command gets
+ * a new code and an existing one is never renumbered or reused, so that a newer client talking to
+ * an older server fails with a clear "unknown command" rather than being misread as something else.
+ */
+public sealed interface Command {
+
+    byte CODE_CONNECT = 0x01;
+    byte CODE_DEFINE_QUEUE = 0x02;
+    byte CODE_PUT = 0x03;
+    byte CODE_GET = 0x04;
+    byte CODE_ACK = 0x05;
+    byte CODE_NACK = 0x06;
+    byte CODE_BEGIN_TRANSACTION = 0x07;
+    byte CODE_COMMIT_TRANSACTION = 0x08;
+    byte CODE_ROLLBACK_TRANSACTION = 0x09;
+    byte CODE_QUEUE_STATS = 0x0A;
+    byte CODE_PING = 0x0B;
+    byte CODE_PURGE_QUEUE = 0x0C;
+    byte CODE_DELETE_QUEUE = 0x0D;
+    byte CODE_BROKER_INFO = 0x0E;
+    byte CODE_PRUNE_LOG = 0x0F;
+    byte CODE_RELOAD_SECURITY = 0x10;
+    byte CODE_FETCH_RECORDS = 0x11;
+    byte CODE_PROMOTE = 0x12;
+    byte CODE_REPLICATION_STATUS = 0x13;
+    byte CODE_REQUEST_VOTE = 0x14;
+    byte CODE_RELEASE = 0x15;
+    byte CODE_CHANGE_MEMBERSHIP = 0x16;
+
+    /** Transaction id meaning "not part of a transaction", matching the log's convention. */
+    long NO_TRANSACTION = 0L;
+
+    /** This command's wire code. */
+    byte code();
+
+    /**
+     * Opens the session and agrees a protocol version. Must be the first command on a connection;
+     * anything else before it is refused with {@link ErrorCode#NOT_CONNECTED}.
+     */
+    /**
+     * Opens a session and says who is asking.
+     *
+     * <p>The credentials travel in the first command rather than in a separate handshake, so there
+     * is no window in which a connection exists but has no identity attached to it.
+     *
+     * <p>The generated {@code toString} is safe to log: it delegates to
+     * {@link Credentials.Password#toString()}, which redacts the password.
+     */
+    record Connect(int protocolVersion, String clientId, Credentials credentials)
+            implements Command {
+
+        public Connect {
+            java.util.Objects.requireNonNull(credentials, "credentials");
+        }
+
+        /** Connects with no credentials, for a broker configured to allow that. */
+        public static Connect anonymous(int protocolVersion, String clientId) {
+            return new Connect(protocolVersion, clientId, Credentials.anonymous());
+        }
+
+        @Override
+        public byte code() {
+            return CODE_CONNECT;
+        }
+    }
+
+    /** Creates a queue. */
+    record DefineQueue(
+            String queue,
+            boolean persistent,
+            int maxRedelivery,
+            int maxAbandoned,
+            String deadLetterQueue,
+            long visibilityTimeoutMillis) implements Command {
+
+        /** A definition from a caller with no opinion about unanswered deliveries. */
+        public DefineQueue(String queue, boolean persistent, int maxRedelivery,
+                           String deadLetterQueue, long visibilityTimeoutMillis) {
+            this(queue, persistent, maxRedelivery, Protocol.DEFAULT_MAX_ABANDONED,
+                    deadLetterQueue, visibilityTimeoutMillis);
+        }
+        @Override
+        public byte code() {
+            return CODE_DEFINE_QUEUE;
+        }
+    }
+
+    /**
+     * Sends a message. Outside a transaction the server answers only once the message is durable;
+     * inside one it answers at once and the message appears on commit.
+     */
+    record Put(
+            String queue,
+            byte priority,
+            long timeToLiveMillis,
+            long txnId,
+            Map<String, String> properties,
+            byte[] body) implements Command {
+
+        public Put {
+            properties = Map.copyOf(properties);
+            body = body.clone();
+        }
+
+        @Override
+        public byte[] body() {
+            return body.clone();
+        }
+
+        @Override
+        public byte code() {
+            return CODE_PUT;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof Put p
+                    && priority == p.priority
+                    && timeToLiveMillis == p.timeToLiveMillis
+                    && txnId == p.txnId
+                    && queue.equals(p.queue)
+                    && properties.equals(p.properties)
+                    && Arrays.equals(body, p.body);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(queue, priority, timeToLiveMillis, txnId, properties,
+                    Arrays.hashCode(body));
+        }
+    }
+
+    /**
+     * Asks for the next message, leasing it to this client.
+     *
+     * <p>{@code waitMillis} is how long the broker may hold the request open when the queue is
+     * empty. {@link #NO_WAIT} answers immediately, which is what a poller wants; anything else
+     * parks the request until a message arrives or the wait runs out, which is what a consumer
+     * wants and what keeps an idle consumer from spinning.
+     *
+     * <p>The broker caps the wait at its own limit, so a client cannot pin a request open forever.
+     */
+    record Get(String queue, long waitMillis) implements Command {
+
+        /** Answer at once, even if the queue is empty. */
+        public static final long NO_WAIT = 0L;
+
+        public Get {
+            if (waitMillis < 0) {
+                throw new IllegalArgumentException("waitMillis must not be negative, got " + waitMillis);
+            }
+        }
+
+        /** A Get that does not wait. */
+        public static Get immediate(String queue) {
+            return new Get(queue, NO_WAIT);
+        }
+
+        public boolean wantsToWait() {
+            return waitMillis > NO_WAIT;
+        }
+
+        @Override
+        public byte code() {
+            return CODE_GET;
+        }
+    }
+
+    /** Confirms a message is handled. */
+    record Ack(String queue, long messageId, long txnId) implements Command {
+        @Override
+        public byte code() {
+            return CODE_ACK;
+        }
+    }
+
+    /** Returns a message unhandled, for redelivery or dead-lettering. */
+    record Nack(String queue, long messageId) implements Command {
+        @Override
+        public byte code() {
+            return CODE_NACK;
+        }
+    }
+
+    /**
+     * Returns a message without saying anything against it.
+     *
+     * <p>The difference from {@link Nack} is which count it advances, and that is the difference
+     * between a message coming back and a message being on its way to the dead letter queue. A
+     * consumer that looked at a message and could not handle it sends {@code Nack}; one that is
+     * handing the message back unexamined -- shutting down, browsing, or finding it is not its work
+     * after all -- sends this, and the message is requeued with neither count touched.
+     *
+     * <p>Not part of a transaction, deliberately. A release says the consumer did nothing with the
+     * message, and nothing is not work a transaction has to hold together.
+     */
+    record Release(String queue, long messageId) implements Command {
+        @Override
+        public byte code() {
+            return CODE_RELEASE;
+        }
+    }
+
+    /** Starts a transaction, owned by this session. */
+    record BeginTransaction() implements Command {
+        @Override
+        public byte code() {
+            return CODE_BEGIN_TRANSACTION;
+        }
+    }
+
+    record CommitTransaction(long txnId) implements Command {
+        @Override
+        public byte code() {
+            return CODE_COMMIT_TRANSACTION;
+        }
+    }
+
+    record RollbackTransaction(long txnId) implements Command {
+        @Override
+        public byte code() {
+            return CODE_ROLLBACK_TRANSACTION;
+        }
+    }
+
+    /** Asks for queue statistics; a blank name asks for every queue. */
+    record QueueStats(String queue) implements Command {
+        @Override
+        public byte code() {
+            return CODE_QUEUE_STATS;
+        }
+
+        public boolean isForAllQueues() {
+            return queue == null || queue.isBlank();
+        }
+    }
+
+    /** Checks the connection is alive and the broker is answering. */
+    record Ping() implements Command {
+        @Override
+        public byte code() {
+            return CODE_PING;
+        }
+    }
+
+    /**
+     * Discards every message on a queue, keeping the queue.
+     *
+     * <p>Carries the queue name rather than relying on the session having selected one, so that a
+     * command this destructive cannot be made to apply to the wrong queue by a mistake about
+     * connection state.
+     */
+    record PurgeQueue(String queue) implements Command {
+        @Override
+        public byte code() {
+            return CODE_PURGE_QUEUE;
+        }
+    }
+
+    /** Removes a queue and everything on it. */
+    record DeleteQueue(String queue) implements Command {
+        @Override
+        public byte code() {
+            return CODE_DELETE_QUEUE;
+        }
+    }
+
+    /** Asks what the broker as a whole is doing: its version, its log, and its totals. */
+    record BrokerInfo() implements Command {
+        @Override
+        public byte code() {
+            return CODE_BROKER_INFO;
+        }
+    }
+
+    /**
+     * Asks the broker to discard the parts of its log that recovery no longer reads.
+     *
+     * <p>Exposed as a command because the operator, not the broker, knows when the disk cost of a
+     * long log has become the pressing problem. The broker prunes on its own timer as well.
+     */
+    record PruneLog() implements Command {
+        @Override
+        public byte code() {
+            return CODE_PRUNE_LOG;
+        }
+    }
+
+    /**
+     * A replica asking its leader for log records.
+     *
+     * <p>The replica pulls rather than the leader pushing. It costs a round trip of latency and buys
+     * three things: the leader needs no configured list of replica addresses, a replica behind a
+     * firewall still works, and {@code fromSequence} doubles as the replica's acknowledgement — it
+     * would not ask for record N if it did not have everything below N on disk. One command does
+     * both jobs, so there is no way for a replica's reported position and its real one to disagree.
+     *
+     * <p>{@code waitMillis} parks the fetch when the leader has nothing new, exactly as it does for
+     * a consumer's {@code Get}. Without it a caught-up replica would poll in a loop and the cost of
+     * following would be paid continuously rather than when there is something to follow.
+     *
+     * <p>{@code lastEpoch} is what makes this safe once more than one broker can win a leadership.
+     * It is the epoch of the record just below {@code fromSequence}, and the leader ships nothing
+     * until it agrees: two logs of the same length written under different leaderships are different
+     * logs, so a position alone says nothing about whether they match. This is Raft's consistency
+     * check, asked by the follower rather than asserted by the leader.
+     *
+     * @param replicaId    stable name of the replica, so the leader can count it towards a quorum
+     * @param fromSequence the first sequence wanted, and an acknowledgement of everything below it
+     * @param lastEpoch    the epoch the replica holds at {@code fromSequence - 1}, or 0 if its log
+     *                     is empty or it cannot say
+     * @param maxRecords   the most records to return, capped at {@link Protocol#MAX_FETCH_RECORDS}
+     * @param waitMillis   how long the leader may hold the request open when there is nothing new
+     */
+    record FetchRecords(String replicaId, long fromSequence, long lastEpoch, int maxRecords,
+                        long waitMillis) implements Command {
+
+        public FetchRecords {
+            if (fromSequence < 0) {
+                throw new IllegalArgumentException(
+                        "fromSequence must not be negative, got " + fromSequence);
+            }
+            if (lastEpoch < 0) {
+                throw new IllegalArgumentException(
+                        "lastEpoch must not be negative, got " + lastEpoch);
+            }
+            if (waitMillis < 0) {
+                throw new IllegalArgumentException(
+                        "waitMillis must not be negative, got " + waitMillis);
+            }
+        }
+
+        @Override
+        public byte code() {
+            return CODE_FETCH_RECORDS;
+        }
+    }
+
+    /**
+     * Makes a follower into the leader of a new epoch.
+     *
+     * <p>Refused by default unless the follower has every record its leader had, because promoting
+     * one that is behind discards the records it is missing — records that were acknowledged to
+     * clients. {@code force} accepts that loss, and exists because an operator facing a leader that
+     * is never coming back may well prefer a queue that is missing its last few messages to a queue
+     * nobody can reach. It is spelled out so that the choice is made rather than stumbled into.
+     */
+    record Promote(boolean force) implements Command {
+        @Override
+        public byte code() {
+            return CODE_PROMOTE;
+        }
+    }
+
+    /**
+     * Asks for this broker's vote in an election.
+     *
+     * <h2>What a voter checks</h2>
+     *
+     * <p>Three things, and the third is the one that makes automatic failover safe: the epoch is not
+     * behind the voter's own, the voter has not already voted for somebody else in it, and the
+     * candidate's log is <em>at least as up to date</em> as the voter's — a later epoch at the end of
+     * the log wins outright, and at the same epoch the longer log wins.
+     *
+     * <p>That last rule is why an election cannot lose an acknowledged record. A record is
+     * acknowledged only once a majority holds it, and a candidate needs a majority to win; two
+     * majorities of the same cluster always share a member, so any candidate that can win has heard
+     * from somebody holding every acknowledged record, and the up-to-dateness rule stops that voter
+     * granting its vote to a candidate missing one.
+     *
+     * <h2>Pre-votes</h2>
+     *
+     * <p>A {@code preVote} asks "would you vote for me?" without anybody recording anything or moving
+     * epoch. A broker cut off from the cluster would otherwise raise its epoch on every election
+     * timeout and, on reconnecting, force a healthy leader to stand down for an election it then
+     * loses — disruption with no possible benefit. A pre-vote round costs one round trip and stops
+     * it, so a partitioned broker disturbs nobody until it can actually win.
+     *
+     * @param candidateId  who is asking
+     * @param epoch        the epoch being contested
+     * @param lastSequence one past the candidate's last log record
+     * @param lastEpoch    the epoch that record was written in
+     * @param preVote      true to ask without binding either side
+     */
+    record RequestVote(String candidateId, long epoch, long lastSequence, long lastEpoch,
+                       boolean preVote) implements Command {
+
+        public RequestVote {
+            if (epoch <= 0) {
+                throw new IllegalArgumentException("an election epoch is at least 1, got " + epoch);
+            }
+            if (lastSequence < 0 || lastEpoch < 0) {
+                throw new IllegalArgumentException("a log position is not negative");
+            }
+        }
+
+        @Override
+        public byte code() {
+            return CODE_REQUEST_VOTE;
+        }
+    }
+
+    /**
+     * Adds a broker to the cluster, or removes one.
+     *
+     * <p>Taken only by the leader, and only by a cluster that elects its own leader: a fixed-role
+     * pair has no membership to change, because which broker leads is configured rather than agreed.
+     * The change is carried out as two log records -- see the broker's {@code Membership} -- and the
+     * answer comes back when both are committed, which is later than a command usually answers and is
+     * the honest moment to report.
+     *
+     * <p>{@code host} and {@code port} say where the new broker is reached, and are what every other
+     * member will use: the address travels in the log so that adding a broker is one command on one
+     * machine rather than an edit on all of them. They are ignored when removing.
+     */
+    record ChangeMembership(boolean add, String brokerId, String host, int port)
+            implements Command {
+
+        public ChangeMembership {
+            if (brokerId == null || brokerId.isBlank()) {
+                throw new IllegalArgumentException("changeMembership needs a broker id");
+            }
+            host = host == null ? "" : host;
+        }
+
+        /** Removes a broker, which needs no address. */
+        public static ChangeMembership remove(String brokerId) {
+            return new ChangeMembership(false, brokerId, "", 0);
+        }
+
+        public static ChangeMembership add(String brokerId, String host, int port) {
+            return new ChangeMembership(true, brokerId, host, port);
+        }
+
+        @Override
+        public byte code() {
+            return CODE_CHANGE_MEMBERSHIP;
+        }
+    }
+
+    /** Asks what this broker's replication role is, and how its replicas are keeping up. */
+    record ReplicationStatus() implements Command {
+        @Override
+        public byte code() {
+            return CODE_REPLICATION_STATUS;
+        }
+    }
+
+    /**
+     * Re-reads the user and policy files from disk.
+     *
+     * <p>So that revoking someone's access does not require a restart, which is the one time an
+     * operator least wants to drop every connection the broker is holding.
+     */
+    record ReloadSecurity() implements Command {
+        @Override
+        public byte code() {
+            return CODE_RELOAD_SECURITY;
+        }
+    }
+}

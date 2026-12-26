@@ -4,21 +4,21 @@
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
   <modelVersion>4.0.0</modelVersion>
 
-  <groupId>com.infymq</groupId>
-  <artifactId>infymq-parent</artifactId>
+  <groupId>com.relaymq</groupId>
+  <artifactId>relaymq-parent</artifactId>
   <version>0.1.0-SNAPSHOT</version>
   <packaging>pom</packaging>
 
-  <name>INFYMQ</name>
+  <name>RelayMQ</name>
   <description>Durable, transactional message queuing broker</description>
 
   <modules>
-    <module>infymq-core</module>
-    <module>infymq-protocol</module>
-    <module>infymq-amqp</module>
-    <module>infymq-server</module>
-    <module>infymq-client</module>
-    <module>infymq-jms</module>
+    <module>relaymq-core</module>
+    <module>relaymq-protocol</module>
+    <module>relaymq-amqp</module>
+    <module>relaymq-server</module>
+    <module>relaymq-client</module>
+    <module>relaymq-jms</module>
   </modules>
 
   <properties>
@@ -40,30 +40,30 @@
         <scope>import</scope>
       </dependency>
       <dependency>
-        <groupId>com.infymq</groupId>
-        <artifactId>infymq-core</artifactId>
+        <groupId>com.relaymq</groupId>
+        <artifactId>relaymq-core</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
-        <groupId>com.infymq</groupId>
-        <artifactId>infymq-protocol</artifactId>
+        <groupId>com.relaymq</groupId>
+        <artifactId>relaymq-protocol</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
-        <groupId>com.infymq</groupId>
-        <artifactId>infymq-amqp</artifactId>
+        <groupId>com.relaymq</groupId>
+        <artifactId>relaymq-amqp</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
-        <groupId>com.infymq</groupId>
-        <artifactId>infymq-server</artifactId>
+        <groupId>com.relaymq</groupId>
+        <artifactId>relaymq-server</artifactId>
         <version>${project.version}</version>
       </dependency>
       <!-- The server's test jar carries the certificate helper, so the TLS tests in every
            module build their certificates the same way instead of each inventing one. -->
       <dependency>
-        <groupId>com.infymq</groupId>
-        <artifactId>infymq-server</artifactId>
+        <groupId>com.relaymq</groupId>
+        <artifactId>relaymq-server</artifactId>
         <version>${project.version}</version>
         <type>test-jar</type>
         <scope>test</scope>
@@ -90,8 +90,8 @@
         <scope>test</scope>
       </dependency>
       <dependency>
-        <groupId>com.infymq</groupId>
-        <artifactId>infymq-client</artifactId>
+        <groupId>com.relaymq</groupId>
+        <artifactId>relaymq-client</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>
