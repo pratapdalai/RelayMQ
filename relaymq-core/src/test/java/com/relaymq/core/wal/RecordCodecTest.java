@@ -1,5 +1,9 @@
 package com.relaymq.core.wal;
 
+import com.relaymq.api.PropertyType;
+
+import com.relaymq.api.PropertyValue;
+
 import com.relaymq.core.Membership;
 
 import org.junit.jupiter.api.DisplayName;
@@ -28,9 +32,9 @@ class RecordCodecTest {
     @Test
     @DisplayName("a put survives encoding with its properties and body intact")
     void roundTripsPut() throws IOException {
-        Map<String, String> props = new LinkedHashMap<>();
-        props.put("correlationId", "abc-123");
-        props.put("replyTo", "REPLY.QUEUE");
+        Map<String, PropertyValue> props = new LinkedHashMap<>();
+        props.put("correlationId", PropertyValue.of("abc-123"));
+        props.put("replyTo", PropertyValue.of("REPLY.QUEUE"));
         LogRecord.Put original = new LogRecord.Put(7L, 42L, "ORDERS", (byte) 9,
                 1_700_000_000_000L, 1_700_000_060_000L, 3, props, "payload".getBytes(StandardCharsets.UTF_8));
 
@@ -60,15 +64,91 @@ class RecordCodecTest {
     }
 
     @Test
+    @DisplayName("every property type survives the log, as the type it went in as")
+    void everyPropertyTypeRoundTrips() throws IOException {
+        Map<String, PropertyValue> props = new LinkedHashMap<>();
+        props.put("boolean", PropertyValue.of(true));
+        props.put("byte", PropertyValue.of((byte) -7));
+        props.put("short", PropertyValue.of((short) -300));
+        props.put("int", PropertyValue.of(70_000));
+        props.put("long", PropertyValue.of(-5_000_000_000L));
+        props.put("float", PropertyValue.of(1.5f));
+        props.put("double", PropertyValue.of(2.25d));
+        props.put("string", PropertyValue.of("ACME"));
+
+        LogRecord.Put decoded = (LogRecord.Put) roundTrip(new LogRecord.Put(
+                LogRecord.AUTOCOMMIT, 1L, "Q", (byte) 4, 1L, 0L, 0, props, new byte[]{1}));
+
+        // Equality here is the point: a property that came back a string, or an int that came back a
+        // long, would be a message the broker answers selectors about differently after a restart
+        // than before one.
+        assertEquals(props, decoded.properties());
+        assertEquals(PropertyType.values().length, decoded.properties().size(),
+                "one of each type, so a type added later without a codec case fails here");
+    }
+
+    @Test
+    @DisplayName("the extreme value of each numeric type is exact after a round trip")
+    void numericExtremesAreExact() throws IOException {
+        Map<String, PropertyValue> props = new LinkedHashMap<>();
+        props.put("minByte", PropertyValue.of(Byte.MIN_VALUE));
+        props.put("maxByte", PropertyValue.of(Byte.MAX_VALUE));
+        props.put("minShort", PropertyValue.of(Short.MIN_VALUE));
+        props.put("maxShort", PropertyValue.of(Short.MAX_VALUE));
+        props.put("minInt", PropertyValue.of(Integer.MIN_VALUE));
+        props.put("maxInt", PropertyValue.of(Integer.MAX_VALUE));
+        props.put("minLong", PropertyValue.of(Long.MIN_VALUE));
+        props.put("maxLong", PropertyValue.of(Long.MAX_VALUE));
+        // A float and a double that text would not render back identically if either were rendered
+        // at the wrong width. Written as their own bytes, so the question does not arise.
+        props.put("tinyFloat", PropertyValue.of(Float.MIN_VALUE));
+        props.put("hugeDouble", PropertyValue.of(Double.MAX_VALUE));
+        props.put("thirdish", PropertyValue.of(1.0d / 3.0d));
+
+        LogRecord.Put decoded = (LogRecord.Put) roundTrip(new LogRecord.Put(
+                LogRecord.AUTOCOMMIT, 1L, "Q", (byte) 4, 1L, 0L, 0, props, new byte[]{1}));
+
+        assertEquals(props, decoded.properties());
+    }
+
+    @Test
+    @DisplayName("a property whose type code the broker does not know is damage, not a newer format")
+    void unknownPropertyTypeCodeIsCorruption() throws IOException {
+        byte[] encoded = RecordCodec.encode(new LogRecord.Put(LogRecord.AUTOCOMMIT, 1L, "Q",
+                (byte) 4, 1L, 0L, 0, Map.of("k", PropertyValue.of("v")), new byte[]{1}));
+
+        // Find the type code: it follows the name "k", which is the only single-letter string here.
+        int typeCodeAt = -1;
+        for (int i = 0; i + 4 < encoded.length; i++) {
+            if (encoded[i] == 0 && encoded[i + 1] == 0 && encoded[i + 2] == 0 && encoded[i + 3] == 1
+                    && encoded[i + 4] == 'k') {
+                typeCodeAt = i + 5;
+                break;
+            }
+        }
+        assertTrue(typeCodeAt > 0, "the test could not find the property's type code to corrupt");
+        encoded[typeCodeAt] = 99;
+
+        // Refused rather than skipped. The width of an unknown type's value is unknown, so there is
+        // no way to read past it to the body -- carrying on would decode the body from the middle of
+        // a property.
+        CorruptLogException refused = assertThrows(CorruptLogException.class,
+                () -> RecordCodec.decode(encoded, 0, encoded.length));
+        assertTrue(refused.getMessage().contains("99"),
+                "the refusal should name the code it could not read: " + refused.getMessage());
+    }
+
+    @Test
     @DisplayName("non-ASCII queue names and property values survive the round trip")
     void roundTripsNonAsciiText() throws IOException {
         LogRecord.Put original = new LogRecord.Put(LogRecord.AUTOCOMMIT, 1L, "ORDERS.\u00dcBER", (byte) 4,
-                1L, 0L, 0, Map.of("note", "\u0915\u094d\u092f\u0942 \u2014 fine"), new byte[]{1, 2, 3});
+                1L, 0L, 0, Map.of("note", PropertyValue.of("\u0915\u094d\u092f\u0942 \u2014 fine")), new byte[]{1, 2, 3});
 
         LogRecord.Put decoded = (LogRecord.Put) roundTrip(original);
 
         assertEquals("ORDERS.\u00dcBER", decoded.queue());
-        assertEquals("\u0915\u094d\u092f\u0942 \u2014 fine", decoded.properties().get("note"));
+        assertEquals(PropertyValue.of("\u0915\u094d\u092f\u0942 \u2014 fine"),
+                decoded.properties().get("note"));
     }
 
     @Test
@@ -79,12 +159,12 @@ class RecordCodecTest {
             large[i] = (byte) (i % 251);
         }
         LogRecord.Put original = new LogRecord.Put(LogRecord.AUTOCOMMIT, 1L, "Q", (byte) 4,
-                1L, 0L, 0, Map.of("big", "x".repeat(100_000)), large);
+                1L, 0L, 0, Map.of("big", PropertyValue.of("x".repeat(100_000))), large);
 
         LogRecord.Put decoded = (LogRecord.Put) roundTrip(original);
 
         assertArrayEquals(large, decoded.body());
-        assertEquals(100_000, decoded.properties().get("big").length());
+        assertEquals(100_000, decoded.properties().get("big").text().length());
     }
 
     @Test
@@ -132,12 +212,12 @@ class RecordCodecTest {
         // to open a data directory written by one that did not -- otherwise an upgrade becomes a
         // migration, for a field almost no record carries.
         byte[] current = RecordCodec.encode(new LogRecord.Put(0L, 9L, "Q", (byte) 4, 100L, 0L, 0,
-                Map.of("k", "v"), "body".getBytes(StandardCharsets.UTF_8)));
+                Map.of("k", PropertyValue.of("v")), "body".getBytes(StandardCharsets.UTF_8)));
         byte[] older = java.util.Arrays.copyOf(current, current.length - 1);
 
         LogRecord.Put read = (LogRecord.Put) RecordCodec.decode(older, 0, older.length);
         assertEquals(9L, read.messageId());
-        assertEquals(Map.of("k", "v"), read.properties());
+        assertEquals(Map.of("k", PropertyValue.of("v")), read.properties());
         assertNull(read.deliveryKey());
     }
 

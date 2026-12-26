@@ -15,6 +15,10 @@
   <description>The RelayMQ wire protocol: frame format, commands, responses and their codec</description>
 
   <dependencies>
+    <dependency>
+      <groupId>com.relaymq</groupId>
+      <artifactId>relaymq-api</artifactId>
+    </dependency>
     <!-- Buffers only. The protocol must not depend on the transport, so that a client can speak
          it without pulling in a server stack. -->
     <dependency>

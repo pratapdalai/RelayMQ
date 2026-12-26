@@ -1,5 +1,7 @@
 package com.relaymq.server.amqp;
 
+import com.relaymq.api.PropertyValue;
+
 import com.relaymq.amqp.codec.AmqpCodec;
 import com.relaymq.amqp.codec.Binary;
 import com.relaymq.amqp.codec.Described;
@@ -105,7 +107,7 @@ public final class AmqpMessageMapping {
     }
 
     /** A message ready to be put: a body, a property map, and the options that go with it. */
-    public record Stored(byte[] body, Map<String, String> properties, byte priority,
+    public record Stored(byte[] body, Map<String, PropertyValue> properties, byte priority,
                          Duration timeToLive) {
 
         public QueueManager.PutOptions putOptions(long txnId) {
@@ -137,10 +139,10 @@ public final class AmqpMessageMapping {
                 ? Duration.ZERO
                 : Duration.ofMillis(header.timeToLiveMillis().longValue());
 
-        Map<String, String> projected = project(decoded);
+        Map<String, PropertyValue> projected = project(decoded);
         if (projected == null) {
-            Map<String, String> opaque = new LinkedHashMap<>();
-            opaque.put(ENCODED, "1");
+            Map<String, PropertyValue> opaque = new LinkedHashMap<>();
+            opaque.put(ENCODED, PropertyValue.of("1"));
             return new Stored(encoded, opaque, priority, ttl);
         }
         return new Stored(bodyBytes(decoded), projected, priority, ttl);
@@ -152,7 +154,7 @@ public final class AmqpMessageMapping {
      * <p>Null, not a best effort. See the class comment: a partial projection is the one outcome
      * worse than refusing to project at all.
      */
-    private static Map<String, String> project(AmqpMessage message) {
+    private static Map<String, PropertyValue> project(AmqpMessage message) {
         if (notEmpty(message.deliveryAnnotations()) || notEmpty(message.footer())) {
             return null;
         }
@@ -161,8 +163,8 @@ public final class AmqpMessageMapping {
             return null;
         }
 
-        Map<String, String> out = new LinkedHashMap<>();
-        out.put(BODY, bodyKind);
+        Map<String, PropertyValue> out = new LinkedHashMap<>();
+        out.put(BODY, PropertyValue.of(bodyKind));
 
         if (message.applicationProperties() != null) {
             StringBuilder types = new StringBuilder();
@@ -174,18 +176,30 @@ public final class AmqpMessageMapping {
                     // written into the type list unambiguously, is not projectable.
                     return null;
                 }
+                PropertyValue native_ = asPropertyValue(entry.getValue());
+                if (native_ != null) {
+                    // An AMQP type this broker also has a property type for. Stored as itself, with
+                    // no entry in the type list: the property carries its own type now, and a second
+                    // record of it could only disagree. This is what lets a selector ask
+                    // "retries > 2" of a message an AMQP sender produced.
+                    out.put(key, native_);
+                    continue;
+                }
                 char code = typeCode(entry.getValue());
                 if (code == 0) {
                     return null;
                 }
-                out.put(key, asText(entry.getValue()));
+                // One of the AMQP types with no property-type counterpart -- a symbol, a UUID, an
+                // unsigned integer, a timestamp. Kept as text under its AMQP code, as before, so it
+                // rebuilds byte for byte. A selector sees it as the text it is.
+                out.put(key, PropertyValue.of(asText(entry.getValue())));
                 if (!types.isEmpty()) {
                     types.append(',');
                 }
                 types.append(key).append('=').append(code);
             }
             if (!types.isEmpty()) {
-                out.put(TYPES, types.toString());
+                out.put(TYPES, PropertyValue.of(types.toString()));
             }
         }
 
@@ -195,7 +209,8 @@ public final class AmqpMessageMapping {
                 if (code == 0) {
                     return null;
                 }
-                out.put(ANNOTATION + entry.getKey().value(), code + ":" + asText(entry.getValue()));
+                out.put(ANNOTATION + entry.getKey().value(),
+                        PropertyValue.of(code + ":" + asText(entry.getValue())));
             }
         }
 
@@ -204,12 +219,13 @@ public final class AmqpMessageMapping {
             return null;
         }
         if (Boolean.FALSE.equals(message.headerOrEmpty().firstAcquirer())) {
-            out.put(FIRST_ACQUIRER, "false");
+            out.put(FIRST_ACQUIRER, PropertyValue.of("false"));
         }
         return out;
     }
 
-    private static boolean putProperties(AmqpMessage.Properties properties, Map<String, String> out) {
+    private static boolean putProperties(AmqpMessage.Properties properties,
+                                         Map<String, PropertyValue> out) {
         if (!putIdentifier(properties.messageId(), MESSAGE_ID, MESSAGE_ID_TYPE, out)) {
             return false;
         }
@@ -217,26 +233,26 @@ public final class AmqpMessageMapping {
             return false;
         }
         if (properties.userId() != null) {
-            out.put(USER_ID, Base64.getEncoder().encodeToString(properties.userId().bytes()));
+            out.put(USER_ID, PropertyValue.of(Base64.getEncoder().encodeToString(properties.userId().bytes())));
         }
         put(out, TO, properties.to());
         put(out, SUBJECT, properties.subject());
         put(out, REPLY_TO, properties.replyTo());
         if (properties.contentType() != null) {
-            out.put(CONTENT_TYPE, properties.contentType().value());
+            out.put(CONTENT_TYPE, PropertyValue.of(properties.contentType().value()));
         }
         if (properties.contentEncoding() != null) {
-            out.put(CONTENT_ENCODING, properties.contentEncoding().value());
+            out.put(CONTENT_ENCODING, PropertyValue.of(properties.contentEncoding().value()));
         }
         if (properties.absoluteExpiryTime() != null) {
-            out.put(ABSOLUTE_EXPIRY, Long.toString(properties.absoluteExpiryTime().millis()));
+            out.put(ABSOLUTE_EXPIRY, PropertyValue.of(Long.toString(properties.absoluteExpiryTime().millis())));
         }
         if (properties.creationTime() != null) {
-            out.put(CREATION_TIME, Long.toString(properties.creationTime().millis()));
+            out.put(CREATION_TIME, PropertyValue.of(Long.toString(properties.creationTime().millis())));
         }
         put(out, GROUP_ID, properties.groupId());
         if (properties.groupSequence() != null) {
-            out.put(GROUP_SEQUENCE, Long.toString(properties.groupSequence().longValue()));
+            out.put(GROUP_SEQUENCE, PropertyValue.of(Long.toString(properties.groupSequence().longValue())));
         }
         put(out, REPLY_TO_GROUP_ID, properties.replyToGroupId());
         return true;
@@ -249,26 +265,26 @@ public final class AmqpMessageMapping {
      * reading the queue sees the identifier and not an encoding of it.
      */
     private static boolean putIdentifier(Object id, String key, String typeKey,
-                                         Map<String, String> out) {
+                                         Map<String, PropertyValue> out) {
         if (id == null) {
             return true;
         }
         switch (id) {
             case String text -> {
-                out.put(key, text);
-                out.put(typeKey, "s");
+                out.put(key, PropertyValue.of(text));
+                out.put(typeKey, PropertyValue.of("s"));
             }
             case UUID uuid -> {
-                out.put(key, uuid.toString());
-                out.put(typeKey, "u");
+                out.put(key, PropertyValue.of(uuid.toString()));
+                out.put(typeKey, PropertyValue.of("u"));
             }
             case ULong value -> {
-                out.put(key, Long.toUnsignedString(value.value()));
-                out.put(typeKey, "l");
+                out.put(key, PropertyValue.of(Long.toUnsignedString(value.value())));
+                out.put(typeKey, PropertyValue.of("l"));
             }
             case Binary binary -> {
-                out.put(key, Base64.getEncoder().encodeToString(binary.bytes()));
-                out.put(typeKey, "n");
+                out.put(key, PropertyValue.of(Base64.getEncoder().encodeToString(binary.bytes())));
+                out.put(typeKey, PropertyValue.of("n"));
             }
             default -> {
                 return false;
@@ -277,9 +293,9 @@ public final class AmqpMessageMapping {
         return true;
     }
 
-    private static void put(Map<String, String> out, String key, String value) {
+    private static void put(Map<String, PropertyValue> out, String key, String value) {
         if (value != null) {
-            out.put(key, value);
+            out.put(key, PropertyValue.of(value));
         }
     }
 
@@ -340,7 +356,7 @@ public final class AmqpMessageMapping {
      * that RelayMQ keeps rather than the sender.
      */
     public static byte[] toWire(Message message) {
-        if ("1".equals(message.properties().get(ENCODED))) {
+        if (message.properties().containsKey(ENCODED)) {
             return message.bodyNoCopy();
         }
         ByteBuf out = Unpooled.buffer(message.bodyLength() + 128);
@@ -355,24 +371,34 @@ public final class AmqpMessageMapping {
     }
 
     private static AmqpMessage rebuild(Message message) {
-        Map<String, String> stored = message.properties();
-        Map<String, Character> types = parseTypes(stored.get(TYPES));
+        Map<String, PropertyValue> stored = message.properties();
+        // Everything under the amqp. prefix is this broker's own bookkeeping and was always text.
+        // A text view of the whole map is the convenient way to read it; the application properties
+        // below are read from the typed map instead, because their types are the point.
+        Map<String, String> text = PropertyValue.toText(stored);
+        Map<String, Character> types = parseTypes(text.get(TYPES));
 
         Map<Object, Object> applicationProperties = new LinkedHashMap<>();
         Map<Symbol, Object> annotations = new LinkedHashMap<>();
-        for (Map.Entry<String, String> entry : stored.entrySet()) {
+        for (Map.Entry<String, PropertyValue> entry : stored.entrySet()) {
             String key = entry.getKey();
             if (key.startsWith(ANNOTATION)) {
                 String name = key.substring(ANNOTATION.length());
-                String value = entry.getValue();
+                String value = entry.getValue().text();
                 int colon = value.indexOf(':');
                 if (colon == 1) {
                     annotations.put(Symbol.of(name),
                             fromText(value.charAt(0), value.substring(2)));
                 }
             } else if (!key.startsWith(PREFIX)) {
-                applicationProperties.put(key,
-                        fromText(types.getOrDefault(key, 's'), entry.getValue()));
+                Character code = types.get(key);
+                applicationProperties.put(key, code == null
+                        // No code: the property carries its own type, either because an AMQP sender
+                        // sent one of the eight types this broker also has, or because it was put by
+                        // a JMS or native client. Either way the type is already right, and this is
+                        // how an int set by a JMS producer reaches an AMQP receiver as an int.
+                        ? entry.getValue().boxed()
+                        : fromText(code, entry.getValue().text()));
             }
         }
 
@@ -384,20 +410,20 @@ public final class AmqpMessageMapping {
                 message.priority() == Message.DEFAULT_PRIORITY
                         ? null : UByte.of(message.priority()),
                 ttl == 0 ? null : UInt.of(ttl),
-                "false".equals(stored.get(FIRST_ACQUIRER)) ? Boolean.FALSE : null,
+                "false".equals(text.get(FIRST_ACQUIRER)) ? Boolean.FALSE : null,
                 // Both counts. AMQP's delivery-count is the number of prior delivery attempts that
                 // did not succeed, which is what a receiver reads to decide whether this might be a
                 // duplicate -- and a delivery whose consumer vanished was an attempt even though
                 // nobody reported failing at it.
                 message.deliveryAttempts() == 0 ? null : UInt.of(message.deliveryAttempts()));
 
-        AmqpMessage.Properties properties = rebuildProperties(stored);
+        AmqpMessage.Properties properties = rebuildProperties(text);
 
         return new AmqpMessage(header, null,
                 annotations.isEmpty() ? null : annotations,
                 properties,
                 applicationProperties.isEmpty() ? null : applicationProperties,
-                List.of(rebuildBody(stored.get(BODY), message)),
+                List.of(rebuildBody(text.get(BODY), message)),
                 null);
     }
 
@@ -501,6 +527,33 @@ public final class AmqpMessageMapping {
             case Binary ignored -> 'n';
             case AmqpCodec.Timestamp ignored -> 't';
             default -> 0;
+        };
+    }
+
+    /**
+     * The property value for an AMQP value of a type this broker also has, or null for one of the
+     * AMQP types it does not.
+     *
+     * <p>The eight here are exactly the property types: AMQP's string, boolean, the four signed
+     * integers and the two floats. They are stored as themselves, so their types survive without the
+     * type list and a selector can compare them.
+     *
+     * <p>A {@code Symbol} is deliberately not among them even though it holds text. AMQP distinguishes
+     * a symbol from a string, and storing one as a string would hand a receiver back the wrong type
+     * -- the projection's rule is byte for byte or not at all. The same goes for the unsigned
+     * integers, a character, a UUID, a timestamp and binary: all keep their AMQP code.
+     */
+    private static PropertyValue asPropertyValue(Object value) {
+        return switch (value) {
+            case String v -> PropertyValue.of(v);
+            case Boolean v -> PropertyValue.of(v.booleanValue());
+            case Byte v -> PropertyValue.of(v.byteValue());
+            case Short v -> PropertyValue.of(v.shortValue());
+            case Integer v -> PropertyValue.of(v.intValue());
+            case Long v -> PropertyValue.of(v.longValue());
+            case Float v -> PropertyValue.of(v.floatValue());
+            case Double v -> PropertyValue.of(v.doubleValue());
+            case null, default -> null;
         };
     }
 

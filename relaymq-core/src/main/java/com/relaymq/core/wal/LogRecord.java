@@ -1,5 +1,7 @@
 package com.relaymq.core.wal;
 
+import com.relaymq.api.PropertyValue;
+
 import com.relaymq.core.Membership;
 
 import java.util.Map;
@@ -40,14 +42,14 @@ public sealed interface LogRecord {
             long enqueueTime,
             long expiryTime,
             int redeliveryCount,
-            Map<String, String> properties,
+            Map<String, PropertyValue> properties,
             byte[] body,
             DeliveryKey deliveryKey,
             int abandonedCount) implements LogRecord {
 
         /** A put no sender claimed, which is every put that did not come in over a recovering link. */
         public Put(long txnId, long messageId, String queue, byte priority, long enqueueTime,
-                   long expiryTime, int redeliveryCount, Map<String, String> properties,
+                   long expiryTime, int redeliveryCount, Map<String, PropertyValue> properties,
                    byte[] body) {
             this(txnId, messageId, queue, priority, enqueueTime, expiryTime, redeliveryCount,
                     properties, body, null, 0);
@@ -55,7 +57,7 @@ public sealed interface LogRecord {
 
         /** A claimed put of a message that has never been abandoned, which is almost every one. */
         public Put(long txnId, long messageId, String queue, byte priority, long enqueueTime,
-                   long expiryTime, int redeliveryCount, Map<String, String> properties,
+                   long expiryTime, int redeliveryCount, Map<String, PropertyValue> properties,
                    byte[] body, DeliveryKey deliveryKey) {
             this(txnId, messageId, queue, priority, enqueueTime, expiryTime, redeliveryCount,
                     properties, body, deliveryKey, 0);

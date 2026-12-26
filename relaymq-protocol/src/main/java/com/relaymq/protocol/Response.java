@@ -2,6 +2,8 @@ package com.relaymq.protocol;
 
 import java.util.Arrays;
 import java.util.List;
+import com.relaymq.api.PropertyValue;
+
 import java.util.Map;
 import java.util.Objects;
 
@@ -73,7 +75,7 @@ public sealed interface Response {
             long expiryTime,
             int redeliveryCount,
             int abandonedCount,
-            Map<String, String> properties,
+            Map<String, PropertyValue> properties,
             byte[] body) implements Response {
 
         public Delivered {

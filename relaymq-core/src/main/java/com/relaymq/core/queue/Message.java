@@ -1,5 +1,7 @@
 package com.relaymq.core.queue;
 
+import com.relaymq.api.PropertyValue;
+
 import com.relaymq.core.wal.WriteAheadLog;
 
 import java.util.Arrays;
@@ -63,7 +65,7 @@ public record Message(
         long expiryTime,
         int redeliveryCount,
         int abandonedCount,
-        Map<String, String> properties,
+        Map<String, PropertyValue> properties,
         byte[] body,
         WriteAheadLog.Location bodyLocation) {
 
@@ -75,7 +77,7 @@ public record Message(
      */
     public Message(long id, String queue, byte priority, boolean persistent, long enqueueTime,
                    long expiryTime, int redeliveryCount, int abandonedCount,
-                   Map<String, String> properties, byte[] body) {
+                   Map<String, PropertyValue> properties, byte[] body) {
         this(id, queue, priority, persistent, enqueueTime, expiryTime, redeliveryCount,
                 abandonedCount, properties, body, null);
     }
@@ -228,13 +230,13 @@ public record Message(
 
     /** This message re-addressed to another queue, as happens when it is dead-lettered. */
     public Message movedTo(String targetQueue) {
-        Map<String, String> annotated = new LinkedHashMap<>(properties);
-        annotated.put("RELAYMQ_SourceQueue", queue);
-        annotated.put("RELAYMQ_RedeliveryCount", Integer.toString(redeliveryCount));
+        Map<String, PropertyValue> annotated = new LinkedHashMap<>(properties);
+        annotated.put("RELAYMQ_SourceQueue", PropertyValue.of(queue));
+        annotated.put("RELAYMQ_RedeliveryCount", PropertyValue.of(redeliveryCount));
         // Both counts, because which limit was reached is the first question an operator asks of a
         // message on a dead letter queue: consumers kept failing at it, or consumers kept vanishing
         // while holding it. Those have different causes and different fixes.
-        annotated.put("RELAYMQ_AbandonedCount", Integer.toString(abandonedCount));
+        annotated.put("RELAYMQ_AbandonedCount", PropertyValue.of(abandonedCount));
         // The location is deliberately not carried over. The body is about to be written again,
         // under the dead letter queue's name, and the old record is about to be acknowledged away:
         // pointing at it would be pointing at a record that is no longer this message's.

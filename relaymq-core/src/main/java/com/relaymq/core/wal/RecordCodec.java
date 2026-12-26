@@ -1,5 +1,8 @@
 package com.relaymq.core.wal;
 
+import com.relaymq.api.PropertyType;
+import com.relaymq.api.PropertyValue;
+
 import com.relaymq.core.Membership;
 
 import java.io.ByteArrayInputStream;
@@ -56,12 +59,7 @@ public final class RecordCodec {
                     out.writeLong(r.enqueueTime());
                     out.writeLong(r.expiryTime());
                     out.writeInt(r.redeliveryCount());
-                    Map<String, String> props = r.properties();
-                    out.writeInt(props.size());
-                    for (Map.Entry<String, String> e : props.entrySet()) {
-                        writeString(out, e.getKey());
-                        writeString(out, e.getValue());
-                    }
+                    writeProperties(out, r.properties());
                     out.writeInt(r.body().length);
                     out.write(r.body());
                     writeDeliveryKey(out, r.deliveryKey());
@@ -175,14 +173,7 @@ public final class RecordCodec {
         long enqueueTime = in.readLong();
         long expiryTime = in.readLong();
         int redeliveryCount = in.readInt();
-        int propCount = in.readInt();
-        if (propCount < 0) {
-            throw new CorruptLogException("negative property count " + propCount);
-        }
-        Map<String, String> props = new LinkedHashMap<>(Math.max(4, propCount * 2));
-        for (int i = 0; i < propCount; i++) {
-            props.put(readString(in), readString(in));
-        }
+        Map<String, PropertyValue> props = readProperties(in);
         int bodyLength = in.readInt();
         if (bodyLength < 0) {
             throw new CorruptLogException("negative body length " + bodyLength);
@@ -194,6 +185,74 @@ public final class RecordCodec {
         DeliveryKey deliveryKey = readDeliveryKey(in);
         return new LogRecord.Put(txnId, messageId, queue, priority, enqueueTime, expiryTime,
                 redeliveryCount, props, body, deliveryKey, readTrailingInt(in, 0));
+    }
+
+    /**
+     * Writes message properties: a count, then each name, its type code and its value.
+     *
+     * <p>The type code is what makes a selector answerable. A property whose type was dropped on the
+     * way to disk comes back a string, and {@code "2" > 1} is false where {@code 2 > 1} is true, so a
+     * recovered broker would answer the same selector differently from the one that took the put.
+     * See {@link com.relaymq.api.PropertyType}.
+     *
+     * <p>Values go down in their natural width rather than as text. For the floating point types
+     * that is also the only exact encoding: a {@code float} written as its four bytes reads back the
+     * same float, whereas text has to be rendered and re-parsed.
+     */
+    private static void writeProperties(DataOutputStream out, Map<String, PropertyValue> props)
+            throws IOException {
+        out.writeInt(props.size());
+        for (Map.Entry<String, PropertyValue> e : props.entrySet()) {
+            writeString(out, e.getKey());
+            PropertyValue value = e.getValue();
+            out.writeByte(value.type().code());
+            switch (value) {
+                case PropertyValue.BooleanValue v -> out.writeBoolean(v.value());
+                case PropertyValue.ByteValue v -> out.writeByte(v.value());
+                case PropertyValue.ShortValue v -> out.writeShort(v.value());
+                case PropertyValue.IntValue v -> out.writeInt(v.value());
+                case PropertyValue.LongValue v -> out.writeLong(v.value());
+                case PropertyValue.FloatValue v -> out.writeFloat(v.value());
+                case PropertyValue.DoubleValue v -> out.writeDouble(v.value());
+                case PropertyValue.StringValue v -> writeString(out, v.value());
+            }
+        }
+    }
+
+    private static Map<String, PropertyValue> readProperties(DataInputStream in) throws IOException {
+        int count = in.readInt();
+        if (count < 0) {
+            throw new CorruptLogException("negative property count " + count);
+        }
+        Map<String, PropertyValue> props = new LinkedHashMap<>(Math.max(4, count * 2));
+        for (int i = 0; i < count; i++) {
+            String name = readString(in);
+            props.put(name, readPropertyValue(in, name));
+        }
+        return props;
+    }
+
+    private static PropertyValue readPropertyValue(DataInputStream in, String name) throws IOException {
+        byte code = in.readByte();
+        PropertyType type;
+        try {
+            type = PropertyType.ofCode(code);
+        } catch (IllegalArgumentException e) {
+            // A code this broker does not know is damage, not a newer format to skip over: the value
+            // behind it has an unknown width, so there is no way to read past it to the body.
+            throw new CorruptLogException(
+                    "property " + name + " has unknown type code " + code);
+        }
+        return switch (type) {
+            case BOOLEAN -> PropertyValue.of(in.readBoolean());
+            case BYTE -> PropertyValue.of(in.readByte());
+            case SHORT -> PropertyValue.of(in.readShort());
+            case INT -> PropertyValue.of(in.readInt());
+            case LONG -> PropertyValue.of(in.readLong());
+            case FLOAT -> PropertyValue.of(in.readFloat());
+            case DOUBLE -> PropertyValue.of(in.readDouble());
+            case STRING -> PropertyValue.of(readString(in));
+        };
     }
 
     /**

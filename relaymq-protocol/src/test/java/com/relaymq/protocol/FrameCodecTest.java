@@ -1,5 +1,11 @@
 package com.relaymq.protocol;
 
+import java.util.LinkedHashMap;
+
+import com.relaymq.api.PropertyType;
+
+import com.relaymq.api.PropertyValue;
+
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import org.junit.jupiter.api.DisplayName;
@@ -92,7 +98,7 @@ class FrameCodecTest {
     @DisplayName("a put survives with its priority, properties and body")
     void roundTripsPut() {
         Command.Put original = new Command.Put("ORDERS", (byte) 9, 60_000L, 3L,
-                Map.of("correlationId", "abc-123"), "order-4711".getBytes(StandardCharsets.UTF_8));
+                Map.of("correlationId", PropertyValue.of("abc-123")), "order-4711".getBytes(StandardCharsets.UTF_8));
 
         Command.Put decoded = (Command.Put) roundTrip(original);
 
@@ -100,7 +106,7 @@ class FrameCodecTest {
         assertEquals((byte) 9, decoded.priority());
         assertEquals(60_000L, decoded.timeToLiveMillis());
         assertEquals(3L, decoded.txnId());
-        assertEquals(Map.of("correlationId", "abc-123"), decoded.properties());
+        assertEquals(Map.of("correlationId", PropertyValue.of("abc-123")), decoded.properties());
         assertArrayEquals("order-4711".getBytes(StandardCharsets.UTF_8), decoded.body());
     }
 
@@ -237,7 +243,7 @@ class FrameCodecTest {
         // would answer a consumer's 'have I seen this before' with the wrong number.
         Response.Delivered original = new Response.Delivered(42L, "ORDERS", (byte) 7,
                 1_700_000_000_000L, 1_700_000_060_000L, 2, 9,
-                Map.of("RELAYMQ_SourceQueue", "UPSTREAM"), "body".getBytes(StandardCharsets.UTF_8));
+                Map.of("RELAYMQ_SourceQueue", PropertyValue.of("UPSTREAM")), "body".getBytes(StandardCharsets.UTF_8));
 
         assertEquals(original, roundTrip(original));
     }
@@ -267,10 +273,75 @@ class FrameCodecTest {
     void roundTripsNonAsciiText() {
         Command.Put decoded = (Command.Put) roundTrip(new Command.Put(
                 "\u0915\u094d\u092f\u0942", (byte) 4, 0L, 0L,
-                Map.of("note", "\u00fcber"), new byte[]{1}));
+                Map.of("note", PropertyValue.of("\u00fcber")), new byte[]{1}));
 
         assertEquals("\u0915\u094d\u092f\u0942", decoded.queue());
-        assertEquals("\u00fcber", decoded.properties().get("note"));
+        assertEquals(PropertyValue.of("\u00fcber"), decoded.properties().get("note"));
+    }
+
+    @Test
+    @DisplayName("every property type survives the wire, as the type it went in as")
+    void everyPropertyTypeRoundTrips() {
+        Map<String, PropertyValue> props = new LinkedHashMap<>();
+        props.put("boolean", PropertyValue.of(false));
+        props.put("byte", PropertyValue.of((byte) -7));
+        props.put("short", PropertyValue.of((short) -300));
+        props.put("int", PropertyValue.of(70_000));
+        props.put("long", PropertyValue.of(-5_000_000_000L));
+        props.put("float", PropertyValue.of(1.5f));
+        props.put("double", PropertyValue.of(2.25d));
+        props.put("string", PropertyValue.of("ACME"));
+
+        Command.Put decoded = (Command.Put) roundTrip(
+                new Command.Put("Q", (byte) 4, 0L, 0L, props, new byte[]{1}));
+
+        assertEquals(props, decoded.properties());
+        assertEquals(PropertyType.values().length, decoded.properties().size(),
+                "one of each type, so a type added later without a codec case fails here");
+    }
+
+    @Test
+    @DisplayName("a delivery carries its property types back to the consumer")
+    void deliveredPropertiesKeepTheirTypes() {
+        Map<String, PropertyValue> props = new LinkedHashMap<>();
+        props.put("retries", PropertyValue.of(3));
+        props.put("total", PropertyValue.of(2.25d));
+        props.put("urgent", PropertyValue.of(true));
+
+        Response.Delivered decoded = (Response.Delivered) roundTrip(new Response.Delivered(
+                1L, "Q", (byte) 4, 1L, 0L, 0, 0, props, new byte[]{1}));
+
+        assertEquals(props, decoded.properties());
+    }
+
+    @Test
+    @DisplayName("a property type code the protocol does not know is a protocol error")
+    void unknownPropertyTypeCodeIsRefused() {
+        ByteBuf properties = Unpooled.buffer();
+        properties.writeInt(1);                      // one property
+        WireFormat.writeString(properties, "k");
+        properties.writeByte(99);                    // a type code that does not exist
+        properties.writeByte(0);                     // whatever its value might have been
+
+        // Answered as a protocol error, which the broker turns into an error response to this client,
+        // rather than escaping as an unchecked exception and taking the connection down.
+        ProtocolException refused = assertThrows(ProtocolException.class,
+                () -> WireFormat.readProperties(properties, "put.properties"));
+        assertTrue(refused.getMessage().contains("99"),
+                "the refusal should name the code it could not read: " + refused.getMessage());
+    }
+
+    @Test
+    @DisplayName("a property that ends before its value is refused rather than read past")
+    void truncatedPropertyValueIsRefused() {
+        ByteBuf properties = Unpooled.buffer();
+        properties.writeInt(1);
+        WireFormat.writeString(properties, "n");
+        properties.writeByte(PropertyType.LONG.code());
+        properties.writeInt(7);                      // four bytes where a long needs eight
+
+        assertThrows(ProtocolException.class,
+                () -> WireFormat.readProperties(properties, "put.properties"));
     }
 
     // ----------------------------------------------------------------------------------------

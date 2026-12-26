@@ -1,5 +1,7 @@
 package com.relaymq.client;
 
+import com.relaymq.api.PropertyValue;
+
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -24,13 +26,13 @@ public final class RelayMqMessage {
     private final long expiryTime;
     private final int redeliveryCount;
     private final int abandonedCount;
-    private final Map<String, String> properties;
+    private final Map<String, PropertyValue> properties;
     private final byte[] body;
     private final long sessionEpoch;
 
     RelayMqMessage(long id, String queue, byte priority, long enqueueTime, long expiryTime,
                   int redeliveryCount, int abandonedCount,
-                  Map<String, String> properties, byte[] body,
+                  Map<String, PropertyValue> properties, byte[] body,
                   long sessionEpoch) {
         this.id = id;
         this.queue = queue;
@@ -102,12 +104,23 @@ public final class RelayMqMessage {
         return redeliveryCount > 0 || abandonedCount > 0;
     }
 
-    public Map<String, String> properties() {
+    public Map<String, PropertyValue> properties() {
         return properties;
     }
 
-    public Optional<String> property(String name) {
+    /** One property, with its type. */
+    public Optional<PropertyValue> property(String name) {
         return Optional.ofNullable(properties.get(name));
+    }
+
+    /**
+     * One property rendered as text, whatever its type.
+     *
+     * <p>For showing a property to somebody. A caller that is going to compare it should take
+     * {@link #property} and ask the value's type, because the broker's selectors do.
+     */
+    public Optional<String> propertyText(String name) {
+        return property(name).map(PropertyValue::text);
     }
 
     /** The body. A copy, so the caller may do as it likes with it. */

@@ -1,5 +1,7 @@
 package com.relaymq.server;
 
+import com.relaymq.api.PropertyValue;
+
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.protocol.Command;
@@ -144,14 +146,14 @@ class ServerIntegrationTest {
                     new Command.DefineQueue(ORDERS, true, 5, "ORDERS.DLQ", 30_000L)));
 
             Response put = client.send(new Command.Put(ORDERS, (byte) 4, 0L, 0L,
-                    Map.of("correlationId", "abc-123"), bytes("order-4711")));
+                    Map.of("correlationId", PropertyValue.of("abc-123")), bytes("order-4711")));
             long messageId = assertInstanceOf(Response.PutAccepted.class, put).messageId();
 
             Response.Delivered delivered = assertInstanceOf(Response.Delivered.class,
                     client.send(Command.Get.immediate(ORDERS)));
             assertEquals(messageId, delivered.messageId());
             assertArrayEquals(bytes("order-4711"), delivered.body());
-            assertEquals("abc-123", delivered.properties().get("correlationId"));
+            assertEquals(PropertyValue.of("abc-123"), delivered.properties().get("correlationId"));
 
             assertInstanceOf(Response.Ok.class,
                     client.send(new Command.Ack(ORDERS, messageId, 0L)));

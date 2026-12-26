@@ -1,5 +1,7 @@
 package com.relaymq.core;
 
+import com.relaymq.api.PropertyValue;
+
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.core.wal.CorruptLogException;
@@ -241,7 +243,7 @@ class PagedBodyTest {
             Message dead = reopened.get(DLQ).orElseThrow();
             assertArrayEquals(sent, dead.body(),
                     "the dead letter copy must point at its own record, not the one acknowledged away");
-            assertEquals(ORDERS, dead.properties().get("RELAYMQ_SourceQueue"));
+            assertEquals(PropertyValue.of(ORDERS), dead.properties().get("RELAYMQ_SourceQueue"));
         }
     }
 

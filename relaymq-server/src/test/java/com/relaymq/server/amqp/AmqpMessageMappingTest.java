@@ -1,5 +1,9 @@
 package com.relaymq.server.amqp;
 
+import java.util.UUID;
+
+import com.relaymq.api.PropertyValue;
+
 import com.relaymq.amqp.codec.AmqpCodec;
 import com.relaymq.amqp.codec.Binary;
 import com.relaymq.amqp.codec.Described;
@@ -114,22 +118,73 @@ class AmqpMessageMappingTest {
     }
 
     @Test
-    @DisplayName("a native consumer sees readable values, not type tags")
-    void storedPropertiesAreReadable() {
+    @DisplayName("an AMQP property whose type the broker also has is stored as that type")
+    void storedPropertiesKeepTheirTypes() {
         Map<Object, Object> properties = new LinkedHashMap<>();
         properties.put("retries", 3);
         properties.put("customer", "ACME");
         byte[] encoded = encode(new AmqpMessage(null, null, null, null, properties,
                 List.of(data("body")), null));
-        Map<String, String> stored =
+        Map<String, PropertyValue> stored =
                 AmqpMessageMapping.toStored(encoded, decode(encoded)).properties();
 
-        assertEquals("3", stored.get("retries"),
-                "an operator reading the queue should see the value, not an encoding of it");
-        assertEquals("ACME", stored.get("customer"));
-        assertEquals("retries=i,customer=s", stored.get(AmqpMessageMapping.TYPES),
-                "every property is typed, strings included: an absent entry and a string entry\n"
-                        + "must not be the same thing");
+        // This is what the type list used to be for. An AMQP int is now stored as an int, so the
+        // broker can answer the selector "retries > 2" about a message an AMQP sender produced --
+        // which it could not when every property arrived here as text.
+        assertEquals(PropertyValue.of(3), stored.get("retries"));
+        assertEquals(PropertyValue.of("ACME"), stored.get("customer"));
+        assertFalse(stored.containsKey(AmqpMessageMapping.TYPES),
+                "neither type needs the type list any more, and a second record of a type is a\n"
+                        + "second thing that can disagree with the first");
+    }
+
+    @Test
+    @DisplayName("an AMQP type the broker has no property type for still travels in the type list")
+    void amqpOnlyTypesStillUseTheTypeList() {
+        UUID id = UUID.fromString("00000000-0000-0000-0000-00000000002a");
+        Map<Object, Object> properties = new LinkedHashMap<>();
+        properties.put("trace", id);
+        properties.put("tag", Symbol.of("urgent"));
+        byte[] encoded = encode(new AmqpMessage(null, null, null, null, properties,
+                List.of(data("body")), null));
+        Map<String, PropertyValue> stored =
+                AmqpMessageMapping.toStored(encoded, decode(encoded)).properties();
+
+        // A UUID and a symbol have no property type to be stored as. They stay text under their
+        // AMQP code, which is what lets them rebuild as a UUID and a symbol rather than as strings:
+        // the projection's rule is byte for byte or not at all.
+        assertEquals(PropertyValue.of(id.toString()), stored.get("trace"));
+        assertEquals(PropertyValue.of("urgent"), stored.get("tag"));
+        assertEquals("trace=u,tag=y", stored.get(AmqpMessageMapping.TYPES).text());
+
+        AmqpMessage back = decode(AmqpMessageMapping.toWire(storedAsMessage(stored, "body")));
+        assertEquals(id, back.applicationProperties().get("trace"));
+        assertEquals(Symbol.of("urgent"), back.applicationProperties().get("tag"));
+    }
+
+    @Test
+    @DisplayName("a property typed by a JMS or native producer reaches an AMQP receiver typed")
+    void nativelyTypedPropertiesReachAmqpTyped() {
+        // No AMQP sender involved: this is a message put by a JMS or native client, whose int
+        // property has never been near the type list. It must still arrive as an int.
+        Map<String, PropertyValue> stored = new LinkedHashMap<>();
+        stored.put(AmqpMessageMapping.BODY, PropertyValue.of("data"));
+        stored.put("retries", PropertyValue.of(3));
+        stored.put("ratio", PropertyValue.of(1.5d));
+        stored.put("urgent", PropertyValue.of(true));
+
+        AmqpMessage back = decode(AmqpMessageMapping.toWire(storedAsMessage(stored, "body")));
+
+        assertEquals(3, back.applicationProperties().get("retries"));
+        assertEquals(1.5d, back.applicationProperties().get("ratio"));
+        assertEquals(true, back.applicationProperties().get("urgent"));
+    }
+
+    /** A stored message as the queue manager would hold it, for the rebuild direction. */
+    private static Message storedAsMessage(Map<String, PropertyValue> stored, String body) {
+        return new Message(1L, "ORDERS", Message.DEFAULT_PRIORITY, true,
+                1_700_000_000_000L, Message.NEVER_EXPIRES, 0, 0, stored,
+                body.getBytes(StandardCharsets.UTF_8));
     }
 
     @Test
@@ -165,7 +220,7 @@ class AmqpMessageMappingTest {
         byte[] encoded = encode(sent);
         AmqpMessageMapping.Stored stored = AmqpMessageMapping.toStored(encoded, decode(encoded));
 
-        assertEquals("1", stored.properties().get(AmqpMessageMapping.ENCODED),
+        assertEquals(PropertyValue.of("1"), stored.properties().get(AmqpMessageMapping.ENCODED),
                 "a footer cannot be rebuilt, so the encoding must be kept");
         assertArrayEquals(encoded, stored.body(), "kept byte for byte, not re-encoded");
 
@@ -183,7 +238,7 @@ class AmqpMessageMappingTest {
                 List.of(data("body")), null);
         byte[] encoded = encode(sent);
 
-        assertEquals("1", AmqpMessageMapping.toStored(encoded, decode(encoded))
+        assertEquals(PropertyValue.of("1"), AmqpMessageMapping.toStored(encoded, decode(encoded))
                 .properties().get(AmqpMessageMapping.ENCODED));
         assertEquals(Map.of("nested", Map.of("a", 1)), through(sent, 0).applicationProperties());
     }
@@ -195,7 +250,7 @@ class AmqpMessageMappingTest {
                 List.of(new Described(ULong.of(AmqpMessage.AMQP_SEQUENCE_CODE),
                         List.of("a", "b"))), null);
         byte[] encoded = encode(sent);
-        assertEquals("1", AmqpMessageMapping.toStored(encoded, decode(encoded))
+        assertEquals(PropertyValue.of("1"), AmqpMessageMapping.toStored(encoded, decode(encoded))
                 .properties().get(AmqpMessageMapping.ENCODED));
         assertEquals(List.of("a", "b"),
                 ((Described) through(sent, 0).bodySections().get(0)).value());
@@ -212,7 +267,7 @@ class AmqpMessageMappingTest {
                 List.of(data("body")), null);
         byte[] encoded = encode(sent);
 
-        assertEquals("1", AmqpMessageMapping.toStored(encoded, decode(encoded))
+        assertEquals(PropertyValue.of("1"), AmqpMessageMapping.toStored(encoded, decode(encoded))
                 .properties().get(AmqpMessageMapping.ENCODED));
         assertEquals("nonsense",
                 through(sent, 0).applicationProperties().get(AmqpMessageMapping.BODY));
@@ -251,7 +306,8 @@ class AmqpMessageMappingTest {
     @DisplayName("a message put by a native client reads as a data body over AMQP")
     void nativeMessagesBecomeDataBodies() {
         Message native_ = new Message(1L, "ORDERS", Message.DEFAULT_PRIORITY, true,
-                1_700_000_000_000L, Message.NEVER_EXPIRES, 0, 0, Map.of("source", "native"),
+                1_700_000_000_000L, Message.NEVER_EXPIRES, 0, 0,
+                Map.of("source", PropertyValue.of("native")),
                 "put by the native client".getBytes(StandardCharsets.UTF_8));
         AmqpMessage asAmqp = decode(AmqpMessageMapping.toWire(native_));
 

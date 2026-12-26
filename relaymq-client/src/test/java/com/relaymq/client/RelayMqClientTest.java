@@ -1,5 +1,7 @@
 package com.relaymq.client;
 
+import com.relaymq.api.PropertyValue;
+
 import com.relaymq.protocol.ErrorCode;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -61,7 +63,7 @@ class RelayMqClientTest extends BrokerTestBase {
             assertEquals(id, message.id());
             assertEquals("order-4711", message.bodyAsString());
             assertEquals((byte) 9, message.priority());
-            assertEquals(Optional.of("abc-123"), message.property("correlationId"));
+            assertEquals(Optional.of(PropertyValue.of("abc-123")), message.property("correlationId"));
             assertFalse(message.isRedelivered());
             client.acknowledge(message);
         }

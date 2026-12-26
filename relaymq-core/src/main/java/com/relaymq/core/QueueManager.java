@@ -1,5 +1,7 @@
 package com.relaymq.core;
 
+import com.relaymq.api.PropertyValue;
+
 import com.relaymq.core.queue.BodyCache;
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.MessageQueue;
@@ -104,7 +106,7 @@ public final class QueueManager implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(QueueManager.class.getName());
 
     /** Options for a single put. */
-    public record PutOptions(byte priority, Map<String, String> properties, Duration timeToLive,
+    public record PutOptions(byte priority, Map<String, PropertyValue> properties, Duration timeToLive,
                              long txnId, DeliveryKey deliveryKey) {
 
         public PutOptions {
@@ -121,7 +123,7 @@ public final class QueueManager implements AutoCloseable {
             return new PutOptions((byte) priority, properties, timeToLive, txnId, deliveryKey);
         }
 
-        public PutOptions withProperties(Map<String, String> properties) {
+        public PutOptions withProperties(Map<String, PropertyValue> properties) {
             return new PutOptions(priority, properties, timeToLive, txnId, deliveryKey);
         }
 

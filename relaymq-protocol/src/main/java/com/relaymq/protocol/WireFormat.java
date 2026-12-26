@@ -1,5 +1,7 @@
 package com.relaymq.protocol;
 
+import com.relaymq.api.PropertyType;
+import com.relaymq.api.PropertyValue;
 import io.netty.buffer.ByteBuf;
 
 import java.nio.charset.StandardCharsets;
@@ -23,8 +25,11 @@ import java.util.Map;
  */
 public final class WireFormat {
 
-    /** Smallest a map entry can be: two zero-length strings. */
-    private static final int MIN_MAP_ENTRY_BYTES = 8;
+    /**
+     * Smallest a property can be: a zero-length name (four bytes of length prefix), a type code, and
+     * the narrowest value any type has, which is the single byte a boolean or a byte occupies.
+     */
+    private static final int MIN_PROPERTY_BYTES = 6;
 
     private WireFormat() {
     }
@@ -54,31 +59,95 @@ public final class WireFormat {
         return value;
     }
 
-    public static void writeMap(ByteBuf out, Map<String, String> value) {
-        out.writeInt(value.size());
-        for (Map.Entry<String, String> entry : value.entrySet()) {
+    /**
+     * Writes message properties: a count, then each name, its type code and its value.
+     *
+     * <p>The type code is on the wire rather than inferred, for the reason {@link PropertyType}
+     * gives: the broker evaluates selectors against these values, so a property's type has to
+     * survive the trip. A value is written in its natural width -- one byte for a boolean, eight for
+     * a long -- rather than as text, which is both shorter and exact for the floating point types.
+     */
+    public static void writeProperties(ByteBuf out, Map<String, PropertyValue> properties) {
+        out.writeInt(properties.size());
+        for (Map.Entry<String, PropertyValue> entry : properties.entrySet()) {
             writeString(out, entry.getKey());
-            writeString(out, entry.getValue());
+            PropertyValue value = entry.getValue();
+            out.writeByte(value.type().code());
+            switch (value) {
+                case PropertyValue.BooleanValue v -> out.writeBoolean(v.value());
+                case PropertyValue.ByteValue v -> out.writeByte(v.value());
+                case PropertyValue.ShortValue v -> out.writeShort(v.value());
+                case PropertyValue.IntValue v -> out.writeInt(v.value());
+                case PropertyValue.LongValue v -> out.writeLong(v.value());
+                case PropertyValue.FloatValue v -> out.writeFloat(v.value());
+                case PropertyValue.DoubleValue v -> out.writeDouble(v.value());
+                case PropertyValue.StringValue v -> writeString(out, v.value());
+            }
         }
     }
 
-    public static Map<String, String> readMap(ByteBuf in, String field) {
+    public static Map<String, PropertyValue> readProperties(ByteBuf in, String field) {
         int count = in.readInt();
         if (count < 0) {
             throw new ProtocolException(field + ": negative entry count " + count);
         }
-        // Each entry needs at least two length prefixes, so a count the remaining bytes could not
-        // possibly satisfy is rejected before anything is allocated for it.
-        long smallestPossible = (long) count * MIN_MAP_ENTRY_BYTES;
+        // A count the remaining bytes could not possibly satisfy is rejected before anything is
+        // allocated for it, so a frame claiming two billion properties costs a comparison.
+        long smallestPossible = (long) count * MIN_PROPERTY_BYTES;
         if (smallestPossible > in.readableBytes()) {
             throw new ProtocolException(field + ": claims " + count + " entries, which needs at least "
                     + smallestPossible + " bytes, but only " + in.readableBytes() + " remain");
         }
-        Map<String, String> map = new LinkedHashMap<>(Math.max(4, count * 2));
+        Map<String, PropertyValue> properties = new LinkedHashMap<>(Math.max(4, count * 2));
         for (int i = 0; i < count; i++) {
-            map.put(readString(in, field + ".key"), readString(in, field + ".value"));
+            String name = readString(in, field + ".key");
+            properties.put(name, readPropertyValue(in, field + "." + name));
         }
-        return map;
+        return properties;
+    }
+
+    private static PropertyValue readPropertyValue(ByteBuf in, String field) {
+        require(in, Byte.BYTES, field + ".type");
+        byte code = in.readByte();
+        PropertyType type;
+        try {
+            type = PropertyType.ofCode(code);
+        } catch (IllegalArgumentException e) {
+            // Translated rather than propagated: an unknown code is a malformed frame, which this
+            // protocol answers with an error to the client, not an unchecked exception up the stack.
+            throw new ProtocolException(field + ": unknown property type code " + code);
+        }
+        return switch (type) {
+            case BOOLEAN -> {
+                require(in, Byte.BYTES, field);
+                yield PropertyValue.of(in.readBoolean());
+            }
+            case BYTE -> {
+                require(in, Byte.BYTES, field);
+                yield PropertyValue.of(in.readByte());
+            }
+            case SHORT -> {
+                require(in, Short.BYTES, field);
+                yield PropertyValue.of(in.readShort());
+            }
+            case INT -> {
+                require(in, Integer.BYTES, field);
+                yield PropertyValue.of(in.readInt());
+            }
+            case LONG -> {
+                require(in, Long.BYTES, field);
+                yield PropertyValue.of(in.readLong());
+            }
+            case FLOAT -> {
+                require(in, Float.BYTES, field);
+                yield PropertyValue.of(in.readFloat());
+            }
+            case DOUBLE -> {
+                require(in, Double.BYTES, field);
+                yield PropertyValue.of(in.readDouble());
+            }
+            case STRING -> PropertyValue.of(readString(in, field));
+        };
     }
 
     public static void writeBoolean(ByteBuf out, boolean value) {

@@ -13,6 +13,7 @@
   <description>Durable, transactional message queuing broker</description>
 
   <modules>
+    <module>relaymq-api</module>
     <module>relaymq-core</module>
     <module>relaymq-protocol</module>
     <module>relaymq-amqp</module>
@@ -38,6 +39,11 @@
         <version>${netty.version}</version>
         <type>pom</type>
         <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>com.relaymq</groupId>
+        <artifactId>relaymq-api</artifactId>
+        <version>${project.version}</version>
       </dependency>
       <dependency>
         <groupId>com.relaymq</groupId>

@@ -26,7 +26,7 @@ final class WireMessages {
      * becomes a {@code BytesMessage}, which is the reading that loses nothing.
      */
     static AbstractJmsMessage fromWire(RelayMqMessage wire) throws JMSException {
-        String bodyType = wire.property(AbstractJmsMessage.PROPERTY_BODY_TYPE)
+        String bodyType = wire.propertyText(AbstractJmsMessage.PROPERTY_BODY_TYPE)
                 .orElse(AbstractJmsMessage.BODY_TYPE_BYTES);
 
         AbstractJmsMessage message;

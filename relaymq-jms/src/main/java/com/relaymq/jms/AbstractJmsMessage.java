@@ -1,5 +1,7 @@
 package com.relaymq.jms;
 
+import com.relaymq.api.PropertyValue;
+
 import jakarta.jms.Destination;
 import jakarta.jms.JMSException;
 import jakarta.jms.Message;
@@ -13,14 +15,21 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 /**
- * The JMS headers and properties every message has, over RelayMQ's string property map.
+ * The JMS headers and properties every message has, over RelayMQ's property map.
  *
- * <h2>Typed properties on an untyped wire</h2>
+ * <h2>Typed properties</h2>
  *
- * <p>JMS properties are typed; RelayMQ carries {@code Map<String, String>}. Values are therefore
- * stored as text and converted on the way out, following the conversion table in the Jakarta
- * Messaging specification — a property written as an {@code int} reads back as an {@code int}, a
- * {@code long}, or a {@code String}, and not as a {@code boolean}.
+ * <p>A JMS property's type is RelayMQ's property type: {@code setIntProperty} stores an
+ * {@link com.relaymq.api.PropertyValue.IntValue} and it is an int all the way to the log. Reading
+ * follows the conversion table in the Jakarta Messaging specification — an {@code int} reads back as
+ * an {@code int}, a {@code long}, a {@code float}, a {@code double} or a {@code String}, and not as
+ * a {@code boolean} or a {@code short}.
+ *
+ * <p>Properties were text here until message selectors arrived, converted on the way in and parsed
+ * on the way out. That was invisible to a client reading its own messages back and wrong the moment
+ * the broker had to read them: a selector is evaluated against the stored value, and the
+ * specification requires {@code setStringProperty("n", "2")} with selector {@code n > 1} to be
+ * false. With the type dropped, that message was indistinguishable from one carrying an int.
  *
  * <h2>Write state</h2>
  *
@@ -46,7 +55,7 @@ abstract class AbstractJmsMessage implements Message {
         void acknowledge() throws JMSException;
     }
 
-    private final Map<String, String> properties = new LinkedHashMap<>();
+    private final Map<String, PropertyValue> properties = new LinkedHashMap<>();
 
     private String messageId;
     private long timestamp;
@@ -205,57 +214,101 @@ abstract class AbstractJmsMessage implements Message {
 
     @Override
     public boolean getBooleanProperty(String name) {
-        return Boolean.parseBoolean(properties.get(name));
+        PropertyValue value = properties.get(name);
+        // An absent property reads as Boolean.valueOf(null), which the specification says is false.
+        return switch (value) {
+            case null -> false;
+            case PropertyValue.BooleanValue v -> v.value();
+            case PropertyValue.StringValue v -> Boolean.parseBoolean(v.value());
+            default -> false;
+        };
     }
 
     @Override
     public byte getByteProperty(String name) throws JMSException {
-        return (byte) parseNumber(name, Byte.MIN_VALUE, Byte.MAX_VALUE);
+        PropertyValue value = requireProperty(name);
+        if (value instanceof PropertyValue.ByteValue v) {
+            return v.value();
+        }
+        return (byte) parseNumber(name, value, Byte.MIN_VALUE, Byte.MAX_VALUE);
     }
 
     @Override
     public short getShortProperty(String name) throws JMSException {
-        return (short) parseNumber(name, Short.MIN_VALUE, Short.MAX_VALUE);
+        PropertyValue value = requireProperty(name);
+        return switch (value) {
+            case PropertyValue.ByteValue v -> v.value();
+            case PropertyValue.ShortValue v -> v.value();
+            default -> (short) parseNumber(name, value, Short.MIN_VALUE, Short.MAX_VALUE);
+        };
     }
 
     @Override
     public int getIntProperty(String name) throws JMSException {
-        return (int) parseNumber(name, Integer.MIN_VALUE, Integer.MAX_VALUE);
+        PropertyValue value = requireProperty(name);
+        return switch (value) {
+            case PropertyValue.ByteValue v -> v.value();
+            case PropertyValue.ShortValue v -> v.value();
+            case PropertyValue.IntValue v -> v.value();
+            default -> (int) parseNumber(name, value, Integer.MIN_VALUE, Integer.MAX_VALUE);
+        };
     }
 
     @Override
     public long getLongProperty(String name) throws JMSException {
-        return parseNumber(name, Long.MIN_VALUE, Long.MAX_VALUE);
+        PropertyValue value = requireProperty(name);
+        return switch (value) {
+            case PropertyValue.ByteValue v -> v.value();
+            case PropertyValue.ShortValue v -> v.value();
+            case PropertyValue.IntValue v -> v.value();
+            case PropertyValue.LongValue v -> v.value();
+            default -> parseNumber(name, value, Long.MIN_VALUE, Long.MAX_VALUE);
+        };
     }
 
     @Override
     public float getFloatProperty(String name) throws JMSException {
-        String value = requireProperty(name);
+        PropertyValue value = requireProperty(name);
+        if (value instanceof PropertyValue.FloatValue v) {
+            return v.value();
+        }
+        String text = requireText(name, value, "a float");
         try {
-            return Float.parseFloat(value);
+            return Float.parseFloat(text);
         } catch (NumberFormatException e) {
-            throw new MessageFormatException("property " + name + " is not a float: " + value);
+            throw new MessageFormatException("property " + name + " is not a float: " + text);
         }
     }
 
     @Override
     public double getDoubleProperty(String name) throws JMSException {
-        String value = requireProperty(name);
-        try {
-            return Double.parseDouble(value);
-        } catch (NumberFormatException e) {
-            throw new MessageFormatException("property " + name + " is not a double: " + value);
-        }
+        PropertyValue value = requireProperty(name);
+        return switch (value) {
+            case PropertyValue.FloatValue v -> v.value();
+            case PropertyValue.DoubleValue v -> v.value();
+            default -> {
+                String text = requireText(name, value, "a double");
+                try {
+                    yield Double.parseDouble(text);
+                } catch (NumberFormatException e) {
+                    throw new MessageFormatException(
+                            "property " + name + " is not a double: " + text);
+                }
+            }
+        };
     }
 
     @Override
     public String getStringProperty(String name) {
-        return properties.get(name);
+        PropertyValue value = properties.get(name);
+        // Every type converts to String, which is the one row of the table with no exceptions.
+        return value == null ? null : value.text();
     }
 
     @Override
     public Object getObjectProperty(String name) {
-        return properties.get(name);
+        PropertyValue value = properties.get(name);
+        return value == null ? null : value.boxed();
     }
 
     @Override
@@ -265,41 +318,59 @@ abstract class AbstractJmsMessage implements Message {
 
     @Override
     public void setBooleanProperty(String name, boolean value) throws JMSException {
-        setStringProperty(name, Boolean.toString(value));
+        setProperty(name, PropertyValue.of(value));
     }
 
     @Override
     public void setByteProperty(String name, byte value) throws JMSException {
-        setStringProperty(name, Byte.toString(value));
+        setProperty(name, PropertyValue.of(value));
     }
 
     @Override
     public void setShortProperty(String name, short value) throws JMSException {
-        setStringProperty(name, Short.toString(value));
+        setProperty(name, PropertyValue.of(value));
     }
 
     @Override
     public void setIntProperty(String name, int value) throws JMSException {
-        setStringProperty(name, Integer.toString(value));
+        setProperty(name, PropertyValue.of(value));
     }
 
     @Override
     public void setLongProperty(String name, long value) throws JMSException {
-        setStringProperty(name, Long.toString(value));
+        setProperty(name, PropertyValue.of(value));
     }
 
     @Override
     public void setFloatProperty(String name, float value) throws JMSException {
-        setStringProperty(name, Float.toString(value));
+        setProperty(name, PropertyValue.of(value));
     }
 
     @Override
     public void setDoubleProperty(String name, double value) throws JMSException {
-        setStringProperty(name, Double.toString(value));
+        setProperty(name, PropertyValue.of(value));
     }
 
     @Override
     public void setStringProperty(String name, String value) throws JMSException {
+        setProperty(name, value == null ? null : PropertyValue.of(value));
+    }
+
+    @Override
+    public void setObjectProperty(String name, Object value) throws JMSException {
+        if (value == null) {
+            setProperty(name, null);
+            return;
+        }
+        try {
+            setProperty(name, PropertyValue.ofObject(value));
+        } catch (IllegalArgumentException e) {
+            throw new MessageFormatException(e.getMessage());
+        }
+    }
+
+    /** Stores one property, or removes it when the value is null, as the specification requires. */
+    private void setProperty(String name, PropertyValue value) throws JMSException {
         if (readOnlyProperties) {
             throw new MessageNotWriteableException(
                     "this message was received, so its properties are read-only until clearProperties()");
@@ -314,36 +385,38 @@ abstract class AbstractJmsMessage implements Message {
         }
     }
 
-    @Override
-    public void setObjectProperty(String name, Object value) throws JMSException {
-        if (value == null) {
-            setStringProperty(name, null);
-            return;
-        }
-        if (value instanceof Boolean || value instanceof Number || value instanceof String) {
-            setStringProperty(name, value.toString());
-            return;
-        }
-        throw new MessageFormatException("RelayMQ carries properties as text, so "
-                + value.getClass().getName() + " cannot be a property value; use a String, a Number "
-                + "or a Boolean");
-    }
-
-    private String requireProperty(String name) throws JMSException {
-        String value = properties.get(name);
+    private PropertyValue requireProperty(String name) throws JMSException {
+        PropertyValue value = properties.get(name);
         if (value == null) {
             throw new MessageFormatException("no property named " + name);
         }
         return value;
     }
 
-    private long parseNumber(String name, long min, long max) throws JMSException {
-        String value = requireProperty(name);
+    /**
+     * The text of a property that must be read as text, because the conversion asked for is one the
+     * specification allows only from a string.
+     *
+     * <p>This is where a type mismatch is refused. {@code getIntProperty} on a property set with
+     * {@code setLongProperty} comes through here and fails, which is the behaviour a client depends
+     * on to know what it was sent -- and what was impossible while the broker stored only text.
+     */
+    private String requireText(String name, PropertyValue value, String wanted) throws JMSException {
+        if (value instanceof PropertyValue.StringValue text) {
+            return text.value();
+        }
+        throw new MessageFormatException("property " + name + " is " + value.type()
+                + " and cannot be read as " + wanted);
+    }
+
+    private long parseNumber(String name, PropertyValue value, long min, long max)
+            throws JMSException {
+        String text = requireText(name, value, "an integer");
         long parsed;
         try {
-            parsed = Long.parseLong(value.trim());
+            parsed = Long.parseLong(text.trim());
         } catch (NumberFormatException e) {
-            throw new MessageFormatException("property " + name + " is not an integer: " + value);
+            throw new MessageFormatException("property " + name + " is not an integer: " + text);
         }
         if (parsed < min || parsed > max) {
             throw new MessageFormatException("property " + name + " is " + parsed
@@ -383,19 +456,19 @@ abstract class AbstractJmsMessage implements Message {
     // ----------------------------------------------------------------------------------------
 
     /** The properties as RelayMQ carries them, body-type marker included. */
-    Map<String, String> wireProperties() {
-        Map<String, String> wire = new LinkedHashMap<>(properties);
-        wire.put(PROPERTY_BODY_TYPE, bodyType());
-        wire.put(HEADER_DELIVERY_MODE, Integer.toString(deliveryMode));
+    Map<String, PropertyValue> wireProperties() {
+        Map<String, PropertyValue> wire = new LinkedHashMap<>(properties);
+        wire.put(PROPERTY_BODY_TYPE, PropertyValue.of(bodyType()));
+        wire.put(HEADER_DELIVERY_MODE, PropertyValue.of(deliveryMode));
         if (correlationId != null) {
-            wire.put(HEADER_CORRELATION_ID, correlationId);
+            wire.put(HEADER_CORRELATION_ID, PropertyValue.of(correlationId));
         }
         if (type != null) {
-            wire.put(HEADER_TYPE, type);
+            wire.put(HEADER_TYPE, PropertyValue.of(type));
         }
         if (replyTo instanceof jakarta.jms.Queue queue) {
             try {
-                wire.put(HEADER_REPLY_TO, queue.getQueueName());
+                wire.put(HEADER_REPLY_TO, PropertyValue.of(queue.getQueueName()));
             } catch (JMSException e) {
                 // A destination that cannot name itself is not one this provider made.
                 throw new IllegalArgumentException("reply-to destination has no queue name", e);
@@ -405,12 +478,15 @@ abstract class AbstractJmsMessage implements Message {
     }
 
     /** Restores headers that travelled as properties, and hides them from the application. */
-    void readWireProperties(Map<String, String> wire) {
+    void readWireProperties(Map<String, PropertyValue> wire) {
         properties.clear();
         properties.putAll(wire);
         properties.remove(PROPERTY_BODY_TYPE);
 
-        String carriedDeliveryMode = properties.remove(HEADER_DELIVERY_MODE);
+        // These travelled as properties and are read as text whatever type they arrived as, because
+        // a sender that is not this provider may have sent the delivery mode as a string. Taking the
+        // text costs nothing and keeps such a message readable.
+        String carriedDeliveryMode = removeText(HEADER_DELIVERY_MODE);
         if (carriedDeliveryMode != null) {
             try {
                 deliveryMode = Integer.parseInt(carriedDeliveryMode);
@@ -419,18 +495,24 @@ abstract class AbstractJmsMessage implements Message {
             }
         }
 
-        String carriedCorrelationId = properties.remove(HEADER_CORRELATION_ID);
+        String carriedCorrelationId = removeText(HEADER_CORRELATION_ID);
         if (carriedCorrelationId != null) {
             correlationId = carriedCorrelationId;
         }
-        String carriedType = properties.remove(HEADER_TYPE);
+        String carriedType = removeText(HEADER_TYPE);
         if (carriedType != null) {
             type = carriedType;
         }
-        String carriedReplyTo = properties.remove(HEADER_REPLY_TO);
+        String carriedReplyTo = removeText(HEADER_REPLY_TO);
         if (carriedReplyTo != null) {
             replyTo = new RelayMqQueue(carriedReplyTo);
         }
+    }
+
+    /** Takes a carried header out of the property map and reads it as text. */
+    private String removeText(String name) {
+        PropertyValue value = properties.remove(name);
+        return value == null ? null : value.text();
     }
 
     abstract String bodyType();

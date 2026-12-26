@@ -1,5 +1,6 @@
 package com.relaymq.protocol;
 
+import com.relaymq.api.PropertyValue;
 import io.netty.buffer.ByteBuf;
 
 import java.util.ArrayList;
@@ -55,7 +56,7 @@ public final class FrameCodec {
                 out.writeByte(c.priority());
                 out.writeLong(c.timeToLiveMillis());
                 out.writeLong(c.txnId());
-                WireFormat.writeMap(out, c.properties());
+                WireFormat.writeProperties(out, c.properties());
                 WireFormat.writeBytes(out, c.body());
             }
             case Command.Get c -> {
@@ -128,7 +129,7 @@ public final class FrameCodec {
                 out.writeLong(r.expiryTime());
                 out.writeInt(r.redeliveryCount());
                 out.writeInt(r.abandonedCount());
-                WireFormat.writeMap(out, r.properties());
+                WireFormat.writeProperties(out, r.properties());
                 WireFormat.writeBytes(out, r.body());
             }
             case Response.NoMessage ignored -> { }
@@ -292,7 +293,7 @@ public final class FrameCodec {
                 byte priority = in.readByte();
                 long ttl = in.readLong();
                 long txnId = in.readLong();
-                Map<String, String> properties = WireFormat.readMap(in, "put.properties");
+                Map<String, PropertyValue> properties = WireFormat.readProperties(in, "put.properties");
                 yield new Command.Put(queue, priority, ttl, txnId, properties,
                         WireFormat.readBytes(in, "put.body", Protocol.MAX_BODY_BYTES));
             }
@@ -425,7 +426,7 @@ public final class FrameCodec {
                 long expiryTime = in.readLong();
                 int redeliveryCount = in.readInt();
                 int abandonedCount = in.readInt();
-                Map<String, String> properties = WireFormat.readMap(in, "delivered.properties");
+                Map<String, PropertyValue> properties = WireFormat.readProperties(in, "delivered.properties");
                 yield new Response.Delivered(messageId, queue, priority, enqueueTime, expiryTime,
                         redeliveryCount, abandonedCount, properties,
                         WireFormat.readBytes(in, "delivered.body", Protocol.MAX_BODY_BYTES));

@@ -1,5 +1,7 @@
 package com.relaymq.core;
 
+import com.relaymq.api.PropertyValue;
+
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.core.wal.WriteAheadLog;
@@ -233,8 +235,10 @@ class RedeliveryTest {
 
             assertEquals(id, dead.id(), "the id must be stable so the message can be traced");
             assertEquals("poison", new String(dead.body()));
-            assertEquals(ORDERS, dead.properties().get("RELAYMQ_SourceQueue"));
-            assertEquals("1", dead.properties().get("RELAYMQ_RedeliveryCount"));
+            assertEquals(PropertyValue.of(ORDERS), dead.properties().get("RELAYMQ_SourceQueue"));
+            // An int, not the text "1": a dead letter queue is exactly where an operator wants to
+            // select on "RELAYMQ_RedeliveryCount > 3", and that needs the count to be a number.
+            assertEquals(PropertyValue.of(1), dead.properties().get("RELAYMQ_RedeliveryCount"));
         }
     }
 

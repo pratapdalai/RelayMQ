@@ -1,5 +1,7 @@
 package com.relaymq.server;
 
+import com.relaymq.api.PropertyValue;
+
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.protocol.Command;
@@ -113,14 +115,15 @@ class CommandHandlerTest {
         connectAndDefineOrders();
 
         Response put = handler.handle(session,
-                new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of("k", "v"), bytes("order-1")));
+                new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of("k", PropertyValue.of("v")),
+                        bytes("order-1")));
         long messageId = assertInstanceOf(Response.PutAccepted.class, put).messageId();
 
         Response got = handler.handle(session, Command.Get.immediate(ORDERS));
         Response.Delivered delivered = assertInstanceOf(Response.Delivered.class, got);
         assertEquals(messageId, delivered.messageId());
         assertEquals("order-1", new String(delivered.body(), StandardCharsets.UTF_8));
-        assertEquals(Map.of("k", "v"), delivered.properties());
+        assertEquals(Map.of("k", PropertyValue.of("v")), delivered.properties());
         assertEquals(1, session.leaseCount(), "the session must be recorded as holding the message");
 
         assertInstanceOf(Response.Ok.class,

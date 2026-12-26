@@ -1,6 +1,8 @@
 package com.relaymq.protocol;
 
 import java.util.Arrays;
+import com.relaymq.api.PropertyValue;
+
 import java.util.Map;
 import java.util.Objects;
 
@@ -103,7 +105,7 @@ public sealed interface Command {
             byte priority,
             long timeToLiveMillis,
             long txnId,
-            Map<String, String> properties,
+            Map<String, PropertyValue> properties,
             byte[] body) implements Command {
 
         public Put {

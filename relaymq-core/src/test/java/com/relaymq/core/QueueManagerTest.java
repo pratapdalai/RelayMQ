@@ -1,5 +1,7 @@
 package com.relaymq.core;
 
+import com.relaymq.api.PropertyValue;
+
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.core.wal.WriteAheadLog;
@@ -121,7 +123,9 @@ class QueueManagerTest {
     @Test
     @DisplayName("message properties are carried through unchanged")
     void carriesProperties() throws IOException {
-        Map<String, String> props = Map.of("correlationId", "abc-123", "replyTo", "REPLY.Q");
+        Map<String, PropertyValue> props = Map.of(
+                "correlationId", PropertyValue.of("abc-123"),
+                "replyTo", PropertyValue.of("REPLY.Q"));
         manager.put(ORDERS, bytes("x"), QueueManager.PutOptions.defaults().withProperties(props));
 
         assertEquals(props, manager.get(ORDERS).orElseThrow().properties());

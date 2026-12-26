@@ -1,5 +1,7 @@
 package com.relaymq.core.wal;
 
+import com.relaymq.api.PropertyValue;
+
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -32,7 +34,7 @@ class LogSegmentTest {
 
     private static LogRecord.Put put(long id, String body) {
         return new LogRecord.Put(LogRecord.AUTOCOMMIT, id, "ORDERS", (byte) 4,
-                1_700_000_000_000L, LogRecord.AUTOCOMMIT, 0, Map.of("k", "v"), body.getBytes());
+                1_700_000_000_000L, LogRecord.AUTOCOMMIT, 0, Map.of("k", PropertyValue.of("v")), body.getBytes());
     }
 
     @Test
