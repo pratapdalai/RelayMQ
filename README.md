@@ -2259,6 +2259,27 @@ framing, correlation, and what happens when a connection drops — exactly the t
 written to agree with. Two suites go further and run somebody else's client against the broker; see
 [Interoperability is tested, not asserted](#interoperability-is-tested-not-asserted).
 
+### A mutation run that reports nothing survived may have run nothing
+
+Mutation testing here is a script: change one line of the product, run the suites that should care,
+record whether anything failed, put the line back. The failure mode of that loop is not a wrong
+answer, it is a confident one -- the mutation goes in, Maven exits 0, the line reads `SURVIVED`, and
+a gap in the tests gets written down that was never measured. Twice now the tests had not run at all.
+
+Milestone 26 named its suites with `-Dtest=A+B+C`. Surefire separates them with commas; a `+` matches
+nothing, and `-Dsurefire.failIfNoSpecifiedTests=false` -- which is there so that naming a class the
+module does not have is not a build failure -- turns "nothing matched" into a clean build. Three
+mutations were filed as survivors, two of which had been shown by hand, minutes earlier, to fail a
+test. The earlier version of the same mistake was running `mvn -o test` without `clean`: Maven prints
+`Nothing to compile - all classes are up to date` and runs the previous build, so the suite passes
+because the mutation was never in it.
+
+Both are one mistake, which is reading an exit status as "the tests ran and passed" when it equally
+means "the tests did not run". So a campaign now reads each log back and aborts outright if
+`Tests run:` does not appear in it, and every campaign uses `clean test`. A surviving mutation is a
+claim about what the tests do not cover, and it is worth nothing until the run that produced it can
+be shown to have happened.
+
 ### What the flaky election suite turned out to be
 
 `ClusterElectionTest` failed about one run in twelve for three milestones, a different one of its
