@@ -63,7 +63,21 @@ class ClusterElectionTest {
     private static final String ORDERS = "ORDERS";
     private static final char[] SECRET = "replica-password".toCharArray();
 
-    private static final Duration ELECTION_TIMEOUT = Duration.ofMillis(600);
+    /**
+     * Ten times the fetch wait, which is the ratio this has to be rather than a number picked to
+     * make the suite fast.
+     *
+     * <p>A follower refreshes its contact clock on every fetch that comes back, so the timeout is
+     * how many fetch cycles it tolerates losing before it concludes the leader is gone. At 600ms
+     * against a 150ms wait it tolerated four, and four cycles is well inside what three brokers and
+     * a test client in one JVM lose to a garbage collection on a loaded machine. The cluster then
+     * did exactly what it should: a follower stood, a peer whose own clock had also gone stale
+     * granted the pre-vote, and leadership moved -- correct behaviour that no test here is written
+     * to survive. Ten cycles is the usual Raft ratio and leaves the cluster stable under the load
+     * this suite actually runs under; it costs about a second on the two failover tests.
+     */
+    private static final Duration ELECTION_TIMEOUT = Duration.ofMillis(1_500);
+
     private static final Duration FETCH_WAIT = Duration.ofMillis(150);
 
     @TempDir
@@ -184,6 +198,27 @@ class ClusterElectionTest {
         return awaitLeader(15_000);
     }
 
+    /**
+     * Whichever broker leads at this instant, or null if none does.
+     *
+     * <p>The distinction this suite was missing. {@link #awaitLeader} answers "who leads <em>now</em>",
+     * and every helper that took that answer as an argument went on to require that the same broker
+     * still led seconds later. It need not: a cluster under load can elect a second leader moments
+     * after the first, which is not a fault but the algorithm working, and a test that waits fifteen
+     * seconds for a broker that stood down two hundred milliseconds ago is asserting something no
+     * consensus protocol promises. So the waits below re-ask this question on every pass.
+     */
+    private Broker currentLeader() {
+        List<Broker> leaders = brokers.values().stream()
+                .filter(broker -> broker.manager().role() == ReplicationRole.LEADER)
+                .toList();
+        if (leaders.size() > 1) {
+            assertAtMostOneLeaderPerEpoch();
+            return null;
+        }
+        return leaders.size() == 1 ? leaders.get(0) : null;
+    }
+
     private Broker awaitLeader(long timeoutMillis) throws Exception {
         long deadline = System.currentTimeMillis() + timeoutMillis;
         List<String> leaders = List.of();
@@ -245,25 +280,35 @@ class ClusterElectionTest {
      * reached a majority and is refused. Winning and being able to serve are two moments, and tests
      * that conflated them were the first thing this suite found.
      */
-    private void awaitAcceptingWrites(Broker leader) throws Exception {
-        long deadline = System.currentTimeMillis() + 15_000;
-        try (TestClient client = connect(leader, "operator", "operator-password")) {
-            while (System.currentTimeMillis() < deadline) {
-                Response response = client.send(new Command.ReplicationStatus());
-                if (response instanceof Response.Replication state && state.acceptingWrites()) {
-                    return;
+    private Broker awaitLeaderAcceptingWrites() throws Exception {
+        long deadline = System.currentTimeMillis() + 20_000;
+        while (System.currentTimeMillis() < deadline) {
+            Broker leader = currentLeader();
+            if (leader == null) {
+                Thread.sleep(25);
+                continue;
+            }
+            try (TestClient client = connect(leader, "operator", "operator-password")) {
+                while (System.currentTimeMillis() < deadline && leader == currentLeader()) {
+                    Response response = client.send(new Command.ReplicationStatus());
+                    if (response instanceof Response.Replication state && state.acceptingWrites()) {
+                        return leader;
+                    }
+                    Thread.sleep(25);
                 }
+            } catch (IOException e) {
+                // It stopped leading, or stopped answering, while being asked. Either way the
+                // question is now about somebody else.
                 Thread.sleep(25);
             }
         }
-        throw new AssertionError(leader.id() + " never became able to acknowledge a write; "
-                + states());
+        throw new AssertionError("no leader became able to acknowledge a write; " + states());
     }
 
     /**
      * Waits until every follower can name the leader.
      *
-     * <p>A separate wait from {@link #awaitAcceptingWrites}, and the difference is the point: a
+     * <p>A separate wait from {@link #awaitLeaderAcceptingWrites}, and the difference is the point: a
      * majority of three is the leader and one other, so the leader can serve clients while the third
      * broker is still finding its way. Both are true states of a healthy cluster and a test must say
      * which one it is waiting for.
@@ -283,17 +328,18 @@ class ClusterElectionTest {
         throw new AssertionError("not every follower found " + leader.id() + "; " + states());
     }
 
-    private void awaitCaughtUp(Broker leader, Broker follower) throws Exception {
+    /** Waits until {@code follower} holds everything whoever leads at the time holds. */
+    private void awaitCaughtUp(Broker follower) throws Exception {
         long deadline = System.currentTimeMillis() + 15_000;
         while (System.currentTimeMillis() < deadline) {
-            if (follower.manager().nextSequence() >= leader.manager().nextSequence()) {
+            Broker leader = currentLeader();
+            if (leader != null && leader != follower
+                    && follower.manager().nextSequence() >= leader.manager().nextSequence()) {
                 return;
             }
             Thread.sleep(25);
         }
-        throw new AssertionError(follower.id() + " stopped at "
-                + follower.manager().nextSequence() + " and never reached " + leader.id() + "'s "
-                + leader.manager().nextSequence());
+        throw new AssertionError(follower.id() + " never caught up with the leader; " + states());
     }
 
     // ----------------------------------------------------------------------------------------
@@ -308,18 +354,60 @@ class ClusterElectionTest {
         return client;
     }
 
+    /** Defines the queue these tests use, through whoever leads when it lands. */
+    private Broker defineThrough() throws Exception {
+        return throughLeader("operator", "operator-password",
+                new Command.DefineQueue(ORDERS, true, 5, null, 30_000), Response.Ok.class);
+    }
+
+    /**
+     * Sends a command that only a leader will take, retrying against whoever leads, and answers
+     * which broker took it.
+     *
+     * <p>Every refusal on the way is ignored on purpose. A broker that led when the leader was
+     * resolved can stand down before the command lands, and a test that treats the resulting
+     * {@code NOT_LEADER} as a failure is asserting that leadership holds still -- which is the
+     * assumption this suite spent three milestones flaking on. Only the deadline is a failure.
+     */
+    private Broker throughLeader(String user, String password, Command command,
+            Class<? extends Response> expected) throws Exception {
+        long deadline = System.currentTimeMillis() + 20_000;
+        Response last = null;
+        while (System.currentTimeMillis() < deadline) {
+            Broker leader = currentLeader();
+            if (leader == null) {
+                Thread.sleep(25);
+                continue;
+            }
+            try (TestClient client = connect(leader, user, password)) {
+                last = client.send(command);
+                if (expected.isInstance(last)) {
+                    return leader;
+                }
+            } catch (IOException e) {
+                last = null;
+            }
+            Thread.sleep(25);
+        }
+        throw new AssertionError("no leader accepted " + command.getClass().getSimpleName()
+                + " within 20s; last answer was " + last + "; " + states());
+    }
+
     private static Command.Put put(String body) {
         return new Command.Put(ORDERS, (byte) 4, 0, Command.NO_TRANSACTION, Map.of(),
                 body.getBytes(StandardCharsets.UTF_8));
     }
 
-    /** Puts through the leader, retrying while the cluster settles. A refusal is not a failure here. */
-    private void putThroughLeader(Broker leader, String body) throws Exception {
-        try (TestClient client = connect(leader, "app", "app-password")) {
-            Response response = client.send(put(body));
-            assertInstanceOf(Response.PutAccepted.class, response,
-                    "put on the leader " + leader.id() + ": " + response);
-        }
+    /**
+     * Puts through whoever leads, retrying while the cluster settles.
+     *
+     * <p>A refusal really is not a failure here, which the previous version of this said and then
+     * did not do: it asserted on the first answer, so a put that arrived during a leadership change
+     * failed the test for being refused by a broker that had just stood down. Retried against a
+     * freshly resolved leader instead, and only a deadline is a failure.
+     */
+    private Broker putThroughLeader(String body) throws Exception {
+        return throughLeader("app", "app-password", put(body), Response.PutAccepted.class);
     }
 
     // ----------------------------------------------------------------------------------------
@@ -347,14 +435,9 @@ class ClusterElectionTest {
     @DisplayName("the elected leader serves clients and the others refuse them")
     void onlyTheLeaderServes() throws Exception {
         startAll();
-        Broker leader = awaitLeader();
-        awaitAcceptingWrites(leader);
-
-        try (TestClient client = connect(leader, "operator", "operator-password")) {
-            assertInstanceOf(Response.Ok.class, client.send(new Command.DefineQueue(
-                    ORDERS, true, 5, null, 30_000)));
-        }
-        putThroughLeader(leader, "through-the-leader");
+        Broker leader = awaitLeaderAcceptingWrites();
+        defineThrough();
+        leader = putThroughLeader("through-the-leader");
         awaitFollowersKnowLeader(leader);
 
         for (Broker broker : brokers.values()) {
@@ -374,27 +457,20 @@ class ClusterElectionTest {
     @DisplayName("killing the leader elects another, with no operator and no lost message")
     void aKilledLeaderIsReplacedAutomatically() throws Exception {
         startAll();
-        Broker first = awaitLeader();
-        awaitAcceptingWrites(first);
-
-        try (TestClient client = connect(first, "operator", "operator-password")) {
-            assertInstanceOf(Response.Ok.class, client.send(new Command.DefineQueue(
-                    ORDERS, true, 5, null, 30_000)));
-        }
-        putThroughLeader(first, "written-before-the-failure");
+        Broker first = awaitLeaderAcceptingWrites();
+        defineThrough();
+        first = putThroughLeader("written-before-the-failure");
         // Acknowledged means a majority holds it, so every survivor of a single failure has it.
         for (Broker broker : brokers.values()) {
             if (broker != first) {
-                awaitCaughtUp(first, broker);
+                awaitCaughtUp(broker);
             }
         }
 
         long epochBefore = first.manager().epoch();
         kill(first);
 
-        Broker second = awaitLeader();
-        awaitAcceptingWrites(second);
-
+        Broker second = awaitLeaderAcceptingWrites();
         assertNotEquals(first.id(), second.id());
         assertTrue(second.manager().epoch() > epochBefore,
                 "the new leader must hold a later epoch than the one it replaced");
@@ -408,7 +484,7 @@ class ClusterElectionTest {
             assertEquals("written-before-the-failure",
                     new String(message.body(), StandardCharsets.UTF_8));
         }
-        putThroughLeader(second, "written-after-the-failure");
+        putThroughLeader("written-after-the-failure");
     }
 
     @Test
@@ -416,13 +492,10 @@ class ClusterElectionTest {
     void aMinorityCannotElect() throws Exception {
         startAll();
         Broker leader = awaitLeader();
-        try (TestClient client = connect(leader, "operator", "operator-password")) {
-            assertInstanceOf(Response.Ok.class, client.send(new Command.DefineQueue(
-                    ORDERS, true, 5, null, 30_000)));
-        }
+        defineThrough();
         for (Broker broker : brokers.values()) {
             if (broker != leader) {
-                awaitCaughtUp(leader, broker);
+                awaitCaughtUp(broker);
             }
         }
 
@@ -447,22 +520,19 @@ class ClusterElectionTest {
     @DisplayName("a broker whose log is behind is refused the vote it asks for")
     void aBrokerBehindCannotWinAVote() throws Exception {
         startAll();
-        Broker leader = awaitLeader();
-        awaitAcceptingWrites(leader);
-        try (TestClient client = connect(leader, "operator", "operator-password")) {
-            assertInstanceOf(Response.Ok.class, client.send(new Command.DefineQueue(
-                    ORDERS, true, 5, null, 30_000)));
-        }
-        putThroughLeader(leader, "one");
+        Broker leader = awaitLeaderAcceptingWrites();
+        defineThrough();
+        leader = putThroughLeader("one");
         for (Broker broker : brokers.values()) {
             if (broker != leader) {
-                awaitCaughtUp(leader, broker);
+                awaitCaughtUp(broker);
             }
         }
 
         // Asked in the name of a real member, from a log that is plainly behind: epoch 0 at sequence
         // 0 is an empty log. The rule being checked is the one the whole guarantee rests on.
-        Broker voter = brokers.values().stream().filter(b -> b != leader).findFirst().orElseThrow();
+        Broker serving = leader;
+        Broker voter = brokers.values().stream().filter(b -> b != serving).findFirst().orElseThrow();
         try (TestClient client = connect(voter, "replica", new String(SECRET))) {
             Response response = client.send(new Command.RequestVote(
                     leaderlessMember(leader, voter), voter.manager().epoch() + 5, 0L, 0L, false));
@@ -483,24 +553,51 @@ class ClusterElectionTest {
     void aPreVoteIsRefusedWhileALeaderIsAlive() throws Exception {
         startAll();
         Broker leader = awaitLeader();
-        Broker voter = brokers.values().stream().filter(b -> b != leader).findFirst().orElseThrow();
-        long epochBefore = voter.manager().epoch();
+        Broker serving = leader;
+        Broker voter = brokers.values().stream().filter(b -> b != serving).findFirst().orElseThrow();
 
-        try (TestClient client = connect(voter, "replica", new String(SECRET))) {
-            QueueManager.LogPosition position = voter.manager().logPosition();
-            Response response = client.send(new Command.RequestVote(
-                    leaderlessMember(leader, voter), epochBefore + 1,
-                    position.nextSequence(), position.lastEpoch(), true));
-            Response.Vote vote = assertInstanceOf(Response.Vote.class, response);
-            assertFalse(vote.granted(),
-                    "a broker in contact with its leader must refuse a pre-vote: " + vote.reason());
-            assertTrue(vote.reason().contains("heard from leader"), vote.reason());
+        // The premise this test needs is that the voter is in contact with its leader at the
+        // instant the pre-vote arrives, and nothing can hold that still across a socket. So the
+        // answer is asked for repeatedly and the premise is read back out of it: a refusal names the
+        // leader the voter can still see, and a grant says how long it has seen nobody. A grant from
+        // a voter that was genuinely out of touch is the right answer to a different question, and
+        // is asked again rather than failed -- which is the whole flake in this suite's history,
+        // since the voter was out of touch for exactly as long as it took to lose four fetches.
+        String lastReason = "";
+        boolean refused = false;
+        for (int attempt = 0; attempt < 20 && !refused; attempt++) {
+            try (TestClient client = connect(voter, "replica", new String(SECRET))) {
+                QueueManager.LogPosition position = voter.manager().logPosition();
+                long before = voter.manager().epoch();
+                Response response = client.send(new Command.RequestVote(
+                        leaderlessMember(serving, voter), before + 1,
+                        position.nextSequence(), position.lastEpoch(), true));
+                Response.Vote vote = assertInstanceOf(Response.Vote.class, response);
+                lastReason = vote.reason();
+                // Checked per attempt rather than once at the end: an election somewhere else in
+                // the cluster is entitled to move this broker's epoch between two attempts, and
+                // asserting across the whole loop would call that a failure of the pre-vote.
+                assertEquals(before, voter.manager().epoch(),
+                        "a pre-vote must move nobody's epoch, which is the whole reason it exists");
+                if (!vote.granted()) {
+                    assertTrue(lastReason.contains("heard from leader"),
+                            "a refusal must say which leader it can still see: " + lastReason);
+                    refused = true;
+                    break;
+                }
+                assertTrue(lastReason.contains("heard from no leader"),
+                        "a broker that granted a pre-vote must say it has no leader: " + lastReason);
+            }
+            Thread.sleep(50);
         }
+        assertTrue(refused, "the voter never answered while it was in contact with a leader,"
+                + " which means this cluster never settled; last answer was: " + lastReason
+                + "; " + states());
 
-        assertEquals(epochBefore, voter.manager().epoch(),
-                "a pre-vote must move nobody's epoch, which is the whole reason it exists");
-        assertEquals(ReplicationRole.LEADER, leader.manager().role(),
-                "the leader must still be leading");
+        // And nobody was disturbed: the cluster still has exactly one leader. Not "still the same
+        // leader" -- that is the assumption this suite had to stop making -- but the invariant,
+        // which no pre-vote may break.
+        awaitLeader();
     }
 
     @Test
@@ -536,22 +633,18 @@ class ClusterElectionTest {
     @DisplayName("a restarted broker rejoins and catches up without being told who leads")
     void aRestartedBrokerRejoins() throws Exception {
         startAll();
-        Broker leader = awaitLeader();
-        try (TestClient client = connect(leader, "operator", "operator-password")) {
-            assertInstanceOf(Response.Ok.class, client.send(new Command.DefineQueue(
-                    ORDERS, true, 5, null, 30_000)));
-        }
-
-        awaitAcceptingWrites(leader);
-        Broker away = brokers.values().stream().filter(b -> b != leader).findFirst().orElseThrow();
+        Broker leader = awaitLeaderAcceptingWrites();
+        defineThrough();
+        Broker serving = leader;
+        Broker away = brokers.values().stream().filter(b -> b != serving).findFirst().orElseThrow();
         close(away);
 
         // Written while it was away, so catching up is something it has to do rather than something
         // it happens to have done.
-        putThroughLeader(leader, "written-while-away");
+        leader = putThroughLeader("written-while-away");
 
         Broker back = start(away.id());
-        awaitCaughtUp(leader, back);
+        awaitCaughtUp(back);
 
         assertEquals(ReplicationRole.FOLLOWER, back.manager().role());
         assertEquals(leader.manager().nextSequence(), back.manager().nextSequence());
@@ -563,12 +656,8 @@ class ClusterElectionTest {
     @DisplayName("a broker busy replicating still shuts down without damaging its log")
     void aBusyBrokerClosesCleanly() throws Exception {
         startAll();
-        Broker leader = awaitLeader();
-        awaitAcceptingWrites(leader);
-        try (TestClient client = connect(leader, "operator", "operator-password")) {
-            assertInstanceOf(Response.Ok.class, client.send(new Command.DefineQueue(
-                    ORDERS, true, 5, null, 30_000)));
-        }
+        Broker leader = awaitLeaderAcceptingWrites();
+        defineThrough();
         awaitFollowersKnowLeader(leader);
 
         Broker busy = brokers.values().stream().filter(b -> b != leader).findFirst().orElseThrow();
@@ -598,15 +687,14 @@ class ClusterElectionTest {
         Broker reopened = start(busy.id());
         assertTrue(reopened.manager().recoveryReport().recordsReplayed() > 0,
                 "the log should have survived and replayed");
-        awaitCaughtUp(leader, reopened);
+        awaitCaughtUp(reopened);
     }
 
     @Test
     @DisplayName("replication status reports the cluster, its majority and this broker's vote")
     void statusReportsTheCluster() throws Exception {
         startAll();
-        Broker leader = awaitLeader();
-        awaitAcceptingWrites(leader);
+        Broker leader = awaitLeaderAcceptingWrites();
 
         try (TestClient client = connect(leader, "operator", "operator-password")) {
             Response response = client.send(new Command.ReplicationStatus());

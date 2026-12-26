@@ -1828,6 +1828,15 @@ fetching from the candidate it voted for, and if that candidate lost, the refusa
 discovery falls out of the two paths that already existed, rather than being a third one that can be
 missed or arrive late.
 
+**Which is what sets the election timeout.** Because nothing is pushed, a follower learns of a new
+leader only by fetching from it, so the timeout has to cover a fetch cycle, an election, and whatever
+the machine is doing besides — and the cost of getting it wrong is not a stall but a second election.
+A follower whose contact clock lapses stands; a peer whose clock has also lapsed grants its pre-vote;
+and leadership moves away from a broker that was elected moments earlier, truncating whatever it had
+written alone. Every step of that is the algorithm working. The usual ratio is ten fetch cycles to
+one timeout, and this broker's defaults keep it; what found the limit was this project's own test
+suite, which ran three brokers in one JVM at four cycles and spent three milestones flaking.
+
 **A pre-vote comes first.** Before touching its durable state a candidate asks the others whether
 they *would* vote for it at the next epoch. A broker partitioned away from the cluster otherwise
 spends that time standing for election, climbing an epoch each round; when it rejoins, its epoch is
@@ -2233,6 +2242,50 @@ framing, correlation, and what happens when a connection drops — exactly the t
 written to agree with. Two suites go further and run somebody else's client against the broker; see
 [Interoperability is tested, not asserted](#interoperability-is-tested-not-asserted).
 
+### What the flaky election suite turned out to be
+
+`ClusterElectionTest` failed about one run in twelve for three milestones, a different one of its ten
+tests each time, and each failure was investigated and set aside as "timing". It was timing, but not
+the broker's.
+
+Two things were wrong, and both were in the suite. The first: it sampled a leader and then required
+that the *same* broker still led seconds later. `awaitLeader()` answers who leads now, and every
+helper taking that answer as an argument went on to wait fifteen seconds for that broker to accept a
+write, or compared a follower's log against it. A cluster is entitled to elect somebody else a
+moment later; when it did, the test waited out its whole deadline on a broker that had stood down two
+hundred milliseconds earlier. One of the helpers even said in its own javadoc that a refusal "is not
+a failure here" and then asserted on the first answer it got.
+
+The second is what made the first fire: the suite ran with an election timeout of 600ms against a
+fetch wait of 150ms. The fetch is the heartbeat, so that is four fetch cycles — and four cycles is
+inside what three brokers, three consensus threads and a test client in one JVM lose to a garbage
+collection on a loaded laptop. The broker logs from a reproduced failure show it exactly: broker-1
+wins epoch 1, and while it is still forcing its `EpochBegin` record, broker-2 — whose contact clock
+had lapsed during the leaderless period, when every fetch is refused and every retry re-authenticates
+— asks for a pre-vote for epoch 2, gets one from a peer whose clock had lapsed too, wins, and
+broker-1 stands down. Nothing there is a fault. It is the algorithm doing what the configuration told
+it to.
+
+So the fix is in the suite: every wait re-asks who leads, on every pass, and the put retries against
+a freshly resolved leader as its comment always claimed; the election timeout is ten fetch cycles,
+the usual ratio, which is also now written down in
+[Electing a leader](#electing-a-leader) as a property of a pull-based design rather than a number
+somebody chose. One thing did change in the broker: a **granted** pre-vote now says why it was
+granted, as a refusal always has. That is worth having for an operator reading a storm of them, and
+it is what lets `aPreVoteIsRefusedWhileALeaderIsAlive` establish its premise instead of assuming it —
+the test asks until it gets an answer from a voter that was in contact, and tells the two cases apart
+by what the answer says about itself.
+
+The honest part: a suite that fails one run in twelve cannot be shown to be fixed by clean runs, and
+these numbers do not pretend otherwise. Reproducing it took twelve runs of the class alone, of which
+one failed. Base and fixed were then run six times each, simultaneously on the same loaded machine,
+and **both** passed six out of six -- so that experiment says nothing, and is recorded because it was
+run. What the fix rests on is not the counting: the old helpers held a broker's name and had no way
+to ask again, so a leadership change during any of them could only end in a timeout, and the new ones
+re-ask on every pass. The counting that is worth anything is the condition the failures actually came
+from, a full `mvn test` in one JVM behind three hundred other tests, which has now run clean
+repeatedly.
+
 One wart in the four continuation suites, recorded rather than worked around: each drives the apply
 by hand through a `Gate`, so a test that fails *before* it opens the gate leaves a record written and
 unapplied — and `close`, in the try-with-resources that ends the test, waits for exactly that, for
@@ -2291,7 +2344,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise -- and costing it nothing to do so, six looks at a message whose limit is two with the dead letter queue still empty afterwards -- a prune that removed nothing explaining why, and `info` showing the body cache and its hit rate |
 | `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, a follower refusing every client operation |
 | `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, pruned records refused with instructions, a parked fetch woken by a write, a write concern satisfied on a broker with **one** broker thread, and a commit held open until a replica has it — distinguished from an outright refusal by which of the two messages comes back, so the test cannot pass by the write never happening |
-| `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch |
+| `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch. Every wait in it re-asks who leads instead of being handed an answer, which is what it got wrong for three milestones: see [What the flaky election suite turned out to be](#what-the-flaky-election-suite-turned-out-to-be) |
 | `AmqpCodecTest` | the AMQP type system, weighted towards *reading* encodings this codec does not write: every legal form of the same value, a compound whose size width comes from its constructor and not its value, arrays sharing one element constructor, a described array's descriptor written once, declared lengths bounds-checked before anything is allocated, and that a symbol array is written as an **array** and never a list |
 | `PerformativeCodecTest` | all nine performatives: a short field list being legal (absent is not zero), a long one ignored rather than refused, a `flow` distinguishing absent credit from no credit, capabilities in every shape a peer sends, a wrongly typed field refused *by position*, and a coordinator read and written back as a coordinator rather than as a target wearing a label — asserted on the bytes, because this codec would read its own mistake back perfectly |
 | `AmqpFramingTest` | the frame header, including an extended header actually sent — `DOFF` is a word count, and a decoder that assumes the body starts at byte 8 passes every other test; heartbeats, a frame smaller than its own header, the three protocol headers, and that a SASL init never prints its password |

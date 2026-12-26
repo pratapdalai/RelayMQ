@@ -210,7 +210,14 @@ final class ConsensusNode implements AutoCloseable {
                 // reading it wants to know.
                 LOG.info(() -> "pre-vote granted to '" + request.candidateId() + "' for epoch "
                         + request.epoch());
-                return new Response.Vote(myEpoch, true, config.brokerId(), "");
+                // And it says why, which a refusal has always done and a grant had not. A granted
+                // pre-vote is this broker reporting that it has no leader either, and how long it
+                // has had none is the fact behind every election: an operator reading a storm of
+                // these wants to know whether the cluster lost its leader or merely stalled, and a
+                // test asking for a pre-vote cannot otherwise tell a broker that answered correctly
+                // from one that answered while it happened to be out of touch.
+                return new Response.Vote(myEpoch, true, config.brokerId(),
+                        "this broker has heard from no leader for " + sinceContactMillis() + "ms");
             }
 
             if (request.epoch() > myEpoch) {
