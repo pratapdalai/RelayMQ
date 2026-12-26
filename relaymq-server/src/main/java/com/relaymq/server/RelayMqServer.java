@@ -21,6 +21,8 @@ import com.relaymq.server.amqp.AmqpChannelHandler;
 import com.relaymq.server.amqp.AmqpLinkRegistry;
 import com.relaymq.server.amqp.AmqpConnection;
 import com.relaymq.server.amqp.AmqpFrameDecoder;
+import com.relaymq.server.metrics.MetricsEndpoint;
+import com.relaymq.server.metrics.PrometheusExporter;
 import com.relaymq.server.replication.ReplicationService;
 import com.relaymq.server.security.TlsConfig;
 
@@ -113,6 +115,11 @@ public final class RelayMqServer implements AutoCloseable {
      */
     private final AmqpLinkRegistry suspendedLinks = new AmqpLinkRegistry();
 
+    /** Null unless a metrics port was configured; see {@link ServerConfig#withMetricsPort(int)}. */
+    private MetricsEndpoint metrics;
+
+    private final BrokerMetrics brokerMetrics;
+
     private final long startedAtMillis = System.currentTimeMillis();
 
     private Channel serverChannel;
@@ -124,7 +131,10 @@ public final class RelayMqServer implements AutoCloseable {
         this.manager = manager;
         this.config = config;
         this.replication = new ReplicationService(config.replication(), manager);
-        this.commands = new CommandHandler(manager, config.security(), new BrokerMetrics() {
+        // One instance, shared by the BrokerInfo command and the metrics exporter. Two would be two
+        // answers to "how long has this been up", and the first time they differed somebody would be
+        // comparing a dashboard against a CLI and believing neither.
+        this.brokerMetrics = new BrokerMetrics() {
             @Override
             public long uptimeMillis() {
                 return System.currentTimeMillis() - startedAtMillis;
@@ -134,7 +144,8 @@ public final class RelayMqServer implements AutoCloseable {
             public int parkedRequests() {
                 return dispatcher == null ? 0 : dispatcher.parkedRequests();
             }
-        }, replication);
+        };
+        this.commands = new CommandHandler(manager, config.security(), brokerMetrics, replication);
         this.acceptors = new MultiThreadIoEventLoopGroup(
                 config.acceptorThreads(), NioIoHandler.newFactory());
         this.ioThreads = new MultiThreadIoEventLoopGroup(
@@ -185,7 +196,17 @@ public final class RelayMqServer implements AutoCloseable {
             // connect, so no client is ever served under an epoch that is not yet in its log.
             server.replication.start();
             server.bind();
+            // After the broker port, deliberately. A scraper that can reach the metrics endpoint
+            // should be able to conclude the broker is up, so this binding last means the endpoint
+            // never answers for a broker that has not finished starting -- and a failure to bind it
+            // fails the start rather than leaving a broker running without the monitoring somebody
+            // asked for.
+            if (config.isMetricsEnabled()) {
+                server.metrics = MetricsEndpoint.start(config.bindAddress(), config.metricsPort(),
+                        new PrometheusExporter(manager, server.replication, server.brokerMetrics));
+            }
         } catch (InterruptedException | IOException | RuntimeException e) {
+            server.closeMetrics();
             server.replication.close();
             server.shutdownPools();
             throw e;
@@ -438,6 +459,19 @@ public final class RelayMqServer implements AutoCloseable {
      * <p>Worth asking for even when a port was configured, and essential when {@code 0} was, since
      * that asks the operating system to choose.
      */
+    private void closeMetrics() {
+        if (metrics != null) {
+            metrics.close();
+            metrics = null;
+        }
+    }
+
+    /** The port metrics are served on, or {@code -1} if none were configured. */
+    public int metricsPort() {
+        MetricsEndpoint endpoint = metrics;
+        return endpoint == null ? ServerConfig.METRICS_DISABLED : endpoint.port();
+    }
+
     public int port() {
         if (serverChannel == null) {
             throw new IllegalStateException("server is not bound");
@@ -475,6 +509,9 @@ public final class RelayMqServer implements AutoCloseable {
             return;
         }
         closed = true;
+        // Metrics first, so nothing scrapes a broker that is taking itself apart and reports the
+        // half-dismantled state as fact.
+        closeMetrics();
         // The follower loop first: it writes to the queue manager, and stopping it before the pools
         // go means nothing is still applying records while everything else is shutting down.
         replication.close();

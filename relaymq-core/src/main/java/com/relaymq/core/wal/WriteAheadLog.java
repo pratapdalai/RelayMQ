@@ -110,6 +110,26 @@ public final class WriteAheadLog implements AutoCloseable {
      */
     private final Object forceLock = new Object();
 
+    /**
+     * Upper bounds of the fsync-latency histogram, in nanoseconds.
+     *
+     * <p>Chosen to straddle the three disks this is likely to meet: an NVMe device forces in tens of
+     * microseconds, a consumer SSD in a few hundred, and a spinning disk or a network volume in
+     * milliseconds to tens of milliseconds. Buckets above that exist to make a stall visible rather
+     * than to measure it precisely -- past a second the useful question is no longer "how slow" but
+     * "how many".
+     */
+    private static final long[] FORCE_BUCKET_UPPER_NANOS = {
+            100_000L, 250_000L, 500_000L, 1_000_000L, 2_500_000L, 5_000_000L, 10_000_000L,
+            25_000_000L, 50_000_000L, 100_000_000L, 250_000_000L, 500_000_000L, 1_000_000_000L,
+    };
+
+    private final java.util.concurrent.atomic.AtomicLong forceNanos =
+            new java.util.concurrent.atomic.AtomicLong();
+
+    private final java.util.concurrent.atomic.AtomicLongArray forceBuckets =
+            new java.util.concurrent.atomic.AtomicLongArray(FORCE_BUCKET_UPPER_NANOS.length + 1);
+
     private final java.util.concurrent.atomic.AtomicLong forceCount =
             new java.util.concurrent.atomic.AtomicLong();
 
@@ -454,8 +474,7 @@ public final class WriteAheadLog implements AutoCloseable {
             // forcedBefore and cannot be overtaken by the force that would cover it -- so each force
             // collected exactly one record while seven threads waited behind it for a millisecond
             // each. Measured, before and after: a group of 1.2 records became a group of dozens.
-            segment.force();
-            forceCount.incrementAndGet();
+            forceAndRecord(segment);
             forced = true;
         } finally {
             synchronized (forceLock) {
@@ -715,6 +734,80 @@ public final class WriteAheadLog implements AutoCloseable {
      */
     public long forceCount() {
         return forceCount.get();
+    }
+
+    /**
+     * Forces one segment, timing it and counting it.
+     *
+     * <p>The single place a durability force happens, so the count and the latency cannot disagree
+     * about what was measured. Both callers already hold {@code forceLock}, or have claimed the
+     * force with the {@code forcing} flag, so the segment cannot be swapped underneath this.
+     *
+     * <p>Housekeeping forces -- rolling a segment, truncating, closing, flushing before a read -- go
+     * straight to {@code LogSegment.force()} and are deliberately not counted here. They are not
+     * latency any writer waits on, and folding them in would spoil the one ratio {@code forceCount}
+     * exists for: records appended per force, which is the group-commit batch size.
+     */
+    private void forceAndRecord(LogSegment segment) throws IOException {
+        long started = System.nanoTime();
+        segment.force();
+        long elapsed = System.nanoTime() - started;
+        if (elapsed < 0) {
+            // nanoTime is monotonic per the specification, but a zero reading costs nothing to
+            // tolerate and a negative one would corrupt the sum for the life of the process.
+            elapsed = 0;
+        }
+        forceCount.incrementAndGet();
+        forceNanos.addAndGet(elapsed);
+        int bucket = FORCE_BUCKET_UPPER_NANOS.length;
+        for (int i = 0; i < FORCE_BUCKET_UPPER_NANOS.length; i++) {
+            if (elapsed <= FORCE_BUCKET_UPPER_NANOS[i]) {
+                bucket = i;
+                break;
+            }
+        }
+        forceBuckets.incrementAndGet(bucket);
+    }
+
+    /**
+     * How long this log has spent inside {@code fsync}, as a count, a total and a histogram.
+     *
+     * <p>A histogram rather than an average, because an average fsync time is close to useless: the
+     * number that wakes somebody is the tail, and a disk that answers in 200 microseconds nine
+     * hundred times and in two seconds once has an excellent average and a serious problem.
+     *
+     * @param count       how many durability forces have happened
+     * @param totalNanos  how long they took in total
+     * @param bucketUpperNanos the inclusive upper bound of each finite bucket
+     * @param bucketCounts how many forces fell in each bucket, the last being everything above the
+     *                     highest bound; not cumulative
+     */
+    public record ForceStats(long count, long totalNanos, long[] bucketUpperNanos,
+                             long[] bucketCounts) {
+
+        public ForceStats {
+            bucketUpperNanos = bucketUpperNanos.clone();
+            bucketCounts = bucketCounts.clone();
+        }
+
+        @Override
+        public long[] bucketUpperNanos() {
+            return bucketUpperNanos.clone();
+        }
+
+        @Override
+        public long[] bucketCounts() {
+            return bucketCounts.clone();
+        }
+    }
+
+    /** A snapshot of the fsync timings; see {@link ForceStats}. */
+    public ForceStats forceStats() {
+        long[] counts = new long[forceBuckets.length()];
+        for (int i = 0; i < counts.length; i++) {
+            counts[i] = forceBuckets.get(i);
+        }
+        return new ForceStats(forceCount.get(), forceNanos.get(), FORCE_BUCKET_UPPER_NANOS, counts);
     }
 
     /** Whether every record appended so far is on stable storage. Visible for tests. */
@@ -1200,7 +1293,11 @@ public final class WriteAheadLog implements AutoCloseable {
                 long target = nextSequence;
                 LogSegment segment = active;
                 if (recovered && segment != null && target > forcedBefore) {
-                    segment.force();
+                    // Counted, which it was not before metrics existed. Under INTERVAL this is the
+                    // only thing that forces, so a log whose flusher did the work while forceCount
+                    // stayed at zero reported a broker doing no fsyncs at all -- and the ratio
+                    // forceCount exists for, records per force, read as a division by zero.
+                    forceAndRecord(segment);
                     forcedBefore = target;
                 }
             }

@@ -7,6 +7,7 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -61,5 +62,33 @@ class LauncherTest {
         assertThrows(IllegalArgumentException.class, () -> Launcher.parsePrunePeriod("0"));
         assertThrows(IllegalArgumentException.class, () -> Launcher.parsePrunePeriod("-5"));
         assertThrows(IllegalArgumentException.class, () -> Launcher.parsePrunePeriod("hourly"));
+    }
+
+    @Test
+    @DisplayName("--metrics-port reads a port, 'on' or 'off'")
+    void metricsPortIsReadThreeWays() {
+        assertEquals(9123, Launcher.parseMetricsPort("9123"));
+        assertEquals(0, Launcher.parseMetricsPort("0"), "zero asks for any free port");
+        assertEquals(ServerConfig.DEFAULT_METRICS_PORT, Launcher.parseMetricsPort("on"),
+                "'on' exists so an operator who wants metrics need not look the port up");
+        assertEquals(ServerConfig.METRICS_DISABLED, Launcher.parseMetricsPort("off"));
+        assertEquals(ServerConfig.METRICS_DISABLED, Launcher.parseMetricsPort("NONE"),
+                "and the words are read whatever their case, as --amqp-port's are");
+        assertThrows(IllegalArgumentException.class, () -> Launcher.parseMetricsPort("-1"),
+                "a negative port is a typo, not a way of turning it off");
+        assertThrows(NumberFormatException.class, () -> Launcher.parseMetricsPort("yes"));
+    }
+
+    @Test
+    @DisplayName("metrics are off unless asked for, and a bad port is refused outright")
+    void metricsAreOffByDefault() {
+        assertFalse(ServerConfig.localhost().isMetricsEnabled(),
+                "the endpoint is unauthenticated, so a broker does not open it unasked");
+        assertTrue(ServerConfig.localhost().withMetricsPort(0).isMetricsEnabled());
+        assertThrows(IllegalArgumentException.class,
+                () -> ServerConfig.localhost().withMetricsPort(70_000));
+        assertThrows(IllegalArgumentException.class,
+                () -> ServerConfig.localhost().withMetricsPort(-2),
+                "only the named sentinel means off; any other negative is a mistake");
     }
 }

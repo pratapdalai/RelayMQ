@@ -305,6 +305,32 @@ public final class ReplicationService implements AutoCloseable {
     }
 
     /** This broker's replication state, for the {@code replication} command. */
+    /**
+     * The consensus counters, which say what this broker has <em>done</em> rather than what it is.
+     *
+     * <p>{@link Response.Replication} answers the state question -- who leads, at what epoch, how far
+     * behind each replica is -- and a state is all a human operator needs. A counter answers the
+     * other question: how often. An epoch of 47 says nothing by itself; 47 elections in an hour says
+     * the cluster is flapping, and that is only visible as a rate over a counter.
+     *
+     * @param elections      leaderships this broker has stood for, won or lost
+     * @param recordsApplied log records accepted from a leader
+     * @param reseeds        times this broker was told to discard its log and start again
+     */
+    public record ConsensusCounters(long elections, long recordsApplied, long reseeds) {
+
+        static final ConsensusCounters NONE = new ConsensusCounters(0, 0, 0);
+    }
+
+    /** Zeroes when this broker does not elect its leader; there is nothing to count. */
+    public ConsensusCounters consensusCounters() {
+        ConsensusNode consensus = node;
+        return consensus == null
+                ? ConsensusCounters.NONE
+                : new ConsensusCounters(consensus.elections(), consensus.recordsApplied(),
+                        consensus.reseeds());
+    }
+
     public Response.Replication status() {
         QueueManager.ReplicationState state = manager.replicationState();
         ConsensusNode consensus = node;

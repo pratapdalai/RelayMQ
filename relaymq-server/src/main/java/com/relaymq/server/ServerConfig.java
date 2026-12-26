@@ -51,7 +51,8 @@ public record ServerConfig(
         int maxFrameBytes,
         Duration maxGetWait,
         SecurityConfig security,
-        ReplicationConfig replication) {
+        ReplicationConfig replication,
+        int metricsPort) {
 
     public static final String LOOPBACK = "127.0.0.1";
     public static final String ALL_INTERFACES = "0.0.0.0";
@@ -62,6 +63,17 @@ public record ServerConfig(
 
     /** No AMQP listener at all. */
     public static final int AMQP_DISABLED = -1;
+
+    /**
+     * No metrics listener at all, which is the default.
+     *
+     * <p>Off unless asked for, because the endpoint is unauthenticated by design -- see
+     * {@link #metricsPort()} -- and a broker should not open a port nobody asked it to.
+     */
+    public static final int METRICS_DISABLED = -1;
+
+    /** The port the Prometheus ecosystem has settled on for a broker-ish exporter. */
+    public static final int DEFAULT_METRICS_PORT = 9099;
 
     /**
      * How often an unattended broker prunes its log.
@@ -97,6 +109,10 @@ public record ServerConfig(
     }
 
     public ServerConfig {
+        if (metricsPort != METRICS_DISABLED && (metricsPort < 0 || metricsPort > 65535)) {
+            throw new IllegalArgumentException(
+                    "metricsPort must be 0..65535 or METRICS_DISABLED, got " + metricsPort);
+        }
         if (port < 0 || port > 65535) {
             throw new IllegalArgumentException("port must be 0..65535, got " + port);
         }
@@ -169,7 +185,7 @@ public record ServerConfig(
                 Duration.ofSeconds(5), DEFAULT_PRUNE_PERIOD,
                 com.relaymq.protocol.Protocol.MAX_FRAME_BYTES,
                 Duration.ofSeconds(30), SecurityConfig.insecureDevelopment(),
-                ReplicationConfig.standalone());
+                ReplicationConfig.standalone(), METRICS_DISABLED);
     }
 
     /** Loopback on an operating-system-chosen port, for tests. */
@@ -180,12 +196,12 @@ public record ServerConfig(
                 Duration.ofSeconds(1), Duration.ZERO,
                 com.relaymq.protocol.Protocol.MAX_FRAME_BYTES,
                 Duration.ofSeconds(30), SecurityConfig.insecureDevelopment(),
-                ReplicationConfig.standalone());
+                ReplicationConfig.standalone(), METRICS_DISABLED);
     }
 
     public ServerConfig withPort(int port) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort);
     }
 
     /**
@@ -197,7 +213,7 @@ public record ServerConfig(
     public ServerConfig withAmqpPort(int amqpPort) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads,
                 brokerThreads, housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait,
-                security, replication);
+                security, replication, metricsPort);
     }
 
     /** Whether an AMQP 1.0 listener is configured at all. */
@@ -207,12 +223,12 @@ public record ServerConfig(
 
     public ServerConfig withSecurity(SecurityConfig security) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort);
     }
 
     public ServerConfig withBindAddress(String bindAddress) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort);
     }
 
     /**
@@ -222,12 +238,12 @@ public record ServerConfig(
      */
     public ServerConfig exposedOnAllInterfaces() {
         return new ServerConfig(ALL_INTERFACES, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort);
     }
 
     public ServerConfig withPrunePeriod(Duration prunePeriod) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort);
     }
 
     /**
@@ -239,12 +255,41 @@ public record ServerConfig(
      */
     public ServerConfig withBrokerThreads(int brokerThreads) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort);
+    }
+
+    /**
+     * Where to serve Prometheus metrics, or {@link #METRICS_DISABLED}.
+     *
+     * <p>Zero asks the operating system for a free port, which is what a test wants.
+     *
+     * <h2>Why this endpoint has no authentication</h2>
+     *
+     * <p>Because every scraper expects none, and an exporter that demanded credentials would simply
+     * not be scraped. That is the convention this follows rather than a judgement that the data is
+     * harmless: it is not. Queue names, depths, and the identity and lag of every replica are all
+     * visible to anyone who can reach the port, which is enough to map the deployment and to see
+     * when it is struggling. So the listener is off until asked for, it binds the same address the
+     * broker does -- loopback unless that was deliberately changed -- and the README says plainly
+     * that putting it on a public interface is the operator's decision, not a default.
+     *
+     * <p>It also serves no command, reads no body and writes nothing: the worst a request can do is
+     * read numbers.
+     */
+    public ServerConfig withMetricsPort(int metricsPort) {
+        return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication,
+                metricsPort);
+    }
+
+    /** Whether a metrics listener is configured at all. */
+    public boolean isMetricsEnabled() {
+        return metricsPort != METRICS_DISABLED;
     }
 
     public ServerConfig withReplication(ReplicationConfig replication) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort);
     }
 
     public boolean isExposedBeyondLoopback() {

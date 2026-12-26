@@ -57,6 +57,7 @@ public final class Launcher {
         Path dataDirectory = Path.of("relaymq-data");
         int port = ServerConfig.DEFAULT_PORT;
         int amqpPort = ServerConfig.DEFAULT_AMQP_PORT;
+        int metricsPort = ServerConfig.METRICS_DISABLED;
         String bindAddress = ServerConfig.LOOPBACK;
         SyncPolicy syncPolicy = SyncPolicy.ALWAYS;
         Path userFile = null;
@@ -86,6 +87,8 @@ public final class Launcher {
                 case "--data" -> dataDirectory = Path.of(requireValue(args, ++i, flag));
                 case "--port" -> port = Integer.parseInt(requireValue(args, ++i, flag));
                 case "--amqp-port" -> amqpPort = parseAmqpPort(requireValue(args, ++i, flag));
+                case "--metrics-port" -> metricsPort =
+                        parseMetricsPort(requireValue(args, ++i, flag));
                 case "--bind" -> bindAddress = requireValue(args, ++i, flag);
                 case "--sync" -> syncPolicy = SyncPolicy.valueOf(
                         requireValue(args, ++i, flag).toUpperCase());
@@ -139,7 +142,7 @@ public final class Launcher {
                 minimumReplicas, replicaUser, replicaPassword, leaderTrust, peers, electionTimeout);
         ServerConfig serverConfig = new ServerConfig(bindAddress, port, amqpPort, 1, 0, brokerThreads,
                 Duration.ofSeconds(5), prunePeriod, Protocol.MAX_FRAME_BYTES,
-                Duration.ofSeconds(30), security, replication);
+                Duration.ofSeconds(30), security, replication, metricsPort);
 
         if (syncPolicy != SyncPolicy.ALWAYS) {
             System.err.println("WARNING: --sync " + syncPolicy
@@ -209,6 +212,27 @@ public final class Launcher {
         if (port < 0) {
             throw new IllegalArgumentException(
                     "--amqp-port takes a port or 'off', not " + value);
+        }
+        return port;
+    }
+
+    /**
+     * The metrics port, or {@code on} for the conventional one, or {@code off}.
+     *
+     * <p>{@code on} exists because an operator who wants metrics usually does not care which port,
+     * and {@code --metrics-port on} reads better than looking 9099 up.
+     */
+    static int parseMetricsPort(String value) {
+        if ("off".equalsIgnoreCase(value) || "none".equalsIgnoreCase(value)) {
+            return ServerConfig.METRICS_DISABLED;
+        }
+        if ("on".equalsIgnoreCase(value)) {
+            return ServerConfig.DEFAULT_METRICS_PORT;
+        }
+        int port = Integer.parseInt(value);
+        if (port < 0) {
+            throw new IllegalArgumentException(
+                    "--metrics-port takes a port, 'on' or 'off', not " + value);
         }
         return port;
     }
@@ -487,6 +511,8 @@ public final class Launcher {
                   --data DIR      data directory (default: ./relaymq-data)
                   --port N        TCP port, 0 for any free port (default: 7999)
                   --amqp-port N   TCP port for AMQP 1.0, 0 for any free port, or 'off'
+                  --metrics-port N  serve Prometheus metrics on this port, 'on' for 9099, or 'off'
+                                  (default off; the endpoint is unauthenticated)
                                   (default: 5672, the port IANA assigns to AMQP). A
                                   separate listener, because the two protocols have
                                   different first bytes and guessing is not a handshake.

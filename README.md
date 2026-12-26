@@ -1664,6 +1664,118 @@ thing, and the consumer holding one gets the same answer it already gets for a l
 on the queue about to vanish. Waiting for it to finish is a far better answer than inventing a rule
 for what a commit against a deleted queue should mean. The refusal says so, and says to try again.
 
+### Metrics
+
+```bash
+java ... com.relaymq.server.Launcher --data ./relaymq-data --metrics-port on
+curl -s localhost:9099/metrics
+```
+
+Prometheus text exposition on `/metrics`, plus `/healthz` for a liveness probe. Off unless
+`--metrics-port` asks for it; `on` means the conventional 9099, a number means that port, `0` means
+any free one, and `off` means off.
+
+Most of what a dashboard wants already existed inside the broker — queue depths, replica positions,
+the force count, the epoch — reachable only through the administration CLI, one question at a time,
+by a human being. This is the same numbers, in the format a scraper reads, so a graph can be drawn
+without anybody being awake. The one thing it had to measure rather than expose is how long an
+`fsync` takes.
+
+#### Counters, not rates
+
+Nothing here reports a rate, although a rate is what you want. That is the format's design, and it
+is the usual thing to get wrong. A counter goes out as a monotonically increasing total and the
+scraper divides by elapsed time:
+
+```promql
+rate(relaymq_queue_enqueued_total[5m])
+```
+
+An exporter that computed "messages per second" itself would be averaging over an interval of its
+own choosing, and no query could then widen it, narrow it, or line it up against anything else. So
+`relaymq_queue_enqueued_total` is a total, and the arithmetic is somebody else's.
+
+Counters restart at zero when the broker does, which the format expects — a scraper sees the value go
+backwards and reports no rate for that interval rather than a negative one. Nothing is persisted to
+make a counter survive a restart, because a counter that survived one would hide it.
+
+#### What is exposed
+
+| Family | Type | What it answers |
+|--------|------|-----------------|
+| `relaymq_build_info{version}` | gauge | which build is running; always `1`, the answer is the label |
+| `relaymq_uptime_seconds` | gauge | how long this broker has been accepting connections |
+| `relaymq_parked_gets` | gauge | consumers waiting on an empty queue |
+| `relaymq_queue_depth{queue}` | gauge | messages available to deliver |
+| `relaymq_queue_in_flight{queue}` | gauge | delivered and not yet settled |
+| `relaymq_queue_held{queue}` | gauge | held for a consumer that asked to wait |
+| `relaymq_queue_enqueued_total{queue}` | counter | arrivals, for `rate()` |
+| `relaymq_queue_acknowledged_total{queue}` | counter | acknowledgements, for `rate()` |
+| `relaymq_log_segments`, `relaymq_log_bytes` | gauge | what pruning is bounding |
+| `relaymq_log_next_sequence`, `relaymq_log_oldest_sequence` | gauge | the ends of the log; the oldest is above zero once pruned |
+| `relaymq_log_live_messages` | gauge | put records recovery would still have to read |
+| `relaymq_log_open_transactions` | gauge | begun and neither committed nor rolled back |
+| `relaymq_log_force_seconds` | histogram | how long the disk takes to promise |
+| `relaymq_replication_role{role}` | gauge | `1` on the role held, `0` on the other |
+| `relaymq_replication_epoch` | gauge | the leadership in force |
+| `relaymq_replication_accepting_writes` | gauge | whether a write can be acknowledged right now |
+| `relaymq_replication_elections_total` | counter | leaderships stood for; a *rate* here is a flapping cluster |
+| `relaymq_replication_reseeds_total` | counter | times this broker discarded its log and started again |
+| `relaymq_replica_lag_records{replica}` | gauge | how far behind each replica is |
+| `relaymq_replica_last_contact_seconds{replica}` | gauge | how long since it last fetched |
+| `relaymq_replica_caught_up{replica}` | gauge | whether it holds everything this broker does |
+
+The three worth an alert: `relaymq_replication_accepting_writes` at zero means the broker is refusing
+writes, `rate(relaymq_replication_elections_total[15m])` above zero for any length of time means the
+cluster cannot keep a leader, and a `relaymq_replica_lag_records` that climbs without falling means a
+replica that will eventually need
+[reseeding](#reseeding-a-replica).
+
+#### The fsync histogram
+
+An `fsync` is the only thing in this broker that costs milliseconds, and every durable write waits
+for one, so it is the number that explains a slow broker when nothing else does.
+
+It is a histogram rather than an average, because an average fsync time is close to useless: the
+figure that wakes somebody is the tail. A disk that answers in 200 microseconds nine hundred times
+and in two seconds once has an excellent average and a serious problem.
+
+```promql
+histogram_quantile(0.99, rate(relaymq_log_force_seconds_bucket[5m]))
+```
+
+Buckets straddle the three disks this is likely to meet — tens of microseconds for NVMe, hundreds for
+a consumer SSD, milliseconds to tens of milliseconds for a spinning or network volume — and the
+buckets above that exist to make a stall visible rather than to measure it, since past a second the
+useful question stops being *how slow* and becomes *how many*.
+
+Only forces on the durability path are counted: the ones a writer waits for, and the background
+flusher under `--sync interval`. Rolling a segment, truncating and closing also force, and are
+deliberately left out, because they are nobody's latency and counting them would spoil the one ratio
+the force count exists for — records appended per force, which is the group-commit batch size.
+
+Adding the histogram turned up a reporting bug that predated it. Under `--sync interval` the
+background flusher is the only thing that forces, and it was forcing without counting: `forceCount`
+read zero for the life of such a broker, so records-per-force was a division by zero and a dashboard
+would have shown a disk being asked for nothing. Both paths now go through one method, which is why
+the count and the latency cannot disagree about what was measured.
+
+#### This endpoint has no authentication
+
+Because every scraper expects none, and an exporter that demanded credentials would simply not be
+scraped. That is the convention being followed, not a judgement that the data is harmless — it is
+not. Queue names, depths, and the identity and lag of every replica are visible to anyone who can
+reach the port, which is enough to map a deployment and to see when it is struggling.
+
+So: the listener is off until asked for, it binds the same address the broker does — loopback unless
+that was deliberately changed — and putting it on a public interface is a decision an operator makes,
+not a default they inherit. It serves no command, reads no request body and has no route that writes
+anything; the worst a request can do is read numbers.
+
+It also runs on its own two threads rather than on the broker's event loops. A scrape must not be
+able to interfere with a put, and the whole argument for exposing metrics is that watching a broker
+should not change it.
+
 ### Reloading security
 
 `reload-security` re-reads the user file and the policy file. Each is all-or-nothing and the two are
@@ -2467,6 +2579,29 @@ framing, correlation, and what happens when a connection drops — exactly the t
 written to agree with. Two suites go further and run somebody else's client against the broker; see
 [Interoperability is tested, not asserted](#interoperability-is-tested-not-asserted).
 
+### A new suite's fixtures can break a suite it never touches
+
+Milestone 29 added thirty tests and no product bug, and the full suite started failing in two runs
+out of three — in `ClusterElectionTest` once and in `ClusterMembershipTest` the next time, neither of
+them touched by the milestone, both of them timeouts.
+
+The cause was the fixture. `MetricsEndpointTest` started a broker per test, as a `@BeforeEach`
+naturally does: eight brokers, each four thread pools and two bound ports, in a suite that runs in
+one JVM. The cluster tests decide elections against a 1.5-second timeout and a joint commit against
+six seconds, measured in wall-clock. Nothing was broken; the machine was simply busier, and fixed
+timeouts are a measurement of the machine.
+
+Six of those eight tests only read, so they now share one broker, and the two about a broker's
+lifecycle keep their own. Three full runs, clean. The number worth remembering is the one before:
+two failures in three runs, in code the milestone did not touch, from a `@BeforeEach` that looked
+free.
+
+The general version, which this repository has now learned twice: a test suite in one JVM is a
+shared resource, and anything measured against a clock is measured against every other test too. The
+first instinct on seeing the failures was that they were the flakiness already written up two
+sections below. They were not, and treating them as known would have shipped a suite that failed a
+third of the time.
+
 ### A mutation run that reports nothing survived may have run nothing
 
 Mutation testing here is a script: change one line of the product, run the suites that should care,
@@ -2591,6 +2726,9 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, a follower refusing every client operation |
 | `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, a replica below the pruned base told where to start again rather than refused, a parked fetch woken by a write, a write concern satisfied on a broker with **one** broker thread, and a commit held open until a replica has it — distinguished from an outright refusal by which of the two messages comes back, so the test cannot pass by the write never happening |
 | `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch. Also a follower made to believe a dead broker leads it -- by a real vote, the only way in from outside, since granting one counts as contact with the candidate -- which must find the live leader again before that leader loses its majority and stands down. Every wait in it re-asks who leads instead of being handed an answer, which is what it got wrong for three milestones: see [What the flaky election suite turned out to be](#what-the-flaky-election-suite-turned-out-to-be) |
+| `PrometheusExporterTest` | the scrape read as a string, with no socket: every sample line matched against the format’s grammar, HELP and TYPE declared once per family rather than once per sample, counters named `_total` and gauges not, and the two mistakes that are silently fatal — histogram buckets emitted non-cumulatively, which makes every quantile wrong while nothing complains, and a decimal comma, which makes the metric vanish on exactly the hosts nobody tested on. Plus a queue name that would otherwise close its own label, and replica lag floored at zero for a replica ahead of its leader |
+| `MetricsEndpointTest` | the part only a socket shows: the content type a scraper checks before parsing, `/healthz`, an unknown path refused without leaking metrics, every write method refused because no route here changes anything, `HEAD` with no body, the port gone when the broker stops, and no listener at all unless one was asked for |
+| `ForceStatsTest` | the count, the buckets and the total agreeing with each other; the average landing inside the buckets that were filled, which is the weakest assertion that still catches timing and bucketing measuring different things; housekeeping forces deliberately uncounted; the snapshot being a copy, since an exporter holds one every scrape; and the interval flusher counting its forces, which it did not before this milestone |
 | `ReseedTest` | reseeding at the level it is decided: a replica pruned past catching itself up, and holding the **bodies** afterwards rather than only the sequence numbers; a reseed discarding a history of its own and renumbering; the epoch floor surviving a restart, which is why it is written before the deletion and not after; a superseded leadership refused the one instruction that destroys a log; an epoch floor of zero and one from the future both refused; the membership re-stated by a prune and kept across a reseed; and the three cases of agreement at a log’s own base — vacuously agreed for a replica claiming nothing below it, refused for one that claims an epoch there, and still refused one record lower |
 | `ClusterReseedTest` | the same thing on sockets, which is where the loop was found: a replica killed, pruned past while it is down and rejoining by itself; a reseeded replica holding the message written after the prune; a broker joining a cluster that has already pruned, which `add-broker` used to refuse by design; and a broker started as a **joiner** learning the membership, so the only way it can hold one at the end is to have been told |
 | `MembershipTest` | the arithmetic a membership change rests on, which is almost entirely one method: a set of brokers that is a majority of one list and not the other must decide **nothing**. The two disjoint majorities a single-step change would allow are written out as the arithmetic rather than as prose -- `{a,b}` carries under three and `{c,d,e}` under five, and under the joint configuration neither does -- plus a departing broker keeping its vote until the change commits, votes from brokers that are not members ignored rather than counted, and four being a poor cluster size |
@@ -2779,6 +2917,25 @@ saw it in the first run, which is the argument for having written one.
   first and waits five seconds for it, so this needs a disk that has stopped answering; what is left
   is the ordinary "may or may not have happened" of a failed put, and a producer that retries may
   duplicate.
+- **One of milestone 29's twelve mutations survived, and following it up corrected nothing but the
+  comment.** The metrics endpoint answers `HEAD` by passing `-1` to the JDK's HTTP server, meaning
+  "no body and no length". Replacing that with the real byte count breaks no test, and at first
+  reading the mutant looked like the better version: RFC 9110 asks a `HEAD` response to carry the
+  headers the equivalent `GET` would, `Content-Length` among them, and `-1` omits it. Measured, both
+  forms omit it — the server suppresses the body for `HEAD` whichever length it is handed — and
+  passing a length logs `being invoked with a content length for a HEAD request` on every request.
+  The header can be forced by setting it by hand first, at which point the warning is the library
+  saying not to. A scraper issues `GET`; a warning per `HEAD` to supply a header nothing reads is the
+  worse trade. Equivalent, then, and the reasoning is at the line because the next person to read it
+  will have the same idea.
+- **Two more of milestone 29's survived the first pass and were closed, both for the same reason:
+  the suite could only produce healthy numbers.** Dropping the overflow from the fsync histogram's
+  `+Inf` bucket changed nothing, because every fsync in the tests was fast and the overflow bucket
+  was empty — so a disk that stalls, the one case the histogram exists for, would have had its
+  quantiles quietly wrong. Removing the defensive copy from the stats record survived for its own
+  version of the same thing: the accessors also copy, so the test could not tell which copy was
+  doing the work. The histogram renderer is now a static function of the timings rather than of the
+  broker, so a test can hand it a two-second fsync this machine will not produce.
 - **One of milestone 28's twelve mutations survived, and the analysis is more interesting than the
   gap.** A reseed writes its epoch floor *before* it deletes the log, and swapping the two breaks no
   test. The crash window that order appears to protect turns out to be closed by something else: a
@@ -2894,6 +3051,20 @@ Availability, specifically:
   [What this is not](#what-this-is-not).
 - **An election takes seconds, and during it there is no leader.** Writes are refused with
   `NOT_LEADER` until one is chosen. A client has to retry; nothing is queued on its behalf.
+- **The metrics endpoint is unauthenticated and serves plaintext only.** That is the scraping
+  convention rather than an oversight, and the listener is off by default and binds the broker's own
+  address; but there is no TLS on it, no token, and no way to ask for either. A deployment that needs
+  the scrape to cross an untrusted network needs something in front of it.
+- **Metrics counters do not survive a restart**, by design: a scraper reads the reset correctly and a
+  counter that survived one would hide the restart. What this does mean is that `increase()` over a
+  window containing a restart undercounts, which is true of every Prometheus exporter and is worth
+  knowing before somebody bases a billing figure on one.
+- **There is no JMX.** Prometheus covers the monitoring case and JMX would be a second surface
+  exposing the same numbers, with an RMI port and a serialization protocol to go with it. A
+  deployment whose tooling is built around JMX has nothing here.
+- **A scrape walks every queue.** The cost is proportional to the number of queues, under the queue
+  manager's lock for as long as it takes to copy their counters. With thousands of queues and an
+  aggressive scrape interval that would start to matter; nothing here caches or samples.
 - **A reseed resends the leader's whole surviving log.** A replica that falls behind the leader's
   oldest record repairs itself now rather than needing an operator, but it does it by discarding
   everything and refetching from the leader's base — so the cost is the size of the leader's log, over

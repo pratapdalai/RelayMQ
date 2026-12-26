@@ -2383,6 +2383,17 @@ public final class QueueManager implements AutoCloseable {
         return log.forceCount();
     }
 
+    /**
+     * How long the log has spent in {@code fsync}; see {@link WriteAheadLog.ForceStats}.
+     *
+     * <p>Deliberately not behind the lock. These are atomics on the log, and a metrics scrape must
+     * never be able to queue behind a write -- an exporter that contends with the hot path is a
+     * monitoring system that makes the thing it is monitoring slower.
+     */
+    public WriteAheadLog.ForceStats forceStats() {
+        return log.forceStats();
+    }
+
 
     public LogStats logStats() throws IOException {
         synchronized (lock) {
