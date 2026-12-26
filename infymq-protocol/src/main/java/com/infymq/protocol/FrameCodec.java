@@ -205,6 +205,12 @@ public final class FrameCodec {
                 out.writeLong(r.resumeFromSequence());
                 out.writeLong(r.leaderNextSequence());
             }
+            case Response.Reseed r -> {
+                out.writeLong(r.epoch());
+                out.writeLong(r.baseSequence());
+                out.writeLong(r.baseEpoch());
+                out.writeLong(r.leaderNextSequence());
+            }
             case Response.Replication r -> {
                 WireFormat.writeString(out, r.role());
                 out.writeLong(r.epoch());
@@ -531,6 +537,10 @@ public final class FrameCodec {
             case Response.CODE_LOG_MISMATCH -> {
                 WireFormat.require(in, Long.BYTES * 3, "logMismatch");
                 yield new Response.LogMismatch(in.readLong(), in.readLong(), in.readLong());
+            }
+            case Response.CODE_RESEED -> {
+                WireFormat.require(in, Long.BYTES * 4, "reseed");
+                yield new Response.Reseed(in.readLong(), in.readLong(), in.readLong(), in.readLong());
             }
             case Response.CODE_ERROR -> {
                 WireFormat.require(in, Integer.BYTES, "error.code");

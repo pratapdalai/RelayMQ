@@ -431,7 +431,7 @@ class ReplicationIntegrationTest {
     }
 
     @Test
-    @DisplayName("records the leader has pruned away cannot be shipped, and it says so")
+    @DisplayName("a replica below the pruned base is told where to start again, not refused")
     void prunedRecordsCannotBeShipped() throws Exception {
         // Small segments, so a prune actually removes files and moves the oldest sequence.
         startLeader(0, new WriteAheadLog.Config(SyncPolicy.ALWAYS, 512, 0));
@@ -446,10 +446,22 @@ class ReplicationIntegrationTest {
 
         try (TestClient client = connect(leader, "replica", new String(SECRET))) {
             Response response = client.send(new Command.FetchRecords("replica-1", 0, 0, 10, 0));
-            Response.Error error = assertInstanceOf(Response.Error.class, response);
-            assertEquals(ErrorCode.INVALID_ARGUMENT, error.errorCode());
-            assertTrue(error.message().contains("pruned"), error.message());
-            assertTrue(error.message().contains("Reseed"), error.message());
+
+            // This was an INVALID_ARGUMENT error until reseeding existed, and the message told an
+            // operator to copy the leader's data directory by hand. The records are just as gone as
+            // they were; what has changed is that the answer is an instruction the replica can carry
+            // out rather than a complaint somebody has to read.
+            Response.Reseed instruction = assertInstanceOf(Response.Reseed.class, response,
+                    "a replica that cannot be served should be told where to start again: " + response);
+            assertEquals(leaderManager.oldestSequence(), instruction.baseSequence(),
+                    "and the place to start again is where this log now begins");
+            assertEquals(leaderManager.epochAt(leaderManager.oldestSequence()),
+                    instruction.baseEpoch(),
+                    "with the epoch of that record, which becomes the replica's floor -- the thing "
+                            + "standing in for the pruned records that would otherwise say");
+            assertEquals(leaderManager.epoch(), instruction.epoch(),
+                    "and the leadership asking, so a replica can refuse a superseded one");
+            assertEquals(leaderManager.nextSequence(), instruction.leaderNextSequence());
         }
     }
 

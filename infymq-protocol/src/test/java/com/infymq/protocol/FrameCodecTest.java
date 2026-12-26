@@ -431,4 +431,25 @@ class FrameCodecTest {
         assertTrue(e.getMessage().contains("implausible count"), e.getMessage());
     }
 
+    @Test
+    @DisplayName("a reseed instruction survives the wire, every field of it")
+    void roundTripsAReseed() {
+        // Every one of the four numbers changes what the replica does with its log, so each is given
+        // a distinct value: a codec that read them in the wrong order would still pass a test that
+        // used the same number twice, and the replica would wipe itself to the wrong base.
+        Response.Reseed instruction = new Response.Reseed(7L, 4_000L, 3L, 9_500L);
+        assertEquals(instruction, roundTrip(instruction));
+    }
+
+    @Test
+    @DisplayName("a truncated reseed frame is refused rather than read as zeros")
+    void refusesATruncatedReseed() {
+        ByteBuf buffer = Unpooled.buffer();
+        buffer.writeByte(Response.CODE_RESEED);
+        buffer.writeLong(7L);
+        buffer.writeLong(4_000L);
+        // The last two longs never arrive. Read as zeros, the base epoch would be zero -- which
+        // reseedFrom refuses -- but a replica should not be relying on that to catch a short frame.
+        assertThrows(ProtocolException.class, () -> FrameCodec.decodeResponse(buffer));
+    }
 }

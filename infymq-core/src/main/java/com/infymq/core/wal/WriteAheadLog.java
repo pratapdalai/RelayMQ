@@ -935,6 +935,71 @@ public final class WriteAheadLog implements AutoCloseable {
     }
 
     /**
+     * Throws the whole log away and starts a fresh, empty one numbered from {@code baseSequence}.
+     *
+     * <p>The last resort, and the one thing {@link #truncateFrom} cannot do. Truncation repairs a
+     * log that is still a prefix of the leader's; this is for a log that is not, and cannot be made
+     * into one, because the records that would have to survive the cut were pruned away on one side
+     * or the other. There is nothing to salvage, so nothing is salvaged.
+     *
+     * <p>Numbered from {@code baseSequence} rather than from zero, which is the whole trick: the
+     * caller then fetches the leader's surviving records into it and they land under the sequence
+     * numbers the leader filed them under. A log that begins above zero is not a new idea here --
+     * pruning already produces one -- so recovery, replay and the agreement check all handle it
+     * already.
+     *
+     * <p>Not a prune and not a truncation: both of those keep a prefix of the log, and both are
+     * ordered oldest-first or newest-first to guarantee that an interruption still leaves a prefix
+     * with no holes. That guarantee is meaningless here, because the whole point is that nothing is
+     * being kept. An interrupted reset leaves some subset of the old segments on disk, which is why
+     * the fresh segment is created last and every old file is removed first: a crash part-way
+     * through leaves a log that still recovers, and the caller resets it again.
+     *
+     * @param baseSequence the sequence the first record appended afterwards will be given
+     * @return how many records were discarded
+     */
+    public synchronized long resetTo(long baseSequence) throws IOException {
+        requireRecovered();
+        propagateFlusherFailure();
+        if (baseSequence < 0) {
+            throw new IllegalArgumentException("cannot reset to a negative sequence: " + baseSequence);
+        }
+
+        long discarded = 0;
+        synchronized (forceLock) {
+            awaitNoForce();
+            // Not forced. Every record here is being deleted, and forcing them to the disk first
+            // would be writing data down in order to unlink it.
+            active.close();
+            active = null;
+
+            for (Path path : listSegments()) {
+                long base = sequenceOf(path);
+                try (LogSegment doomed = LogSegment.createOrOpen(path, base)) {
+                    discarded += doomed.countRecords();
+                } catch (IOException e) {
+                    // A segment too damaged to count is still a segment to delete. The count is for
+                    // the log message; the deletion is the operation.
+                    LOG.log(Level.WARNING, () -> "could not count the records in " + path
+                            + " while resetting the log: " + e.getMessage());
+                }
+                Files.delete(path);
+            }
+
+            active = LogSegment.createOrOpen(segmentPath(baseSequence), baseSequence);
+            nextSequence = baseSequence;
+            // The log is empty, so everything in it is durable, and the mark has to come back down:
+            // left above the new base it would claim records that were just deleted.
+            forcedBefore = baseSequence;
+        }
+
+        long finalDiscarded = discarded;
+        LOG.log(Level.WARNING, () -> "reset the log: discarded " + finalDiscarded
+                + " record(s); it now begins at sequence " + baseSequence);
+        return discarded;
+    }
+
+    /**
      * Deletes whole segments that end before {@code horizonSequence}.
      *
      * <p>The caller decides the horizon; this only knows how to carry it out. A segment goes only if

@@ -36,6 +36,7 @@ public sealed interface Response {
     byte CODE_VOTE = (byte) 0x90;
     byte CODE_LOG_MISMATCH = (byte) 0x91;
     byte CODE_MEMBERSHIP = (byte) 0x92;
+    byte CODE_RESEED = (byte) 0x93;
 
     byte code();
 
@@ -438,6 +439,38 @@ public sealed interface Response {
         @Override
         public byte code() {
             return CODE_LOG_MISMATCH;
+        }
+    }
+
+    /**
+     * The replica cannot be served records from where it is, and should start again from scratch.
+     *
+     * <p>Sent when what the replica holds is not a prefix of this log and no records this leader
+     * still has would make it one -- because the ones that would have to bridge the gap were pruned.
+     * There are two ways to arrive here, a replica below the leader's oldest record and a
+     * disagreement at a position the leader can no longer date, and they get the same answer because
+     * they are the same situation.
+     *
+     * <p>Not an {@code Error}, which is what this used to be. An error told the replica that
+     * something had gone wrong and left an operator to copy a data directory by hand; this tells it
+     * what to do, and it can do it itself. A protocol that reports a recoverable situation as a
+     * failure makes work for a human being for no reason.
+     *
+     * <p>Carries the leader's epoch as well as the base, because acting on this means discarding a
+     * log: a replica checks that the instruction comes from a leadership at least as current as the
+     * one it holds before it destroys anything.
+     *
+     * @param epoch              the epoch the sending leader holds
+     * @param baseSequence       the sequence this leader's log now begins at
+     * @param baseEpoch          the epoch of the record at {@code baseSequence}, which becomes the
+     *                           replica's epoch floor
+     * @param leaderNextSequence where the leader's own log ends
+     */
+    record Reseed(long epoch, long baseSequence, long baseEpoch, long leaderNextSequence)
+            implements Response {
+        @Override
+        public byte code() {
+            return CODE_RESEED;
         }
     }
 

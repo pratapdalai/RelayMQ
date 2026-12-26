@@ -114,6 +114,7 @@ final class ConsensusNode implements AutoCloseable {
     private volatile ReplicationLink current;
     private volatile long elections;
     private volatile long recordsApplied;
+    private volatile long reseeds;
 
     /** Round-robin starting point when no leader is believed in, so peers are not all tried first. */
     private int nextPeerToTry;
@@ -163,6 +164,11 @@ final class ConsensusNode implements AutoCloseable {
 
     long recordsApplied() {
         return recordsApplied;
+    }
+
+    /** How many times this broker has been told to discard its log and start again. */
+    long reseeds() {
+        return reseeds;
     }
 
     /** Where the leader's log ended when this broker last heard, or -1 if it never has. */
@@ -403,6 +409,14 @@ final class ConsensusNode implements AutoCloseable {
                         return;
                     }
                 }
+                case Response.Reseed reseed -> {
+                    noteContact(target.id());
+                    noteLeaderServing(target);
+                    observedLeaderNextSequence = reseed.leaderNextSequence();
+                    if (!reseed(reseed, position.nextSequence())) {
+                        return;
+                    }
+                }
                 case Response.Error error -> {
                     if (!handleFetchRefusal(error, target)) {
                         return;
@@ -502,6 +516,50 @@ final class ConsensusNode implements AutoCloseable {
             return false;
         } catch (IOException | IllegalStateException e) {
             lastError = String.valueOf(e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Empties this broker and renumbers its log to the leader's base, then keeps fetching.
+     *
+     * <p>The leader has said that nothing it still holds would bring this broker up to date. That is
+     * not a failure of either of them -- it is what pruning does to a replica that was down for long
+     * enough -- so it is handled rather than reported, and the loop carries straight on: the next
+     * fetch asks from the new base and the state arrives as ordinary records.
+     *
+     * <p>Every acknowledged record survives in the leader's log, by the vote restriction, so what is
+     * discarded here was acknowledged to nobody. The one thing that must not happen is a superseded
+     * leadership talking a replica into wiping itself, and {@code reseedFrom} refuses an epoch below
+     * the one this broker holds.
+     *
+     * @return true to keep fetching on this connection
+     */
+    private boolean reseed(Response.Reseed instruction, long wasAt) {
+        LOG.warning(() -> "this broker is at " + wasAt + ", below the leader's oldest record "
+                + instruction.baseSequence() + "; discarding everything and starting again from there");
+        try {
+            long discarded = manager.reseedFrom(instruction.epoch(), instruction.baseSequence(),
+                    instruction.baseEpoch());
+            reseeds++;
+            LOG.warning(() -> "reseeded: discarded " + discarded + " record(s); this log now begins at "
+                    + instruction.baseSequence());
+            return true;
+        } catch (StaleEpochException e) {
+            // A leadership this broker has already left behind asked it to wipe itself. Refused, and
+            // the one case here where refusing matters more than recovering.
+            lastError = e.getMessage();
+            LOG.warning(() -> "refusing to reseed for epoch " + e.offeredEpoch()
+                    + " while holding epoch " + e.currentEpoch() + "; looking for the current leader");
+            believedLeader = "";
+            return false;
+        } catch (IllegalStateException e) {
+            // Promoted underneath the loop. A leader does not discard its own log.
+            lastError = String.valueOf(e.getMessage());
+            return false;
+        } catch (IllegalArgumentException | IOException e) {
+            lastError = String.valueOf(e.getMessage());
+            LOG.log(Level.SEVERE, "could not reseed this broker", e);
             return false;
         }
     }

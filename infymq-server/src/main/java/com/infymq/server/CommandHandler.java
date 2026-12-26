@@ -803,18 +803,30 @@ public final class CommandHandler {
         long oldest = manager.oldestSequence();
         if (c.fromSequence() < oldest) {
             // The records this replica wants have been pruned. Serving it what is left would file
-            // those records under the wrong sequences, so it is refused and told what to do instead.
-            return new Response.Error(ErrorCode.INVALID_ARGUMENT,
-                    "replica '" + c.replicaId() + "' asked for record " + c.fromSequence()
-                            + " but this log now starts at " + oldest
-                            + "; those records have been pruned and cannot be shipped. Reseed this "
-                            + "replica from a copy of the leader's data directory.");
+            // those records under the wrong sequences, so it is sent back to the start of this log
+            // instead: everything that survived a prune describes the whole world, because pruning
+            // re-states the epoch, the membership and the queue definitions before it deletes
+            // anything. The replica empties itself, renumbers to this base, and fetches from here.
+            //
+            // Its position is not counted towards any write in the meantime. A replica that has to
+            // be reseeded holds none of what this log holds, whatever its sequence number says.
+            replication.registry().resetPosition(c.replicaId(), oldest);
+            return reseed(c.replicaId(), oldest);
         }
 
         // The agreement check, before a single record is shipped. Two logs of the same length written
         // under different leaderships are different logs, so the replica states the epoch it holds
         // below the position it wants and nothing moves until that matches.
         long resumeFrom = manager.reconcile(c.fromSequence(), c.lastEpoch());
+        if (resumeFrom < 0) {
+            // This leader cannot say what epoch that position holds, so it cannot tell agreement
+            // from divergence there -- the records that said were pruned, and the floor it wrote
+            // instead covers only the position its own log begins at. Guessing would be the one
+            // mistake replication cannot make, so the replica starts again from this log's base,
+            // which is the lowest position this leader can still vouch for.
+            replication.registry().resetPosition(c.replicaId(), oldest);
+            return reseed(c.replicaId(), oldest);
+        }
         if (resumeFrom != c.fromSequence()) {
             // Its position is not counted towards any write: a replica that disagrees with this log
             // does not hold what this log holds, whatever its sequence number says.
@@ -831,6 +843,24 @@ public final class CommandHandler {
         // must not be done by blocking the thread this is running on.
         return new Response.Records(manager.epoch(), c.fromSequence(), manager.nextSequence(),
                 records);
+    }
+
+    /** Tells a replica to empty itself and start again at this log's oldest surviving record. */
+    private Response reseed(String replicaId, long base) {
+        long baseEpoch = manager.epochAt(base);
+        if (baseEpoch == 0) {
+            // Nothing says what epoch this log begins in, so there is no floor to hand over, and a
+            // replica told to adopt epoch zero would hold a log it could never be checked against.
+            // Only reachable on a log pruned by a build that did not write the floor down.
+            return new Response.Error(ErrorCode.INTERNAL_ERROR,
+                    "replica '" + replicaId + "' has to be reseeded, but this broker cannot say what "
+                            + "epoch its own oldest record (" + base + ") belongs to, so it cannot "
+                            + "hand over an epoch floor. Reseed this replica from a copy of this "
+                            + "broker's data directory by hand.");
+        }
+        LOG.warning(() -> "replica '" + replicaId + "' cannot be served from where it is; telling it "
+                + "to reseed from sequence " + base + " of epoch " + baseEpoch);
+        return new Response.Reseed(manager.epoch(), base, baseEpoch, manager.nextSequence());
     }
 
     /**

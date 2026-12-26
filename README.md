@@ -1619,11 +1619,13 @@ Three properties make it safe to lose power in the middle of a prune:
 - **Oldest first, one at a time.** An interrupted prune leaves a prefix of the log with no holes in
   it. Deleting out of order could leave a gap, and recovery would replay what came after the gap as
   though nothing were missing — silently resurrecting acknowledged messages.
-- **Definitions re-stated first.** Queue settings are logged once, at creation, so they sit at the
+- **The header re-stated first.** Queue settings are logged once, at creation, so they sit at the
   very front of the log — exactly the region pruning wants to drop. Each prune writes every
   persistent queue's definition again, above the horizon, and forces it, *before* deleting anything.
   Replaying a define over an existing queue therefore updates its settings rather than being
-  ignored, because after a prune a define routinely arrives after the puts it governs.
+  ignored, because after a prune a define routinely arrives after the puts it governs. The epoch and
+  the cluster's membership are re-stated for the same reason, so what survives a prune is a log that
+  still describes the whole world: who leads, who is in the cluster, and what the queues are.
 
 The cost is a handful of small records per prune. The alternative is a broker that forgets its dead
 letter targets the first time it tidies up.
@@ -1643,10 +1645,10 @@ skipped and its disk use is bounded only by its leader's. Storing queue definiti
 beside the log, rather than only in the log, is what would fix this.
 
 Nor can the leader ship records it has pruned away. A replica asking for a sequence below the
-leader's oldest is refused with `INVALID_ARGUMENT` and told to reseed from a copy of the leader's
-data directory — serving it what is left would file those records under the wrong sequences, which is
-a worse answer than a plain refusal. Folding the replicas' positions into the prune horizon, so a
-leader never prunes past what a replica has yet to receive, is not done.
+leader's oldest is sent back to the start of the leader's log instead — see
+[Reseeding a replica](#reseeding-a-replica). Folding the replicas' positions into the prune horizon,
+so a leader never prunes past what a replica has yet to receive, is not done: a replica that is down
+would then stop the leader bounding its own disk, which is the failure pruning exists to prevent.
 
 ### Purge and delete
 
@@ -1761,6 +1763,102 @@ leader's holds records that exist nowhere else — it followed a leader that was
 promoted and then demoted — and truncates them. Byte-identical shipping is what makes that reasoning
 sound: a follower never writes a record of its own, so two logs cannot differ anywhere they both
 have records.
+
+### Reseeding a replica
+
+A replica that is down long enough falls off the end of what the leader can send it. The cluster
+keeps working — two of three is still a majority — and in working it acknowledges messages and prunes
+the records away. When the replica comes back it asks for a record that exists nowhere, and no number
+of records the leader still holds would catch it up.
+
+Until this existed, that replica was finished. The leader refused its fetches with
+`INVALID_ARGUMENT`, and the README told an operator to stop the broker, empty its data directory,
+copy the leader's, and start it again. Three places said so. A broker that can tell you exactly what
+to do, and then makes you do it by hand, has written down a bug report rather than solved a problem.
+
+Now the leader answers that fetch with **`Reseed`**: *my log begins at sequence B, whose epoch is E;
+start again from there.* The replica discards everything it holds, renumbers its empty log to begin
+at B, writes E as its epoch floor, and fetches from B as though nothing had happened. No operator,
+no downtime, no copied directory.
+
+#### A pruned log is already a snapshot
+
+This is the part worth the attention, because the obvious design is the wrong one. The obvious design
+is a snapshot: a second serialisation of the broker's state — queues, live messages with their bodies,
+in-flight leases, claimed deliveries, counters — with a writer, a reader, a chunked transfer protocol
+and a version number. Raft describes exactly that, and most implementations build it.
+
+It is unnecessary here, because **pruning already produces one.** Before a prune deletes anything it
+rolls a fresh segment and re-states, into that segment, the epoch, the membership and every
+persistent queue's definition. What survives is therefore a header describing the whole world
+followed by the records that have happened since — a snapshot and a tail, written in the ordinary log
+format. Shipping it needs nothing the replication path does not already do, and installing it is
+replay, which is the only way this broker ever builds state.
+
+So reseeding adds no format, no installer and no second code path. `reseedFrom` installs nothing: it
+empties the broker and renumbers the log, and the state arrives afterwards as ordinary records
+through `applyLogRecord`, the same method recovery and replication use. The alternative would have
+been a second encoding of the same state and a second way to get it wrong, in the one part of the
+system where being wrong means losing messages.
+
+The piece that made this possible was already built for another reason. Pruning leaves a log that
+starts above zero, so the **epoch floor** — the sequence the log begins at and the epoch of that
+record — already existed, written down because the records that would otherwise say are the ones
+pruning deletes. That is Raft's `lastIncludedIndex` and `lastIncludedTerm` under another name. A
+reseed writes a floor it was given rather than one it worked out, and everything downstream of a log
+that begins above zero already worked.
+
+#### What makes it safe to discard a log
+
+The vote restriction, and nothing else. A broker cannot win a leadership without holding every
+acknowledged record, so anything a replica holds that the leader does not was acknowledged to nobody.
+Discarding it loses no message any client was ever promised.
+
+The instruction is therefore the most dangerous one in the protocol — it tells a broker to destroy
+its log — and it carries the leader's epoch for that reason. A replica refuses a reseed from an epoch
+below the one it holds, exactly as it refuses records from one. A superseded leader coming back from
+a partition cannot talk a healthy replica into wiping itself.
+
+Two further guards sit in the core. The base epoch must be a real epoch — zero means *nobody knows*,
+and a floor of zero would be the answer to every agreement check that log ever faces. And it cannot
+be later than the leadership asking, which would mean records from a future that leadership has not
+reached.
+
+The membership is deliberately **kept** across a reseed. It is not evidence from the log being
+discarded; it is the broker's belief about who the cluster is. Dropping it would stop the broker
+voting in the election the cluster may need while it is catching up, which is the opposite of what a
+rejoining replica is for. The leader re-states the membership into its surviving log anyway, so the
+belief is replaced within a batch or two.
+
+#### The bug this found: agreement at a log's own base
+
+The first version worked and then sat still. The replica reseeded to the leader's base and stopped
+there, for ever, and the integration test showed both brokers parked at the same sequence.
+
+The agreement check asks the leader to date the record *below* the position a replica wants. At the
+leader's own base there is no such record — the ones that said are precisely the ones it pruned — so
+the leader could not confirm agreement, treated the fetch as a disagreement, and sent the replica
+back to the base it had just arrived at. A loop with no exit, and nothing in the unit tests could see
+it: each half was correct and the pair was not.
+
+The fix is to recognise that there is nothing there to disagree about. A replica asking from the
+leader's base, claiming it holds nothing below it, agrees with a leader that holds nothing below it
+either — the same argument that makes sequence zero unconditionally agreed, applied to a log that
+legitimately starts higher.
+
+The claim of nothing is what makes it safe, and it is the replica's own statement. A replica that
+*does* hold records below the base can date them and names a real epoch, so it fails that test and is
+reseeded — which is right, because a prefix neither side can check must be discarded rather than
+assumed. The two cases look identical from the leader's side and are separated entirely by what the
+replica says about itself.
+
+#### What it changes about adding brokers
+
+A broker joining a cluster starts with an empty log at sequence zero, so until now
+[changing who is in the cluster](#changing-who-is-in-the-cluster) only worked on a cluster young
+enough to still hold its whole log: `add-broker` refused a broker that could not catch up, and on any
+cluster that had pruned, no broker ever could. That limit is gone. A joiner is told to reseed on its
+first fetch, renumbers itself to the cluster's base, and catches up from there.
 
 ### Epochs
 
@@ -1986,9 +2084,15 @@ list that record already named.
 whole segments, and the record saying who is in the cluster is as deletable as any other. A broker
 that pruned past it and restarted would come back not knowing whom to count, which is a cluster that
 cannot elect anybody. So the latest membership is written to the `consensus` file as well, where
-nothing is ever pruned — Raft puts the configuration in its snapshots for the same reason, and this
-file is what this broker has instead of snapshots. The log is still the authority wherever it has
-something to say, so the file is read *before* replay and whatever the log holds replaces it.
+nothing is ever pruned — Raft puts the configuration in its snapshots for the same reason. The log is
+still the authority wherever it has something to say, so the file is read *before* replay and
+whatever the log holds replaces it.
+
+The file alone is not enough, and [reseeding](#reseeding-a-replica) is what showed why: it saves a
+broker's membership across *its own* prune, but a broker rebuilt from somebody else's log has no
+useful file of its own and learns the cluster only from what it is sent. So a prune re-states the
+membership into the log as well, next to the epoch and the queue definitions. A broker that came back
+not knowing whom to count would be a vote short of the majority its cluster needs.
 
 ```
 $ infymq-admin add-broker broker-4 10.0.0.4 7999
@@ -2033,10 +2137,12 @@ Rotating through several seeds is what finds the leader, so name every broker yo
 the address in the refusal would fix it and would mean a second place where an address is authoritative,
 which is the thing this milestone was about removing.
 
-**There are no snapshots.** A broker whose log has been pruned past what a replica needs cannot ship
-it the gap, and the replica has to be reseeded from a copy of a data directory. That is a worse
-answer than Raft's, which sends a snapshot; it is honest about it rather than shipping records that
-would be filed under the wrong sequences.
+**There is no snapshot format, and there does not need to be one.** A broker whose log has been
+pruned past what a replica needs sends that replica back to the start of its own log, which after a
+prune describes the whole world — see [Reseeding a replica](#reseeding-a-replica). Raft ships a
+snapshot and an installer for it; this ships the log it already has. What it does not have is Raft's
+ability to bound the transfer: a reseed resends every surviving record, so it costs whatever the
+leader's log currently weighs.
 
 ## Throughput
 
@@ -2483,8 +2589,10 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `ControlPlaneTest` | who may send an administrative command: a consumer that cannot purge, `admin:*` that does not grant `$broker`, a queue that cannot be named `$broker`, a refused purge changing nothing, a policy reload taking effect on a live session, a claimed delivery showing up in the broker's own statistics, because a claim that pins the log and cannot be seen is a support call, and the body cache reported with a put-then-get costing no disk read at all |
 | `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise -- and costing it nothing to do so, six looks at a message whose limit is two with the dead letter queue still empty afterwards -- a prune that removed nothing explaining why, and `info` showing the body cache and its hit rate |
 | `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, a follower refusing every client operation |
-| `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, pruned records refused with instructions, a parked fetch woken by a write, a write concern satisfied on a broker with **one** broker thread, and a commit held open until a replica has it — distinguished from an outright refusal by which of the two messages comes back, so the test cannot pass by the write never happening |
+| `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, a replica below the pruned base told where to start again rather than refused, a parked fetch woken by a write, a write concern satisfied on a broker with **one** broker thread, and a commit held open until a replica has it — distinguished from an outright refusal by which of the two messages comes back, so the test cannot pass by the write never happening |
 | `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch. Also a follower made to believe a dead broker leads it -- by a real vote, the only way in from outside, since granting one counts as contact with the candidate -- which must find the live leader again before that leader loses its majority and stands down. Every wait in it re-asks who leads instead of being handed an answer, which is what it got wrong for three milestones: see [What the flaky election suite turned out to be](#what-the-flaky-election-suite-turned-out-to-be) |
+| `ReseedTest` | reseeding at the level it is decided: a replica pruned past catching itself up, and holding the **bodies** afterwards rather than only the sequence numbers; a reseed discarding a history of its own and renumbering; the epoch floor surviving a restart, which is why it is written before the deletion and not after; a superseded leadership refused the one instruction that destroys a log; an epoch floor of zero and one from the future both refused; the membership re-stated by a prune and kept across a reseed; and the three cases of agreement at a log’s own base — vacuously agreed for a replica claiming nothing below it, refused for one that claims an epoch there, and still refused one record lower |
+| `ClusterReseedTest` | the same thing on sockets, which is where the loop was found: a replica killed, pruned past while it is down and rejoining by itself; a reseeded replica holding the message written after the prune; a broker joining a cluster that has already pruned, which `add-broker` used to refuse by design; and a broker started as a **joiner** learning the membership, so the only way it can hold one at the end is to have been told |
 | `MembershipTest` | the arithmetic a membership change rests on, which is almost entirely one method: a set of brokers that is a majority of one list and not the other must decide **nothing**. The two disjoint majorities a single-step change would allow are written out as the arithmetic rather than as prose -- `{a,b}` carries under three and `{c,d,e}` under five, and under the joint configuration neither does -- plus a departing broker keeping its vote until the change commits, votes from brokers that are not members ignored rather than counted, and four being a poor cluster size |
 | `ClusterMembershipTest` | four brokers' worth of ports, three started, so there is always one to add. A fourth joining a cluster that is already serving; a broker nobody has heard from refused rather than made a voter every write waits for; a follower removed and no longer counted; a leader removing itself, carrying the change out and *then* standing down; the last broker refused because removing it is a shutdown; a joining broker refusing a vote because it does not yet know what a majority is -- and the two that say it is really joint consensus: the change read back **out of the log** as two records with the first naming both lists, because a safe change and an unsafe one look identical in a run where nothing fails; and a cluster grown from three to four then cut to two, where a write must be refused although the number it was configured with is still satisfied |
 | `BelievedLeaderTest` | what a follower concludes from a refused fetch, as a function so the fetch loop need not be stopped to be asked: a refusal naming somebody else is believed, one naming nobody clears the belief, and one naming the refusing broker itself clears it too -- that last being a real state, not a malformed message, and the one that otherwise loops for ever |
@@ -2625,6 +2733,22 @@ itself leader of an epoch the real cluster is already using. So a joining broker
 votes for nobody and stands for nothing until a membership record reaches it. A mutation that let it
 stand survived the first campaign, which is to say nothing was checking the most dangerous thing in
 the milestone, and the test that now does it starts a joiner with no cluster to reach at all.
+Milestone 28 is what that one left behind. Dynamic membership worked only on a cluster young enough
+to hold its whole log, because a broker joining a cluster that had pruned could not be caught up at
+all — and neither could one that had merely been switched off too long. The answer to both was a
+line in this file telling an operator to copy a data directory by hand.
+
+The interesting part was how little needed building. The obvious design is Raft's: a snapshot format,
+a writer, an installer, a chunked transfer. None of it was necessary, because a prune already
+produces a log that describes the whole world — it re-states the epoch and the definitions before
+deleting anything, and milestone 28 added the membership to that list. So a snapshot is the log, the
+transfer is the ordinary fetch, and installing it is replay. The only new state is an epoch floor the
+replica is handed rather than computes, and that machinery existed already because pruning needed it.
+
+What it cost was one bug that no unit test could have found: the leader cannot date the record below
+its own base, so it read a reseeded replica's first fetch as a disagreement and sent it back to the
+base it had just reached. Both halves were right and the pair looped for ever. The integration test
+saw it in the first run, which is the argument for having written one.
 
 ### Known limits
 
@@ -2655,6 +2779,22 @@ the milestone, and the test that now does it starts a joiner with no cluster to 
   first and waits five seconds for it, so this needs a disk that has stopped answering; what is left
   is the ordinary "may or may not have happened" of a failed put, and a producer that retries may
   duplicate.
+- **One of milestone 28's twelve mutations survived, and the analysis is more interesting than the
+  gap.** A reseed writes its epoch floor *before* it deletes the log, and swapping the two breaks no
+  test. The crash window that order appears to protect turns out to be closed by something else: a
+  prune re-states an `EpochBegin` as the first record of the surviving log, so a replica that died
+  between the deletion and the floor comes back with an empty log, claims to hold nothing below its
+  base -- which the agreement check grants vacuously -- and is handed the epoch back in the first
+  record it is sent. What the order really protects against is the floor write *failing*, where
+  writing it first means the log is still whole and the broker simply tries again; nothing in these
+  tests makes a consensus write fail. The order costs nothing, so it is kept on the argument rather
+  than on the evidence, and the comment at the line says exactly that.
+- **One more survived the first pass and was then closed, which is the one worth having run the
+  campaign for.** Leaving the forced-durability mark where it was, above the base a reseed renumbers
+  to, broke nothing. That mark is what `isDurable` answers from, so a follower would have reported
+  records durable that no disk had promised to keep -- a write concern satisfied on data that is not
+  there. Every test in the milestone passed, because none of them asked the log what it had forced.
+  One that does now exists.
 - **One of milestone 27's mutations survived, and it needs a failure at an exact instant.** The
   driver waits for the joint configuration to be committed before it writes the destination, which is
   what Raft requires; removing the wait breaks no test. It cannot: in any run where nothing fails,
@@ -2754,9 +2894,12 @@ Availability, specifically:
   [What this is not](#what-this-is-not).
 - **An election takes seconds, and during it there is no leader.** Writes are refused with
   `NOT_LEADER` until one is chosen. A client has to retry; nothing is queued on its behalf.
-- **There are no snapshots and no reseeding.** A replica that falls behind the leader's oldest
-  surviving record must be reseeded by copying a data directory by hand. Raft sends a snapshot;
-  this does not.
+- **A reseed resends the leader's whole surviving log.** A replica that falls behind the leader's
+  oldest record repairs itself now rather than needing an operator, but it does it by discarding
+  everything and refetching from the leader's base — so the cost is the size of the leader's log, over
+  the network, however little of it that replica actually lacked. Keeping the overlap a replica
+  already holds would need the leader to be able to date records below its own base, which is exactly
+  what pruning destroys.
 - **Nothing in the broker may interrupt a thread that writes to the log.** A Java `FileChannel` is
   interruptible, so interrupting a thread inside a channel operation closes that channel
   permanently — and the next `force()` then fails with `ClosedChannelException`, which during a
@@ -2765,9 +2908,8 @@ Availability, specifically:
   background thread has to follow the same rule; it cost three failures in five stress runs to find
   the first time.
 - **A follower does not prune**, so its disk use is bounded only by its leader's, and a leader does
-  not fold its replicas' positions into the prune horizon. A replica that falls behind the leader's
-  oldest surviving record has to be reseeded from a copy of the data directory; the broker says so
-  rather than shipping it the wrong records, but it cannot repair it.
+  not fold its replicas' positions into the prune horizon. A replica that is down therefore gets
+  pruned past, and repairs itself by reseeding when it returns.
 - **A replica is only ever one hop from the leader.** There is no chained or cascading replication,
   so every replica's fetches land on the leader.
 - **Promotion does not demote the old leader**, because it cannot reach it — that is usually why it

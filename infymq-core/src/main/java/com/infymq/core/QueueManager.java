@@ -2301,6 +2301,16 @@ public final class QueueManager implements AutoCloseable {
                 log.append(new LogRecord.EpochBegin(epoch, leaderId));
                 restated = true;
             }
+            if (!membership.isEmpty()) {
+                // And the membership, for a third version of the same reason. Until a replica can be
+                // reseeded this was invisible: a surviving broker keeps its membership in the
+                // consensus file, so pruning the record away cost it nothing. A broker reseeded from
+                // this log has no consensus file worth anything and learns the cluster only from
+                // what it is sent -- so a log that does not say leaves it unable to vote, and a
+                // cluster one short of the majority it needs.
+                log.append(new LogRecord.MembershipChange(membership));
+                restated = true;
+            }
             for (MessageQueue queue : queues.values()) {
                 if (queue.config().persistent()) {
                     log.append(defineRecord(queue.config()));
@@ -2884,8 +2894,27 @@ public final class QueueManager implements AutoCloseable {
                 return fromSequence;
             }
             if (here == 0) {
+                if (claimedEpoch == 0 && fromSequence > 0
+                        && fromSequence == consensus.epochFloorSequence()) {
+                    // Both logs begin at this very position, and neither holds anything below it, so
+                    // there is nothing to agree or disagree about -- the same argument that makes
+                    // sequence zero unconditionally agreed, applied to a log that legitimately starts
+                    // higher. Without this a reseeded replica is reseeded for ever: it asks from the
+                    // leader's base, the leader finds it cannot date the record before the base --
+                    // because the records that said are the ones it pruned -- and sends it back to
+                    // the base it is already at.
+                    //
+                    // The claim of zero is what makes it safe, and it is the replica saying "I hold
+                    // nothing below the position I am asking from". A replica that does hold records
+                    // there can date them and names a real epoch, so it fails this test and is
+                    // reseeded, which is right: a prefix neither side can check is a prefix that must
+                    // be discarded rather than assumed. The one log that could claim zero while
+                    // holding records below is one pruned without a floor being written, which this
+                    // code cannot produce -- the floor and the deletion are the same operation.
+                    return fromSequence;
+                }
                 // This broker cannot say what epoch that position holds. Refused rather than
-                // guessed; the caller turns it into "reseed from a copy of the data directory".
+                // guessed; the caller sends the replica back to this log's base to start again.
                 return -1;
             }
             // Back to the start of the epoch in force at the disputed position. Everything in that
@@ -3236,6 +3265,129 @@ public final class QueueManager implements AutoCloseable {
             LOG.log(Level.WARNING, () -> "repaired divergence: discarded " + removed
                     + " record(s) and rebuilt from the remaining " + finalReplayed);
             return removed;
+        }
+    }
+
+    /**
+     * Throws this broker's log away and renumbers it to start where a leader's log now starts.
+     *
+     * <p>What an operator used to do by hand: stop the broker, empty its data directory, copy the
+     * leader's, start it again. The README said so in three places. This is that, done by the broker
+     * itself and without stopping it, and it is the answer to every case where a replica cannot be
+     * served records at all:
+     *
+     * <ul>
+     *   <li>its position is below the leader's oldest record, because the leader pruned past it
+     *       while it was down;</li>
+     *   <li>it and the leader disagree about the log at a position neither can date, because the
+     *       records that said were pruned.</li>
+     * </ul>
+     *
+     * <p>Both mean the same thing: what this broker holds is not a prefix of the leader's log, and
+     * no number of records the leader is still able to send would make it one.
+     *
+     * <h2>Why a snapshot is not needed to do this</h2>
+     *
+     * <p>Because {@link #pruneLog()} already builds one. Before it deletes anything it rolls a fresh
+     * segment and re-states, into that segment, the epoch, the membership and every persistent
+     * queue's definition — so the leader's surviving log is self-contained: a header that describes
+     * the world, followed by the records that have happened since. That is a snapshot and a tail,
+     * written in the ordinary log format, and shipping it needs nothing the replication path does
+     * not already do. A separate snapshot format would be a second encoding of the same state, a
+     * second installer for it, and a second thing to get wrong -- while recovery, replication and
+     * reseeding all go through {@link #applyLogRecord} exactly as they do today.
+     *
+     * <p>So this method does not install any state. It empties the broker and renumbers the log, and
+     * the fetch that follows carries the state in as ordinary records.
+     *
+     * <h2>What makes it safe to discard</h2>
+     *
+     * <p>The vote restriction, the same argument as {@link #repairDivergence}: a broker cannot win a
+     * leadership without holding every acknowledged record, so anything this broker holds that the
+     * leader does not was never acknowledged to anybody. {@code epoch} is the leadership asking for
+     * this and is checked against the one in force first -- a superseded leader must not be able to
+     * talk a replica into wiping itself.
+     *
+     * <p>The membership is deliberately kept. It is not evidence from the log being discarded; it is
+     * this broker's belief about who the cluster is, and dropping it would stop it voting in an
+     * election that might be the very thing the cluster needs while it catches up. The leader
+     * re-states the membership into its surviving log, so a reseed replaces that belief shortly
+     * anyway.
+     *
+     * @param epoch        the epoch of the leadership instructing this
+     * @param baseSequence the sequence the leader's log now begins at
+     * @param baseEpoch    the epoch the record at {@code baseSequence} was written in, which becomes
+     *                     this broker's epoch floor -- the thing standing in for the pruned records
+     *                     that would otherwise say
+     * @return how many records were discarded
+     * @throws StaleEpochException if a superseded leadership asked for this
+     */
+    public long reseedFrom(long epoch, long baseSequence, long baseEpoch) throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            if (role.isLeader()) {
+                throw new IllegalStateException(
+                        "this broker is the leader of epoch " + this.epoch
+                                + " and will not discard its own log; demote it first");
+            }
+            if (epoch < this.epoch) {
+                throw new StaleEpochException(epoch, this.epoch);
+            }
+            if (baseEpoch <= 0 || baseEpoch > epoch) {
+                // Zero is "the leader cannot say", and a base above the leadership asking would mean
+                // records from a future it has not reached. Neither is a floor worth writing down,
+                // and a wrong floor is worse than none: it is the answer the agreement check gives
+                // for every position below the log, for ever.
+                throw new IllegalArgumentException("cannot reseed from sequence " + baseSequence
+                        + " in epoch " + baseEpoch + " on behalf of epoch " + epoch
+                        + ": the epoch of the oldest record must be a real epoch no later than that");
+            }
+            if (epoch > this.epoch) {
+                // Durable before anything is deleted, for the reason applyReplicated advances it
+                // early: this broker is acting on a later leadership's say-so and must not be able
+                // to forget that and vote again in an epoch it has already accepted.
+                consensus.advanceEpoch(epoch);
+                this.epoch = epoch;
+            }
+
+            // The floor before the deletion, like pruning's hook and for the same reason: a reseed
+            // whose floor was never written costs a replica, and one that did not happen costs
+            // nothing. If this throws -- a full disk, a read-only directory -- the log is still
+            // whole and the broker tries again on the next fetch; the other order would wipe the log
+            // and then lose the answer to where it now begins.
+            //
+            // Swapping these two lines is a mutation no test here catches, and the reason is worth
+            // writing down rather than hiding. The crash window it opens turns out to be closed by
+            // something else: pruning re-states an EpochBegin as the first record of the surviving
+            // log, so a replica that crashed between the deletion and the floor comes back with an
+            // empty log, claims to hold nothing below its base -- which reconcile agrees with
+            // vacuously -- and gets the epoch back in the first record it is sent. What the order
+            // protects against is the write *failing*, not the process dying, and nothing in these
+            // tests makes a consensus write fail. Writing the floor first costs nothing, so it is
+            // kept on the argument rather than on the evidence.
+            consensus.recordEpochFloor(baseSequence, baseEpoch);
+
+            long discarded = log.resetTo(baseSequence);
+
+            epochStarts.clear();
+            epochStarts.put(baseSequence, baseEpoch);
+            queues.clear();
+            putSequence.clear();
+            unsettled.clear();
+            unsettledInTransaction.clear();
+            transactionFirstSequence.clear();
+            uncommitted.clear();
+            counters[0] = 0;
+            counters[1] = 0;
+            counters[2] = 0;
+            highestTxnId = 0;
+            nextMessageId = 1;
+            transactions.resumeAfter(0);
+
+            LOG.log(Level.WARNING, () -> "reseeded from epoch " + epoch + ": discarded " + discarded
+                    + " record(s) and renumbered this log to begin at " + baseSequence
+                    + ", whose epoch is " + baseEpoch);
+            return discarded;
         }
     }
 
