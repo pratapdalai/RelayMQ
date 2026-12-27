@@ -33,6 +33,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -64,6 +67,7 @@ class AmqpLinkRecoveryTest {
     private static final String LINK = "orders-producer";
     private static final int CHANNEL = 0;
     private static final long HANDLE = 0;
+    private static final long OTHER_HANDLE = 1;
 
     @TempDir
     Path tempDir;
@@ -142,11 +146,31 @@ class AmqpLinkRecoveryTest {
         return opened;
     }
 
+    /**
+     * Brings up a connection whose blocking work goes somewhere the test controls.
+     *
+     * <p>{@link #connect()} runs that work inline, which is what the other tests want. These two
+     * care about <em>which thread</em> it runs on, so they supply their own.
+     */
+    private void connectWithBlocking(java.util.concurrent.Executor blocking) {
+        connect();
+        driver = new Driver();
+        connection = new AmqpConnection(manager, SecurityConfig.insecureDevelopment(), driver,
+                false, "test-" + System.nanoTime(), suspendedLinks, connectionThread, blocking);
+        nextDeliveryId = 0;
+        connection.onProtocolHeader(AmqpFraming.AMQP_PROTOCOL_HEADER);
+        perform(new Performative.Open(CONTAINER, null, UInt.of(65_536), UShort.of(16),
+                null, null, null, null, null, null));
+        perform(new Performative.Begin(null, UInt.ZERO, UInt.of(1_024), UInt.of(1_024),
+                null, null, null, null));
+    }
+
     /** Brings up a connection and a session, as if a client had just dialled in. */
     private void connect() {
         driver = new Driver();
         connection = new AmqpConnection(manager, SecurityConfig.insecureDevelopment(), driver,
-                false, "test-" + System.nanoTime(), suspendedLinks, connectionThread);
+                false, "test-" + System.nanoTime(), suspendedLinks, connectionThread,
+                Runnable::run);
         nextDeliveryId = 0;
 
         connection.onProtocolHeader(AmqpFraming.AMQP_PROTOCOL_HEADER);
@@ -185,6 +209,17 @@ class AmqpLinkRecoveryTest {
 
     private void perform(Performative performative) {
         frame(CHANNEL, performative, Unpooled.EMPTY_BUFFER);
+    }
+
+    /**
+     * Hands a frame over and settles nothing.
+     *
+     * <p>For the two tests that need a write left in flight across the next frame -- which is the
+     * condition under which a detach that removes a subscription used to deadlock, and which
+     * {@link #frame} exists to make invisible everywhere else.
+     */
+    private void performWithoutSettling(Performative performative) {
+        connection.onPerformative(CHANNEL, performative, Unpooled.EMPTY_BUFFER);
     }
 
     /**
@@ -664,7 +699,8 @@ class AmqpLinkRecoveryTest {
         // must not be handed another sender's deliveries -- nor have its own swallowed.
         driver = new Driver();
         connection = new AmqpConnection(manager, SecurityConfig.insecureDevelopment(), driver,
-                false, "test-other", suspendedLinks, connectionThread);
+                false, "test-other", suspendedLinks, connectionThread,
+                Runnable::run);
         nextDeliveryId = 0;
         connection.onProtocolHeader(AmqpFraming.AMQP_PROTOCOL_HEADER);
         perform(new Performative.Open("some-other-service", null, UInt.of(65_536), UShort.of(16),
@@ -786,6 +822,91 @@ class AmqpLinkRecoveryTest {
         // every message it had accumulated thrown away.
         assertTrue(manager.subscription(SUBSCRIPTION).isPresent(),
                 "a detach that did not close took the durable subscription with it");
+    }
+
+    @Test
+    @DisplayName("removing a subscription is handed off, not run on the connection's own thread")
+    void theRemovalIsHandedOff() throws IOException {
+        manager = openManager();
+        List<Runnable> handedOff = new ArrayList<>();
+        // An executor that records and never runs. If the connection removes the subscription on its
+        // own thread instead, the work arrives nowhere and the subscription is gone by the time this
+        // test looks -- which is how this reads the difference.
+        connectWithBlocking(handedOff::add);
+        attachSubscriber();
+        perform(new Performative.Detach(UInt.of(HANDLE), Boolean.FALSE, null));
+        attachByNameOnly();
+        driver.clear();
+
+        performWithoutSettling(new Performative.Detach(UInt.of(HANDLE), Boolean.TRUE, null));
+
+        assertEquals(1, handedOff.size(), "the removal was not handed to the blocking executor");
+        assertTrue(manager.subscription(SUBSCRIPTION).isPresent(),
+                "the removal ran on the connection's own thread, which is the deadlock");
+        // And the client has not been answered yet: JMS says a subscription is gone once unsubscribe
+        // returns, and unsubscribe returns when this detach arrives.
+        assertTrue(driver.last(Performative.Detach.class).isEmpty(),
+                "the detach was answered before the subscription had actually gone");
+
+        handedOff.get(0).run();
+        connectionThread.drainQuietly(connection);
+
+        assertTrue(manager.subscription(SUBSCRIPTION).isEmpty());
+        assertNotNull(driver.last(Performative.Detach.class).orElse(null),
+                "the detach was never answered");
+    }
+
+    @Test
+    @DisplayName("a detach removes a subscription even with one of its own applies still queued")
+    void aDetachRemovesASubscriptionWithAnApplyQueued() throws Exception {
+        manager = openManager();
+        ExecutorService blocking = Executors.newSingleThreadExecutor();
+        try {
+            connectWithBlocking(blocking);
+            attachSubscriber();
+            perform(new Performative.Detach(UInt.of(HANDLE), Boolean.FALSE, null));
+
+            // A second link, with a transfer whose apply is left sitting on the connection's thread.
+            // This is the whole condition: removing a subscription waits for every appended record to
+            // be applied, and this one cannot be applied until the test drains that thread. Done on
+            // the connection's own thread, the wait would be for work only that thread can run, and
+            // the broker would stop here for ever.
+            perform(new Performative.Attach(LINK, UInt.of(OTHER_HANDLE), Boolean.FALSE,
+                    UByte.of(0), UByte.of(0),
+                    Terminus.of(true, null), Terminus.of(false, ORDERS),
+                    null, null, UInt.ZERO, null, null, null, null));
+            byte[] encoded = message("order-1");
+            ByteBuf payload = Unpooled.buffer(encoded.length);
+            payload.writeBytes(encoded);
+            try {
+                connection.onPerformative(CHANNEL, new Performative.Transfer(
+                        UInt.of(OTHER_HANDLE), UInt.of(0), tag("t1"), UInt.ZERO,
+                        null, null, null, null, null, null, null), payload);
+            } finally {
+                payload.release();
+            }
+            assertTrue(connection.writesInFlight() > 0, "the transfer was already applied");
+
+            // Nameless attach and closing detach, both without settling, so the transfer's apply is
+            // still sitting on the connection's thread when the removal starts.
+            performWithoutSettling(new Performative.Attach(SUBSCRIBER, UInt.of(HANDLE),
+                    Boolean.TRUE, UByte.of(0), UByte.of(0),
+                    null, Terminus.of(false, null),
+                    null, null, UInt.ZERO, null, null, null, null));
+            performWithoutSettling(new Performative.Detach(UInt.of(HANDLE), Boolean.TRUE, null));
+
+            // Settling runs the apply, which releases the removal, which answers the detach.
+            connectionThread.settle(connection);
+            blocking.shutdown();
+            assertTrue(blocking.awaitTermination(10, TimeUnit.SECONDS),
+                    "the removal never finished");
+            connectionThread.drainQuietly(connection);
+
+            assertTrue(manager.subscription(SUBSCRIPTION).isEmpty(),
+                    "the subscription should be gone, which is what JMS's unsubscribe promises");
+        } finally {
+            blocking.shutdownNow();
+        }
     }
 
     @Test

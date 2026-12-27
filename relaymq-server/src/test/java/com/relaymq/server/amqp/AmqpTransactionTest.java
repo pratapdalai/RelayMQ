@@ -141,7 +141,8 @@ class AmqpTransactionTest {
         manager.defineQueue(QueueConfig.persistent(ORDERS));
         driver = new Driver();
         connection = new AmqpConnection(manager, SecurityConfig.insecureDevelopment(), driver,
-                false, "test", new AmqpLinkRegistry(), connectionThread);
+                false, "test", new AmqpLinkRegistry(), connectionThread,
+                Runnable::run);
 
         connection.onProtocolHeader(AmqpFraming.AMQP_PROTOCOL_HEADER);
         perform(new Performative.Open("test-container", null, UInt.of(AmqpConnection.MAX_FRAME_SIZE),

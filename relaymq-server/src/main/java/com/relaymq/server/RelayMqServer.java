@@ -305,7 +305,12 @@ public final class RelayMqServer implements AutoCloseable {
                                 // AppliesAreNotStarvedTest.aPurgeBehindAnAmqpTransfer.
                                 .addLast(amqpThreads, "amqp",
                                         new AmqpChannelHandler(manager, config.security(),
-                                                decoder, tls != null, suspendedLinks));
+                                                decoder, tls != null, suspendedLinks,
+                                                // The broker pool: the one whose threads this
+                                                // design allows to block. A connection's applies go
+                                                // to its own AMQP thread, so a call that waits for
+                                                // them must be made from anywhere but there.
+                                                brokerThreads));
                     }
                 });
 

@@ -15,6 +15,8 @@ import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.handler.codec.DecoderException;
 import io.netty.util.concurrent.ScheduledFuture;
 
+import java.util.Objects;
+import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
@@ -53,28 +55,33 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
     private final AmqpFrameDecoder decoder;
     private final boolean encrypted;
     private final AmqpLinkRegistry suspendedLinks;
+    private final Executor blocking;
 
     private AmqpConnection connection;
     private QueueManager.ActivityListener activityListener;
     private ScheduledFuture<?> heartbeat;
 
     public AmqpChannelHandler(QueueManager manager, SecurityConfig security,
-                              AmqpFrameDecoder decoder, boolean encrypted) {
-        this(manager, security, decoder, encrypted, new AmqpLinkRegistry());
+                              AmqpFrameDecoder decoder, boolean encrypted, Executor blocking) {
+        this(manager, security, decoder, encrypted, new AmqpLinkRegistry(), blocking);
     }
 
     /**
      * @param suspendedLinks shared by every connection on this broker, because the connection that
      *                       resumes a link is never the one that suspended it
+     * @param blocking       where a queue-manager call that waits for the disk is run. Never this
+     *                       channel's own executor, which is where the connection's applies go; see
+     *                       {@link AmqpConnection}
      */
     public AmqpChannelHandler(QueueManager manager, SecurityConfig security,
                               AmqpFrameDecoder decoder, boolean encrypted,
-                              AmqpLinkRegistry suspendedLinks) {
+                              AmqpLinkRegistry suspendedLinks, Executor blocking) {
         this.manager = manager;
         this.security = security;
         this.decoder = decoder;
         this.encrypted = encrypted;
         this.suspendedLinks = suspendedLinks;
+        this.blocking = Objects.requireNonNull(blocking, "blocking");
     }
 
     @Override
@@ -82,7 +89,8 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
         // ctx.executor() is this channel's own thread for the whole of its life, which is what every
         // continuation is handed back to.
         connection = new AmqpConnection(manager, security, new NettyOutput(ctx, decoder), encrypted,
-                String.valueOf(ctx.channel().remoteAddress()), suspendedLinks, ctx.executor());
+                String.valueOf(ctx.channel().remoteAddress()), suspendedLinks, ctx.executor(),
+                blocking);
 
         activityListener = queue -> {
             // On the putting thread, with the queue manager's lock held. Hand it over and return.

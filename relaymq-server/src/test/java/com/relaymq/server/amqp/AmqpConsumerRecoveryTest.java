@@ -229,7 +229,8 @@ class AmqpConsumerRecoveryTest {
     private void connect(String containerId) {
         driver = new Driver();
         connection = new AmqpConnection(manager, SecurityConfig.insecureDevelopment(), driver,
-                false, "test-" + System.nanoTime(), suspendedLinks, connectionThread);
+                false, "test-" + System.nanoTime(), suspendedLinks, connectionThread,
+                Runnable::run);
 
         connection.onProtocolHeader(AmqpFraming.AMQP_PROTOCOL_HEADER);
         perform(new Performative.Open(containerId, null, UInt.of(AmqpConnection.MAX_FRAME_SIZE),

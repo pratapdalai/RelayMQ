@@ -54,6 +54,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -198,6 +199,13 @@ public final class AmqpConnection {
 
     private final Executor self;
 
+    /**
+     * Where a call that waits for the disk is run; never {@code self}.
+     *
+     * <p>See the constructor. The broker gives this the pool whose threads are allowed to block.
+     */
+    private final Executor blocking;
+
     private Principal principal;
     private String containerId = "(unidentified)";
 
@@ -219,15 +227,24 @@ public final class AmqpConnection {
 
     private final Map<Integer, SessionState> sessions = new LinkedHashMap<>();
 
+    /**
+     * For a test that drives frames on its own thread.
+     *
+     * <p>Both executors run inline, which is safe here only because a caller that runs applies
+     * inline has none left pending by the time it makes the next call -- so the wait these two
+     * executors exist to keep apart never actually happens. A broker must pass two different ones;
+     * see the full constructor.
+     */
     public AmqpConnection(QueueManager manager, SecurityConfig security, Output out,
                           boolean encrypted, String remoteAddress) {
         this(manager, security, out, encrypted, remoteAddress, new AmqpLinkRegistry(),
-                Runnable::run);
+                Runnable::run, Runnable::run);
     }
 
     public AmqpConnection(QueueManager manager, SecurityConfig security, Output out,
                           boolean encrypted, String remoteAddress, AmqpLinkRegistry links) {
-        this(manager, security, out, encrypted, remoteAddress, links, Runnable::run);
+        this(manager, security, out, encrypted, remoteAddress, links, Runnable::run,
+                Runnable::run);
     }
 
     /**
@@ -237,10 +254,17 @@ public final class AmqpConnection {
      * @param self  this connection's own thread -- the one its frames are handled on. Every
      *              continuation is run here and nowhere else, which is what lets all the state in
      *              this class stay unsynchronised; see the class comment.
+     * @param blocking somewhere a queue-manager call that waits for the disk may be run, which
+     *              {@code self} is <em>not</em>. This connection hands its own applies to
+     *              {@code self}, so a method that blocks until every apply has landed can never be
+     *              called on {@code self}: it would be waiting for work only it can run. That is not
+     *              hypothetical -- a detach that removes a durable subscription did exactly this and
+     *              hung the broker's shutdown; see {@link SessionState#onDetach}. Must not be the
+     *              apply executor of any connection.
      */
     public AmqpConnection(QueueManager manager, SecurityConfig security, Output out,
                           boolean encrypted, String remoteAddress, AmqpLinkRegistry links,
-                          Executor self) {
+                          Executor self, Executor blocking) {
         this.manager = manager;
         this.security = security;
         this.out = out;
@@ -248,6 +272,7 @@ public final class AmqpConnection {
         this.remoteAddress = remoteAddress == null ? "(unknown)" : remoteAddress;
         this.suspendedLinks = links;
         this.self = Objects.requireNonNull(self, "self");
+        this.blocking = Objects.requireNonNull(blocking, "blocking");
     }
 
     /**
@@ -1396,29 +1421,18 @@ public final class AmqpConnection {
             }
             link.awaitingSettlement.clear();
             link.claimsBeingWritten.clear();
-            if (link.deleteOnClose != null && Boolean.TRUE.equals(detach.closed())) {
-                // The client attached a link to this subscription with no source and has now closed
-                // it, which is how JMS's unsubscribe reaches a broker over AMQP. Everything waiting
-                // on the subscription goes with it, which is what unsubscribe means.
-                try {
-                    manager.deleteSubscription(link.deleteOnClose);
-                } catch (IOException | RuntimeException e) {
-                    LOG.log(Level.WARNING, "a client closed a link asking to remove the durable "
-                            + "subscription " + link.deleteOnClose + ", which could not be removed", e);
-                }
-            }
-            if (link.subscription != null && !link.durableSubscription) {
-                // A non-durable subscription exists for this link and nothing else. Removed on any
-                // detach, closing or not: a suspended link keeps its deliveries, but a subscription
-                // that is not durable has nothing to come back to -- that is what the client said
-                // when it did not ask for a durable one.
-                try {
-                    manager.deleteSubscription(link.subscription);
-                } catch (IOException | RuntimeException e) {
-                    LOG.log(Level.FINE, "could not remove the non-durable subscription "
-                            + link.subscription, e);
-                }
-            }
+            // The client attached a link to this subscription with no source and has now closed it,
+            // which is how JMS's unsubscribe reaches a broker over AMQP. Everything waiting on the
+            // subscription goes with it, which is what unsubscribe means.
+            String durableToRemove =
+                    link.deleteOnClose != null && Boolean.TRUE.equals(detach.closed())
+                            ? link.deleteOnClose : null;
+            // A non-durable subscription exists for this link and nothing else. Removed on any
+            // detach, closing or not: a suspended link keeps its deliveries, but a subscription that
+            // is not durable has nothing to come back to -- that is what the client said when it did
+            // not ask for a durable one.
+            String transientToRemove = link.subscription != null && !link.durableSubscription
+                    ? link.subscription : null;
             boolean closedForGood = Boolean.TRUE.equals(detach.closed());
             if (closedForGood && link.clientIsReceiver) {
                 // Nothing of this link survives, so nothing may be kept for it. AMQP's own rule,
@@ -1428,8 +1442,58 @@ public final class AmqpConnection {
                         new AmqpLinkRegistry.LinkId(containerId, link.name)));
             }
             link.releaseEverything(!closedForGood);
-            send(channel, new Performative.Detach(detach.handle(), detach.closed(), null));
-            out.flush();
+
+            if (durableToRemove == null && transientToRemove == null) {
+                send(channel, new Performative.Detach(detach.handle(), detach.closed(), null));
+                out.flush();
+                return;
+            }
+
+            // Off this thread, and the answer held until it is done.
+            //
+            // Removing a subscription waits for every appended record to have been applied, and this
+            // connection's own applies run on this very thread. Calling it here is therefore a thread
+            // waiting for work that only it can run: the broker hung exactly so, with this thread
+            // parked in awaitAppliedLog and the queue manager's close parked behind it for ever,
+            // because that wait swallows interrupts to keep one away from the log's channel.
+            //
+            // The detach is answered only once the removal has finished, which costs a round trip's
+            // worth of latency and is not optional: JMS says a subscription is gone when unsubscribe
+            // returns, and unsubscribe returns when this detach arrives. Answering first would let an
+            // application unsubscribe and immediately re-subscribe under the same name and be given
+            // the subscription it had just removed.
+            noteWriteInFlight();
+            Runnable answer = () -> continueOnOwnThread(() ->
+                    send(channel, new Performative.Detach(detach.handle(), detach.closed(), null)));
+            try {
+                blocking.execute(() -> {
+                    remove(durableToRemove, Level.WARNING, "a client closed a link asking to remove "
+                            + "the durable subscription " + durableToRemove);
+                    remove(transientToRemove, Level.FINE,
+                            "could not remove the non-durable subscription " + transientToRemove);
+                    answer.run();
+                });
+            } catch (RejectedExecutionException e) {
+                // The broker is stopping. The client still gets its detach -- the link is gone here
+                // whatever happens to the subscription -- and the subscription stays, which recovery
+                // will find and which an administrator can remove. The alternative, running the
+                // removal here instead, is the deadlock this whole arrangement exists to avoid.
+                LOG.log(Level.WARNING, "could not schedule the removal of a subscription for a "
+                        + "closing link; it remains defined", e);
+                answer.run();
+            }
+        }
+
+        /** Removes a subscription, or does nothing when there is none to remove. */
+        private void remove(String subscription, Level level, String whatWentWrong) {
+            if (subscription == null) {
+                return;
+            }
+            try {
+                manager.deleteSubscription(subscription);
+            } catch (IOException | RuntimeException e) {
+                LOG.log(level, whatWentWrong, e);
+            }
         }
 
         // -- flow --------------------------------------------------------------------------
