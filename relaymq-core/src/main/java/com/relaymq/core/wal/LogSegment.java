@@ -23,11 +23,11 @@ import java.util.zip.CRC32C;
  * <p>The checksum covers the type byte and payload, not the length prefix, so a corrupted length is
  * caught by the bounds check and a corrupted payload by the checksum.
  *
- * <p>The magic was {@code "INFYMQ\0\0"} before the product was renamed. A data directory written
- * under the old name therefore does not open: every segment is refused as not being a log segment of
- * this broker's. That is the intended answer rather than an oversight -- the alternative is accepting
- * both magics for ever -- and it costs nothing, because nothing was ever released under the old
- * name.
+ * <p>Only this magic opens a segment. A data directory written by a pre-release build that used a
+ * different one is refused outright -- every segment in it is reported as not being a log segment of
+ * this broker's -- rather than read by a format reader that has to understand two magics for ever.
+ * That is the intended answer and not an oversight, and it costs nothing, because nothing was ever
+ * released under the earlier magic.
  *
  * <h2>Torn tails versus corruption</h2>
  *
