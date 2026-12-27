@@ -714,4 +714,92 @@ class AmqpLinkRecoveryTest {
                 "a stray settlement must not release somebody else's claim");
         assertFalse(driver.closed);
     }
+
+    // -- unsubscribing, which arrives as a link ----------------------------------------------
+
+    private static final String TOPIC = "orders/eu/new";
+    private static final String SUBSCRIBER = "billing";
+
+    /** The durable subscription name {@code AmqpConnection} composes for {@link #SUBSCRIBER}. */
+    private static final String SUBSCRIPTION = "amqp|" + CONTAINER + "|" + SUBSCRIBER;
+
+    /** Attaches a receiving link to {@link #TOPIC}, asking for a durable subscription. */
+    private void attachSubscriber() {
+        perform(new Performative.Attach(SUBSCRIBER, UInt.of(HANDLE), Boolean.TRUE,
+                UByte.of(0), UByte.of(0),
+                new Terminus(true, TOPIC, UInt.of(2), Terminus.EXPIRY_NEVER, null, null, null,
+                        null, null, null, null, List.of(Symbol.of("topic"))),
+                Terminus.of(false, null),
+                null, null, UInt.ZERO, null, null, null, null));
+    }
+
+    /**
+     * Attaches a link with no source element at all, which is how AMQP asks about a subscription by
+     * name alone -- and, followed by a closing detach, how it asks for the subscription to go.
+     */
+    private void attachByNameOnly() {
+        perform(new Performative.Attach(SUBSCRIBER, UInt.of(HANDLE), Boolean.TRUE,
+                UByte.of(0), UByte.of(0),
+                null, Terminus.of(false, null),
+                null, null, UInt.ZERO, null, null, null, null));
+    }
+
+    @Test
+    @DisplayName("an attach with no source at all is answered with the subscription the broker holds")
+    void aNamelessAttachIsAnsweredWithTheNode() throws IOException {
+        manager = openManager();
+        connect();
+        attachSubscriber();
+        perform(new Performative.Detach(UInt.of(HANDLE), Boolean.FALSE, null));
+
+        attachByNameOnly();
+
+        // An attach reply whose terminus is null is AMQP's way of saying the node does not exist,
+        // and a peer told that waits for the detach a refusal must carry. Describing the node back
+        // is what lets the client go on to close the link -- which is the only reason it attached.
+        Terminus echoed = attachEcho().source();
+        assertNotNull(echoed, "the broker answered an attach it accepted with no source at all");
+        assertEquals(TOPIC, echoed.address());
+        assertTrue(echoed.capabilities().contains(Symbol.of("topic")),
+                "the node is a topic, and the echo is where a client learns that");
+        assertNull(driver.last(Performative.Detach.class).orElseThrow().error(),
+                "a refused attach is detached with the reason; this one carried none, so it was"
+                        + " accepted -- the detach here is the echo of the suspending one above");
+    }
+
+    @Test
+    @DisplayName("a detach that does not close leaves the subscription alone")
+    void aSuspendingDetachDoesNotUnsubscribe() throws IOException {
+        manager = openManager();
+        connect();
+        attachSubscriber();
+        assertTrue(manager.subscription(SUBSCRIPTION).isPresent(), "the subscription was not made");
+        perform(new Performative.Detach(UInt.of(HANDLE), Boolean.FALSE, null));
+
+        attachByNameOnly();
+        perform(new Performative.Detach(UInt.of(HANDLE), Boolean.FALSE, null));
+
+        // Detaching without closing suspends a link; AMQP gives a client that right and says
+        // nothing about the node going with it. Only the closing detach is the unsubscribe, so a
+        // client that attached to delete a subscription and then changed its mind still has one --
+        // and a durable subscriber that suspends its link mid-session does not come back to find
+        // every message it had accumulated thrown away.
+        assertTrue(manager.subscription(SUBSCRIPTION).isPresent(),
+                "a detach that did not close took the durable subscription with it");
+    }
+
+    @Test
+    @DisplayName("a closing detach on a nameless attach is the unsubscribe")
+    void aClosingDetachUnsubscribes() throws IOException {
+        manager = openManager();
+        connect();
+        attachSubscriber();
+        perform(new Performative.Detach(UInt.of(HANDLE), Boolean.FALSE, null));
+
+        attachByNameOnly();
+        perform(new Performative.Detach(UInt.of(HANDLE), Boolean.TRUE, null));
+
+        assertTrue(manager.subscription(SUBSCRIPTION).isEmpty(),
+                "the subscription should be gone, which is what JMS's unsubscribe promises");
+    }
 }

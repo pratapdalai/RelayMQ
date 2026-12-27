@@ -219,6 +219,47 @@ class SecurityIntegrationTest {
     }
 
     @Test
+    @DisplayName("a subscription is authorized against its topic, not against its backing queue")
+    void aSubscriptionIsAuthorizedAgainstItsTopic() throws Exception {
+        try (TestClient client = connectAs("consumer", "consumer-password")) {
+            Response subscribed = client.send(
+                    new Command.Subscribe("eu-orders", "ORDERS.EU/#", true));
+            String queue = assertInstanceOf(Response.Subscribed.class, subscribed,
+                    "expected the subscription to be allowed, got " + subscribed).queue();
+
+            // The whole point of the indirection. The queue behind a subscription is called
+            // RelayMQ.SUB.eu-orders, which no policy names and no policy should have to: a rule
+            // granting CONSUME on the topic has to carry to the queue the broker chose to store it
+            // in, or every deployment would need a second rule naming an internal queue -- and
+            // would then have granted a principal the right to read any subscription whose name it
+            // can guess.
+            assertTrue(queue.startsWith("RelayMQ.SUB."), queue);
+            assertInstanceOf(Response.NoMessage.class, client.send(Command.Get.immediate(queue)));
+            assertInstanceOf(Response.Ok.class, client.send(new Command.Unsubscribe("eu-orders")));
+        }
+    }
+
+    @Test
+    @DisplayName("a principal who may not consume the topic may not reach its subscription either")
+    void aSubscriptionQueueIsNotABackDoor() throws Exception {
+        String queue;
+        try (TestClient consumer = connectAs("consumer", "consumer-password")) {
+            queue = assertInstanceOf(Response.Subscribed.class, consumer.send(
+                    new Command.Subscribe("eu-orders", "ORDERS.EU/#", true))).queue();
+        }
+        try (TestClient client = connectAs("producer", "producer-password")) {
+            // producer may PUT on ORDERS.* and consume nothing, so naming the backing queue directly
+            // must not get it a message. Resolving the subject through the subscription is what
+            // makes this a CONSUME check on 'ORDERS.EU/#' rather than on a name nobody wrote a rule
+            // for -- and deny-by-default is what makes it a refusal.
+            assertEquals(ErrorCode.NOT_AUTHORIZED,
+                    errorCodeOf(client.send(Command.Get.immediate(queue))));
+            assertEquals(ErrorCode.NOT_AUTHORIZED,
+                    errorCodeOf(client.send(new Command.Ack(queue, 1L, Command.NO_TRANSACTION))));
+        }
+    }
+
+    @Test
     @DisplayName("a consumer may get and acknowledge and may not put")
     void consumerIsLimitedToConsuming() throws Exception {
         try (TestClient producer = connectAs("producer", "producer-password")) {

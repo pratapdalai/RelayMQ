@@ -85,6 +85,24 @@ public final class ClientTransaction implements AutoCloseable {
     }
 
     /**
+     * Publishes to a topic as part of this transaction.
+     *
+     * <p>The publication is logged by the broker now and reaches no subscriber until
+     * {@link #commit}. Every copy appears at once, on every matching subscription, because the
+     * fan-out is one record.
+     *
+     * @return how many subscriptions it will reach, which may be zero
+     */
+    public int publish(String topic, byte[] body, PutOptions options) {
+        requireUsable();
+        com.relaymq.api.topic.TopicAddress.parse(topic);
+        return RelayMqClient.expectFor(
+                client.sendForTransaction(
+                        RelayMqClient.toPublishCommand(topic, body, options, id)),
+                Response.Published.class).delivered();
+    }
+
+    /**
      * Acknowledges a message as part of this transaction.
      *
      * <p>The message stays leased to this client until the transaction resolves: a commit drops it,

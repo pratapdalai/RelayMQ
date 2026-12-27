@@ -1,6 +1,7 @@
 package com.relaymq.jms;
 
 import com.relaymq.client.RelayMqMessage;
+import jakarta.jms.Destination;
 import jakarta.jms.JMSException;
 
 import java.time.Instant;
@@ -16,6 +17,18 @@ final class WireMessages {
 
     static String messageId(long brokerId) {
         return ID_PREFIX + brokerId;
+    }
+
+    /**
+     * An id for a message that was published rather than put.
+     *
+     * <p>A publication becomes one stored message per subscription, each with a broker id of its
+     * own, so there is no stored id to borrow. The specification still requires the sent message to
+     * carry a unique id, and this is it: unique, and visibly not a broker id, so nobody tries to
+     * look the message up by it.
+     */
+    static String publicationId() {
+        return ID_PREFIX + "pub-" + java.util.UUID.randomUUID();
     }
 
     /**
@@ -42,7 +55,7 @@ final class WireMessages {
 
         message.readWireProperties(wire.properties());
         message.setJMSMessageID(messageId(wire.id()));
-        message.setJMSDestination(new RelayMqQueue(wire.queue()));
+        message.setJMSDestination(destinationOf(wire));
         message.setJMSPriority(wire.priority());
         message.setJMSTimestamp(wire.enqueueTime().toEpochMilli());
         message.setJMSExpiration(wire.expiryTime().map(Instant::toEpochMilli).orElse(0L));
@@ -50,4 +63,25 @@ final class WireMessages {
         message.markReadOnly();
         return message;
     }
+
+    /**
+     * Where a delivered message says it came from.
+     *
+     * <p>A message delivered through a subscription came from a <em>topic</em>, and the queue it was
+     * taken off is the subscription's backing store -- an implementation detail the application has
+     * no business seeing, and useless to it besides: a subscriber to {@code orders/#} needs to know
+     * which topic the message was actually published to, and the queue name would tell it only its
+     * own subscription's name. The broker records the topic on each copy for exactly this.
+     *
+     * <p>Falls back to the queue when the property is not there, which is any message that was put
+     * rather than published.
+     */
+    private static Destination destinationOf(RelayMqMessage wire) {
+        return wire.propertyText(TOPIC_PROPERTY)
+                .<Destination>map(RelayMqTopic::new)
+                .orElseGet(() -> new RelayMqQueue(wire.queue()));
+    }
+
+    /** The property the broker records the published topic under; see Subscription. */
+    private static final String TOPIC_PROPERTY = "RELAYMQ_Topic";
 }

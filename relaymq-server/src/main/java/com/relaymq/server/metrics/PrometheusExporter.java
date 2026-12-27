@@ -133,6 +133,23 @@ public final class PrometheusExporter {
         counter(out, "selector_scanned_messages_total",
                 "Ready messages a selector has been evaluated against, across every get.",
                 manager.selectorScans());
+
+        // Topics. Three numbers rather than one, because the question an operator has about a topic
+        // is not how many messages went through it but whether anybody was listening: a publication
+        // that reached nobody is discarded, silently and by design, and the discarded counter is the
+        // only place that shows. Copies divided by publications is the fan-out width.
+        gauge(out, "subscriptions",
+                "Topic subscriptions this broker is routing publications to.",
+                manager.subscriptions().size());
+        counter(out, "publications_total",
+                "Messages published to a topic.",
+                manager.publications());
+        counter(out, "publication_copies_total",
+                "Copies those publications were fanned out into, one per matching subscription.",
+                manager.publicationCopies());
+        counter(out, "publications_discarded_total",
+                "Publications that matched no subscription and were discarded.",
+                manager.publicationsDiscarded());
     }
 
     private void renderLog(StringBuilder out) throws IOException {

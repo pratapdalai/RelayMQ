@@ -2,12 +2,15 @@ package com.relaymq.server;
 
 import com.relaymq.api.selector.Selector;
 import com.relaymq.api.selector.SelectorException;
+import com.relaymq.api.topic.TopicException;
+import com.relaymq.api.topic.TopicFilter;
 
 import com.relaymq.core.NotLeaderException;
 import com.relaymq.core.Membership;
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
+import com.relaymq.core.topic.Subscription;
 import com.relaymq.protocol.Command;
 import com.relaymq.protocol.ErrorCode;
 import com.relaymq.protocol.Protocol;
@@ -104,10 +107,35 @@ public final class CommandHandler {
      * there.
      */
     private void requirePermission(Session session, Permission permission, String queue) {
-        if (!security.policy().isAllowed(session.principal(), permission, queue)) {
-            Audit.denied(session.sessionId(), session.principal(), permission, queue);
-            throw new NotAuthorizedException(permission, queue);
+        String subject = authorizationSubject(queue);
+        if (!security.policy().isAllowed(session.principal(), permission, subject)) {
+            Audit.denied(session.sessionId(), session.principal(), permission, subject);
+            throw new NotAuthorizedException(permission, subject);
         }
+    }
+
+    /**
+     * What a permission is actually checked against: the queue, or the topic behind it.
+     *
+     * <p>A subscription is a queue named {@code RelayMQ.SUB.<name>}, and authorizing a get against
+     * that name would be the wrong question twice over. An operator would have to write a rule
+     * covering {@code RelayMQ.SUB.*}, which grants every subscription at once; and the thing being
+     * protected is not the queue, which the broker made, but the topic whose messages are on it. So
+     * a subscription's queue is authorized against its <em>topic filter</em>: granting consume on
+     * {@code orders/#} is what lets a caller subscribe to that subtree and then read what arrives.
+     *
+     * <p>A queue under the prefix with no subscription behind it falls through to its own name,
+     * which no sensible policy grants. That is the safe direction: the alternative would let a stale
+     * backing queue be read by anyone the topic rules happened to cover.
+     */
+    private String authorizationSubject(String queue) {
+        String subscription = Subscription.subscriptionOfQueue(queue);
+        if (subscription == null) {
+            return queue;
+        }
+        return manager.subscription(subscription)
+                .map(found -> found.filter().text())
+                .orElse(queue);
     }
 
     /**
@@ -130,6 +158,9 @@ public final class CommandHandler {
                 case Command.Connect ignored -> throw new IllegalStateException("handled above");
                 case Command.DefineQueue c -> defineQueue(session, c);
                 case Command.Put c -> put(session, c);
+                case Command.Publish c -> publish(session, c);
+                case Command.Subscribe c -> subscribe(session, c);
+                case Command.Unsubscribe c -> unsubscribe(session, c);
                 case Command.Get c -> get(session, c);
                 case Command.Ack c -> acknowledge(session, c);
                 case Command.Nack c -> negativeAcknowledge(session, c);
@@ -184,6 +215,15 @@ public final class CommandHandler {
         }
         if (failure instanceof NotAuthorizedException e) {
             return new Response.Error(ErrorCode.NOT_AUTHORIZED, e.getMessage());
+        }
+        if (failure instanceof TopicException e) {
+            // Before IllegalArgumentException only because it is not one: a topic that cannot be
+            // read is its own answer, and the message says what is wrong with it -- including the
+            // one people are surprised by, which is that a publication may not name a wildcard.
+            return new Response.Error(ErrorCode.INVALID_TOPIC, String.valueOf(e.getMessage()));
+        }
+        if (failure instanceof SelectorException e) {
+            return new Response.Error(ErrorCode.INVALID_SELECTOR, String.valueOf(e.getMessage()));
         }
         if (failure instanceof IllegalArgumentException e) {
             // The queue manager uses this for an unknown queue and for an unknown transaction.
@@ -379,6 +419,136 @@ public final class CommandHandler {
                 .withProperties(c.properties())
                 .withTimeToLive(Duration.ofMillis(Math.max(0, c.timeToLiveMillis())))
                 .inTransaction(c.txnId());
+    }
+
+    /**
+     * Publishes to a topic.
+     *
+     * <p>{@code PUT} on the topic, which is the same permission a producer needs for a queue and
+     * names the same thing: the right to make messages appear somewhere. The topic is parsed before
+     * the permission is checked only in the sense that a malformed topic cannot be authorized --
+     * {@link QueueManager#publish} parses it, and a wildcard comes back as
+     * {@link ErrorCode#INVALID_TOPIC}.
+     */
+    private Response publish(Session session, Command.Publish c) throws IOException {
+        Response refusal = refusePublish(session, c);
+        if (refusal != null) {
+            return refusal;
+        }
+        return new Response.Published(
+                manager.publish(c.topic(), c.body(), publishOptions(c)).delivered());
+    }
+
+    /**
+     * Publishes without holding this thread while the record is forced.
+     *
+     * <p>The counterpart of {@link #putAsync}, for the same reason and with the same guards; see its
+     * javadoc for why the refusals run on the calling thread.
+     */
+    CompletableFuture<Response> publishAsync(Session session, Command.Publish c, Executor applyOn) {
+        if (!session.isConnected()) {
+            return CompletableFuture.completedFuture(new Response.Error(ErrorCode.NOT_CONNECTED,
+                    "send Connect before any other command"));
+        }
+        try {
+            Response refusal = refusePublish(session, c);
+            if (refusal != null) {
+                return CompletableFuture.completedFuture(refusal);
+            }
+            return manager.publishAsync(c.topic(), c.body(), publishOptions(c), applyOn)
+                    .handle((result, failure) -> failure == null
+                            ? new Response.Published(result.delivered())
+                            : refusalFor(c, unwrap(failure)));
+        } catch (IOException | RuntimeException e) {
+            return CompletableFuture.completedFuture(refusalFor(c, e));
+        }
+    }
+
+    /**
+     * Everything a publication must satisfy before anything is written, or null to go ahead.
+     *
+     * <p>The same checks a put makes, in the same order and for the same reasons; see
+     * {@link #refusePut}. A publication is a write, so leadership and write concern apply to it
+     * exactly as they do to a message addressed to one queue.
+     */
+    private Response refusePublish(Session session, Command.Publish c) throws IOException {
+        requirePermission(session, Permission.PUT, c.topic());
+        if (c.txnId() != Command.NO_TRANSACTION && !session.ownsTransaction(c.txnId())) {
+            return notYourTransaction(c.txnId());
+        }
+        if (c.body().length > Protocol.MAX_BODY_BYTES) {
+            return new Response.Error(ErrorCode.INVALID_ARGUMENT,
+                    "body of " + c.body().length + " bytes exceeds the limit of "
+                            + Protocol.MAX_BODY_BYTES);
+        }
+        requireLeadership("accept a publication");
+        return refuseIfUnreplicated();
+    }
+
+    private static QueueManager.PutOptions publishOptions(Command.Publish c) {
+        return new QueueManager.PutOptions(c.priority(), c.properties(),
+                Duration.ofMillis(c.timeToLiveMillis()), c.txnId(), null);
+    }
+
+    /**
+     * Creates a subscription and tells the client which queue to get from.
+     *
+     * <p>{@code CONSUME} on the topic filter, not on the queue the broker is about to make: see
+     * {@link #authorizationSubject}. A caller that may consume {@code orders/#} may subscribe to any
+     * part of it, and the subscription it gets is readable with the ordinary get.
+     *
+     * <p>Creating the same subscription twice is not an error when the second request asks for the
+     * same thing. A client that reconnects and re-subscribes is the normal case -- JMS's durable
+     * subscriber does exactly that on every connect -- and refusing it would make every reconnection
+     * a two-step dance. Asking for a <em>different</em> filter or selector under a name that is
+     * already taken is refused, because that is either a mistake or two subscribers colliding.
+     */
+    private Response subscribe(Session session, Command.Subscribe c) throws IOException {
+        requirePermission(session, Permission.CONSUME, c.topicFilter());
+        TopicFilter filter;
+        try {
+            filter = TopicFilter.parse(c.topicFilter());
+        } catch (TopicException e) {
+            return new Response.Error(ErrorCode.INVALID_TOPIC, e.getMessage());
+        }
+        try {
+            Selector.parse(c.selector());
+        } catch (SelectorException e) {
+            return new Response.Error(ErrorCode.INVALID_SELECTOR, e.getMessage());
+        }
+        Subscription wanted = new Subscription(c.name(), filter, c.selector(), c.durable());
+        Optional<Subscription> existing = manager.subscription(c.name());
+        if (existing.isPresent()) {
+            Subscription already = existing.get();
+            if (!already.equals(wanted)) {
+                return new Response.Error(ErrorCode.SUBSCRIPTION_ERROR,
+                        "subscription " + c.name() + " already exists on " + already.filter().text()
+                                + (already.hasSelector()
+                                        ? " with selector " + already.selector() : "")
+                                + (already.durable() ? " and is durable" : " and is not durable")
+                                + ", which is not what was asked for; unsubscribe first, or use"
+                                + " another name");
+            }
+            return new Response.Subscribed(c.name(), already.queueName());
+        }
+        manager.createSubscription(wanted);
+        return new Response.Subscribed(c.name(), wanted.queueName());
+    }
+
+    /** Removes a subscription, which is JMS's unsubscribe. */
+    private Response unsubscribe(Session session, Command.Unsubscribe c) throws IOException {
+        Optional<Subscription> existing = manager.subscription(c.name());
+        if (existing.isEmpty()) {
+            // Checked before the permission on purpose, and this is the one place that order is
+            // right: there is no topic to authorize against for a subscription that is not there,
+            // and the alternative -- authorizing against the raw name -- would refuse a caller who
+            // is allowed to unsubscribe for a reason that has nothing to do with permission.
+            return new Response.Error(ErrorCode.SUBSCRIPTION_ERROR,
+                    "no such subscription: " + c.name());
+        }
+        requirePermission(session, Permission.CONSUME, existing.get().filter().text());
+        manager.deleteSubscription(c.name());
+        return new Response.Ok();
     }
 
     private Response get(Session session, Command.Get c) throws IOException {

@@ -64,6 +64,21 @@ public final class FrameCodec {
                     out.writeLong(c.waitMillis());
                     WireFormat.writeString(out, c.selector());
                 }
+            case Command.Publish c -> {
+                WireFormat.writeString(out, c.topic());
+                out.writeByte(c.priority());
+                out.writeLong(c.timeToLiveMillis());
+                out.writeLong(c.txnId());
+                WireFormat.writeProperties(out, c.properties());
+                WireFormat.writeBytes(out, c.body());
+            }
+            case Command.Subscribe c -> {
+                WireFormat.writeString(out, c.name());
+                WireFormat.writeString(out, c.topicFilter());
+                WireFormat.writeString(out, c.selector());
+                WireFormat.writeBoolean(out, c.durable());
+            }
+            case Command.Unsubscribe c -> WireFormat.writeString(out, c.name());
             case Command.Ack c -> {
                 WireFormat.writeString(out, c.queue());
                 out.writeLong(c.messageId());
@@ -122,6 +137,11 @@ public final class FrameCodec {
             }
             case Response.Ok ignored -> { }
             case Response.PutAccepted r -> out.writeLong(r.messageId());
+            case Response.Published r -> out.writeInt(r.delivered());
+            case Response.Subscribed r -> {
+                WireFormat.writeString(out, r.subscription());
+                WireFormat.writeString(out, r.queue());
+            }
             case Response.Delivered r -> {
                 out.writeLong(r.messageId());
                 WireFormat.writeString(out, r.queue());
@@ -313,6 +333,26 @@ public final class FrameCodec {
                         : Command.Get.ANY;
                 yield new Command.Get(queue, waitMillis, selector);
             }
+            case Command.CODE_PUBLISH -> {
+                String topic = WireFormat.readString(in, "publish.topic");
+                WireFormat.require(in, 1 + Long.BYTES + Long.BYTES, "publish.header");
+                byte priority = in.readByte();
+                long ttl = in.readLong();
+                long txnId = in.readLong();
+                Map<String, PropertyValue> properties =
+                        WireFormat.readProperties(in, "publish.properties");
+                yield new Command.Publish(topic, priority, ttl, txnId, properties,
+                        WireFormat.readBytes(in, "publish.body", Protocol.MAX_BODY_BYTES));
+            }
+            case Command.CODE_SUBSCRIBE -> {
+                String name = WireFormat.readString(in, "subscribe.name");
+                String filter = WireFormat.readString(in, "subscribe.topicFilter");
+                String selector = WireFormat.readString(in, "subscribe.selector");
+                WireFormat.require(in, 1, "subscribe.durable");
+                yield new Command.Subscribe(name, filter, selector, WireFormat.readBoolean(in));
+            }
+            case Command.CODE_UNSUBSCRIBE ->
+                    new Command.Unsubscribe(WireFormat.readString(in, "unsubscribe.name"));
             case Command.CODE_ACK -> {
                 String queue = WireFormat.readString(in, "ack.queue");
                 WireFormat.require(in, Long.BYTES * 2, "ack.ids");
@@ -438,6 +478,18 @@ public final class FrameCodec {
                         redeliveryCount, abandonedCount, properties,
                         WireFormat.readBytes(in, "delivered.body", Protocol.MAX_BODY_BYTES));
             }
+            case Response.CODE_PUBLISHED -> {
+                WireFormat.require(in, Integer.BYTES, "published.delivered");
+                int delivered = in.readInt();
+                if (delivered < 0) {
+                    throw new ProtocolException(
+                            "published.delivered: negative count " + delivered);
+                }
+                yield new Response.Published(delivered);
+            }
+            case Response.CODE_SUBSCRIBED -> new Response.Subscribed(
+                    WireFormat.readString(in, "subscribed.subscription"),
+                    WireFormat.readString(in, "subscribed.queue"));
             case Response.CODE_NO_MESSAGE -> new Response.NoMessage();
             case Response.CODE_TRANSACTION_BEGUN -> {
                 WireFormat.require(in, Long.BYTES, "transactionBegun.txnId");

@@ -3,6 +3,9 @@ package com.relaymq.server.amqp;
 import com.relaymq.api.selector.SelectorException;
 
 import com.relaymq.api.selector.Selector;
+import com.relaymq.api.topic.TopicAddress;
+import com.relaymq.api.topic.TopicException;
+import com.relaymq.api.topic.TopicFilter;
 
 import com.relaymq.amqp.codec.AmqpDecodeException;
 import com.relaymq.amqp.codec.Binary;
@@ -24,6 +27,7 @@ import com.relaymq.amqp.transport.Terminus;
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.wal.DeliveryKey;
 import com.relaymq.core.queue.Message;
+import com.relaymq.core.topic.Subscription;
 import com.relaymq.core.wal.LogRecord;
 import com.relaymq.protocol.Credentials;
 import com.relaymq.server.security.AccessPolicy;
@@ -113,6 +117,16 @@ public final class AmqpConnection {
      * beside it. Both spellings are accepted because a peer may send either, and qpid-jms sends the
      * number.
      */
+    /**
+     * The capability a terminus carries when its address is a topic rather than a queue.
+     *
+     * <p>How the AMQP JMS mapping distinguishes the two, and how Qpid JMS says which it means. The
+     * alternative -- an address prefix such as {@code topic://} -- is a convention this broker would
+     * be inventing, and a client that did not share it would publish to a queue named
+     * {@code topic://orders} without either side noticing.
+     */
+    private static final Symbol TOPIC_CAPABILITY = Symbol.of("topic");
+
     private static final Symbol SELECTOR_FILTER = Symbol.of("apache.org:selector-filter:string");
     private static final long SELECTOR_FILTER_CODE = 0x0000468C00000004L;
 
@@ -867,24 +881,56 @@ public final class AmqpConnection {
                 return;
             }
 
-            String queue = terminus == null ? null : terminus.address();
-            if (queue == null || queue.isBlank()) {
+            String address = terminus == null ? null : terminus.address();
+            boolean isTopic = isTopicTerminus(terminus);
+            String recovered = null;
+            String deleteOnClose = null;
+            Subscription heldSubscription = null;
+            if ((address == null || address.isBlank()) && clientIsReceiver) {
+                // An attach that names a link and no source at all. This is how the AMQP JMS
+                // mapping says "the subscription this link names, whatever it is for" -- a client
+                // that has forgotten everything but its own link name, which is exactly what JMS's
+                // unsubscribe has: a name and nothing else. Qpid JMS attaches such a link, detaches
+                // it closed, and expects the subscription to be gone.
+                Subscription held = manager.subscription(
+                        subscriptionNameFor(attach, true)).orElse(null);
+                if (held != null) {
+                    heldSubscription = held;
+                    recovered = held.filter().text();
+                    address = recovered;
+                    isTopic = true;
+                    if (terminus == null) {
+                        // No source element at all, as against a source with no address. That is the
+                        // delete: the link exists to be closed. Marked rather than deleted here,
+                        // because a detach that does not close is a client changing its mind, and
+                        // AMQP gives it that right.
+                        deleteOnClose = held.name();
+                    }
+                }
+            }
+            if (address == null || address.isBlank()) {
                 refuseAttach(attach, AmqpError.of(AmqpError.INVALID_FIELD,
                         "the " + (clientIsReceiver ? "source" : "target")
-                                + " address is the queue to use, and this attach gave none"));
+                                + " address is the "
+                                + (isTopic ? "topic" : "queue")
+                                + " to use, and this attach gave none"
+                                + (clientIsReceiver
+                                        ? "; an attach with no address asks for a durable"
+                                                + " subscription this broker does not hold"
+                                        : "")));
                 return;
             }
-            if (manager.queueStats(queue).isEmpty()) {
+            if (!isTopic && manager.queueStats(address).isEmpty()) {
                 refuseAttach(attach, AmqpError.of(AmqpError.NOT_FOUND,
-                        "there is no queue named '" + queue + "' on this broker"));
+                        "there is no queue named '" + address + "' on this broker"));
                 return;
             }
             Permission needed = clientIsReceiver ? Permission.CONSUME : Permission.PUT;
-            if (!security.policy().isAllowed(principal, needed, queue)) {
-                Audit.denied(connectionId, principal, needed, queue);
+            if (!security.policy().isAllowed(principal, needed, address)) {
+                Audit.denied(connectionId, principal, needed, address);
                 refuseAttach(attach, AmqpError.of(AmqpError.UNAUTHORIZED_ACCESS,
                         "not authorized to " + needed.name().toLowerCase(java.util.Locale.ROOT)
-                                + " on '" + queue + "'"));
+                                + " on '" + address + "'"));
                 return;
             }
 
@@ -904,8 +950,66 @@ public final class AmqpConnection {
                 appliedFilter = appliedFilter(terminus.filter());
             }
 
+            // A topic receiver becomes a subscription, and the queue it reads is the subscription's.
+            // The selector moves with it: a subscription's selector is applied when a publication is
+            // routed, so it must be given to the subscription rather than repeated on every get --
+            // and a copy that does not match never reaches the queue at all.
+            String subscription = null;
+            boolean durableSubscription = false;
+            String queue = address;
+            String publishTo = null;
+            if (isTopic && clientIsReceiver && heldSubscription != null) {
+                // Recalled by link name rather than described in the attach, so there is nothing to
+                // create and nothing to compare: this *is* the subscription, and composing a name
+                // from the attach again would invent a second one -- a transient one, since an
+                // attach with no source asks for no durability -- and read from its empty queue.
+                subscription = heldSubscription.name();
+                durableSubscription = heldSubscription.durable();
+                queue = heldSubscription.queueName();
+                selector = Selector.ALL;
+            } else if (isTopic && clientIsReceiver) {
+                durableSubscription = wantsDurableUnsettledState(terminus);
+                subscription = subscriptionNameFor(attach, durableSubscription);
+                try {
+                    manager.createSubscription(new Subscription(subscription,
+                            TopicFilter.parse(address), selector.text(), durableSubscription));
+                } catch (IllegalStateException alreadyThere) {
+                    // A durable subscriber reattaching, which is the normal case and not a fault:
+                    // the subscription is what it came back for. What it asked for this time is not
+                    // compared with what is there, because AMQP gives no way to report the
+                    // difference other than refusing the link.
+                    LOG.fine(() -> "reattaching to the existing subscription " + subscriptionOf(attach));
+                } catch (TopicException | SelectorException e) {
+                    refuseAttach(attach, AmqpError.of(AmqpError.INVALID_FIELD, e.getMessage()));
+                    return;
+                } catch (IOException e) {
+                    refuseAttach(attach, AmqpError.of(AmqpError.INTERNAL_ERROR,
+                            "this broker could not record the subscription: " + e.getMessage()));
+                    return;
+                }
+                queue = Subscription.queueNameOf(subscription);
+                // Spent. The broker applied it when it routed, so repeating it on every get would
+                // walk a queue holding nothing but matches.
+                selector = Selector.ALL;
+            } else if (isTopic) {
+                // A publishing link. There is no queue behind it and nothing to look up: a topic
+                // holds nothing, and whether anybody is subscribed is decided per transfer.
+                publishTo = address;
+                try {
+                    TopicAddress.parse(address);
+                } catch (TopicException e) {
+                    refuseAttach(attach, AmqpError.of(AmqpError.INVALID_FIELD, e.getMessage()));
+                    return;
+                }
+            }
+
             LinkState link = new LinkState(handle, attach.name(), queue, clientIsReceiver,
                     settleMode(attach.sendSettleMode()));
+            link.publishTo = publishTo;
+            link.subscription = subscription;
+            link.durableSubscription = durableSubscription;
+            link.recoveredAddress = recovered;
+            link.deleteOnClose = deleteOnClose;
             link.twoPhase = secondMode(attach.receiveSettleMode());
             if (clientIsReceiver) {
                 link.resumable = keepsItsDeliveries(terminus);
@@ -1056,6 +1160,43 @@ public final class AmqpConnection {
             return Selector.ALL;
         }
 
+        /** Whether this terminus says its address is a topic. */
+        private boolean isTopicTerminus(Terminus terminus) {
+            if (terminus == null || terminus.capabilities() == null) {
+                return false;
+            }
+            for (Object capability : terminus.capabilities()) {
+                if (TOPIC_CAPABILITY.equals(capability)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * The broker-wide name for the subscription this attach is asking for.
+         *
+         * <p>A durable one is named after the link, which is what the AMQP JMS mapping does and what
+         * makes a durable subscriber able to come back to it: the link name is the only thing a
+         * client controls that survives its connection. It is scoped by the container id, because
+         * two clients may each call their link {@code durable-sub} and they are not the same
+         * subscriber.
+         *
+         * <p>A non-durable one is named after the connection as well, so that it cannot outlive or
+         * collide with anything: it is removed when the link closes.
+         */
+        private String subscriptionNameFor(Performative.Attach attach, boolean durable) {
+            String name = subscriptionOf(attach);
+            return durable ? "amqp|" + containerId + "|" + name
+                    : "amqp-transient|" + connectionId + "|" + name;
+        }
+
+        private String subscriptionOf(Performative.Attach attach) {
+            return attach.name() == null || attach.name().isBlank()
+                    ? "link-" + attach.handle()
+                    : attach.name();
+        }
+
         /**
          * The filter entries to echo back: the ones that were applied, and no others.
          *
@@ -1092,7 +1233,19 @@ public final class AmqpConnection {
          */
         private Terminus grantedTerminus(LinkState link, Terminus terminus) {
             if (terminus == null) {
-                return null;
+                // An attach that carried no source at all, answered from the subscription this
+                // broker holds. The echo has to describe that node, because an attach reply whose
+                // terminus is null is AMQP's way of saying the node does not exist -- and a peer
+                // told that waits for the detach which must follow a refusal. Qpid's unsubscribe
+                // sends exactly this attach and then blocks until the node is described back to it.
+                if (link.recoveredAddress == null) {
+                    return null;
+                }
+                return new Terminus(true, link.recoveredAddress,
+                        UInt.of(link.durableSubscription ? 1 : 0),
+                        link.durableSubscription ? Terminus.EXPIRY_NEVER : null,
+                        null, null, null, null, null, null, null,
+                        List.of(TOPIC_CAPABILITY));
             }
             UInt durable = terminus.durable();
             if (terminus.isSource() && wantsDurableUnsettledState(terminus)) {
@@ -1109,11 +1262,14 @@ public final class AmqpConnection {
             Map<Symbol, Object> filter = link.clientIsReceiver
                     ? link.appliedFilter
                     : terminus.filter();
+            String address = link.recoveredAddress != null && terminus.isSource()
+                    ? link.recoveredAddress
+                    : terminus.address();
             if (durable == terminus.durable() && timeout == terminus.timeoutSeconds()
-                    && filter == terminus.filter()) {
+                    && filter == terminus.filter() && address == terminus.address()) {
                 return terminus;
             }
-            return new Terminus(terminus.isSource(), terminus.address(), durable,
+            return new Terminus(terminus.isSource(), address, durable,
                     terminus.expiryPolicy(), timeout, terminus.dynamic(),
                     terminus.dynamicNodeProperties(), terminus.distributionMode(),
                     filter, terminus.defaultOutcome(), terminus.outcomes(),
@@ -1240,6 +1396,29 @@ public final class AmqpConnection {
             }
             link.awaitingSettlement.clear();
             link.claimsBeingWritten.clear();
+            if (link.deleteOnClose != null && Boolean.TRUE.equals(detach.closed())) {
+                // The client attached a link to this subscription with no source and has now closed
+                // it, which is how JMS's unsubscribe reaches a broker over AMQP. Everything waiting
+                // on the subscription goes with it, which is what unsubscribe means.
+                try {
+                    manager.deleteSubscription(link.deleteOnClose);
+                } catch (IOException | RuntimeException e) {
+                    LOG.log(Level.WARNING, "a client closed a link asking to remove the durable "
+                            + "subscription " + link.deleteOnClose + ", which could not be removed", e);
+                }
+            }
+            if (link.subscription != null && !link.durableSubscription) {
+                // A non-durable subscription exists for this link and nothing else. Removed on any
+                // detach, closing or not: a suspended link keeps its deliveries, but a subscription
+                // that is not durable has nothing to come back to -- that is what the client said
+                // when it did not ask for a durable one.
+                try {
+                    manager.deleteSubscription(link.subscription);
+                } catch (IOException | RuntimeException e) {
+                    LOG.log(Level.FINE, "could not remove the non-durable subscription "
+                            + link.subscription, e);
+                }
+            }
             boolean closedForGood = Boolean.TRUE.equals(detach.closed());
             if (closedForGood && link.clientIsReceiver) {
                 // Nothing of this link survives, so nothing may be kept for it. AMQP's own rule,
@@ -1651,8 +1830,23 @@ public final class AmqpConnection {
             AmqpMessageMapping.Stored stored = AmqpMessageMapping.toStored(encoded, decoded);
             CompletableFuture<Long> accepted;
             try {
-                accepted = manager.putAsync(link.queue, stored.body(),
-                        stored.putOptions(txn, claim), self);
+                if (link.publishTo != null) {
+                    // A publication carries no claim. A claim identifies one stored message and a
+                    // publication is none or several, so there is nothing for a sender to resend
+                    // against -- see the README's known limits, which say what a topic sender gets
+                    // instead. The count the publication reached is mapped away: the frame the
+                    // sender is owed is an accepted, and AMQP has no field for "how many
+                    // subscribers".
+                    accepted = manager.publishAsync(link.publishTo, stored.body(),
+                            stored.putOptions(txn, null), self)
+                            .thenApply(result -> (long) result.delivered());
+                } else {
+                    accepted = manager.putAsync(link.queue, stored.body(),
+                            stored.putOptions(txn, claim), self);
+                }
+            } catch (TopicException e) {
+                reject(deliveryId, presettled, AmqpError.of(AmqpError.INVALID_FIELD, e.getMessage()));
+                return;
             } catch (IllegalArgumentException e) {
                 reject(deliveryId, presettled, AmqpError.of(AmqpError.NOT_FOUND, e.getMessage()));
                 return;
@@ -2186,6 +2380,26 @@ public final class AmqpConnection {
          * differently, which is exactly what a JMS application with two consumers produces.
          */
         private Selector selector = Selector.ALL;
+
+        /** The topic a sending link publishes to, or null when it writes to a queue. */
+        private String publishTo;
+
+        /** The subscription a receiving link reads, or null when it reads a queue. */
+        private String subscription;
+
+        /** The durable subscription to remove when this link is detached closed, or null. */
+        private String deleteOnClose;
+
+        /**
+         * The topic this link's source was recalled as, or null if the attach named one.
+         *
+         * <p>Only set when a durable subscriber attached with no address and the broker found its
+         * subscription. The echoed source has to carry the address, because the whole point of the
+         * exchange is that the client is asking what its subscription is for.
+         */
+        private String recoveredAddress;
+
+        private boolean durableSubscription;
 
         /** The filter entries echoed back, being the ones actually applied; see appliedFilter. */
         private Map<Symbol, Object> appliedFilter;

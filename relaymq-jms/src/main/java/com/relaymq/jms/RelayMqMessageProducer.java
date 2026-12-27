@@ -31,7 +31,8 @@ import java.util.Enumeration;
  *       single failure a queue manager must not have.
  * </ul>
  */
-final class RelayMqMessageProducer implements MessageProducer, QueueSender {
+final class RelayMqMessageProducer implements MessageProducer, QueueSender,
+        jakarta.jms.TopicPublisher {
 
     private final RelayMqSession session;
     private final Destination destination;
@@ -48,7 +49,7 @@ final class RelayMqMessageProducer implements MessageProducer, QueueSender {
         this.session = session;
         this.destination = destination;
         // A producer with no destination names one at each send; both forms are legal.
-        this.fixedQueue = destination == null ? null : JmsSupport.queueNameOf(destination);
+        this.fixedQueue = destination == null ? null : JmsSupport.destinationNameOf(destination);
     }
 
     private void ensureOpen() throws JMSException {
@@ -79,6 +80,34 @@ final class RelayMqMessageProducer implements MessageProducer, QueueSender {
     }
 
     @Override
+    public jakarta.jms.Topic getTopic() throws JMSException {
+        ensureOpen();
+        return destination instanceof jakarta.jms.Topic topic ? topic : null;
+    }
+
+    @Override
+    public void publish(Message message) throws JMSException {
+        send(message);
+    }
+
+    @Override
+    public void publish(Message message, int deliveryMode, int priority, long timeToLive)
+            throws JMSException {
+        send(message, deliveryMode, priority, timeToLive);
+    }
+
+    @Override
+    public void publish(jakarta.jms.Topic topic, Message message) throws JMSException {
+        send(topic, message);
+    }
+
+    @Override
+    public void publish(jakarta.jms.Topic topic, Message message, int deliveryMode, int priority,
+                        long timeToLive) throws JMSException {
+        send(topic, message, deliveryMode, priority, timeToLive);
+    }
+
+    @Override
     public void send(Queue queue, Message message) throws JMSException {
         send((Destination) queue, message);
     }
@@ -100,10 +129,10 @@ final class RelayMqMessageProducer implements MessageProducer, QueueSender {
             throw new jakarta.jms.InvalidDestinationException(
                     "this producer has no destination, so each send must name one");
         }
-        if (fixedQueue != null && !fixedQueue.equals(JmsSupport.queueNameOf(target))) {
+        if (fixedQueue != null && !fixedQueue.equals(JmsSupport.destinationNameOf(target))) {
             throw new JMSException(
-                    "this producer was created for queue '" + fixedQueue
-                            + "' and cannot send to '" + JmsSupport.queueNameOf(target) + "'");
+                    "this producer was created for '" + fixedQueue
+                            + "' and cannot send to '" + JmsSupport.destinationNameOf(target) + "'");
         }
         if (priority < PutOptions.MIN_PRIORITY || priority > PutOptions.MAX_PRIORITY) {
             throw new JMSException("priority must be 0..9, got " + priority);
@@ -112,8 +141,11 @@ final class RelayMqMessageProducer implements MessageProducer, QueueSender {
             throw new JMSException("time to live must not be negative, got " + timeToLive);
         }
 
-        String queue = JmsSupport.queueNameOf(target);
-        requireDurableEnough(queue, deliveryMode);
+        boolean publishing = target instanceof jakarta.jms.Topic;
+        String queue = JmsSupport.destinationNameOf(target);
+        if (!publishing) {
+            requireDurableEnough(queue, deliveryMode);
+        }
 
         AbstractJmsMessage outgoing = coerce(message);
         long now = System.currentTimeMillis();
@@ -133,11 +165,28 @@ final class RelayMqMessageProducer implements MessageProducer, QueueSender {
                 : base;
 
         byte[] body = outgoing.wireBody();
-        long id = session.getTransacted()
-                ? putInTransaction(queue, body, options)
-                : JmsSupport.translating(() -> session.client().put(queue, body, options));
-
-        String messageId = WireMessages.messageId(id);
+        String messageId;
+        if (publishing) {
+            if (session.getTransacted()) {
+                var transaction = session.currentTransaction();
+                JmsSupport.translating(() -> transaction.publish(queue, body, options));
+            } else {
+                PutOptions sending = options;
+                JmsSupport.translating(() -> session.client().publish(queue, body, sending));
+            }
+            // A publication becomes one message per subscription, each with its own broker id, so
+            // there is no single stored id to report. The specification requires the sent message to
+            // carry a unique id all the same, so the provider assigns one. A subscriber therefore
+            // sees its own copy's id rather than this one, which is the only coherent answer when
+            // one send becomes five stored messages -- and is why applications correlate on
+            // JMSCorrelationID.
+            messageId = WireMessages.publicationId();
+        } else {
+            long id = session.getTransacted()
+                    ? putInTransaction(queue, body, options)
+                    : JmsSupport.translating(() -> session.client().put(queue, body, options));
+            messageId = WireMessages.messageId(id);
+        }
         outgoing.setJMSMessageID(messageId);
         if (outgoing != message) {
             // A foreign message was copied, so give the caller back the headers we assigned.

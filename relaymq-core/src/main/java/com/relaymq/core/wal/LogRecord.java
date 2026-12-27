@@ -65,6 +65,108 @@ public sealed interface LogRecord {
     }
 
     /**
+     * A message was published to a topic, and which subscriptions it went to.
+     *
+     * <h2>One record, however many subscribers</h2>
+     *
+     * <p>A publication to five durable subscriptions is one record carrying the body once, not five
+     * puts carrying it five times. Two things follow, and both of them matter more than the saved
+     * bytes.
+     *
+     * <p>The first is that fan-out is <em>atomic</em>. One record cannot be half written, so there
+     * is no crash that leaves three subscribers holding a message and two not -- the same argument
+     * that puts a delivery key inside its put record rather than beside it. Writing a put per
+     * subscription would need a transaction around them to get the same thing, which is a commit
+     * record per publication and a window in which a reader of the raw log cannot tell a partial
+     * fan-out from a rolled back one.
+     *
+     * <p>The second is that the body is stored once and read back by every copy. Each entry in
+     * {@link #fanout} names the message id given to that subscription's copy, and each of those
+     * copies points its {@code bodyLocation} at this one record.
+     *
+     * <h2>Why the fan-out is written down rather than recomputed</h2>
+     *
+     * <p>Replay could in principle work out which subscriptions matched, because the subscriptions
+     * are in the log too and replay is ordered. It does not, and deliberately: recomputing means
+     * recovery depends on the matcher and the selector engine behaving identically to the versions
+     * that ran when the message was published, for as long as the log lives. Writing down what was
+     * decided makes replay a reading rather than a re-derivation, makes a follower's log the same
+     * bytes as its leader's by construction, and makes the record say what actually happened -- which
+     * is what an operator reading a recovered log needs.
+     *
+     * <p>Only subscriptions whose queue is persistent appear here. A non-durable subscription is
+     * held in memory and never survives the restart this record exists for, so a copy for one would
+     * be a copy replay must not make.
+     *
+     * @param topic      the topic published to, with no wildcards in it
+     * @param fanout     the subscription names and the message id each one's copy was given
+     */
+    record Publish(
+            long txnId,
+            String topic,
+            byte priority,
+            long enqueueTime,
+            long expiryTime,
+            Map<String, PropertyValue> properties,
+            byte[] body,
+            java.util.List<Fanout> fanout) implements LogRecord {
+
+        public Publish {
+            if (fanout == null || fanout.isEmpty()) {
+                // A publication nobody is subscribed to is not written at all: there is nothing to
+                // deliver and nothing to recover. An empty record would be a message that replay
+                // puts nowhere, which is a record whose only effect is to be read.
+                throw new IllegalArgumentException(
+                        "a publish record must name at least one subscription to deliver to");
+            }
+            fanout = java.util.List.copyOf(fanout);
+        }
+
+        /** The id given to one subscription's copy of a publication. */
+        public record Fanout(String subscription, long messageId) {
+            public Fanout {
+                if (subscription == null || subscription.isBlank()) {
+                    throw new IllegalArgumentException("a fanout entry must name a subscription");
+                }
+            }
+        }
+    }
+
+    /**
+     * A subscription was created, along with everything needed to route to it.
+     *
+     * <p>Durable subscriptions only. A non-durable one lives and dies with its consumer, so writing
+     * it down would mean recovering a subscription whose subscriber cannot possibly still be there,
+     * and then having to work out when to remove it.
+     *
+     * <p>The selector is stored as the text the subscriber wrote, not as anything compiled. A log
+     * record is a value that has to be readable by a later version of this broker, and the text is
+     * the thing the subscriber can be shown again when asked what it subscribed to.
+     */
+    record SubscriptionCreate(String name, String topicFilter, String selector)
+            implements LogRecord {
+        @Override
+        public long txnId() {
+            return AUTOCOMMIT;
+        }
+    }
+
+    /**
+     * A durable subscription was removed, and its queue with it.
+     *
+     * <p>Separate from {@link QueueDelete} even though it deletes a queue, because the two answer
+     * different questions on replay: this one also removes the routing entry, and a log holding the
+     * queue delete alone would come back with a subscription that still matches publications and has
+     * nowhere to put them.
+     */
+    record SubscriptionDelete(String name) implements LogRecord {
+        @Override
+        public long txnId() {
+            return AUTOCOMMIT;
+        }
+    }
+
+    /**
      * A sender gave up its claim on a delivery, so the broker may forget the key.
      *
      * <p>Needed because a delivery tag is only unique among a link's <em>unsettled</em> deliveries:

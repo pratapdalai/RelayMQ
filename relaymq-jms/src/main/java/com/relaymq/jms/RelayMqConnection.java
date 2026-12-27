@@ -37,7 +37,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * any message is delivered. {@link #start()} releases delivery; {@link #stop()} holds it again.
  * While stopped, a blocking receive waits rather than returning, and listeners are not called.
  */
-final class RelayMqConnection implements Connection, QueueConnection {
+final class RelayMqConnection implements Connection, QueueConnection, jakarta.jms.TopicConnection {
 
     private static final Logger LOG = System.getLogger(RelayMqConnection.class.getName());
 
@@ -49,14 +49,35 @@ final class RelayMqConnection implements Connection, QueueConnection {
     /** Whether each queue keeps its messages across a restart; fixed when the queue is defined. */
     private final Map<String, Boolean> queuePersistence = new ConcurrentHashMap<>();
 
+    /**
+     * The unshared subscriptions this connection has a consumer on.
+     *
+     * <p>JMS allows one active consumer on an unshared subscription, durable or not, and requires
+     * the second to be refused. The check lives on the connection rather than the session because a
+     * durable subscription outlives both: two sessions of one connection subscribing under the same
+     * name is exactly the case the rule is for.
+     *
+     * <p>It is not a cluster-wide check and does not pretend to be -- another process can still
+     * attach to the same durable subscription, and what it gets is a share of the messages. That is
+     * recorded in the README's known limits rather than papered over.
+     */
+    private final java.util.Set<String> activeUnshared =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
+
     private volatile boolean started;
     private volatile boolean closed;
     private String clientId;
     private boolean clientIdSettable = true;
     private volatile ExceptionListener exceptionListener;
 
-    RelayMqConnection(ClientConfig config) throws JMSException {
-        this.clientId = config.clientId();
+    /**
+     * @param jmsClientId the JMS client identifier, or null if the application has not chosen one.
+     *                    Not the same as the name the connection gives the broker, which is always
+     *                    set and is only a label; see
+     *                    {@link RelayMqConnectionFactory#DEFAULT_CONNECTION_LABEL}
+     */
+    RelayMqConnection(ClientConfig config, String jmsClientId) throws JMSException {
+        this.clientId = jmsClientId;
         this.client = JmsSupport.translating(() -> RelayMqClient.connect(config));
     }
 
@@ -132,6 +153,12 @@ final class RelayMqConnection implements Connection, QueueConnection {
     @Override
     public Session createSession() throws JMSException {
         return openSession(false, Session.AUTO_ACKNOWLEDGE);
+    }
+
+    @Override
+    public jakarta.jms.TopicSession createTopicSession(boolean transacted, int acknowledgeMode)
+            throws JMSException {
+        return openSession(transacted, acknowledgeMode);
     }
 
     @Override
@@ -244,6 +271,50 @@ final class RelayMqConnection implements Connection, QueueConnection {
         clientIdSettable = false;
     }
 
+    /**
+     * Claims an unshared subscription for one consumer, or refuses it.
+     *
+     * @throws JMSException if this connection already has a consumer on it
+     */
+    void claimUnshared(String subscription) throws JMSException {
+        if (!activeUnshared.add(subscription)) {
+            throw JmsSupport.illegalState("this connection already has a consumer on the"
+                    + " subscription " + subscription + ", and an unshared subscription may have"
+                    + " only one; use createSharedDurableConsumer to share it");
+        }
+    }
+
+    /** Gives an unshared subscription back when its consumer closes. */
+    void releaseUnshared(String subscription) {
+        activeUnshared.remove(subscription);
+    }
+
+    /**
+     * How many of this connection's consumers are on each shared subscription.
+     *
+     * <p>Counted because a shared non-durable subscription ends when its last consumer goes, and
+     * "last" is a question nobody else can answer. A shared durable one is counted too, so that the
+     * number is about consumers rather than about durability, but nothing is removed when it reaches
+     * zero -- outliving its consumers is what durable means.
+     */
+    private final Map<String, Integer> sharedConsumers = new ConcurrentHashMap<>();
+
+    /** Records a consumer joining a shared subscription. */
+    void joinShared(String subscription) {
+        sharedConsumers.merge(subscription, 1, Integer::sum);
+    }
+
+    /**
+     * Records a consumer leaving a shared subscription.
+     *
+     * @return true if it was the last one on this connection
+     */
+    boolean leaveShared(String subscription) {
+        Integer left = sharedConsumers.computeIfPresent(subscription,
+                (key, count) -> count <= 1 ? null : count - 1);
+        return left == null;
+    }
+
     @Override
     public ConnectionMetaData getMetaData() throws JMSException {
         ensureOpen();
@@ -312,6 +383,13 @@ final class RelayMqConnection implements Connection, QueueConnection {
     @Override
     public ConnectionConsumer createConnectionConsumer(
             Queue queue, String selector, ServerSessionPool pool, int maxMessages)
+            throws JMSException {
+        throw JmsSupport.unsupported("ConnectionConsumer", NO_SERVER_SESSIONS);
+    }
+
+    @Override
+    public ConnectionConsumer createConnectionConsumer(
+            Topic topic, String selector, ServerSessionPool pool, int maxMessages)
             throws JMSException {
         throw JmsSupport.unsupported("ConnectionConsumer", NO_SERVER_SESSIONS);
     }

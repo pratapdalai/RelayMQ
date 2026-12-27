@@ -2,7 +2,7 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 30** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 31** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
 administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
@@ -25,7 +25,11 @@ changes its own membership while it serves, through joint consensus, and brings 
 fallen behind the leader's pruned log back by **reseeding** it — a pruned log already being a
 snapshot and a tail. It reports itself over **Prometheus**, and a message property carries its
 **type** on the wire and in the log, which is what lets a consumer ask for only the messages it
-wants with a JMS **message selector**. It is not wire-compatible with IBM MQ and does not try to be.
+wants with a JMS **message selector**. It also carries **topics and publish/subscribe** — a
+hierarchical topic tree with wildcard subscriptions, and durable subscriptions that accumulate while
+nobody is listening — built so that a subscription *is* a queue and therefore inherits every
+guarantee above it rather than restating any of them. It is not wire-compatible with IBM MQ and does
+not try to be.
 
 ## What it guarantees today
 
@@ -42,6 +46,9 @@ wants with a JMS **message selector**. It is not wire-compatible with IBM MQ and
   larger limit, because the broker cannot tell such a delivery from one that was never read, and a
   client's prefetch means most of them were not. See
   [What a returned delivery counts](#what-a-returned-delivery-counts).
+- **A publication reaches every subscription or none of them.** One publication is one log record,
+  whatever its fan-out, so a crash cannot leave a message on three subscriptions out of five. A
+  durable subscription keeps accumulating while its subscriber is away, across restarts.
 - **A consumer takes only the messages it asked for.** A message selector is evaluated by the
   broker, and a message it does not match is left on the queue, untouched, for a consumer that wants
   it. Among the messages a selector does match, priority and arrival order hold exactly as they
@@ -792,6 +799,12 @@ sessions, `AUTO_ACKNOWLEDGE`, `CLIENT_ACKNOWLEDGE` and `DUPS_OK_ACKNOWLEDGE`, sy
 `receive()`, `MessageListener`, `start()`/`stop()` gating, `recover()`, message selectors, and
 messages copied in from another provider.
 
+Topics too: `createTopic`, publish and subscribe, wildcard topic filters, durable subscriptions that
+accumulate across connections and restarts, shared durable and shared non-durable subscriptions,
+`unsubscribe`, per-subscription selectors, and the pre-2.0 `TopicConnectionFactory` /
+`TopicConnection` / `TopicSession` / `TopicPublisher` / `TopicSubscriber` interfaces alongside the
+JMS 2.0 ones. See [Topics and publish/subscribe](#topics-and-publishsubscribe).
+
 ### What is refused, and why
 
 Refused with a `JMSException` carrying `RelayMQ-UNSUPPORTED` and a sentence saying why — never
@@ -799,11 +812,11 @@ silently ignored, because an application that is told nothing assumes it got wha
 
 | Not supported | Why |
 |---|---|
-| Topics, durable and shared subscriptions | There is no topic store, no subscription state and no fan-out; emulating them would mean dropping the guarantees the API promises. |
+| `noLocal` on a topic subscriber | The broker does not record which connection published a message, so a connection's own publications cannot be excluded. A subscriber told it got `noLocal` would be wrong about every message it then sees. |
 | `QueueBrowser` | No command reads a message without leasing it, so browsing would take messages away from real consumers. |
 | `ObjectMessage` | It would deserialise whatever a sender put on a queue. Serialise into a `BytesMessage` instead. |
 | `MapMessage`, `StreamMessage` | The wire format carries bytes and string properties; `BytesMessage` covers it. |
-| Temporary destinations | The broker has no queue whose life is tied to a connection. |
+| Temporary destinations | The broker has no queue or topic whose life is tied to a connection. A non-durable subscription is close, but it is named and it is not a destination. |
 | `JMSContext` | The simplified API hides when an acknowledgement is sent, which is the thing worth seeing. |
 | Asynchronous send, delivery delay | The broker makes a message available as soon as it is logged, and this provider sends on the caller's thread. |
 
@@ -1435,8 +1448,14 @@ act as though it did.
   **dropped from the echoed source** rather than returned unchanged, which is how AMQP has a sender
   report which filters it actually applied. Echoing one it ignored — which is what this broker did
   before there were selectors at all — tells a receiver its filter is in force when it is not.
-- **Topics and pub/sub** — this broker has no topics — and SASL mechanisms beyond `PLAIN` and
-  `ANONYMOUS`.
+- **SASL mechanisms beyond `PLAIN` and `ANONYMOUS`.**
+- **A delivery claim on a publication.** A transfer to a queue can carry a delivery tag that makes a
+  resend after a failure idempotent — see
+  [Link recovery](#link-recovery-which-is-how-a-resend-stops-being-a-duplicate) — and a transfer to a
+  *topic* cannot. A publication is one record naming the ids it created, and the claim index keys a
+  tag to one message id. So an AMQP topic sender gets at-least-once with no resend check: a publisher
+  that resends after an uncertain failure may fan the message out twice. A publication carrying an
+  application-level identifier that subscribers de-duplicate on is the answer for now.
 
 ### The frame details that bite
 
@@ -1589,6 +1608,220 @@ filter back **unchanged** while applying none of it, which tells a receiver its 
 when it is not — and a receiver that believes that reads the messages it is shown as though they were
 all there are. The echoed source now carries only the filters actually applied, which is how AMQP has
 a sender say so, and the only filter this broker applies is the selector.
+
+## Topics and publish/subscribe
+
+A queue delivers each message to one consumer. A topic delivers each message to every subscriber
+that asked for it. RelayMQ carries both, and the second is built out of the first.
+
+A **topic address** is a path: `orders/eu/new`. A **topic filter** is a path that may use wildcards —
+`+` stands for exactly one level and `#` for the rest of the tree, the MQTT and IBM MQ convention:
+
+| Filter | Matches | Does not match |
+|---|---|---|
+| `orders/eu/new` | `orders/eu/new` | `orders/eu/new/urgent` |
+| `orders/+/new` | `orders/eu/new`, `orders/us/new` | `orders/new`, `orders/eu/eu/new` |
+| `orders/#` | `orders`, `orders/eu`, `orders/eu/new` | `shipping/eu` |
+| `#` | everything | — |
+
+`orders/#` matching `orders` itself is deliberate and is what the convention says: `#` is "this
+subtree", and a subtree includes its own root. Matching is one walk with no backtracking, because the
+two wildcards cannot both consume variable numbers of levels — `#` is only ever last.
+
+A wildcard is legal in a **subscription** and refused in a **publication**. Publishing to
+`orders/+/new` has no meaning the broker could pick: it would have to invent the level. The refusal
+is `INVALID_TOPIC` natively, `amqp:invalid-field` over AMQP, and a `JMSException` from the JMS
+producer — raised when the destination is read, never during routing.
+
+### A subscription is a queue
+
+This is the decision the whole feature rests on, so it is worth stating plainly: a subscription is
+backed by an ordinary RelayMQ queue named `RelayMQ.SUB.<subscription>`, and a publication is fanned
+out by putting one copy into each matching subscription's queue.
+
+What JMS requires of a durable subscriber is, item by item, what a queue already is: its own
+acknowledgement state, its own redelivery and abandonment counts, its own lease and visibility
+timeout, its own depth, its own selector, its own dead-letter destiny. Building subscriptions any
+other way — one stored copy with a cursor or a reference count per subscriber — means reinventing
+every one of those as per-(message, subscription) state that has to be logged, recovered, replicated,
+pruned and reported. Not one of the thirty-odd guarantees above would carry over; each would have to
+be re-established, and the tests that pin them down would have to be written twice.
+
+It is also what the products do. IBM MQ delivers a publication into each subscription's destination
+queue. Artemis binds one queue per subscription to a multicast address. RabbitMQ routes an exchange
+into however many queues are bound to it. The shape is not a coincidence: it is what you get when
+pub/sub has to inherit a queue's durability rather than imitate it.
+
+So everything already written about queues is true of subscriptions without a word of it being
+restated — leases, backout counts, priority, expiry, paged bodies, pruning, replication, the
+administration CLI, the metrics. `RelayMQ.SUB.` is reserved: `defineQueue` refuses it, so no
+application can define a queue that a subscription would later collide with.
+
+### One record, however wide the fan-out
+
+A publication is **one** `Publish` log record. It carries the body once, and an explicit fan-out
+list of (subscription, message id) pairs:
+
+```
+Publish{ txnId, topic, priority, enqueueTime, expiryTime, properties, body,
+         fanout = [ (orders-eu, 4711), (audit, 4712), (eu-high-value, 4713) ] }
+```
+
+Two things follow, and both are the reason it is one record rather than N puts.
+
+**Fan-out is atomic because one record cannot be half written.** A record is framed with its own
+length and CRC32C; replay either reads all of it or truncates at it. There is no state in which three
+subscriptions have the message and two do not — which is exactly the argument this codebase already
+makes for putting a delivery claim inside its put record rather than beside it. N separate puts would
+need a transaction to get the same property, and an internal transaction per publication is three
+extra records and a force.
+
+**The fan-out is written down rather than recomputed.** Recovery reads which subscriptions got a copy
+instead of re-running the matcher and the selector engine over the subscription set as it stands
+*now*. That matters for three reasons: a subscription created after the publication must not acquire
+a message published before it existed; a selector's semantics must not have to stay bit-identical for
+as long as the oldest log segment lives; and a follower's log is byte-identical to its leader's by
+construction, which is what replication here depends on — the follower replays the leader's fan-out,
+it does not decide its own.
+
+The copies share the body. Each copy's `bodyLocation` points at the one record, so N durable
+subscribers cost N message headers and one body, not N bodies. A publication that no subscription
+matches is **not written at all**: `publicationsDiscarded` counts it, the publisher is told
+`delivered: 0`, and the log gets nothing. A topic with no subscribers is free.
+
+### The selector is applied at fan-out, not at get
+
+A subscription may carry a selector, and it is evaluated **once, when the copy would be made**. A
+copy is created only for a subscription whose selector the message satisfies.
+
+This is the opposite of a queue consumer's selector, which is evaluated on every `get` against
+whatever is ready. The reason is the shape of the data: a durable subscriber that is offline for a
+week with a narrow selector would otherwise come back to a queue of a hundred thousand messages it
+will never take, and would then scan all of them on every attempt. Filtering at fan-out means its
+queue only ever holds messages it wants, `relaymq_selector_scanned_messages_total` stays at zero for
+it, and the depth metric means what it looks like it means. The cost of the selector is paid once per
+publication per subscription instead of once per attempt per ready message.
+
+A consequence worth knowing: changing a subscription's selector does not re-filter what is already
+on its queue, and cannot. The messages were selected by the old predicate; the broker has no record
+of a message it declined to copy. A conflicting resubscribe is therefore **refused**
+(`SUBSCRIPTION_ERROR`) rather than silently applied — an identical one is idempotent.
+
+### Durable and non-durable
+
+| | Durable | Non-durable |
+|---|---|---|
+| Survives a broker restart | yes | no |
+| Accumulates while nobody is listening | yes | yes, until the broker restarts |
+| Backing queue | persistent | non-persistent |
+| Log records written | `SubscriptionCreate`, then one `Publish` per publication | none |
+| Removed by | `unsubscribe` | `unsubscribe`, or the last consumer detaching |
+
+A publication that matches **only** non-durable subscriptions writes no bytes: the fan-out list is
+empty, so there is no record to write, and the copies are enqueued straight into memory. A
+publication that matches both writes a record naming only the durable ones, and replay therefore
+reconstructs only those — which is what "non-durable" has to mean.
+
+`SubscriptionCreate` and `SubscriptionDelete` are auto-committed records, and log pruning re-states
+every durable subscription at the new base, exactly as it re-states queue definitions: a pruned log
+is a snapshot and a tail, and the snapshot has to include which subscriptions exist.
+
+### On the wire
+
+Three commands and two responses:
+
+| Frame | Carries |
+|---|---|
+| `Publish` (`0x17`) | topic, priority, time to live, transaction id, typed properties, body |
+| `Published` (`0x94`) | `delivered` — how many subscriptions got a copy; `0` is a success |
+| `Subscribe` (`0x18`) | name, topic filter, selector, durable |
+| `Subscribed` (`0x95`) | the subscription name and its backing queue name |
+| `Unsubscribe` (`0x19`) | name |
+
+`Subscribed` returns the queue name because a consumer then uses the ordinary `Get`, `Ack`, `Nack`
+and `Release` commands against it. There is no separate delivery path for topics, and a subscriber is
+a consumer of a queue in every respect — which is the whole point of the design and the reason this
+milestone added no delivery code at all.
+
+A publication can be transactional. `Publish` carries a transaction id, and a publication inside a
+transaction becomes visible to subscribers when that transaction commits, along with everything else
+in it. A rolled-back publication reaches nobody.
+
+### What a subscriber is allowed to do
+
+Authorization is the same gate as for every other command, but it is applied against the **topic
+filter**, not against `RelayMQ.SUB.<name>`. A policy granting `consume` on `orders.*` lets a
+principal subscribe to `orders/#`; it does not need, and should not be given, a rule naming the
+internal queue. The subject a permission check sees is resolved from the subscription when the queue
+is a subscription queue, so `RelayMQ.SUB.*` never appears in a policy file.
+
+`unsubscribe` checks that the subscription exists *before* it checks permission, deliberately: the
+alternative tells an unauthorized caller whether a name is in use, and the name is often a client id.
+
+### Two properties the broker adds
+
+Every delivered copy carries two string properties the broker sets:
+
+- `RELAYMQ_Topic` — the address it was published to, the concrete one, never a filter. A subscriber
+  to `orders/#` needs this to know whether a message was an order from the EU or from the US.
+- `RELAYMQ_Subscription` — which subscription this copy belongs to.
+
+Both are selectable, so a consumer can select on the topic a message arrived on. In JMS,
+`RELAYMQ_Topic` is also what `getJMSDestination()` reports: a subscriber gets back the topic it was
+published to, not the queue the broker stored it in.
+
+### In JMS
+
+The JMS mapping is the reason several of the choices above are what they are, because JMS is where
+subscriptions get complicated. A subscription's broker-wide name is composed:
+
+```
+<kind>|<client id>|<subscriber name>
+```
+
+with `kind` one of `durable`, `shared-durable`, `shared` or `transient`. The composition is what makes
+the JMS rules fall out instead of having to be enforced: an unshared durable subscriber and a shared
+durable subscriber with the same name are different subscriptions because the specification says they
+are, and a durable subscription is scoped to the client identifier because the specification says
+that too. A client id or a subscriber name containing `|` is refused, since it would let one
+application name another's subscription.
+
+`createDurableConsumer` and the pre-2.0 `createDurableSubscriber` reach the same subscription, which
+is what an application migrating between the two versions needs. `createSharedDurableConsumer`
+reaches a different one, and two consumers on it split the messages between them — which a queue
+does for free. `createConsumer(Topic)` makes an auto-named transient subscription that goes away with
+the consumer.
+
+Two refusals are worth naming. A second consumer on an **unshared** subscription is refused, as the
+specification requires — but only within this JVM; see [Known limits](#known-limits). And `noLocal`
+is refused rather than ignored: the broker does not record which connection published a message, so
+excluding a connection's own publications is something this provider cannot do, and a subscriber told
+it got `noLocal` would be wrong about every message it then sees.
+
+`unsubscribe` is refused while a consumer of that subscription is still attached, as the
+specification requires.
+
+### In AMQP
+
+A terminus is a topic when it carries the `topic` capability, which is how Qpid's JMS client — and
+the AMQP JMS mapping generally — says "this address is a topic and not a queue". A receiver attaching
+to one gets a subscription created for it; a sender attaching to one publishes. A receiver's
+`apache.org:selector-filter:string` becomes the *subscription's* selector rather than the link's, so
+it is applied at fan-out like any other.
+
+Durable subscriptions follow the mapping rather than this broker's own idea of one:
+
+- An attach whose source asks for `durable: 2` and `expiry-policy: never` names a durable
+  subscription, keyed by the container id and the link name.
+- A client that has forgotten everything but its link name re-attaches with **no source address**;
+  the broker answers with the terminus it holds, which is how the subscription is found again.
+- An attach with **no source element at all**, followed by a detach with `closed: true`, is how AMQP
+  spells `unsubscribe` — the link exists in order to be closed. The subscription is removed on the
+  close, and not on a detach that merely suspends, because AMQP gives a client the right to change
+  its mind.
+
+That last one is not obvious from the specification and cost this milestone a diagnostic print to
+find: one `createDurableConsumer` sends two attaches, and the second carries a null source.
 
 ## Security
 
@@ -1919,6 +2152,10 @@ make a counter survive a restart, because a counter that survived one would hide
 | `relaymq_queue_held{queue}` | gauge | held for a consumer that asked to wait |
 | `relaymq_queue_enqueued_total{queue}` | counter | arrivals, for `rate()` |
 | `relaymq_queue_acknowledged_total{queue}` | counter | acknowledgements, for `rate()` |
+| `relaymq_subscriptions` | gauge | topic subscriptions that exist right now, durable and not |
+| `relaymq_publications_total` | counter | publications accepted, for `rate()` |
+| `relaymq_publication_copies_total` | counter | copies those publications produced; divided by the line above it is the average fan-out, and a figure that climbs is a subscription set growing |
+| `relaymq_publications_discarded_total` | counter | publications no subscription matched, and which therefore wrote nothing; a rate near the publication rate means somebody is publishing into a topic nobody reads |
 | `relaymq_selector_scanned_messages_total` | counter | ready messages a selector was evaluated against; far above the delivery count means consumers want what the queues have not got |
 | `relaymq_log_segments`, `relaymq_log_bytes` | gauge | what pruning is bounding |
 | `relaymq_log_next_sequence`, `relaymq_log_oldest_sequence` | gauge | the ends of the log; the oldest is above zero once pruned |
@@ -2752,7 +2989,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,044 tests
+mvn test        # 1,173 tests
 mvn package
 ```
 
@@ -2782,7 +3019,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,044 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,173 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -2916,6 +3153,10 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `SelectorDeliveryTest` | delivering under a selector: the matching message taken and the rest left ready, a passed-over message still a *first* attempt with no counts advanced, ordering among matches holding against an interleaved priority/arrival set, an expired message swept before any selector sees it, the broker's own header fields selectable, the scan counter, and the one that closes the loop — two messages carrying `"2"` and `2`, answering `n > 1` differently after a restart |
 | `SelectorCacheTest` | that the same text compiles once, that the bound binds, that the least recently used entry is the one dropped, and that a parse failure is refused without being remembered — because its keys are text a client chose |
 | `SelectorIntegrationTest` | selectors over a real socket: a malformed one answered with `INVALID_SELECTOR` without taking the connection down, a parked consumer not woken by a message it does not want, and the case only a parked consumer shows — a consumer asking for `region = 'MARS'` parked ahead of one asking for `region = 'EU'`, which must not starve it |
+| `TopicFilterTest` | the topic tree with no broker at all: `+` consuming exactly one level and not zero or two, `#` consuming the rest *and* matching its own subtree root, a filter longer than the address it is tested against, and the refusals — a wildcard in a published address, `#` anywhere but last, a wildcard character buried inside a level name (`c++`), an empty level, a trailing separator, and the depth and length ceilings. Levels are split by hand rather than by `String.split`, which drops trailing empties and would read `orders/` as `orders`: a trailing separator is a typo worth reporting, not one worth guessing at |
+| `TopicDeliveryTest` | fan-out in the core, which is where every claim the design makes has to hold: one publication arriving on three subscriptions with three independent ids and three independent acknowledgements, a publication no subscription matches writing **no bytes**, the three bodies coming from one record, a selector applied at fan-out so the passed-over subscription never scans anything (`selectorScans` at zero), typed properties surviving the copy, `RELAYMQ_Topic` naming the concrete address under a wildcard subscription, a durable subscription accumulating across *two* restarts while nobody listens, a non-durable one not surviving one, a mixed fan-out writing a record that names only the durable half, unsubscribe and resubscribe, a conflicting resubscribe refused, a wildcard publication refused, the reserved queue prefix refused to `defineQueue`, priority and expiry holding per copy, and a message with no id yet reporting `JMSMessageID` as absent rather than as `ID:0` |
+| `TopicIntegrationTest` | the same over a real socket: subscribe then get, two subscriptions acknowledged separately, a publication to nobody answered `delivered: 0`, `INVALID_TOPIC` for a wildcard publication with the connection still usable afterwards, a malformed filter and a malformed selector each refused at subscribe rather than at delivery, an idempotent resubscribe and a conflicting one, unsubscribing twice, a selector filtering at fan-out, the reserved prefix refused over the wire, a delivered message naming its topic — and the one only a socket shows: a consumer parked on an empty subscription queue woken by a publication to the topic |
+| `JmsTopicTest` | the JMS mapping, which is where subscriptions get complicated: publish and subscribe, fan-out to two subscribers, nothing kept for a subscriber that arrives later, the destination being the topic rather than the backing queue, durable accumulation across two connections, a non-durable subscription ending with its consumer, the client-id requirement and client-id scoping, a second consumer on an unshared subscription refused, a shared durable subscription splitting its messages, `createDurableSubscriber` and `createDurableConsumer` reaching the same subscription, `unsubscribe` refused with a consumer attached, `noLocal` refused, a subscriber name containing `|` refused, the pre-2.0 topic interfaces, a transactional publish invisible until commit and a rolled-back one reaching nobody, an unshared and a shared durable subscription of the same name staying two subscriptions because the kind is part of the composed name — and the bug that was found by writing it: an asynchronous `MessageListener` created with a selector being handed every message, because the listener's poll loop was the one get path that did not pass the selector |
 | `JmsPropertyTypeTest` | the specification's property conversion table, with no broker: an `int` that reads as an `int`, a `long`, a `float`, a `double` and a `String` but not as a `short` or a `boolean`, a `long` that cannot be read as an `int`, and a string that still parses into any numeric type it fits — the direction that kept working |
 | `CommandHandlerTest` | one command at a time, with no Netty in the way -- including what each way of returning a message costs it (a nack a backout, a release neither count) and who may say it: every settlement refused from a session that was handed the message by nobody, refused again once the lease has lapsed, and refused identically whether the message is held elsewhere or never existed |
 | `LauncherTest` | the two command-line flags that take a number with a unit attached, because a flag read wrongly misconfigures a broker in production rather than failing in a build: megabytes read as megabytes and not overflowing, `--body-cache 0` accepted — the setting that proves the cache is not load-bearing — where `--prune-period 0` is refused in favour of spelling `off`, and every refusal quoting back what was typed |
@@ -2934,7 +3175,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `PasswordHashTest` | salting, the stored cost being honoured after the default changes, a lowered cost refused, every shape of malformed entry failing closed |
 | `AccessPolicyTest` | deny by default, prefix bounds (`SHIP.*` must not reach `SHIPPING`), ambiguous patterns refused, the reserved system principal |
 | `PasswordFileAuthenticatorTest` | an unknown user and a wrong password refused in identical words, reserved names, duplicate users, all-or-nothing reload |
-| `SecurityIntegrationTest` | authentication and authorization through a socket: the connection dropped after a refusal, `NOT_AUTHORIZED` before `UNKNOWN_QUEUE`, filtered listing, the dead-letter injection path, a transaction not widening permissions, and every command that bypasses `handle` — a put, an acknowledgement, a commit — refused before `Connect` just as the ones that go through it are |
+| `SecurityIntegrationTest` | authentication and authorization through a socket: the connection dropped after a refusal, `NOT_AUTHORIZED` before `UNKNOWN_QUEUE`, filtered listing, the dead-letter injection path, a transaction not widening permissions, a subscription authorized against its **topic filter** rather than against the `RelayMQ.SUB.*` queue it is stored in — and the other half of that, a principal who may not consume the topic refused when it names the backing queue directly, so the indirection is not a back door — and every command that bypasses `handle` — a put, an acknowledgement, a commit — refused before `Connect` just as the ones that go through it are |
 | `TlsConnectionTest` | real certificates: a wrong authority refused, a hostname the certificate does not cover refused, plaintext refused by a TLS listener, mutual TLS, re-authentication on reconnect |
 | `JmsSecurityTest` | `createConnection(user, password)` end to end, `JMSSecurityException` for both kinds of refusal, a session surviving a refusal |
 | `ControlPlaneTest` | who may send an administrative command: a consumer that cannot purge, `admin:*` that does not grant `$broker`, a queue that cannot be named `$broker`, a refused purge changing nothing, a policy reload taking effect on a live session, a claimed delivery showing up in the broker's own statistics, because a claim that pins the log and cannot be seen is a support call, and the body cache reported with a put-then-get costing no disk read at all |
@@ -2960,7 +3201,8 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `AmqpMessageMappingTest` | both halves of the storage bargain: a plain message projected so a native consumer reads it as text, every scalar property type surviving storage, and a footer, an `amqp-sequence`, a map-valued property or a property named like one of the broker's own fields sending the whole message down the byte-for-byte path instead |
 | `AmqpInteropTest` | **Apache Qpid's JMS client against this broker, over a socket.** A send stored and readable natively; a native put received as AMQP; a round trip with typed properties, priority and delivery mode; a 400 kB message fragmented across frames and reassembled; credit holding a queue back; an unsettled delivery returned when its connection dies; a `MapMessage` carried through the byte-for-byte path; two sessions not seeing each other's deliveries; fifty sends still on disk after `stopAbruptly()`; and **eight transaction tests** — sends invisible until the commit, a rollback leaving nothing, uncommitted work dying with the connection, a transacted consume committing and rolling back, a consume and a send committing as one, a commit surviving `stopAbruptly()` while an open transaction does not, and two sessions' transactions staying apart |
 | `AmqpTransactionTest` | the transaction paths a well-behaved client never reaches, driven frame by frame: a transfer and a disposition naming a transaction nobody declared, a discharge arriving twice, a `declare` carrying a `global-id`, a coordinator put where a source belongs, a pre-settled coordinator message, nonsense sent to a coordinator, a transactional *rejection* applied at once rather than held, and a rollback on each of detach, end, close and a dropped socket |
-| `AmqpLinkRecoveryTest` | link recovery in the **producing** direction, driven frame by frame because no JMS client can reach it: the default mode settling on the spot and claiming nothing, `second` holding the delivery open, a reattached link being told what arrived, a resend not stored twice, a resend with no body at all still resolved, a closing detach forgetting the claims where a dropped connection keeps them, `durable: 2` answered rather than refused on a source and honoured on a target, a filter this broker does not apply dropped from the attach echo rather than claimed, claims kept apart by link and by container, and the claim surviving the broker restarting |
+| `AmqpInteropTest` (topics) | somebody else's client doing pub/sub: a topic recognised by its `topic` capability rather than by its name, fan-out to two AMQP subscribers, a durable subscription that Qpid re-attaches to with no source address and finds again, `unsubscribe` arriving as an attach with no source at all followed by a closing detach, a non-durable subscription deleted when its receiver detaches, a wildcard producer refused at the *attach* — which is where Qpid surfaces it, from `createProducer` — and a subscription selector sent as an AMQP filter and applied at fan-out |
+| `AmqpLinkRecoveryTest` | link recovery in the **producing** direction, driven frame by frame because no JMS client can reach it: the default mode settling on the spot and claiming nothing, `second` holding the delivery open, a reattached link being told what arrived, a resend not stored twice, a resend with no body at all still resolved, a closing detach forgetting the claims where a dropped connection keeps them, `durable: 2` answered rather than refused on a source and honoured on a target, a filter this broker does not apply dropped from the attach echo rather than claimed, claims kept apart by link and by container, and the claim surviving the broker restarting. Plus the three frames that make up AMQP's **unsubscribe**, which no JMS client can be made to send out of order: an attach with no source element at all answered with the node the broker holds rather than with a null terminus — which would read as a refusal and leave the client waiting for the detach a refusal must carry — then a detach that does *not* close leaving the subscription alone, and one that does taking it away |
 | `AmqpConsumerRecoveryTest` | link recovery in the **consuming** direction, frame by frame for the same reason: a dropped consumer's deliveries kept rather than requeued, a reattach handed the same messages under the same tags with `resume` set and new ids, nothing held under the default expiry policy or any of the other three, a closing detach releasing what a suspending one keeps — including a suspension another connection left under the same link name — the granted hold echoed back and capped, `durable: 2` clamped to 1, resumed deliveries pumped before new ones, a tag never reused while the delivery holding it is open, a hold that ran out not reported and redelivered as new, links kept apart by name and by container, and a pre-settled link having nothing to hold. Plus the hold ending by running out rather than by being detached: in the order production sees it, where the core has already reclaimed the leases and the sweep has only its own record left to clear and nothing to write; in the order it must survive, where the core has not swept yet and the sweep hands twenty deliveries back for one force; and a hold half way through its sixty seconds left exactly where it is |
 | `AmqpLinkRegistryTest` | the two ways a suspension ends badly: the hold running out, and a thousand links holding at once. Every method hands back what it dropped, because a delivery this class forgets is a message nobody would ever put back |
 | `AmqpBackoutCountTest` | what a returned delivery counts: a dropped connection blaming nobody, a twenty-message prefetch coming back as twenty untouched messages rather than twenty failures, eight reconnections not dead-lettering a message no consumer ever looked at — and, the other half of the bargain, a consumer that never succeeds still bounded. Plus each outcome counting what it says it does: `rejected` a backout, `released` nothing at all, `modified` whichever its `delivery-failed` flag claims |
@@ -3145,6 +3387,50 @@ saw it in the first run, which is the argument for having written one.
   the delivery count is the shape of it. The honest guidance is that selectors are for dividing a
   queue among consumers that each take a real fraction of it, not for finding one message in a large
   one; that is what a separate queue is for.
+- **A durable subscription costs a message header per publication, and pruning cannot start until
+  the slowest one has drained.** The body is written once however wide the fan-out, but each copy is
+  a header, an id, a lease slot and an entry in the put-sequence index, and each pins the record its
+  body lives in. A durable subscriber that nobody ever drains therefore holds a log segment open
+  indefinitely — the same property an undrained queue has, but easier to create by accident, because
+  a subscription outlives the application that made it and leaves nothing running to notice. Watch
+  `relaymq_queue_depth` on the `RelayMQ.SUB.*` queues, and unsubscribe what has been abandoned.
+- **A non-durable subscription's copies each hold their own body.** A non-durable subscription is
+  backed by a non-persistent queue, which keeps bodies in memory because there is no record to point
+  at. Fan-out to ten non-durable subscribers is ten copies of the bytes in the heap. Persistent
+  subscriptions are the ones that scale with the disk; a wide non-durable fan-out of large messages
+  is bounded by the heap, like any non-persistent queue.
+- **The unshared-subscription rule is enforced per JVM, not per broker.** JMS says an unshared
+  durable subscription has at most one active consumer. This provider refuses the second one within a
+  connection's own process, where it has the state to do it. Two separate processes using the same
+  client id and the same subscriber name will both be served, and will split the messages between
+  them rather than each getting all of them — which is the shared behaviour, silently. Enforcing it
+  properly needs the broker to hold the active-consumer lock, and the broker currently has no concept
+  of an exclusive consumer at all; that is the piece to build, not a check to bolt on here.
+- **Dead-lettering is off on a subscription queue.** A subscription's backing queue is defined with no
+  dead-letter target, so a message that repeatedly fails there is eventually dropped rather than
+  moved. The alternative is a dead-letter queue per subscription, created implicitly, which multiplies
+  the queue count by two for something most subscribers will never use. A subscriber that needs poison
+  handling should subscribe and then forward, or wait for per-subscription configuration.
+- **A subscription's selector cannot be changed, only replaced.** Because the selector is applied at
+  fan-out, the broker holds no record of the messages a subscription declined, and a new predicate
+  cannot be applied retrospectively to what is already on the queue. A resubscribe with a different
+  filter or selector is refused rather than applied to half the data; unsubscribe and subscribe again
+  if that is really what is wanted, accepting that the queue goes with it.
+- **One of milestone 31's twenty-two mutations survives, and it is the same defensive check the
+  `Put` path already had.** `materialise` reads the record a message's body lives in
+  and checks that it really is the record that stored *this* message — a `Put` whose `messageId`
+  matches, or a `Publish` whose fan-out names the id. Removing the `Publish` half breaks nothing,
+  and removing the `Put` half, which predates topics entirely, breaks nothing
+  either: it was mutated to check. No test can construct the case, because the locator is *derived* from the
+  record it points at, in memory and on replay alike. What the check defends against is a future
+  bug that repoints a message at a valid record that is not its own — which CRC cannot catch,
+  because the record is intact and only the pointer is wrong. It is kept, and it is honest to say
+  it is unreached rather than to write a test that reaches around the type system to reach it.
+  The other twenty-one were caught, three of them only after this milestone's tests were extended:
+  a subscription authorized against its backing queue name rather than its topic (nothing had yet
+  subscribed under a restrictive policy), a suspending detach unsubscribing (Qpid always closes,
+  so only a hand-driven frame can suspend), and the four JMS subscription kinds composing to one
+  name (nothing had yet asked for an unshared and a shared durable subscription under one name).
 - **Both of milestone 30's sixteen mutations that survived were closed, and both for the same
   reason: a test reached the right answer without reaching the mutated line.** `LIKE` quotes each run
   of ordinary characters so a `.` in a pattern is a `.`, and it does that in two places — when a

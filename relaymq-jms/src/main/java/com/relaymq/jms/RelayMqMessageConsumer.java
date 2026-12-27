@@ -9,6 +9,8 @@ import jakarta.jms.MessageListener;
 import jakarta.jms.Queue;
 import jakarta.jms.QueueReceiver;
 import jakarta.jms.Session;
+import jakarta.jms.Topic;
+import jakarta.jms.TopicSubscriber;
 
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
@@ -29,7 +31,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * Closing therefore returns a blocked {@code receive()} within that many seconds at worst, and at
  * once in the common case where a message or a timeout has just come back.
  */
-final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver {
+final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver, TopicSubscriber {
 
     private static final Logger LOG = System.getLogger(RelayMqMessageConsumer.class.getName());
 
@@ -56,6 +58,26 @@ final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver {
      */
     private final String selector;
 
+    /**
+     * The subscription this consumer reads, or null when it reads a queue directly.
+     *
+     * <p>Two things turn on it. A subscription's selector was already spent when the publication was
+     * routed, so a get must not repeat it -- repeating would be harmless but would make every
+     * delivery walk a queue that holds nothing but matches. And a non-durable subscription is this
+     * consumer's alone, so closing the consumer removes it.
+     */
+    private final String subscription;
+
+    private final boolean durableSubscription;
+
+    /**
+     * The unshared claim to give back when this consumer closes, or null if it shares.
+     *
+     * <p>Held rather than recomputed so that closing releases exactly what creating claimed, even if
+     * the composition rule ever changes.
+     */
+    private final String unsharedClaim;
+
     private volatile boolean closed;
     private volatile MessageListener listener;
     private volatile Thread deliveryThread;
@@ -66,6 +88,17 @@ final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver {
 
     RelayMqMessageConsumer(RelayMqSession session, Destination destination, String queue,
                            String selector) {
+        this(session, destination, queue, selector, null, false);
+    }
+
+    RelayMqMessageConsumer(RelayMqSession session, Destination destination, String queue,
+                           String selector, String subscription, boolean durableSubscription) {
+        this(session, destination, queue, selector, subscription, durableSubscription, null);
+    }
+
+    RelayMqMessageConsumer(RelayMqSession session, Destination destination, String queue,
+                           String selector, String subscription, boolean durableSubscription,
+                           String unsharedClaim) {
         this.session = session;
         this.destination = destination;
         this.queue = queue;
@@ -74,6 +107,26 @@ final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver {
         // report "   " as its selector, and an application comparing against null would be misled
         // about a consumer that is in fact taking everything.
         this.selector = selector == null || selector.isBlank() ? "" : selector;
+        this.subscription = subscription;
+        this.durableSubscription = durableSubscription;
+        this.unsharedClaim = unsharedClaim;
+    }
+
+    /** The subscription this consumer reads, or null when it reads a queue. */
+    String subscriptionName() {
+        return subscription;
+    }
+
+    /**
+     * The selector to send with a get, which is not always the one this consumer reports.
+     *
+     * <p>Empty for a subscription: the broker applied it when it routed the publication, so the
+     * messages on the subscription's queue are already the ones this consumer asked for.
+     * {@link #getMessageSelector()} still answers with the real one, because that is what the
+     * application asked for and what it expects to be told.
+     */
+    private String selectorForGet() {
+        return subscription == null ? selector : "";
     }
 
     private void ensureOpen() throws JMSException {
@@ -95,6 +148,27 @@ final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver {
         }
         throw new jakarta.jms.InvalidDestinationException(
                 "this consumer's destination is not a queue");
+    }
+
+    @Override
+    public Topic getTopic() throws JMSException {
+        if (destination instanceof Topic asTopic) {
+            return asTopic;
+        }
+        throw new jakarta.jms.InvalidDestinationException(
+                "this consumer's destination is not a topic");
+    }
+
+    /**
+     * Whether this subscriber suppresses its own connection's publications.
+     *
+     * <p>Always false. {@code noLocal} is not supported -- see {@link RelayMqSession} for why -- and
+     * saying so is better than a method that cannot be called: a subscriber created without asking
+     * for it is entitled to ask what it got, and what it got is false.
+     */
+    @Override
+    public boolean getNoLocal() {
+        return false;
     }
 
     /**
@@ -138,7 +212,7 @@ final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver {
             return null;
         }
         Optional<RelayMqMessage> wire =
-                JmsSupport.translating(() -> session.client().get(queue, selector));
+                JmsSupport.translating(() -> session.client().get(queue, selectorForGet()));
         return wire.isPresent() ? deliver(wire.get()) : null;
     }
 
@@ -165,7 +239,8 @@ final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver {
 
             long slice = Math.min(remaining, POLL_CHUNK.toMillis());
             Optional<RelayMqMessage> wire = JmsSupport.translating(
-                    () -> session.client().receive(queue, Duration.ofMillis(slice), selector));
+                    () -> session.client().receive(queue, Duration.ofMillis(slice),
+                            selectorForGet()));
             if (wire.isPresent()) {
                 return deliver(wire.get());
             }
@@ -247,8 +322,11 @@ final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver {
                     session.connection().awaitStart(START_CHECK.toMillis());
                     continue;
                 }
+                // With the selector. Without it an asynchronous consumer took every message on
+                // the queue and handed it to a listener that had asked for a subset -- the one
+                // delivery path that ignored the selector it was created with.
                 Optional<RelayMqMessage> wire = JmsSupport.translating(() ->
-                        session.client().receive(queue, POLL_CHUNK));
+                        session.client().receive(queue, POLL_CHUNK, selectorForGet()));
                 if (wire.isEmpty()) {
                     continue;
                 }
@@ -320,6 +398,27 @@ final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver {
                 thread.join(Duration.ofSeconds(POLL_CHUNK_SECONDS + 1L).toMillis());
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+            }
+        }
+        if (subscription != null) {
+            boolean last;
+            if (unsharedClaim != null) {
+                session.connection().releaseUnshared(unsharedClaim);
+                last = true;
+            } else {
+                last = session.connection().leaveShared(subscription);
+            }
+            if (last && !durableSubscription) {
+                // A non-durable subscription lives as long as its consumers do, so the last one out
+                // ends it. Failures are logged rather than thrown: the consumer is closed either
+                // way, and a close that throws leaves an application unable to tell whether to
+                // try again.
+                try {
+                    JmsSupport.translating(() -> session.client().unsubscribe(subscription));
+                } catch (JMSException e) {
+                    LOG.log(Level.DEBUG, "could not remove the non-durable subscription "
+                            + subscription, e);
+                }
             }
         }
         session.forget(this);

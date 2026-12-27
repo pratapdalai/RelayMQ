@@ -37,6 +37,9 @@ public sealed interface Command {
     byte CODE_REQUEST_VOTE = 0x14;
     byte CODE_RELEASE = 0x15;
     byte CODE_CHANGE_MEMBERSHIP = 0x16;
+    byte CODE_PUBLISH = 0x17;
+    byte CODE_SUBSCRIBE = 0x18;
+    byte CODE_UNSUBSCRIBE = 0x19;
 
     /** Transaction id meaning "not part of a transaction", matching the log's convention. */
     long NO_TRANSACTION = 0L;
@@ -138,6 +141,107 @@ public sealed interface Command {
         public int hashCode() {
             return Objects.hash(queue, priority, timeToLiveMillis, txnId, properties,
                     Arrays.hashCode(body));
+        }
+    }
+
+    /**
+     * Publishes a message to a topic, for delivery to every subscription that wants it.
+     *
+     * <p>Separate from {@link Put} rather than a queue name that happens to be a topic. The two
+     * answer differently and fail differently: a put names one place and is refused if it is not
+     * there, while a publication names a topic that holds nothing and is <em>discarded</em> if
+     * nobody is subscribed. Collapsing them would mean a typo in a queue name silently succeeding.
+     *
+     * <p>{@code topic} may not hold a wildcard; see
+     * {@link com.relaymq.api.topic.TopicAddress}.
+     */
+    record Publish(
+            String topic,
+            byte priority,
+            long timeToLiveMillis,
+            long txnId,
+            Map<String, PropertyValue> properties,
+            byte[] body) implements Command {
+
+        public Publish {
+            properties = Map.copyOf(properties);
+            body = body.clone();
+        }
+
+        @Override
+        public byte[] body() {
+            return body.clone();
+        }
+
+        @Override
+        public byte code() {
+            return CODE_PUBLISH;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof Publish p
+                    && priority == p.priority
+                    && timeToLiveMillis == p.timeToLiveMillis
+                    && txnId == p.txnId
+                    && topic.equals(p.topic)
+                    && properties.equals(p.properties)
+                    && Arrays.equals(body, p.body);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(topic, priority, timeToLiveMillis, txnId, properties,
+                    Arrays.hashCode(body));
+        }
+    }
+
+    /**
+     * Creates a subscription, and with it the queue the subscriber then gets from.
+     *
+     * <p>The answer carries that queue's name, so a subscriber reads a subscription with the same
+     * {@link Get} every other consumer uses. That is the whole of the client-side design: there is
+     * no second delivery path for topics, because a subscription is a queue.
+     *
+     * @param name        the subscriber's own name for it, unique across the broker
+     * @param topicFilter which topics it wants, wildcards allowed
+     * @param selector    which of those messages it wants, or empty for all of them
+     * @param durable     whether it outlives the connection that made it
+     */
+    record Subscribe(String name, String topicFilter, String selector, boolean durable)
+            implements Command {
+
+        /** No selector: every message the filter covers. */
+        public static final String ANY = "";
+
+        public Subscribe {
+            selector = selector == null ? ANY : selector;
+        }
+
+        public Subscribe(String name, String topicFilter, boolean durable) {
+            this(name, topicFilter, ANY, durable);
+        }
+
+        public boolean hasSelector() {
+            return !selector.isEmpty();
+        }
+
+        @Override
+        public byte code() {
+            return CODE_SUBSCRIBE;
+        }
+    }
+
+    /**
+     * Removes a subscription and everything waiting on it.
+     *
+     * <p>JMS's {@code unsubscribe}. A durable subscription accumulates until this arrives, which is
+     * what makes it durable and also what makes forgetting to call this a way to fill a disk.
+     */
+    record Unsubscribe(String name) implements Command {
+        @Override
+        public byte code() {
+            return CODE_UNSUBSCRIBE;
         }
     }
 

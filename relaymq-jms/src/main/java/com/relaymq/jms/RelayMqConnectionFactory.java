@@ -29,7 +29,8 @@ import java.util.Objects;
  *
  * <p>A factory holds no connection of its own and may be shared between threads.
  */
-public final class RelayMqConnectionFactory implements ConnectionFactory, QueueConnectionFactory {
+public final class RelayMqConnectionFactory implements ConnectionFactory, QueueConnectionFactory,
+        jakarta.jms.TopicConnectionFactory {
 
     private final String host;
     private final int port;
@@ -38,8 +39,22 @@ public final class RelayMqConnectionFactory implements ConnectionFactory, QueueC
     private final Credentials credentials;
     private final ClientTlsConfig tls;
 
+    /**
+     * The name this factory's connections give the broker when nobody has chosen one.
+     *
+     * <p>A label for the broker's log, and deliberately <em>not</em> a JMS client identifier. The
+     * two were one field until topics arrived, and that was safe only while nothing depended on the
+     * client identifier: with durable subscriptions it would mean every application using a default
+     * factory composed the same subscription name and silently shared one subscription, taking each
+     * other's messages. So a connection reports no client identifier until one is actually chosen --
+     * which is what the specification says, and what makes the rule about needing one for an
+     * unshared durable subscription do its job.
+     */
+    static final String DEFAULT_CONNECTION_LABEL = "relaymq-jms";
+
     public RelayMqConnectionFactory(String host, int port) {
-        this(host, port, "relaymq-jms", Duration.ofSeconds(30), Credentials.anonymous(), null);
+        this(host, port, DEFAULT_CONNECTION_LABEL, Duration.ofSeconds(30),
+                Credentials.anonymous(), null);
     }
 
     private RelayMqConnectionFactory(String host, int port, String clientId,
@@ -108,6 +123,17 @@ public final class RelayMqConnectionFactory implements ConnectionFactory, QueueC
         return open(credentialsFrom(userName, password));
     }
 
+    @Override
+    public jakarta.jms.TopicConnection createTopicConnection() throws JMSException {
+        return open(credentials);
+    }
+
+    @Override
+    public jakarta.jms.TopicConnection createTopicConnection(String userName, String password)
+            throws JMSException {
+        return open(credentialsFrom(userName, password));
+    }
+
     /**
      * Turns the specification's {@code String} password into credentials.
      *
@@ -136,7 +162,9 @@ public final class RelayMqConnectionFactory implements ConnectionFactory, QueueC
         if (tls != null) {
             config = config.withTls(tls);
         }
-        return new RelayMqConnection(config);
+        // The JMS client identifier only if one was chosen: see DEFAULT_CONNECTION_LABEL.
+        return new RelayMqConnection(config,
+                DEFAULT_CONNECTION_LABEL.equals(clientId) ? null : clientId);
     }
 
     // ----------------------------------------------------------------------------------------

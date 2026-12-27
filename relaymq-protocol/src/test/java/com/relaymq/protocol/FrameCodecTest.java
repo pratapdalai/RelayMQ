@@ -564,4 +564,79 @@ class FrameCodecTest {
         // reseedFrom refuses -- but a replica should not be relying on that to catch a short frame.
         assertThrows(ProtocolException.class, () -> FrameCodec.decodeResponse(buffer));
     }
+    @Test
+    @DisplayName("a publication survives the wire with its properties and body")
+    void publishRoundTrips() {
+        Map<String, PropertyValue> properties = new LinkedHashMap<>();
+        properties.put("region", PropertyValue.of("EU"));
+        properties.put("lines", PropertyValue.of(3));
+        Command.Publish original = new Command.Publish("orders/eu/new", (byte) 7, 60_000L,
+                11L, properties, "payload".getBytes(StandardCharsets.UTF_8));
+
+        Command.Publish decoded = (Command.Publish) roundTrip(original);
+
+        assertEquals(original, decoded);
+        assertEquals("orders/eu/new", decoded.topic());
+        assertEquals((byte) 7, decoded.priority());
+        assertEquals(11L, decoded.txnId());
+        assertEquals(PropertyValue.of(3), decoded.properties().get("lines"),
+                "a property's type crosses a publish frame as it crosses a put frame");
+        assertArrayEquals("payload".getBytes(StandardCharsets.UTF_8), decoded.body());
+    }
+
+    @Test
+    @DisplayName("a subscribe survives the wire, selector and durability and all")
+    void subscribeRoundTrips() {
+        Command.Subscribe durable = new Command.Subscribe("billing", "orders/#",
+                "region = 'EU'", true);
+        assertEquals(durable, roundTrip(durable));
+
+        Command.Subscribe plain = new Command.Subscribe("audit", "orders/+/new", false);
+        Command.Subscribe decoded = (Command.Subscribe) roundTrip(plain);
+        assertEquals(plain, decoded);
+        assertFalse(decoded.durable());
+        assertFalse(decoded.hasSelector(), "no selector must not become an empty one that filters");
+    }
+
+    @Test
+    @DisplayName("an unsubscribe survives the wire")
+    void unsubscribeRoundTrips() {
+        assertEquals(new Command.Unsubscribe("billing"),
+                roundTrip(new Command.Unsubscribe("billing")));
+    }
+
+    @Test
+    @DisplayName("the publication answer carries the number of subscribers it reached")
+    void publishedRoundTrips() {
+        assertEquals(new Response.Published(3), roundTrip(new Response.Published(3)));
+        // Zero is a real answer, not a missing one: a publication nobody is subscribed to is
+        // discarded, and the count is how a publisher finds out.
+        assertEquals(new Response.Published(0), roundTrip(new Response.Published(0)));
+    }
+
+    @Test
+    @DisplayName("the subscribe answer names the queue to get from")
+    void subscribedRoundTrips() {
+        Response.Subscribed decoded = (Response.Subscribed) roundTrip(
+                new Response.Subscribed("billing", "RelayMQ.SUB.billing"));
+
+        assertEquals("billing", decoded.subscription());
+        assertEquals("RelayMQ.SUB.billing", decoded.queue(),
+                "this is what the client gets from, so it has to survive exactly");
+    }
+
+    @Test
+    @DisplayName("a negative delivered count is refused rather than believed")
+    void negativePublishedCountIsRefused() {
+        ByteBuf frame = Unpooled.buffer();
+        frame.writeByte(Response.CODE_PUBLISHED);
+        frame.writeByte(0);
+        frame.writeInt(CORRELATION);
+        frame.writeInt(-1);
+
+        ProtocolException e = assertThrows(ProtocolException.class,
+                () -> FrameCodec.decodeResponse(frame));
+        assertTrue(e.getMessage().contains("negative"), e.getMessage());
+    }
+
 }

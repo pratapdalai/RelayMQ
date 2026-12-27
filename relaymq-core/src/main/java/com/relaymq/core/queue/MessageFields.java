@@ -24,6 +24,14 @@ import java.util.Objects;
  * property the JMS layer also writes. The broker's own flag is the authority -- it is what actually
  * decides whether the message was logged -- and this way a message from a native or AMQP producer
  * answers {@code JMSDeliveryMode = 'PERSISTENT'} too, instead of only one from a JMS producer.
+ *
+ * <h2>A message that has not got an id yet</h2>
+ *
+ * <p>A topic subscription's selector is evaluated when a publication is routed, which is before any
+ * copy of it has been given an id -- and there is no single id to give it, because a publication to
+ * five subscriptions becomes five messages with five ids. So {@link Message#UNASSIGNED_ID} resolves
+ * {@code JMSMessageID} as <em>absent</em>, which makes a comparison on it unknown and selects
+ * nothing, rather than answering with an id that is not any message's.
  */
 public record MessageFields(Message message) implements PropertyResolver {
 
@@ -58,7 +66,11 @@ public record MessageFields(Message message) implements PropertyResolver {
             case EXPIRATION -> PropertyValue.of(message.expiryTime());
             case DELIVERY_MODE -> PropertyValue.of(message.persistent() ? PERSISTENT : NON_PERSISTENT);
             case REDELIVERED -> PropertyValue.of(message.isRedelivered());
-            case MESSAGE_ID -> PropertyValue.of(MESSAGE_ID_PREFIX + message.id());
+            // Absent, not "ID:0": see the class javadoc. Routing a publication asks this of a
+            // message that has no id yet, and an id nothing has is worse than no answer.
+            case MESSAGE_ID -> message.id() == Message.UNASSIGNED_ID
+                    ? null
+                    : PropertyValue.of(MESSAGE_ID_PREFIX + message.id());
             default -> message.properties().get(identifier);
         };
     }

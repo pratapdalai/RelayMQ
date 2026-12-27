@@ -2,11 +2,15 @@ package com.relaymq.core;
 
 import com.relaymq.api.PropertyValue;
 import com.relaymq.api.selector.Selector;
+import com.relaymq.api.topic.TopicAddress;
+import com.relaymq.api.topic.TopicFilter;
 
 import com.relaymq.core.queue.BodyCache;
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.MessageQueue;
+import com.relaymq.core.queue.MessageFields;
 import com.relaymq.core.queue.QueueConfig;
+import com.relaymq.core.topic.Subscription;
 import com.relaymq.core.txn.Transaction;
 import com.relaymq.core.txn.TransactionManager;
 import com.relaymq.core.wal.CorruptLogException;
@@ -313,6 +317,21 @@ public final class QueueManager implements AutoCloseable {
     }
 
     /**
+     * A subscription together with its selector, already compiled.
+     *
+     * <p>The selector is compiled once, when the subscription is created or replayed, because
+     * routing evaluates it on every publication. Compiling per publication would make a broker with
+     * fifty subscriptions parse fifty selectors per message, which is the kind of cost that only
+     * shows up under load.
+     */
+    private record Subscribed(Subscription subscription, Selector selector) {
+
+        static Subscribed of(Subscription subscription) {
+            return new Subscribed(subscription, subscription.parsedSelector());
+        }
+    }
+
+    /**
      * Records appended to the log but not yet applied in memory — writes inside the window where
      * the lock is released for the {@code fsync}. Guarded by {@code lock}, and waited on by anything
      * that cannot tolerate an apply landing after it; see {@link #awaitAppliedLog()}.
@@ -363,6 +382,23 @@ public final class QueueManager implements AutoCloseable {
      * get holds the lock to poll anyway, so there is no contention to relieve.
      */
     private long selectorScans;
+
+    /**
+     * Every subscription this broker routes publications to, by name.
+     *
+     * <p>A linked map, so the order a publication fans out in is the order the subscriptions were
+     * created in -- which is the order the log says, so a replayed fan-out is the fan-out that
+     * happened. Nothing depends on that order for correctness, because each copy goes on a queue of
+     * its own; it matters because a log whose records can be read back in a different order is a log
+     * nobody can check a replica against.
+     */
+    private final Map<String, Subscribed> subscriptions = new LinkedHashMap<>();
+
+    /** How many publications were accepted, and what they turned into. */
+    private long publications;
+    private long publicationCopies;
+    private long publicationsDiscarded;
+
     private String leaderId = "";
 
     /**
@@ -534,6 +570,17 @@ public final class QueueManager implements AutoCloseable {
                 membership = change.membership();
             }
             case LogRecord.QueueDefine define -> applyQueueDefine(define);
+            case LogRecord.SubscriptionCreate create -> applySubscriptionCreate(create);
+            case LogRecord.SubscriptionDelete delete -> {
+                Subscribed removed = subscriptions.remove(delete.name());
+                if (removed != null) {
+                    MessageQueue queue = queues.remove(removed.subscription().queueName());
+                    if (queue != null) {
+                        counters[0] -= queue.depth() + queue.inFlightCount();
+                        queue.clear().forEach(this::unpin);
+                    }
+                }
+            }
             case LogRecord.QueuePurge purge -> {
                 MessageQueue purged = queues.get(purge.queue());
                 if (purged != null) {
@@ -601,6 +648,33 @@ public final class QueueManager implements AutoCloseable {
         }
     }
 
+    /**
+     * Rebuilds a durable subscription, and the queue it is delivered into if nothing else has.
+     *
+     * <p>Replaying a create over one that is already there replaces it, for the same reason a
+     * replayed define reconfigures rather than being ignored: a prune re-states every durable
+     * subscription at the end of the log, so a create routinely arrives after the publications it
+     * routed.
+     *
+     * <p>A filter or a selector this build cannot read is refused rather than skipped. Skipping
+     * would bring the broker back with a subscription that exists, matches nothing and acknowledges
+     * nothing, which is a subscriber silently receiving no messages -- the failure this whole design
+     * is arranged to avoid.
+     */
+    private void applySubscriptionCreate(LogRecord.SubscriptionCreate create) {
+        Subscription subscription = new Subscription(create.name(),
+                TopicFilter.parse(create.topicFilter()), create.selector(), true);
+        subscriptions.put(create.name(), Subscribed.of(subscription));
+        if (!queues.containsKey(subscription.queueName())) {
+            // The define for it was pruned away, or this log never held one. Rebuilt with the
+            // settings a subscription queue is always given, which is the same argument the put path
+            // makes for conjuring a queue it has no define for: losing the settings is recoverable,
+            // losing the messages is not.
+            queues.put(subscription.queueName(),
+                    new MessageQueue(subscriptionQueueConfig(subscription)));
+        }
+    }
+
     private void applyRecovered(WriteAheadLog.Location location, LogRecord record,
                                 long[] counters) {
         long sequence = location.sequence();
@@ -628,6 +702,31 @@ public final class QueueManager implements AutoCloseable {
                 counters[0]++;
                 if (put.messageId() > counters[2]) {
                     counters[2] = put.messageId();
+                }
+            }
+            case LogRecord.Publish publish -> {
+                // Read, not recomputed: the record says which subscriptions got this publication and
+                // under which ids, so replay does not depend on the matcher or the selector engine
+                // still answering the way they did when it was published. See LogRecord.Publish.
+                for (LogRecord.Publish.Fanout entry : publish.fanout()) {
+                    String queueName = Subscription.queueNameOf(entry.subscription());
+                    MessageQueue queue = queues.get(queueName);
+                    if (queue == null) {
+                        // Same argument as a put with no define: rebuild rather than drop a message
+                        // that was acknowledged as persistent. The routing entry may yet arrive -- a
+                        // pruned log re-states it after the publications -- and if it does not, the
+                        // queue is still reachable by name.
+                        queue = new MessageQueue(QueueConfig.persistent(queueName));
+                        queues.put(queueName, queue);
+                    }
+                    // Every copy points at this one record for its body, which is the other half of
+                    // writing the publication once.
+                    queue.enqueue(toMessage(publish, entry).at(location).withoutBody());
+                    putSequence.put(entry.messageId(), sequence);
+                    counters[0]++;
+                    if (entry.messageId() > counters[2]) {
+                        counters[2] = entry.messageId();
+                    }
                 }
             }
             case LogRecord.Ack ack -> {
@@ -672,6 +771,15 @@ public final class QueueManager implements AutoCloseable {
         }
     }
 
+    /** One subscription's copy of a replayed publication. */
+    private static Message toMessage(LogRecord.Publish publish, LogRecord.Publish.Fanout entry) {
+        Message published = new Message(Message.UNASSIGNED_ID, publish.topic(), publish.priority(),
+                true, publish.enqueueTime(), publish.expiryTime(), 0, 0, publish.properties(),
+                publish.body());
+        return published.copyForSubscription(entry.messageId(), entry.subscription(),
+                publish.topic());
+    }
+
     private static Message toMessage(LogRecord.Put put) {
         return new Message(put.messageId(), put.queue(), put.priority(), true, put.enqueueTime(),
                 put.expiryTime(), put.redeliveryCount(), put.abandonedCount(),
@@ -698,6 +806,15 @@ public final class QueueManager implements AutoCloseable {
         synchronized (lock) {
             requireOpen();
             requireLeader("create a queue");
+            if (Subscription.isSubscriptionQueue(config.name())) {
+                // Reserved, because a queue sharing a name with a subscription's backing store would
+                // let whoever defined it acknowledge away a subscriber's messages, or have a
+                // publication land where nobody is subscribed. The subscription path builds these
+                // queues itself and does not come through here.
+                throw new IllegalArgumentException("queue names beginning with '"
+                        + Subscription.QUEUE_PREFIX + "' are reserved for topic subscriptions, so "
+                        + config.name() + " cannot be created; subscribe to the topic instead");
+            }
             if (queues.containsKey(config.name())) {
                 throw new IllegalStateException("queue " + config.name() + " already exists");
             }
@@ -1317,15 +1434,452 @@ public final class QueueManager implements AutoCloseable {
         // those cannot -- a locator that names a different, perfectly valid put. Delivering another
         // message's body under this message's id would be a silent corruption, so it is worth a
         // comparison even with no failing test to show for it.
-        if (!(record instanceof LogRecord.Put put) || put.messageId() != message.id()) {
+        byte[] body;
+        if (record instanceof LogRecord.Put put && put.messageId() == message.id()) {
+            body = put.body();
+        } else if (record instanceof LogRecord.Publish publish && publishedAs(publish, message.id())) {
+            // A subscription's copy, whose body is in the one record the publication was written as
+            // and is shared with every other subscriber's copy. The check is the same check: this
+            // record has to be the one that actually created this message, not merely a valid record
+            // that happens to sit where the locator points.
+            body = publish.body();
+        } else {
             throw new CorruptLogException("the log record at " + message.bodyLocation()
-                    + " is not the put of message " + message.id() + " but " + record);
+                    + " is not the record that stored message " + message.id() + " but " + record);
         }
-        byte[] body = put.body();
         synchronized (lock) {
             bodies.offer(message.id(), body);
         }
         return message.withBody(body);
+    }
+
+
+    // ----------------------------------------------------------------------------------------
+    // Topics and subscriptions
+    // ----------------------------------------------------------------------------------------
+
+    /** What a publication turned into. */
+    public record PublishResult(String topic, List<Long> messageIds) {
+
+        public PublishResult {
+            messageIds = List.copyOf(messageIds);
+        }
+
+        /** How many subscriptions this publication was delivered to. */
+        public int delivered() {
+            return messageIds.size();
+        }
+
+        /** Whether it reached nobody, which is a publication to a topic nobody wants. */
+        public boolean discarded() {
+            return messageIds.isEmpty();
+        }
+    }
+
+    /**
+     * Creates a subscription, giving it the queue it will be delivered into.
+     *
+     * <p>A durable subscription is written to the log and its queue is persistent, so both outlive
+     * this broker. A non-durable one is neither: it exists in memory, its queue holds nothing on
+     * disk, and a restart finds no trace of either -- which is the whole of the difference between
+     * the two, and the reason no second mechanism was needed for it.
+     *
+     * @throws IllegalStateException if a subscription of that name already exists
+     */
+    public void createSubscription(Subscription subscription) throws IOException {
+        Objects.requireNonNull(subscription, "subscription");
+        // Parsed before anything is written. A selector that cannot be read is the subscriber's
+        // mistake and has to be reported as one, not stored and discovered at the first publication.
+        Subscribed entry = Subscribed.of(subscription);
+        synchronized (lock) {
+            requireOpen();
+            requireLeader("create a subscription");
+            if (subscriptions.containsKey(subscription.name())) {
+                throw new IllegalStateException(
+                        "subscription " + subscription.name() + " already exists");
+            }
+            String queueName = subscription.queueName();
+            if (queues.containsKey(queueName)) {
+                // Left over from a durable subscription whose delete did not finish, or from a
+                // replay that found the queue and not the routing entry. Adopted rather than
+                // refused: the messages on it belong to this subscription by name, and a refusal
+                // would leave a queue nobody could reach.
+                LOG.fine(() -> "adopting the existing queue " + queueName + " for subscription "
+                        + subscription.name());
+            } else {
+                QueueConfig config = subscriptionQueueConfig(subscription);
+                MessageQueue queue = new MessageQueue(config);
+                queues.put(queueName, queue);
+                if (config.persistent()) {
+                    log.append(defineRecord(config));
+                }
+            }
+            if (subscription.durable()) {
+                log.append(new LogRecord.SubscriptionCreate(subscription.name(),
+                        subscription.filter().text(), subscription.selector()));
+                log.sync();
+            }
+            subscriptions.put(subscription.name(), entry);
+        }
+    }
+
+    /**
+     * The queue a subscription is delivered into.
+     *
+     * <p>Dead-lettering is off. A subscription's queue is reached only by fan-out, so a message on
+     * it that a subscriber keeps failing at would be moved to a queue the publisher never named and
+     * nobody is watching; and the same publication is on every other subscriber's queue regardless,
+     * so there is no single copy to rescue. The redelivery limits still count, because a poison
+     * message must not block the subscription for ever -- when the limit is reached the copy is
+     * discarded, and the README says so.
+     */
+    private static QueueConfig subscriptionQueueConfig(Subscription subscription) {
+        return new QueueConfig(subscription.queueName(), subscription.durable(),
+                QueueConfig.DEFAULT_MAX_REDELIVERY, QueueConfig.DEFAULT_MAX_ABANDONED,
+                null, QueueConfig.DEFAULT_VISIBILITY_TIMEOUT);
+    }
+
+    /**
+     * Removes a subscription and everything waiting on it.
+     *
+     * <p>This is JMS's {@code unsubscribe}, and it is the only way a durable subscription stops
+     * accumulating. Removing the routing entry without the queue would leave the messages already
+     * delivered to it with no subscriber and no way to reach them, so both go.
+     *
+     * @return false if there was no such subscription
+     */
+    public boolean deleteSubscription(String name) throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            requireLeader("remove a subscription");
+            Subscribed removed = subscriptions.get(name);
+            if (removed == null) {
+                return false;
+            }
+            // Before the records: a copy part-way between its publication record and its apply is a
+            // message this delete would not see, and it would land on a queue that no longer exists.
+            awaitAppliedLog();
+            String queueName = removed.subscription().queueName();
+            MessageQueue queue = queues.remove(queueName);
+            if (queue != null) {
+                counters[0] -= queue.depth() + queue.inFlightCount();
+                queue.clear().forEach(this::unpin);
+            }
+            if (removed.subscription().durable()) {
+                log.append(new LogRecord.SubscriptionDelete(name));
+                log.sync();
+            }
+            subscriptions.remove(name);
+            return true;
+        }
+    }
+
+    /** One subscription, by name. */
+    public Optional<Subscription> subscription(String name) {
+        synchronized (lock) {
+            Subscribed found = subscriptions.get(name);
+            return Optional.ofNullable(found == null ? null : found.subscription());
+        }
+    }
+
+    /** Every subscription, in the order they were created. */
+    public List<Subscription> subscriptions() {
+        synchronized (lock) {
+            List<Subscription> all = new ArrayList<>(subscriptions.size());
+            for (Subscribed entry : subscriptions.values()) {
+                all.add(entry.subscription());
+            }
+            return all;
+        }
+    }
+
+    /** How many publications were accepted, how many copies they made, and how many reached nobody. */
+    public long publications() {
+        synchronized (lock) {
+            return publications;
+        }
+    }
+
+    public long publicationCopies() {
+        synchronized (lock) {
+            return publicationCopies;
+        }
+    }
+
+    public long publicationsDiscarded() {
+        synchronized (lock) {
+            return publicationsDiscarded;
+        }
+    }
+
+    /** Publishes with default options. */
+    public PublishResult publish(String topic, byte[] body) throws IOException {
+        return publish(topic, body, PutOptions.defaults());
+    }
+
+    /**
+     * Publishes a message to a topic, delivering a copy to every subscription that wants it.
+     *
+     * <p>For the subscriptions whose queues are persistent, this returns only once the one record
+     * carrying the publication is on stable storage. Inside a transaction, the record is written now
+     * and the copies stay invisible until {@link #commit}.
+     *
+     * <p>A publication that matches no subscription is <em>discarded</em>, and that is not a
+     * failure: a topic holds nothing, so there is nobody for it to be kept for. It is the rule JMS
+     * states and the one that surprises people, so it is counted -- see
+     * {@link #publicationsDiscarded()} -- rather than merely allowed.
+     *
+     * @return which subscriptions it reached and the message id each copy was given
+     */
+    public PublishResult publish(String topic, byte[] body, PutOptions options) throws IOException {
+        PendingPublish pending = beginPublish(topic, body, options);
+        if (pending.settled()) {
+            return pending.result();
+        }
+        try {
+            log.syncThrough(pending.sequence());
+        } catch (IOException | RuntimeException e) {
+            abortPublish(pending);
+            throw e;
+        }
+        completePublish(pending);
+        return pending.result();
+    }
+
+    /**
+     * Publishes without holding this thread while the record is forced.
+     *
+     * <p>The same split {@link #putAsync} makes, for the same reason: see its javadoc.
+     */
+    public CompletableFuture<PublishResult> publishAsync(String topic, byte[] body,
+                                                         PutOptions options, Executor applyOn)
+            throws IOException {
+        Objects.requireNonNull(applyOn, "applyOn");
+        PendingPublish pending = beginPublish(topic, body, options);
+        if (pending.settled()) {
+            return CompletableFuture.completedFuture(pending.result());
+        }
+        return settleWhenDurable(pending.sequence(), () -> {
+            completePublish(pending);
+            return pending.result();
+        }, failure -> abortPublish(pending), applyOn);
+    }
+
+    /**
+     * A publication that has been logged but not yet applied in memory.
+     *
+     * @param result   what the publisher is owed
+     * @param sequence the record that must be durable before any copy may be delivered
+     * @param copies   the messages to enqueue, each already addressed to its subscription's queue
+     */
+    private record PendingPublish(PublishResult result, long sequence, List<Message> copies) {
+
+        static PendingPublish settled(PublishResult result) {
+            return new PendingPublish(result, -1, null);
+        }
+
+        boolean settled() {
+            return copies == null;
+        }
+    }
+
+    /**
+     * Routes a publication and logs it, without waiting for the disk.
+     *
+     * <h2>Where the selector is applied</h2>
+     *
+     * <p>Here, when the publication is routed -- not when a subscriber gets a message. A copy is
+     * made for a subscription only if that subscription's selector is satisfied, so a message a
+     * subscriber does not want never reaches its queue at all.
+     *
+     * <p>That is the opposite of how a selector works on a queue, where the messages are already
+     * there and a get walks them. It is better here for a reason that matters: a durable subscriber
+     * that is offline for a week with a selector matching one message in a thousand would otherwise
+     * come back to a queue holding the other nine hundred and ninety-nine, which it would then walk
+     * on every get and never take. Filtering at the point of fan-out keeps the subscription's queue
+     * to the messages the subscriber actually asked for, and makes the scan cost that
+     * {@code relaymq_selector_scanned_messages_total} measures a queue's problem rather than a
+     * topic's.
+     */
+    private PendingPublish beginPublish(String topic, byte[] body, PutOptions options)
+            throws IOException {
+        TopicAddress address = TopicAddress.parse(topic);
+        synchronized (lock) {
+            requireOpen();
+            requireLeader("accept a publication");
+            if (options.deliveryKey() != null) {
+                // A claim identifies one stored message, and a publication is none or several. The
+                // AMQP sender that wants one is publishing, and the README's known limits say what
+                // it gets instead: at-least-once without the resend check.
+                throw new IllegalArgumentException("a publication cannot carry a delivery key: it"
+                        + " becomes one message per subscription, so there is no single delivery for"
+                        + " a sender to claim");
+            }
+
+            long now = clock.millis();
+            long expiry = options.timeToLive().isZero() || options.timeToLive().isNegative()
+                    ? Message.NEVER_EXPIRES
+                    : now + options.timeToLive().toMillis();
+
+            // The message as published: a real message with real properties and no id, which is what
+            // every subscription's selector is asked about. It is never enqueued and never logged in
+            // this form.
+            Message published = new Message(Message.UNASSIGNED_ID, topic, options.priority(), true,
+                    now, expiry, 0, 0, options.properties(), body);
+            MessageFields fields = MessageFields.of(published);
+
+            List<Subscription> matched = new ArrayList<>();
+            for (Subscribed entry : subscriptions.values()) {
+                if (entry.subscription().covers(address)
+                        && entry.selector().matches(fields)) {
+                    matched.add(entry.subscription());
+                }
+            }
+            publications++;
+            if (matched.isEmpty()) {
+                publicationsDiscarded++;
+                return PendingPublish.settled(new PublishResult(topic, List.of()));
+            }
+
+            List<LogRecord.Publish.Fanout> fanout = new ArrayList<>();
+            List<Long> ids = new ArrayList<>(matched.size());
+            Map<Subscription, Long> assigned = new LinkedHashMap<>();
+            for (Subscription subscription : matched) {
+                long id = nextMessageId++;
+                assigned.put(subscription, id);
+                ids.add(id);
+                if (queues.get(subscription.queueName()).config().persistent()) {
+                    fanout.add(new LogRecord.Publish.Fanout(subscription.name(), id));
+                }
+            }
+            PublishResult result = new PublishResult(topic, ids);
+            publicationCopies += ids.size();
+
+            // The transaction comes first, before the question of whether anything has to be
+            // written, and in that order for a reason a test found: a publication whose only
+            // subscribers are non-durable has no record to write, and handling that case first sent
+            // the copies straight to their queues -- delivered inside an open transaction, and still
+            // there after a rollback. A transactional write is held by the transaction whether or
+            // not it touches the disk, exactly as a put to a non-persistent queue is.
+            if (options.txnId() != LogRecord.AUTOCOMMIT) {
+                Transaction transaction = transactions.require(options.txnId());
+                WriteAheadLog.Location written = null;
+                if (!fanout.isEmpty()) {
+                    written = log.appendLocating(new LogRecord.Publish(options.txnId(), topic,
+                            options.priority(), now, expiry, options.properties(), body, fanout));
+                    transaction.markLogged();
+                    noteTransactionRecord(transaction.id(), written.sequence());
+                    log.flush();
+                }
+                for (Map.Entry<Subscription, Long> copy : assigned.entrySet()) {
+                    Message message = copyFor(published, copy.getKey(), copy.getValue());
+                    if (written != null
+                            && queues.get(copy.getKey().queueName()).config().persistent()) {
+                        // Pinned from the moment it is logged, as a transactional put is, and for
+                        // the same reason: a commit that found its record missing would commit
+                        // nothing. One record, so every copy pins the same sequence and the horizon
+                        // keeps it until the last of them is gone.
+                        putSequence.put(copy.getValue(), written.sequence());
+                        bodies.offer(copy.getValue(), published.bodyNoCopy());
+                        message = message.at(written).withoutBody();
+                    }
+                    transaction.addPut(message);
+                }
+                return PendingPublish.settled(result);
+            }
+
+            if (fanout.isEmpty()) {
+                // Every matching subscription is non-durable, so there is nothing to write: the
+                // copies go straight on their in-memory queues, under the lock, with nothing to
+                // force. Each carries its own body, because there is no log record for them to read
+                // one back from.
+                for (Map.Entry<Subscription, Long> copy : assigned.entrySet()) {
+                    enqueueCopy(published, copy.getKey(), copy.getValue());
+                }
+                return PendingPublish.settled(result);
+            }
+
+            LogRecord.Publish record = new LogRecord.Publish(options.txnId(), topic,
+                    options.priority(), now, expiry, options.properties(), body, fanout);
+
+            WriteAheadLog.Location written = log.appendLocating(record);
+            List<Message> copies = new ArrayList<>(assigned.size());
+            for (Map.Entry<Subscription, Long> copy : assigned.entrySet()) {
+                Message message = copyFor(published, copy.getKey(), copy.getValue());
+                if (queues.get(copy.getKey().queueName()).config().persistent()) {
+                    putSequence.put(copy.getValue(), written.sequence());
+                    // Offered under this copy's own id: five subscribers to one topic read the body
+                    // back five times otherwise, from the same place, for want of a cache entry.
+                    bodies.offer(copy.getValue(), published.bodyNoCopy());
+                    message = message.at(written).withoutBody();
+                }
+                copies.add(message);
+            }
+            logWritesInFlight++;
+            return new PendingPublish(result, written.sequence(), copies);
+        }
+    }
+
+    /** The copy of a publication that one subscription gets. Holds {@code lock}. */
+    private static Message copyFor(Message published, Subscription subscription, long id) {
+        return published.copyForSubscription(id, subscription.name(), published.queue());
+    }
+
+    /** Enqueues one non-persistent copy directly. Holds {@code lock}. */
+    private void enqueueCopy(Message published, Subscription subscription, long id) {
+        MessageQueue queue = queues.get(subscription.queueName());
+        queue.enqueue(copyFor(published, subscription, id));
+        fireActivity(subscription.queueName());
+    }
+
+    /**
+     * Applies a publication whose record is now on the disk.
+     *
+     * <p>One record, so one durability wait and then every copy at once. A subscriber cannot see a
+     * publication that another subscriber's copy of is not also there, which is the atomicity the
+     * single record buys.
+     */
+    private void completePublish(PendingPublish pending) {
+        synchronized (lock) {
+            try {
+                for (Message copy : pending.copies()) {
+                    MessageQueue queue = queues.get(copy.queue());
+                    if (queue != null) {
+                        queue.enqueue(copy);
+                        fireActivity(copy.queue());
+                    } else {
+                        // The subscription was removed between the record and this apply. Replay
+                        // would see the subscription delete after the publication and end with the
+                        // copy gone, so this ends the same way. deleteSubscription drains the
+                        // in-flight writes first, so no test can reach it; see completePut for the
+                        // same guard and the same argument for keeping it.
+                        unpin(copy.id());
+                    }
+                }
+            } finally {
+                finishLogWrite();
+            }
+        }
+    }
+
+    /** Undoes a publication whose record could not be confirmed. */
+    private void abortPublish(PendingPublish pending) {
+        synchronized (lock) {
+            for (Message copy : pending.copies()) {
+                unpin(copy.id());
+            }
+            finishLogWrite();
+        }
+    }
+
+    /** Whether {@code messageId} is one of the copies this publication was fanned out into. */
+    private static boolean publishedAs(LogRecord.Publish publish, long messageId) {
+        for (LogRecord.Publish.Fanout entry : publish.fanout()) {
+            if (entry.messageId() == messageId) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -2349,6 +2903,18 @@ public final class QueueManager implements AutoCloseable {
             for (MessageQueue queue : queues.values()) {
                 if (queue.config().persistent()) {
                     log.append(defineRecord(queue.config()));
+                    restated = true;
+                }
+            }
+            for (Subscribed entry : subscriptions.values()) {
+                if (entry.subscription().durable()) {
+                    // And the subscriptions, for the same reason as the definitions: the record that
+                    // created one may be in a segment about to be deleted, and a broker that comes
+                    // back with the subscription's queue but not its routing entry is a durable
+                    // subscriber that is still connected, still acknowledging, and receiving nothing
+                    // new ever again.
+                    log.append(new LogRecord.SubscriptionCreate(entry.subscription().name(),
+                            entry.subscription().filter().text(), entry.subscription().selector()));
                     restated = true;
                 }
             }

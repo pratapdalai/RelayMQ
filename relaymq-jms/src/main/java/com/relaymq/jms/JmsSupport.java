@@ -92,6 +92,24 @@ final class JmsSupport {
         return new IllegalStateException(message, CODE_INTERNAL);
     }
 
+    /**
+     * The name of a destination, queue or topic.
+     *
+     * <p>One call rather than two because almost everything a producer does is the same either way:
+     * it validates the destination, compares it with the one it was created for, and names it in an
+     * error. Which of the two it is matters at exactly one point -- whether the send becomes a put
+     * or a publish -- and that is asked with {@code instanceof} where it matters.
+     */
+    static String destinationNameOf(Destination destination) throws JMSException {
+        if (destination == null) {
+            throw new InvalidDestinationException("a destination is required", CODE_BROKER_REFUSED);
+        }
+        if (destination instanceof jakarta.jms.Topic topic) {
+            return topic.getTopicName();
+        }
+        return queueNameOf(destination);
+    }
+
     /** Checks a destination is a queue this provider can use, and returns its name. */
     static String queueNameOf(Destination destination) throws JMSException {
         if (destination == null) {

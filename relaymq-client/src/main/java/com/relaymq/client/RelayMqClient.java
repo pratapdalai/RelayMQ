@@ -1,6 +1,8 @@
 package com.relaymq.client;
 
 import com.relaymq.api.selector.Selector;
+import com.relaymq.api.topic.TopicAddress;
+import com.relaymq.api.topic.TopicFilter;
 
 import com.relaymq.client.internal.ClientChannelHandler;
 import com.relaymq.client.internal.CommandFrameEncoder;
@@ -525,6 +527,107 @@ public final class RelayMqClient implements AutoCloseable {
     static Command.Put toPutCommand(String queue, byte[] body, PutOptions options, long txnId) {
         return new Command.Put(queue, (byte) options.priority(),
                 options.timeToLive().toMillis(), txnId, options.properties(), body);
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Topics
+    // ----------------------------------------------------------------------------------------
+
+    /** Publishes a message to a topic with default options. */
+    public int publish(String topic, String body) {
+        return publish(topic, body.getBytes(StandardCharsets.UTF_8), PutOptions.defaults());
+    }
+
+    /** Publishes a message to a topic with default options. */
+    public int publish(String topic, byte[] body) {
+        return publish(topic, body, PutOptions.defaults());
+    }
+
+    /**
+     * Publishes a message to a topic, for every subscription that wants it.
+     *
+     * <p>Returns only once the broker has the publication on stable storage, where any of the
+     * matching subscriptions is durable.
+     *
+     * <p>The topic is checked here before the frame is sent, so a wildcard or a malformed address is
+     * the caller's own exception rather than a round trip; the broker checks it again regardless.
+     *
+     * @return how many subscriptions it reached, which may be zero
+     */
+    public int publish(String topic, byte[] body, PutOptions options) {
+        TopicAddress.parse(topic);
+        return expect(send(toPublishCommand(topic, body, options, Command.NO_TRANSACTION)),
+                Response.Published.class).delivered();
+    }
+
+    /**
+     * Publishes without waiting for the broker to confirm it.
+     *
+     * <p>The counterpart of {@link #putAsync}, with the same conventions about how a refusal
+     * arrives.
+     */
+    public CompletableFuture<Integer> publishAsync(String topic, byte[] body, PutOptions options) {
+        TopicAddress.parse(topic);
+        return sendAsync(toPublishCommand(topic, body, options, Command.NO_TRANSACTION))
+                .thenApply(response -> expect(response, Response.Published.class).delivered());
+    }
+
+    static Command.Publish toPublishCommand(String topic, byte[] body, PutOptions options,
+                                            long txnId) {
+        return new Command.Publish(topic, (byte) options.priority(),
+                options.timeToLive().toMillis(), txnId, options.properties(), body);
+    }
+
+    /**
+     * Subscribes to a topic, and returns the queue to get from.
+     *
+     * <p>There is no separate receive call for topics, and that is the point: a subscription is a
+     * queue, so whatever this returns is read with {@link #get(String)}, {@link #receive(String,
+     * Duration)}, a selector, a long poll, a transaction -- everything a queue can do.
+     *
+     * <p>Calling this again with the same name and the same filter and selector is harmless and
+     * returns the same queue, which is what lets a client re-subscribe on every reconnection without
+     * first checking. Calling it with the same name and something different is refused.
+     *
+     * @param name        this subscriber's own name for the subscription, unique across the broker
+     * @param topicFilter which topics it wants; {@code +} matches one level and {@code #} the rest
+     * @param selector    which of those messages, or null for all of them
+     * @param durable     whether it keeps accumulating while this client is away
+     * @return the queue the subscription is delivered into
+     */
+    public String subscribe(String name, String topicFilter, String selector, boolean durable) {
+        TopicFilter.parse(topicFilter);
+        if (selector != null && !selector.isBlank()) {
+            Selector.parse(selector);
+        }
+        return expect(send(new Command.Subscribe(name, topicFilter,
+                selector == null ? Command.Subscribe.ANY : selector, durable)),
+                Response.Subscribed.class).queue();
+    }
+
+    /** Subscribes without a selector. */
+    public String subscribe(String name, String topicFilter, boolean durable) {
+        return subscribe(name, topicFilter, null, durable);
+    }
+
+    /**
+     * Subscribes for as long as this connection lasts.
+     *
+     * <p>Non-durable: the subscription and everything on it go when the connection does. The name
+     * still has to be unique across the broker while it exists.
+     */
+    public String subscribe(String name, String topicFilter) {
+        return subscribe(name, topicFilter, null, false);
+    }
+
+    /**
+     * Removes a subscription and every message waiting on it.
+     *
+     * <p>The only thing that stops a durable subscription accumulating. A durable subscription
+     * nobody unsubscribes from is a queue that grows for as long as anybody publishes to its topic.
+     */
+    public void unsubscribe(String name) {
+        expect(send(new Command.Unsubscribe(name)), Response.Ok.class);
     }
 
     // ----------------------------------------------------------------------------------------

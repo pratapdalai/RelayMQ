@@ -100,7 +100,28 @@ public enum ErrorCode {
      * created. Retrying is pointless and the text says where in the selector the trouble is, so the
      * one useful thing a client can do is show it to whoever wrote the selector.
      */
-    INVALID_SELECTOR(16);
+    INVALID_SELECTOR(16),
+
+    /**
+     * A topic address or filter could not be read.
+     *
+     * <p>Its own code, beside {@link #INVALID_SELECTOR}, for the same reason: JMS names the
+     * exception a client should raise, the text says what is wrong with the topic, and retrying
+     * will not help. A wildcard in a publication arrives here too, which is the one case where the
+     * text is doing real work -- it is not obvious to everybody that publishing to a wildcard is
+     * refused rather than fanned out.
+     */
+    INVALID_TOPIC(17),
+
+    /**
+     * A subscription was named that this broker has not got, or one was created twice.
+     *
+     * <p>Separate from {@link #QUEUE_NOT_FOUND} because the thing a client must do about it is
+     * different: a missing queue is usually an administrative gap, while a missing subscription is
+     * usually a subscriber that unsubscribed and then carried on, or two subscribers that chose the
+     * same name.
+     */
+    SUBSCRIPTION_ERROR(18);
 
     private final int wireValue;
 

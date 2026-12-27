@@ -85,6 +85,15 @@ public record Message(
     /** Sentinel {@link #expiryTime} meaning the message is never discarded for age. */
     public static final long NEVER_EXPIRES = 0L;
 
+    /**
+     * The id of a message that has not been given one.
+     *
+     * <p>Only a publication being routed has this: it is a real message with real properties, being
+     * asked which subscriptions want it, before any of the copies it will become has an id. Ids
+     * start at one, so zero is free to mean "not yet".
+     */
+    public static final long UNASSIGNED_ID = 0L;
+
     public static final byte MIN_PRIORITY = 0;
     public static final byte MAX_PRIORITY = 9;
     public static final byte DEFAULT_PRIORITY = 4;
@@ -226,6 +235,34 @@ public record Message(
     public Message withCounts(int redeliveries, int abandonments) {
         return new Message(id, queue, priority, persistent, enqueueTime, expiryTime,
                 redeliveries, abandonments, properties, body, bodyLocation);
+    }
+
+    /**
+     * A copy of this message for one subscription's queue, with its own id.
+     *
+     * <p>A publication becomes one message per matching subscription, and each of those is a message
+     * in its own right: it has its own id, its own queue, and from the moment it exists its own
+     * acknowledgement state and redelivery counts. Two subscribers to the same topic can fail at
+     * "the same" message a different number of times, and each one's count is about its own copy.
+     *
+     * <p>The body is not duplicated on the persistent path. The copy keeps {@code bodyLocation},
+     * which points at the one publication record holding the body, so a publication to five durable
+     * subscriptions writes the body once and the five copies all read it back from there. That is
+     * also why the topic and the subscription are recorded as properties rather than inferred: a
+     * subscriber whose filter holds a wildcard has to be able to tell which topic this message was
+     * actually published to, and its own queue's name does not say.
+     *
+     * @param newId        the copy's own message id
+     * @param subscription the subscription whose queue it goes on
+     * @param topic        the topic it was published to
+     */
+    public Message copyForSubscription(long newId, String subscription, String topic) {
+        Map<String, PropertyValue> annotated = new LinkedHashMap<>(properties);
+        annotated.put("RELAYMQ_Topic", PropertyValue.of(topic));
+        annotated.put("RELAYMQ_Subscription", PropertyValue.of(subscription));
+        return new Message(newId, com.relaymq.core.topic.Subscription.queueNameOf(subscription),
+                priority, persistent, enqueueTime, expiryTime, redeliveryCount, abandonedCount,
+                annotated, body, bodyLocation);
     }
 
     /** This message re-addressed to another queue, as happens when it is dead-lettered. */

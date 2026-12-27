@@ -648,4 +648,185 @@ class AmqpInteropTest {
             assertThrows(JMSException.class, () -> session.createConsumer(queue, "region ="));
         }
     }
+    // -- topics -------------------------------------------------------------------------------
+
+    private static final String TOPIC = "orders/eu/new";
+
+    @Test
+    @DisplayName("Qpid publishes to a topic and Qpid receives it")
+    void topicPublishAndSubscribe() throws Exception {
+        try (Connection connection = factory.createConnection()) {
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            jakarta.jms.Topic topic = session.createTopic(TOPIC);
+            MessageConsumer subscriber = session.createConsumer(topic);
+
+            session.createProducer(topic).send(session.createTextMessage("order-1"));
+
+            TextMessage received = (TextMessage) subscriber.receive(5_000);
+            assertNotNull(received, "somebody else's client has to be able to subscribe at all");
+            assertEquals("order-1", received.getText());
+        }
+    }
+
+    @Test
+    @DisplayName("Qpid's two subscribers each get their own copy")
+    void topicFanOut() throws Exception {
+        try (Connection connection = factory.createConnection()) {
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            jakarta.jms.Topic topic = session.createTopic(TOPIC);
+            MessageConsumer one = session.createConsumer(topic);
+            MessageConsumer two = session.createConsumer(session.createTopic("orders/#"));
+
+            session.createProducer(topic).send(session.createTextMessage("order-1"));
+
+            // The wildcard subscriber is the interesting one: Qpid has no idea this broker has a
+            // topic tree, it just attaches to the address it was given.
+            assertEquals("order-1", ((TextMessage) one.receive(5_000)).getText());
+            assertEquals("order-1", ((TextMessage) two.receive(5_000)).getText());
+        }
+    }
+
+    @Test
+    @DisplayName("Qpid's durable subscriber comes back to what arrived while it was gone")
+    void topicDurableSubscription() throws Exception {
+        try (Connection first = factory.createConnection()) {
+            first.setClientID("qpid-billing");
+            first.start();
+            Session session = first.createSession(Session.AUTO_ACKNOWLEDGE);
+            jakarta.jms.Topic topic = session.createTopic(TOPIC);
+            session.createDurableConsumer(topic, "billing").close();
+            session.createProducer(topic).send(session.createTextMessage("while-away"));
+        }
+
+        try (Connection second = factory.createConnection()) {
+            second.setClientID("qpid-billing");
+            second.start();
+            Session session = second.createSession(Session.AUTO_ACKNOWLEDGE);
+            MessageConsumer back =
+                    session.createDurableConsumer(session.createTopic(TOPIC), "billing");
+
+            TextMessage received = (TextMessage) back.receive(5_000);
+            assertNotNull(received, "a durable subscription has to survive the connection going");
+            assertEquals("while-away", received.getText());
+            back.close();
+            session.unsubscribe("billing");
+        }
+    }
+
+    @Test
+    @DisplayName("Qpid's unsubscribe removes the durable subscription for good")
+    void topicUnsubscribe() throws Exception {
+        try (Connection connection = factory.createConnection()) {
+            connection.setClientID("qpid-billing");
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            jakarta.jms.Topic topic = session.createTopic(TOPIC);
+            session.createDurableConsumer(topic, "billing").close();
+            session.unsubscribe("billing");
+
+            session.createProducer(topic).send(session.createTextMessage("nobody-wants-this"));
+
+            assertTrue(manager.subscriptions().isEmpty(),
+                    "the subscription should be gone: " + manager.subscriptions());
+        }
+    }
+
+    @Test
+    @DisplayName("Qpid's non-durable subscription goes when its consumer does")
+    void topicNonDurableSubscriptionIsCleanedUp() throws Exception {
+        try (Connection connection = factory.createConnection()) {
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            MessageConsumer subscriber = session.createConsumer(session.createTopic(TOPIC));
+            assertEquals(1, manager.subscriptions().size());
+
+            subscriber.close();
+
+            // Left behind, this would be a queue accumulating every publication for ever with
+            // nobody to read it -- a disk filling up one detach at a time.
+            assertTrue(manager.subscriptions().isEmpty(),
+                    "a detached non-durable subscription must not be left behind: "
+                            + manager.subscriptions());
+        }
+    }
+
+    @Test
+    @DisplayName("Qpid's selector on a topic filters before the copy is made")
+    void topicSelector() throws Exception {
+        try (Connection connection = factory.createConnection()) {
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            jakarta.jms.Topic topic = session.createTopic(TOPIC);
+            MessageConsumer big = session.createConsumer(topic, "lines > 10");
+
+            MessageProducer producer = session.createProducer(topic);
+            TextMessage small = session.createTextMessage("small");
+            small.setIntProperty("lines", 3);
+            producer.send(small);
+            TextMessage large = session.createTextMessage("large");
+            large.setIntProperty("lines", 30);
+            producer.send(large);
+
+            assertEquals("large", ((TextMessage) big.receive(5_000)).getText());
+            assertNull(big.receiveNoWait(), "the one it filtered out was never stored for it");
+        }
+    }
+
+    @Test
+    @DisplayName("Qpid publishing to a topic nobody wants is told the send succeeded")
+    void topicWithNoSubscribers() throws Exception {
+        try (Connection connection = factory.createConnection()) {
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+
+            // AMQP has no field for "this reached nobody", and a discarded publication is not a
+            // failure, so the sender gets an accepted. That is the right answer and it is worth a
+            // test: the alternative -- rejecting it -- would make every publisher to a quiet topic
+            // think it was broken.
+            session.createProducer(session.createTopic(TOPIC))
+                    .send(session.createTextMessage("into-the-void"));
+
+            assertEquals(1, manager.publicationsDiscarded());
+        }
+    }
+
+    @Test
+    @DisplayName("Qpid attaching a producer to a wildcard is refused at the attach")
+    void topicWildcardPublicationIsRejected() throws Exception {
+        try (Connection connection = factory.createConnection()) {
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+
+            // Refused when the link is attached, not when the first message is sent. A producer
+            // bound to a wildcard can never publish anything, so saying so at the attach is the
+            // earlier and better answer -- and Qpid surfaces it from createProducer.
+            JMSException e = assertThrows(JMSException.class,
+                    () -> session.createProducer(session.createTopic("orders/#")));
+            assertTrue(e.getMessage().contains("wildcard"), e.getMessage());
+        }
+    }
+
+    @Test
+    @DisplayName("a topic and a queue of the same name are different destinations")
+    void topicsAndQueuesAreSeparateNamespaces() throws Exception {
+        try (Connection connection = factory.createConnection()) {
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            MessageConsumer subscriber = session.createConsumer(session.createTopic(QUEUE));
+            MessageConsumer receiver = session.createConsumer(session.createQueue(QUEUE));
+
+            session.createProducer(session.createQueue(QUEUE))
+                    .send(session.createTextMessage("to-the-queue"));
+            session.createProducer(session.createTopic(QUEUE))
+                    .send(session.createTextMessage("to-the-topic"));
+
+            // Qpid distinguishes them with a terminus capability, which is why the broker can too:
+            // an address prefix convention would have made these the same destination.
+            assertEquals("to-the-queue", ((TextMessage) receiver.receive(5_000)).getText());
+            assertEquals("to-the-topic", ((TextMessage) subscriber.receive(5_000)).getText());
+        }
+    }
+
 }

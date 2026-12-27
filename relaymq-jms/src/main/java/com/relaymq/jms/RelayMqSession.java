@@ -81,7 +81,7 @@ import java.util.List;
  * that restriction; it guards its own state so that concurrent misuse fails cleanly rather than
  * corrupting the acknowledgement bookkeeping.
  */
-final class RelayMqSession implements Session, QueueSession {
+final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSession {
 
     private static final Logger LOG = System.getLogger(RelayMqSession.class.getName());
 
@@ -320,6 +320,13 @@ final class RelayMqSession implements Session, QueueSession {
         } catch (SelectorException e) {
             throw new InvalidSelectorException(e.getMessage());
         }
+        if (destination instanceof Topic topic) {
+            // An unshared, non-durable subscription with a name nobody chose. The specification
+            // gives this consumer no name at all, so one is generated: it exists for as long as the
+            // consumer does and is removed when the consumer closes.
+            return subscribe(topic, "transient", "auto-" + java.util.UUID.randomUUID(),
+                    selector, noLocal, false, false);
+        }
         synchronized (lock) {
             ensureOpen();
             String queue = JmsSupport.queueNameOf(destination);
@@ -343,6 +350,25 @@ final class RelayMqSession implements Session, QueueSession {
     @Override
     public QueueSender createSender(Queue queue) throws JMSException {
         return (QueueSender) createProducer(queue);
+    }
+
+    @Override
+    public jakarta.jms.TopicPublisher createPublisher(Topic topic) throws JMSException {
+        return (jakarta.jms.TopicPublisher) createProducer(topic);
+    }
+
+    @Override
+    public TopicSubscriber createSubscriber(Topic topic) throws JMSException {
+        return createSubscriber(topic, null, false);
+    }
+
+    @Override
+    public TopicSubscriber createSubscriber(Topic topic, String selector, boolean noLocal)
+            throws JMSException {
+        // Non-durable and unshared, which is what the pre-2.0 API means by a subscriber. Named, so
+        // the broker has a key for it; the name is this provider's and goes when the consumer does.
+        return (TopicSubscriber) subscribe(topic, "transient",
+                "auto-" + java.util.UUID.randomUUID(), selector, noLocal, false, false);
     }
 
     void forget(RelayMqMessageProducer producer) {
@@ -481,9 +507,9 @@ final class RelayMqSession implements Session, QueueSession {
     // ----------------------------------------------------------------------------------------
 
     private static final String NO_TOPICS =
-            "this broker stores point-to-point queues only; there is no topic store, no "
-                    + "subscription state and no fan-out, so a topic cannot be emulated without "
-                    + "losing the delivery guarantees the API promises";
+            "topics themselves are supported, but a temporary one would have to be created and "
+                    + "destroyed with the connection, and the broker has no destination whose life "
+                    + "is tied to a connection; subscribe to a topic of your own naming instead";
 
     @Override
     public MapMessage createMapMessage() throws JMSException {
@@ -514,52 +540,190 @@ final class RelayMqSession implements Session, QueueSession {
 
     @Override
     public Topic createTopic(String topicName) throws JMSException {
-        throw JmsSupport.unsupported("topics", NO_TOPICS);
+        ensureOpen();
+        return new RelayMqTopic(topicName);
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Topic subscriptions
+    // ----------------------------------------------------------------------------------------
+
+    /**
+     * The character this provider joins the parts of a subscription name with.
+     *
+     * <p>The broker knows a subscription by one name, and JMS knows one by a pair -- the client
+     * identifier and the subscriber's name -- plus whether it is durable and whether it is shared,
+     * which are different subscriptions even under the same name. This provider composes the four
+     * into one, and refuses a client id or a name containing the separator so that two different
+     * pairs cannot compose to the same string. Refusing one character is a smaller price than a
+     * subscriber silently sharing another's messages.
+     */
+    private static final String PART = "|";
+
+    private String subscriptionName(String kind, String name) throws JMSException {
+        if (name == null || name.isBlank()) {
+            throw new jakarta.jms.InvalidDestinationException(
+                    "a subscription name is required", JmsSupport.CODE_BROKER_REFUSED);
+        }
+        String clientId = connection.getClientID() == null ? "" : connection.getClientID();
+        if (name.contains(PART) || clientId.contains(PART)) {
+            throw JmsSupport.unsupported("a subscription name or client id containing '" + PART + "'",
+                    "this provider joins the client id and the subscription name with it, and a "
+                            + "name holding one could compose to another subscriber's subscription");
+        }
+        return kind + PART + clientId + PART + name;
+    }
+
+    /**
+     * Subscribes and returns a consumer reading the subscription's queue.
+     *
+     * @param kind     distinguishes the four kinds of subscription, which are four subscriptions
+     * @param shared   whether a second consumer may read it at the same time
+     */
+    private MessageConsumer subscribe(Topic topic, String kind, String name, String selector,
+                                      boolean noLocal, boolean durable, boolean shared)
+            throws JMSException {
+        if (noLocal) {
+            throw JmsSupport.unsupported("noLocal",
+                    "the broker does not record which connection published a message, so it cannot "
+                            + "leave that connection's own publications out");
+        }
+        if (durable && (connection.getClientID() == null || connection.getClientID().isBlank())
+                && !shared) {
+            // The specification's rule, and it has teeth: an unshared durable subscription is
+            // identified by the client id and the name together, so without a client id two
+            // applications using the same name would be one subscription and would take each
+            // other's messages.
+            throw new jakarta.jms.IllegalStateException(
+                    "an unshared durable subscription needs a client identifier; set one on the "
+                            + "connection before creating the subscriber, or use "
+                            + "createSharedDurableConsumer", JmsSupport.CODE_BROKER_REFUSED);
+        }
+        try {
+            Selector.parse(selector);
+        } catch (SelectorException e) {
+            throw new InvalidSelectorException(e.getMessage());
+        }
+        String composed = subscriptionName(kind, name);
+        String filter = topic == null ? null : topic.getTopicName();
+        if (filter == null) {
+            throw new jakarta.jms.InvalidDestinationException(
+                    "a topic is required", JmsSupport.CODE_BROKER_REFUSED);
+        }
+        synchronized (lock) {
+            ensureOpen();
+            if (!shared) {
+                connection.claimUnshared(composed);
+            }
+            String queue;
+            try {
+                queue = JmsSupport.translating(
+                        () -> client().subscribe(composed, filter, selector, durable));
+            } catch (JMSException | RuntimeException e) {
+                if (!shared) {
+                    connection.releaseUnshared(composed);
+                }
+                throw e;
+            }
+            if (shared) {
+                connection.joinShared(composed);
+            }
+            RelayMqMessageConsumer consumer = new RelayMqMessageConsumer(this, topic, queue,
+                    selector, composed, durable, shared ? null : composed);
+            consumers.add(consumer);
+            return consumer;
+        }
     }
 
     @Override
     public TopicSubscriber createDurableSubscriber(Topic topic, String name) throws JMSException {
-        throw JmsSupport.unsupported("durable subscriptions", NO_TOPICS);
+        return createDurableSubscriber(topic, name, null, false);
     }
 
     @Override
     public TopicSubscriber createDurableSubscriber(
             Topic topic, String name, String selector, boolean noLocal) throws JMSException {
-        throw JmsSupport.unsupported("durable subscriptions", NO_TOPICS);
-    }
-
-    @Override
-    public MessageConsumer createSharedConsumer(Topic topic, String name) throws JMSException {
-        throw JmsSupport.unsupported("shared subscriptions", NO_TOPICS);
-    }
-
-    @Override
-    public MessageConsumer createSharedConsumer(Topic topic, String name, String selector)
-            throws JMSException {
-        throw JmsSupport.unsupported("shared subscriptions", NO_TOPICS);
+        return (TopicSubscriber) subscribe(topic, "durable", name, selector, noLocal, true, false);
     }
 
     @Override
     public MessageConsumer createDurableConsumer(Topic topic, String name) throws JMSException {
-        throw JmsSupport.unsupported("durable subscriptions", NO_TOPICS);
+        return createDurableConsumer(topic, name, null, false);
     }
 
     @Override
     public MessageConsumer createDurableConsumer(
             Topic topic, String name, String selector, boolean noLocal) throws JMSException {
-        throw JmsSupport.unsupported("durable subscriptions", NO_TOPICS);
+        // The same subscription createDurableSubscriber makes, under the same composed name, which
+        // is what the specification requires: the two calls differ in what they return, not in what
+        // they create.
+        return subscribe(topic, "durable", name, selector, noLocal, true, false);
     }
 
     @Override
     public MessageConsumer createSharedDurableConsumer(Topic topic, String name)
             throws JMSException {
-        throw JmsSupport.unsupported("shared durable subscriptions", NO_TOPICS);
+        return createSharedDurableConsumer(topic, name, null);
     }
 
     @Override
     public MessageConsumer createSharedDurableConsumer(Topic topic, String name, String selector)
             throws JMSException {
-        throw JmsSupport.unsupported("shared durable subscriptions", NO_TOPICS);
+        return subscribe(topic, "shared-durable", name, selector, false, true, true);
+    }
+
+    @Override
+    public MessageConsumer createSharedConsumer(Topic topic, String name) throws JMSException {
+        return createSharedConsumer(topic, name, null);
+    }
+
+    @Override
+    public MessageConsumer createSharedConsumer(Topic topic, String name, String selector)
+            throws JMSException {
+        return subscribe(topic, "shared", name, selector, false, false, true);
+    }
+
+    /**
+     * Removes a durable subscription.
+     *
+     * <p>Refused while a consumer of this connection is reading it, which is the specification's
+     * rule and a sensible one: unsubscribing deletes every message waiting on the subscription, and
+     * doing that under a consumer that is mid-receive would be a delivery that fails for a reason
+     * the application caused and cannot see.
+     */
+    @Override
+    public void unsubscribe(String name) throws JMSException {
+        ensureOpen();
+        String composed = subscriptionName("durable", name);
+        String shared = subscriptionName("shared-durable", name);
+        synchronized (lock) {
+            for (RelayMqMessageConsumer consumer : consumers) {
+                String reading = consumer.subscriptionName();
+                if (composed.equals(reading) || shared.equals(reading)) {
+                    throw new jakarta.jms.IllegalStateException(
+                            "the subscription " + name + " still has a consumer on this session;"
+                                    + " close it before unsubscribing",
+                            JmsSupport.CODE_BROKER_REFUSED);
+                }
+            }
+        }
+        // Either kind, whichever exists. A subscriber does not have to remember which call made its
+        // durable subscription in order to be allowed to remove it.
+        JMSException firstFailure = null;
+        boolean removed = false;
+        for (String candidate : new String[] {composed, shared}) {
+            try {
+                JmsSupport.translating(() -> client().unsubscribe(candidate));
+                removed = true;
+            } catch (JMSException e) {
+                if (firstFailure == null) {
+                    firstFailure = e;
+                }
+            }
+        }
+        if (!removed) {
+            throw firstFailure;
+        }
     }
 
     @Override
@@ -588,10 +752,6 @@ final class RelayMqSession implements Session, QueueSession {
         throw JmsSupport.unsupported("temporary topics", NO_TOPICS);
     }
 
-    @Override
-    public void unsubscribe(String name) throws JMSException {
-        throw JmsSupport.unsupported("durable subscriptions", NO_TOPICS);
-    }
 
     @Override
     public MessageListener getMessageListener() throws JMSException {

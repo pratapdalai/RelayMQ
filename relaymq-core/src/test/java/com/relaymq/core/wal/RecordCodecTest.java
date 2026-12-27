@@ -311,4 +311,124 @@ class RecordCodecTest {
                 () -> RecordCodec.decode(encoded, 0, encoded.length));
     }
 
+    @Test
+    @DisplayName("a publication survives encoding with its fan-out intact")
+    void roundTripsPublish() throws IOException {
+        Map<String, PropertyValue> props = new LinkedHashMap<>();
+        props.put("region", PropertyValue.of("EU"));
+        props.put("lines", PropertyValue.of(3));
+        LogRecord.Publish original = new LogRecord.Publish(0L, "orders/eu/new", (byte) 7,
+                1_700_000_000_000L, 1_700_000_060_000L, props,
+                "payload".getBytes(StandardCharsets.UTF_8),
+                List.of(new LogRecord.Publish.Fanout("billing", 11L),
+                        new LogRecord.Publish.Fanout("audit", 12L)));
+
+        LogRecord.Publish decoded = (LogRecord.Publish) roundTrip(original);
+
+        assertEquals("orders/eu/new", decoded.topic());
+        assertEquals((byte) 7, decoded.priority());
+        assertEquals(1_700_000_000_000L, decoded.enqueueTime());
+        assertEquals(1_700_000_060_000L, decoded.expiryTime());
+        assertEquals(props, decoded.properties());
+        assertArrayEquals("payload".getBytes(StandardCharsets.UTF_8), decoded.body());
+        // The fan-out is the part that must come back in order and complete: it is what replay
+        // reads instead of recomputing which subscriptions matched.
+        assertEquals(List.of(new LogRecord.Publish.Fanout("billing", 11L),
+                new LogRecord.Publish.Fanout("audit", 12L)), decoded.fanout());
+    }
+
+    @Test
+    @DisplayName("a transactional publication keeps its transaction id")
+    void roundTripsTransactionalPublish() throws IOException {
+        LogRecord.Publish decoded = (LogRecord.Publish) roundTrip(new LogRecord.Publish(99L,
+                "orders", (byte) 4, 1L, 0L, Map.of(), new byte[0],
+                List.of(new LogRecord.Publish.Fanout("billing", 1L))));
+
+        assertEquals(99L, decoded.txnId());
+        assertEquals(0, decoded.body().length, "a publication with no body is still a publication");
+    }
+
+    @Test
+    @DisplayName("a publication with a thousand subscribers round-trips")
+    void roundTripsWideFanOut() throws IOException {
+        List<LogRecord.Publish.Fanout> wide = new java.util.ArrayList<>();
+        for (int i = 0; i < 1000; i++) {
+            wide.add(new LogRecord.Publish.Fanout("sub-" + i, 1000L + i));
+        }
+        LogRecord.Publish decoded = (LogRecord.Publish) roundTrip(new LogRecord.Publish(0L,
+                "orders", (byte) 4, 1L, 0L, Map.of(), "b".getBytes(StandardCharsets.UTF_8), wide));
+
+        assertEquals(1000, decoded.fanout().size());
+        assertEquals(wide, decoded.fanout());
+    }
+
+    @Test
+    @DisplayName("a publication claiming no subscribers is corruption, not an empty delivery")
+    void emptyFanOutIsCorruption() throws IOException {
+        // A publication nobody is subscribed to is never written, so a record saying it reached
+        // nobody is damage. Built by hand, because the record itself refuses to be constructed
+        // that way -- which is the other half of the same rule.
+        assertThrows(IllegalArgumentException.class, () -> new LogRecord.Publish(0L, "orders",
+                (byte) 4, 1L, 0L, Map.of(), new byte[0], List.of()));
+
+        byte[] encoded = RecordCodec.encode(new LogRecord.Publish(0L, "orders", (byte) 4, 1L, 0L,
+                Map.of(), new byte[0], List.of(new LogRecord.Publish.Fanout("billing", 1L))));
+        // The count is the last four bytes before the entries; zero it.
+        int countAt = encoded.length - (1 + 1 + "billing".length() + 8) - 4;
+        for (int i = 0; i < 4; i++) {
+            encoded[countAt + i] = 0;
+        }
+        CorruptLogException e = assertThrows(CorruptLogException.class,
+                () -> RecordCodec.decode(encoded, 0, encoded.length));
+        assertTrue(e.getMessage().contains("at least one"), e.getMessage());
+    }
+
+    @Test
+    @DisplayName("a fan-out count larger than the bytes that follow is refused before it is allocated")
+    void impossibleFanOutCountIsRefused() {
+        byte[] encoded = RecordCodec.encode(new LogRecord.Publish(0L, "orders", (byte) 4, 1L, 0L,
+                Map.of(), new byte[0], List.of(new LogRecord.Publish.Fanout("billing", 1L))));
+        int countAt = encoded.length - (1 + 1 + "billing".length() + 8) - 4;
+        encoded[countAt] = 0x7F;
+        encoded[countAt + 1] = (byte) 0xFF;
+        encoded[countAt + 2] = (byte) 0xFF;
+        encoded[countAt + 3] = (byte) 0xFF;
+
+        // Without the check this is a two-billion-entry ArrayList from four corrupt bytes, which is
+        // an OutOfMemoryError in place of a corruption report.
+        CorruptLogException e = assertThrows(CorruptLogException.class,
+                () -> RecordCodec.decode(encoded, 0, encoded.length));
+        assertTrue(e.getMessage().contains("cannot fit"), e.getMessage());
+    }
+
+    @Test
+    @DisplayName("a subscription round-trips, selector and all")
+    void roundTripsSubscriptionCreate() throws IOException {
+        LogRecord.SubscriptionCreate decoded = (LogRecord.SubscriptionCreate) roundTrip(
+                new LogRecord.SubscriptionCreate("billing", "orders/#", "region = 'EU'"));
+
+        assertEquals("billing", decoded.name());
+        assertEquals("orders/#", decoded.topicFilter());
+        assertEquals("region = 'EU'", decoded.selector());
+    }
+
+    @Test
+    @DisplayName("a subscription with no selector round-trips as no selector")
+    void roundTripsSubscriptionWithoutSelector() throws IOException {
+        LogRecord.SubscriptionCreate decoded = (LogRecord.SubscriptionCreate) roundTrip(
+                new LogRecord.SubscriptionCreate("billing", "orders/eu", ""));
+
+        assertEquals("", decoded.selector());
+    }
+
+    @Test
+    @DisplayName("a subscription delete round-trips")
+    void roundTripsSubscriptionDelete() throws IOException {
+        LogRecord.SubscriptionDelete decoded = (LogRecord.SubscriptionDelete) roundTrip(
+                new LogRecord.SubscriptionDelete("billing"));
+
+        assertEquals("billing", decoded.name());
+        assertEquals(LogRecord.AUTOCOMMIT, decoded.txnId());
+    }
+
 }

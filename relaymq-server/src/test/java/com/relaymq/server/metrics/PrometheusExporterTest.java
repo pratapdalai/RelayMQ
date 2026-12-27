@@ -7,6 +7,8 @@ import com.relaymq.api.selector.Selector;
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
+import com.relaymq.core.topic.Subscription;
+import com.relaymq.api.topic.TopicFilter;
 import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.server.BrokerMetrics;
 import com.relaymq.server.replication.ReplicationService;
@@ -230,6 +232,73 @@ class PrometheusExporterTest {
         assertEquals("5", valueOf(exporter.render(), "relaymq_selector_scanned_messages_total"));
         assertTrue(exporter.render().contains("# TYPE relaymq_selector_scanned_messages_total counter"),
                 "it is a total the scraper divides, not a rate computed here");
+    }
+
+    @Test
+    @DisplayName("the subscription gauge counts what is routing, durable or not")
+    void subscriptionsAreCounted() throws IOException {
+        assertEquals("0", valueOf(exporter.render(), "relaymq_subscriptions"),
+                "a broker nobody has subscribed to");
+
+        manager.createSubscription(new Subscription("kept", TopicFilter.parse("orders/#"), "", true));
+        manager.createSubscription(
+                new Subscription("fleeting", TopicFilter.parse("orders/eu/+"), "", false));
+
+        assertEquals("2", valueOf(exporter.render(), "relaymq_subscriptions"),
+                "a non-durable subscription routes publications too, so it counts");
+        assertTrue(exporter.render().contains("# TYPE relaymq_subscriptions gauge"),
+                "how many exist now, not how many have ever existed");
+
+        manager.deleteSubscription("fleeting");
+
+        assertEquals("1", valueOf(exporter.render(), "relaymq_subscriptions"),
+                "a gauge goes down, which is what makes it the wrong shape for the three below");
+    }
+
+    @Test
+    @DisplayName("publications and the copies they fan out into are counted apart")
+    void fanOutIsCounted() throws IOException {
+        manager.createSubscription(new Subscription("eu", TopicFilter.parse("orders/eu/#"), "", true));
+        manager.createSubscription(new Subscription("all", TopicFilter.parse("#"), "", true));
+
+        manager.publish("orders/eu/new", bytes("one"));
+
+        // The pair is the point: one publication, two copies. Neither number alone says how wide the
+        // fan-out is, and the width is what decides whether a topic is cheap.
+        assertEquals("1", valueOf(exporter.render(), "relaymq_publications_total"));
+        assertEquals("2", valueOf(exporter.render(), "relaymq_publication_copies_total"));
+
+        manager.publish("orders/us/new", bytes("two"));
+
+        assertEquals("2", valueOf(exporter.render(), "relaymq_publications_total"));
+        assertEquals("3", valueOf(exporter.render(), "relaymq_publication_copies_total"),
+                "only the catch-all matched the second one");
+
+        String scrape = exporter.render();
+        assertTrue(scrape.contains("# TYPE relaymq_publications_total counter"));
+        assertTrue(scrape.contains("# TYPE relaymq_publication_copies_total counter"));
+    }
+
+    @Test
+    @DisplayName("a publication nobody wanted is counted as discarded, not as delivered")
+    void discardedPublicationsAreCounted() throws IOException {
+        manager.createSubscription(new Subscription("eu", TopicFilter.parse("orders/eu/#"), "", true));
+
+        manager.publish("shipping/eu/late", bytes("nobody asked"));
+
+        // This is the counter that answers "is anything listening?", which no queue metric can: a
+        // topic with no subscribers has no depth to be zero, because it has no queue at all.
+        assertEquals("1", valueOf(exporter.render(), "relaymq_publications_discarded_total"));
+        assertEquals("1", valueOf(exporter.render(), "relaymq_publications_total"),
+                "it was still a publication the broker accepted");
+        assertEquals("0", valueOf(exporter.render(), "relaymq_publication_copies_total"),
+                "and it produced nothing, which is why it wrote no bytes");
+
+        manager.publish("orders/eu/new", bytes("somebody asked"));
+
+        assertEquals("1", valueOf(exporter.render(), "relaymq_publications_discarded_total"),
+                "a delivered publication must not advance it");
+        assertTrue(exporter.render().contains("# TYPE relaymq_publications_discarded_total counter"));
     }
 
     @Test

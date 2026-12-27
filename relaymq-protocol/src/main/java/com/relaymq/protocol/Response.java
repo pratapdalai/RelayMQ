@@ -39,6 +39,8 @@ public sealed interface Response {
     byte CODE_LOG_MISMATCH = (byte) 0x91;
     byte CODE_MEMBERSHIP = (byte) 0x92;
     byte CODE_RESEED = (byte) 0x93;
+    byte CODE_PUBLISHED = (byte) 0x94;
+    byte CODE_SUBSCRIBED = (byte) 0x95;
 
     byte code();
 
@@ -55,6 +57,35 @@ public sealed interface Response {
         @Override
         public byte code() {
             return CODE_OK;
+        }
+    }
+
+    /**
+     * The publication was accepted, and how many subscriptions it reached.
+     *
+     * <p>The count is the answer, and zero is a legitimate one: a topic holds nothing, so a
+     * publication nobody is subscribed to is discarded rather than kept or refused. Reporting the
+     * number is what lets a publisher tell "delivered to three subscribers" from "delivered to
+     * none", which is otherwise invisible and is the first thing anybody asks about a topic.
+     */
+    record Published(int delivered) implements Response {
+        @Override
+        public byte code() {
+            return CODE_PUBLISHED;
+        }
+    }
+
+    /**
+     * The subscription exists, and this is the queue to get from.
+     *
+     * <p>Naming the queue is what keeps the client side small: a subscriber reads its subscription
+     * with the ordinary {@link Command.Get}, selector and long poll and all, because a subscription
+     * is a queue.
+     */
+    record Subscribed(String subscription, String queue) implements Response {
+        @Override
+        public byte code() {
+            return CODE_SUBSCRIBED;
         }
     }
 

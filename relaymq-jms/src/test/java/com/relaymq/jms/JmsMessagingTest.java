@@ -373,12 +373,14 @@ class JmsMessagingTest extends JmsTestBase {
         try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
             Queue queue = session.createQueue("anything");
 
-            assertRefused(() -> session.createTopic("events"), "topic");
             assertRefused(() -> session.createBrowser(queue), "leasing");
             assertRefused(session::createObjectMessage, "deserialisation");
             assertRefused(session::createMapMessage, "BytesMessage");
             assertRefused(session::createTemporaryQueue, "connection");
-            assertRefused(() -> session.createDurableConsumer(null, "sub"), "topic");
+            // Topics, durable subscriptions and temporary queues used to be on this list. The
+            // first two are supported now; a temporary topic still is not, and for the reason a
+            // temporary queue is not rather than for anything to do with topics.
+            assertRefused(session::createTemporaryTopic, "connection");
             assertRefused(() -> session.createProducer(queue).setDeliveryDelay(1_000), "scheduled");
 
             assertThrows(jakarta.jms.JMSRuntimeException.class, factory::createContext);

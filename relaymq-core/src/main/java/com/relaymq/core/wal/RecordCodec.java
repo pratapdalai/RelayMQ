@@ -41,6 +41,9 @@ public final class RecordCodec {
     static final byte TYPE_EPOCH_BEGIN = 9;
     static final byte TYPE_DELIVERY_SETTLED = 10;
     static final byte TYPE_MEMBERSHIP = 11;
+    static final byte TYPE_PUBLISH = 12;
+    static final byte TYPE_SUBSCRIPTION_CREATE = 13;
+    static final byte TYPE_SUBSCRIPTION_DELETE = 14;
 
     private RecordCodec() {
     }
@@ -119,6 +122,32 @@ public final class RecordCodec {
                     writeMembers(out, r.membership().current());
                     writeMembers(out, r.membership().previous());
                 }
+                case LogRecord.Publish r -> {
+                    out.writeByte(TYPE_PUBLISH);
+                    out.writeLong(r.txnId());
+                    writeString(out, r.topic());
+                    out.writeByte(r.priority());
+                    out.writeLong(r.enqueueTime());
+                    out.writeLong(r.expiryTime());
+                    writeProperties(out, r.properties());
+                    out.writeInt(r.body().length);
+                    out.write(r.body());
+                    out.writeInt(r.fanout().size());
+                    for (LogRecord.Publish.Fanout entry : r.fanout()) {
+                        writeString(out, entry.subscription());
+                        out.writeLong(entry.messageId());
+                    }
+                }
+                case LogRecord.SubscriptionCreate r -> {
+                    out.writeByte(TYPE_SUBSCRIPTION_CREATE);
+                    writeString(out, r.name());
+                    writeString(out, r.topicFilter());
+                    writeString(out, r.selector());
+                }
+                case LogRecord.SubscriptionDelete r -> {
+                    out.writeByte(TYPE_SUBSCRIPTION_DELETE);
+                    writeString(out, r.name());
+                }
             }
         } catch (IOException e) {
             throw new UncheckedIOException("encoding a record to a byte array cannot fail", e);
@@ -161,6 +190,10 @@ public final class RecordCodec {
                 List<Membership.Member> previous = readMembers(in);
                 yield new LogRecord.MembershipChange(new Membership(current, previous));
             }
+            case TYPE_PUBLISH -> decodePublish(in);
+            case TYPE_SUBSCRIPTION_CREATE -> new LogRecord.SubscriptionCreate(
+                    readString(in), readString(in), readString(in));
+            case TYPE_SUBSCRIPTION_DELETE -> new LogRecord.SubscriptionDelete(readString(in));
             default -> throw new CorruptLogException("unknown record type " + type);
         };
     }
@@ -185,6 +218,45 @@ public final class RecordCodec {
         DeliveryKey deliveryKey = readDeliveryKey(in);
         return new LogRecord.Put(txnId, messageId, queue, priority, enqueueTime, expiryTime,
                 redeliveryCount, props, body, deliveryKey, readTrailingInt(in, 0));
+    }
+
+    private static LogRecord.Publish decodePublish(DataInputStream in) throws IOException {
+        long txnId = in.readLong();
+        String topic = readString(in);
+        byte priority = in.readByte();
+        long enqueueTime = in.readLong();
+        long expiryTime = in.readLong();
+        Map<String, PropertyValue> props = readProperties(in);
+        int bodyLength = in.readInt();
+        if (bodyLength < 0) {
+            throw new CorruptLogException("negative body length " + bodyLength);
+        }
+        byte[] body = in.readNBytes(bodyLength);
+        if (body.length != bodyLength) {
+            throw new CorruptLogException("truncated body: wanted " + bodyLength
+                    + " got " + body.length);
+        }
+        int entries = in.readInt();
+        if (entries <= 0) {
+            // Zero is as wrong as negative here: a publication with no subscriptions is never
+            // written, so a record claiming none is damage rather than an empty delivery.
+            throw new CorruptLogException("a publish record claims " + entries
+                    + " subscriptions, and every one that is written has at least one");
+        }
+        // Each entry costs at least five bytes -- a one byte length, one character of name, and
+        // eight for the id -- so a count that could not fit in what is left is a corrupt length
+        // rather than an allocation to attempt.
+        if (entries > in.available() / 5 + 1) {
+            throw new CorruptLogException("a publish record claims " + entries
+                    + " subscriptions, which cannot fit in the " + in.available()
+                    + " byte(s) that follow");
+        }
+        List<LogRecord.Publish.Fanout> fanout = new ArrayList<>(entries);
+        for (int i = 0; i < entries; i++) {
+            fanout.add(new LogRecord.Publish.Fanout(readString(in), in.readLong()));
+        }
+        return new LogRecord.Publish(txnId, topic, priority, enqueueTime, expiryTime, props, body,
+                fanout);
     }
 
     /**
