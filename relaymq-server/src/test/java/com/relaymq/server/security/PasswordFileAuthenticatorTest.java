@@ -50,6 +50,40 @@ class PasswordFileAuthenticatorTest {
     }
 
     @Test
+    @DisplayName("every successful reload advances the generation")
+    void aReloadAdvancesTheGeneration() throws Exception {
+        Path file = userFile(entry("alice", "alice-password", "producer") + "\n");
+        PasswordFileAuthenticator authenticator = PasswordFileAuthenticator.load(file);
+        long before = authenticator.generation();
+
+        Files.writeString(file, entry("alice", "a-new-password", "producer") + "\n");
+        assertEquals(1, authenticator.reload());
+
+        // Anything that remembers the result of an authentication watches this number to find out
+        // whether what it remembers is still true. A reload that did not advance it would leave a
+        // revoked password working until some cache happened to expire -- and it would do so
+        // through the very command an operator runs to take that password away.
+        assertTrue(authenticator.generation() > before,
+                "generation stayed at " + authenticator.generation());
+    }
+
+    @Test
+    @DisplayName("a reload that fails leaves the generation alone")
+    void aFailedReloadDoesNotAdvanceTheGeneration() throws Exception {
+        Path file = userFile(entry("alice", "alice-password", "producer") + "\n");
+        PasswordFileAuthenticator authenticator = PasswordFileAuthenticator.load(file);
+        long before = authenticator.generation();
+
+        Files.writeString(file, "this is not a user file\n");
+        assertThrows(IOException.class, authenticator::reload);
+
+        // The table that was in force still is, so everything remembered about it is still true.
+        // Advancing here would discard every remembered verification on every broken edit of the
+        // file, which is the moment an operator least wants to be locked out of their own console.
+        assertEquals(before, authenticator.generation());
+    }
+
+    @Test
     @DisplayName("an unknown user and a wrong password are refused identically")
     void refusalsAreIndistinguishable() throws Exception {
         PasswordFileAuthenticator authenticator = PasswordFileAuthenticator.load(

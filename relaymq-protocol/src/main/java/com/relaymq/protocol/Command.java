@@ -40,6 +40,7 @@ public sealed interface Command {
     byte CODE_PUBLISH = 0x17;
     byte CODE_SUBSCRIBE = 0x18;
     byte CODE_UNSUBSCRIBE = 0x19;
+    byte CODE_SUBSCRIPTION_STATS = 0x1A;
 
     /** Transaction id meaning "not part of a transaction", matching the log's convention. */
     long NO_TRANSACTION = 0L;
@@ -255,6 +256,28 @@ public sealed interface Command {
      *
      * <p>The broker caps the wait at its own limit, so a client cannot pin a request open forever.
      */
+    /**
+     * Lists the subscriptions this broker is routing publications to.
+     *
+     * <p>Carries no arguments, like {@link BrokerInfo}: there is one subscription set and a caller
+     * either may see a subscription or may not. Which ones come back is decided by the same
+     * {@link com.relaymq.server.security.Permission#BROWSE} check the queue listing uses, applied to
+     * each subscription's topic filter rather than to the queue behind it -- so a principal sees the
+     * subscriptions on topics it may read and no others, and the reply never names a queue the
+     * caller could not have asked about directly.
+     *
+     * <p>Added for the administration API, which cannot show an operator a broker with topics while
+     * being unable to list what is subscribed to them. Putting it in the protocol rather than
+     * reading the manager from the HTTP layer is what gives the CLI and every other client the same
+     * listing, and keeps the permission check in the one place that is tested.
+     */
+    record SubscriptionStats() implements Command {
+        @Override
+        public byte code() {
+            return CODE_SUBSCRIPTION_STATS;
+        }
+    }
+
     record Get(String queue, long waitMillis, String selector) implements Command {
 
         /** Answer at once, even if the queue is empty. */

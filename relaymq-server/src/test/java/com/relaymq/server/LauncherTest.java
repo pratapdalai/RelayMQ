@@ -1,6 +1,8 @@
 package com.relaymq.server;
 
 import com.relaymq.core.queue.BodyCache;
+import com.relaymq.server.admin.AdminConfig;
+import com.relaymq.server.security.SecurityConfig;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -17,6 +19,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * with a unit attached, which is where that goes wrong.
  */
 class LauncherTest {
+
+    @org.junit.jupiter.api.io.TempDir
+    java.nio.file.Path tempDir;
 
     @Test
     @DisplayName("--body-cache is read as megabytes")
@@ -90,5 +95,66 @@ class LauncherTest {
         assertThrows(IllegalArgumentException.class,
                 () -> ServerConfig.localhost().withMetricsPort(-2),
                 "only the named sentinel means off; any other negative is a mistake");
+    }
+
+    @Test
+    @DisplayName("--admin-port reads a port, 'on' or 'off'")
+    void adminPortIsReadThreeWays() {
+        assertEquals(9123, Launcher.parseAdminPort("9123"));
+        assertEquals(0, Launcher.parseAdminPort("0"), "zero asks for any free port");
+        assertEquals(AdminConfig.DEFAULT_PORT, Launcher.parseAdminPort("on"));
+        assertEquals(AdminConfig.DISABLED, Launcher.parseAdminPort("off"));
+        assertEquals(AdminConfig.DISABLED, Launcher.parseAdminPort("NONE"));
+        assertThrows(IllegalArgumentException.class, () -> Launcher.parseAdminPort("-1"),
+                "a negative port is a typo, not a way of turning it off");
+        assertThrows(NumberFormatException.class, () -> Launcher.parseAdminPort("yes"));
+    }
+
+    @Test
+    @DisplayName("the admin transport defaults to whichever cannot be wrong")
+    void theAdminTransportFollowsTheBrokersTls() throws Exception {
+        SecurityConfig withoutTls = SecurityConfig.insecureDevelopment();
+        SecurityConfig withTls = SecurityConfig.insecureDevelopment().withTls(tlsConfig());
+
+        // No certificate: plaintext, because defaulting to TLS would refuse to start a development
+        // broker that has none.
+        assertEquals(AdminConfig.Transport.PLAINTEXT,
+                Launcher.buildAdmin(9900, AdminConfig.Access.READ_WRITE, null, withoutTls)
+                        .transport());
+        // A certificate: TLS, because defaulting to plaintext on a broker that went to the trouble
+        // of configuring TLS would hand the console's passwords to the network -- and Basic sends
+        // one on every request.
+        assertEquals(AdminConfig.Transport.TLS,
+                Launcher.buildAdmin(9900, AdminConfig.Access.READ_WRITE, null, withTls)
+                        .transport());
+        // Neither default can be the one that quietly trusts a proxy nobody mentioned.
+        assertEquals(AdminConfig.Transport.TLS_TERMINATED_BY_A_PROXY,
+                Launcher.buildAdmin(9900, AdminConfig.Access.READ_WRITE,
+                        AdminConfig.Transport.TLS_TERMINATED_BY_A_PROXY, withTls).transport());
+    }
+
+    @Test
+    @DisplayName("the admin API is off unless a port was asked for")
+    void theAdminApiIsOffByDefault() {
+        assertFalse(ServerConfig.localhost().isAdminEnabled(),
+                "it accepts commands, so a broker does not open it unasked");
+        assertFalse(Launcher.buildAdmin(AdminConfig.DISABLED, AdminConfig.Access.READ_WRITE,
+                null, SecurityConfig.insecureDevelopment()).isEnabled());
+        // An explicit transport does not switch it on; only a port does.
+        assertFalse(Launcher.buildAdmin(AdminConfig.DISABLED, AdminConfig.Access.READ_WRITE,
+                AdminConfig.Transport.TLS, SecurityConfig.insecureDevelopment()).isEnabled());
+    }
+
+    /**
+     * A TLS configuration whose files exist and are never read.
+     *
+     * <p>{@link com.relaymq.server.security.TlsConfig} checks readability when a
+     * {@link SecurityConfig} is built, and nothing here performs a handshake: what these tests need
+     * is a broker that <em>has</em> a certificate, not one that can serve with it.
+     */
+    private com.relaymq.server.security.TlsConfig tlsConfig() throws java.io.IOException {
+        java.nio.file.Path chain = java.nio.file.Files.createFile(tempDir.resolve("chain.pem"));
+        java.nio.file.Path key = java.nio.file.Files.createFile(tempDir.resolve("key.pem"));
+        return com.relaymq.server.security.TlsConfig.of(chain, key);
     }
 }

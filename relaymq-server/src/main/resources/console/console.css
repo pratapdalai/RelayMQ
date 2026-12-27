@@ -1,0 +1,175 @@
+/*
+ * One stylesheet, no framework, no build step.
+ *
+ * The console ships inside the broker's jar, so every kilobyte here is a kilobyte in every
+ * deployment and every byte of it has to be served by a broker whose job is something else. A
+ * dependency would also have to be vendored, audited and upgraded on the broker's release
+ * schedule, which is a poor trade for a handful of tables.
+ */
+
+:root {
+    color-scheme: light dark;
+    --bg: #ffffff;
+    --panel: #f7f8fa;
+    --line: #dfe3e8;
+    --text: #1b1f24;
+    --muted: #6a737d;
+    --accent: #1f6feb;
+    --danger: #b42318;
+    --ok: #1a7f37;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --bg: #0f1115;
+        --panel: #161a21;
+        --line: #272d37;
+        --text: #e6e9ee;
+        --muted: #9aa4b2;
+        --accent: #4c8dff;
+        --danger: #ff6b5e;
+        --ok: #4ec776;
+    }
+}
+
+* { box-sizing: border-box; }
+
+body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+header {
+    display: flex;
+    align-items: baseline;
+    gap: 1rem;
+    flex-wrap: wrap;
+    padding: 1rem 1.5rem;
+    border-bottom: 1px solid var(--line);
+}
+
+h1 {
+    margin: 0;
+    font-size: 1.1rem;
+    letter-spacing: 0.02em;
+}
+
+h2 {
+    margin: 2rem 0 0.75rem;
+    font-size: 0.95rem;
+    font-weight: 600;
+}
+
+main { padding: 0 1.5rem 2rem; }
+
+.muted { color: var(--muted); }
+
+.count {
+    color: var(--muted);
+    font-weight: 400;
+}
+
+/* The failure banner. Red, at the top, and it stays until a refresh succeeds. */
+.problem {
+    margin: 1rem 1.5rem 0;
+    padding: 0.6rem 0.8rem;
+    border: 1px solid var(--danger);
+    border-radius: 6px;
+    color: var(--danger);
+    background: color-mix(in srgb, var(--danger) 8%, transparent);
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+}
+
+th, td {
+    text-align: left;
+    padding: 0.45rem 0.6rem;
+    border-bottom: 1px solid var(--line);
+}
+
+th {
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+    font-weight: 600;
+}
+
+/* Numbers right-aligned, so a column of depths can be read down rather than across. */
+th.n, td.n { text-align: right; }
+th.actions, td.actions { text-align: right; width: 1%; white-space: nowrap; }
+
+tbody tr:hover { background: var(--panel); }
+
+code, .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.85em;
+}
+
+.cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+    gap: 0.75rem;
+}
+
+.card {
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 0.7rem 0.85rem;
+    background: var(--panel);
+}
+
+.card .label {
+    display: block;
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted);
+}
+
+.card .value {
+    font-size: 1.05rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.badge {
+    display: inline-block;
+    padding: 0.1rem 0.45rem;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    border: 1px solid var(--line);
+}
+
+.badge.leader { color: var(--ok); border-color: var(--ok); }
+.badge.follower { color: var(--muted); }
+
+button {
+    font: inherit;
+    padding: 0.25rem 0.6rem;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--text);
+    cursor: pointer;
+}
+
+button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+button.danger:hover:not(:disabled) { border-color: var(--danger); color: var(--danger); }
+
+.row { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.75rem; }
+
+footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 0.75rem 1.5rem;
+    border-top: 1px solid var(--line);
+}

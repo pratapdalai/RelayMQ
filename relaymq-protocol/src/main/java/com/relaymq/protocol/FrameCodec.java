@@ -100,6 +100,7 @@ public final class FrameCodec {
             case Command.PurgeQueue c -> WireFormat.writeString(out, c.queue());
             case Command.DeleteQueue c -> WireFormat.writeString(out, c.queue());
             case Command.BrokerInfo ignored -> { }
+            case Command.SubscriptionStats ignored -> { }
             case Command.PruneLog ignored -> { }
             case Command.ReloadSecurity ignored -> { }
             case Command.FetchRecords c -> {
@@ -165,6 +166,18 @@ public final class FrameCodec {
                     out.writeInt(queue.held());
                     out.writeLong(queue.totalEnqueued());
                     out.writeLong(queue.totalAcknowledged());
+                }
+            }
+            case Response.Subscriptions r -> {
+                out.writeInt(r.subscriptions().size());
+                for (Response.SubscriptionInfo subscription : r.subscriptions()) {
+                    WireFormat.writeString(out, subscription.name());
+                    WireFormat.writeString(out, subscription.topicFilter());
+                    WireFormat.writeString(out, subscription.selector());
+                    WireFormat.writeBoolean(out, subscription.durable());
+                    WireFormat.writeString(out, subscription.queue());
+                    out.writeInt(subscription.depth());
+                    out.writeInt(subscription.inFlight());
                 }
             }
             case Response.Pong ignored -> { }
@@ -385,6 +398,7 @@ public final class FrameCodec {
             case Command.CODE_DELETE_QUEUE ->
                     new Command.DeleteQueue(WireFormat.readString(in, "deleteQueue.queue"));
             case Command.CODE_BROKER_INFO -> new Command.BrokerInfo();
+            case Command.CODE_SUBSCRIPTION_STATS -> new Command.SubscriptionStats();
             case Command.CODE_PRUNE_LOG -> new Command.PruneLog();
             case Command.CODE_RELOAD_SECURITY -> new Command.ReloadSecurity();
             case Command.CODE_FETCH_RECORDS -> {
@@ -510,6 +524,27 @@ public final class FrameCodec {
                             in.readLong(), in.readLong()));
                 }
                 yield new Response.Stats(queues);
+            }
+            case Response.CODE_SUBSCRIPTIONS -> {
+                WireFormat.require(in, Integer.BYTES, "subscriptions.count");
+                int count = in.readInt();
+                if (count < 0) {
+                    throw new ProtocolException("subscriptions.count: negative count " + count);
+                }
+                List<Response.SubscriptionInfo> subscriptions =
+                        new ArrayList<>(Math.min(count, 1024));
+                for (int i = 0; i < count; i++) {
+                    String name = WireFormat.readString(in, "subscriptions.name");
+                    String filter = WireFormat.readString(in, "subscriptions.filter");
+                    String selector = WireFormat.readString(in, "subscriptions.selector");
+                    WireFormat.require(in, 1, "subscriptions.durable");
+                    boolean durable = WireFormat.readBoolean(in);
+                    String queue = WireFormat.readString(in, "subscriptions.queue");
+                    WireFormat.require(in, Integer.BYTES * 2, "subscriptions.counters");
+                    subscriptions.add(new Response.SubscriptionInfo(name, filter, selector, durable,
+                            queue, in.readInt(), in.readInt()));
+                }
+                yield new Response.Subscriptions(subscriptions);
             }
             case Response.CODE_PONG -> new Response.Pong();
             case Response.CODE_PURGED -> {

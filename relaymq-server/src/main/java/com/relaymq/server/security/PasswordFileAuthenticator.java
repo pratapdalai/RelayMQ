@@ -52,6 +52,10 @@ public final class PasswordFileAuthenticator implements Authenticator {
     private final Path file;
     private volatile Map<String, Entry> users;
 
+    /** Bumped by every successful {@link #reload()}; see {@link Authenticator#generation()}. */
+    private final java.util.concurrent.atomic.AtomicLong generation =
+            new java.util.concurrent.atomic.AtomicLong();
+
     /** A hash of a random password, so that an unknown user costs a real derivation. */
     private final String decoyHash;
 
@@ -89,6 +93,10 @@ public final class PasswordFileAuthenticator implements Authenticator {
             throw new IOException("user file " + file + " defines no users; keeping the current set");
         }
         users = reloaded;
+        // After the table, not before. Anything watching the generation treats a change as "what I
+        // remember may be stale"; publishing that before the new table were readable would invite a
+        // re-read that answered from the old one and cached it afresh under the new generation.
+        generation.incrementAndGet();
         LOG.log(Level.INFO, "reloaded {0} user(s) from {1}", reloaded.size(), file);
         return reloaded.size();
     }
@@ -96,6 +104,11 @@ public final class PasswordFileAuthenticator implements Authenticator {
     @Override
     public boolean isReloadable() {
         return true;
+    }
+
+    @Override
+    public long generation() {
+        return generation.get();
     }
 
     public int userCount() {

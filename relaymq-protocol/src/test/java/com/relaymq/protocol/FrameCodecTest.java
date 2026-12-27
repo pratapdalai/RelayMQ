@@ -639,4 +639,44 @@ class FrameCodecTest {
         assertTrue(e.getMessage().contains("negative"), e.getMessage());
     }
 
+    @Test
+    @DisplayName("a subscription listing round-trips, selector and all")
+    void subscriptionsRoundTrip() {
+        Response.Subscriptions original = new Response.Subscriptions(List.of(
+                new Response.SubscriptionInfo("durable|billing-app|billing", "orders/#",
+                        "region = 'EU'", true, "RelayMQ.SUB.durable|billing-app|billing", 7, 2),
+                new Response.SubscriptionInfo("transient|x", "orders/eu/+", "", false,
+                        "RelayMQ.SUB.transient|x", 0, 0)));
+
+        assertEquals(original, roundTrip(original));
+    }
+
+    @Test
+    @DisplayName("an empty subscription listing is a listing, not an absence")
+    void anEmptySubscriptionListingRoundTrips() {
+        assertEquals(new Response.Subscriptions(List.of()),
+                roundTrip(new Response.Subscriptions(List.of())));
+    }
+
+    @Test
+    @DisplayName("the command that asks for the listing carries nothing and round-trips")
+    void theSubscriptionStatsCommandRoundTrips() {
+        assertEquals(new Command.SubscriptionStats(),
+                roundTrip(new Command.SubscriptionStats()));
+    }
+
+    @Test
+    @DisplayName("a negative subscription count is a protocol error, not an allocation")
+    void aNegativeSubscriptionCountIsRefused() {
+        ByteBuf frame = Unpooled.buffer();
+        frame.writeByte(Response.CODE_SUBSCRIPTIONS);
+        frame.writeByte(0);
+        frame.writeInt(CORRELATION);
+        frame.writeInt(-1);
+
+        ProtocolException e = assertThrows(ProtocolException.class,
+                () -> FrameCodec.decodeResponse(frame));
+        assertTrue(e.getMessage().contains("negative"), e.getMessage());
+    }
+
 }

@@ -21,6 +21,7 @@ import com.relaymq.server.amqp.AmqpChannelHandler;
 import com.relaymq.server.amqp.AmqpLinkRegistry;
 import com.relaymq.server.amqp.AmqpConnection;
 import com.relaymq.server.amqp.AmqpFrameDecoder;
+import com.relaymq.server.admin.AdminEndpoint;
 import com.relaymq.server.metrics.MetricsEndpoint;
 import com.relaymq.server.metrics.PrometheusExporter;
 import com.relaymq.server.replication.ReplicationService;
@@ -118,6 +119,12 @@ public final class RelayMqServer implements AutoCloseable {
     /** Null unless a metrics port was configured; see {@link ServerConfig#withMetricsPort(int)}. */
     private MetricsEndpoint metrics;
 
+    /**
+     * Null unless an admin port was configured; see
+     * {@link ServerConfig#withAdmin(com.relaymq.server.admin.AdminConfig)}.
+     */
+    private AdminEndpoint admin;
+
     private final BrokerMetrics brokerMetrics;
 
     private final long startedAtMillis = System.currentTimeMillis();
@@ -205,7 +212,17 @@ public final class RelayMqServer implements AutoCloseable {
                 server.metrics = MetricsEndpoint.start(config.bindAddress(), config.metricsPort(),
                         new PrometheusExporter(manager, server.replication, server.brokerMetrics));
             }
+            // Last of all, and for the same reason: the admin API answers questions about a broker,
+            // so it should not be answering them before that broker has finished starting. It is
+            // given the one CommandHandler every client's commands go through, which is what makes
+            // an action taken from a console indistinguishable -- in policy, in leadership and in
+            // the audit log -- from the same action taken over the wire.
+            if (config.isAdminEnabled()) {
+                server.admin = AdminEndpoint.start(config.bindAddress(), config.admin(),
+                        config.security(), server.commands);
+            }
         } catch (InterruptedException | IOException | RuntimeException e) {
+            server.closeAdmin();
             server.closeMetrics();
             server.replication.close();
             server.shutdownPools();
@@ -458,12 +475,6 @@ public final class RelayMqServer implements AutoCloseable {
         }
     }
 
-    /**
-     * The port actually bound.
-     *
-     * <p>Worth asking for even when a port was configured, and essential when {@code 0} was, since
-     * that asks the operating system to choose.
-     */
     private void closeMetrics() {
         if (metrics != null) {
             metrics.close();
@@ -471,10 +482,29 @@ public final class RelayMqServer implements AutoCloseable {
         }
     }
 
-    /** The port metrics are served on, or {@code -1} if none were configured. */
+    private void closeAdmin() {
+        if (admin != null) {
+            admin.close();
+            admin = null;
+        }
+    }
+
+    /**
+     * The port metrics are served on, or {@code -1} if none were configured.
+     *
+     * <p>Worth asking for even when a port was configured, and essential when {@code 0} was, since
+     * that asks the operating system to choose.
+     */
     public int metricsPort() {
         MetricsEndpoint endpoint = metrics;
         return endpoint == null ? ServerConfig.METRICS_DISABLED : endpoint.port();
+    }
+
+    /** The port the admin API is served on, or {@code -1} if none was configured. */
+    public int adminPort() {
+        AdminEndpoint endpoint = admin;
+        return endpoint == null
+                ? com.relaymq.server.admin.AdminConfig.DISABLED : endpoint.port();
     }
 
     public int port() {
@@ -514,8 +544,10 @@ public final class RelayMqServer implements AutoCloseable {
             return;
         }
         closed = true;
-        // Metrics first, so nothing scrapes a broker that is taking itself apart and reports the
-        // half-dismantled state as fact.
+        // The two HTTP endpoints first, so that nothing reads a broker that is taking itself apart
+        // and reports the half-dismantled state as fact -- and, for the admin API, so that no
+        // command is accepted after the decision to stop has been taken.
+        closeAdmin();
         closeMetrics();
         // The follower loop first: it writes to the queue manager, and stopping it before the pools
         // go means nothing is still applying records while everything else is shutting down.

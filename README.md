@@ -2,7 +2,7 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 31** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 32** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
 administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
@@ -28,8 +28,11 @@ snapshot and a tail. It reports itself over **Prometheus**, and a message proper
 wants with a JMS **message selector**. It also carries **topics and publish/subscribe** — a
 hierarchical topic tree with wildcard subscriptions, and durable subscriptions that accumulate while
 nobody is listening — built so that a subscription *is* a queue and therefore inherits every
-guarantee above it rather than restating any of them. It is not wire-compatible with IBM MQ and does
-not try to be.
+guarantee above it rather than restating any of them. All of it can be driven from a **JSON
+administration API and a console** that ship inside the jar — the console being a client of that API
+with no privileges of its own, so that a purge from a browser is the same purge the CLI performs,
+refused by the same policy and written to the same audit log. It is not wire-compatible with IBM MQ
+and does not try to be.
 
 ## What it guarantees today
 
@@ -1969,6 +1972,8 @@ java -cp "...:$(cat cp.txt)" com.relaymq.client.admin.AdminCli \
 info                     what the broker is and what it is holding
 queues                   every queue you may browse, with depths
 queue NAME               one queue in detail
+subscriptions            every topic subscription you may browse, with
+                         its filter, its selector and how far behind it is
 define NAME              create a queue
 purge NAME               discard every message on a queue
 delete NAME              remove a queue and its messages
@@ -2221,6 +2226,233 @@ anything; the worst a request can do is read numbers.
 It also runs on its own two threads rather than on the broker's event loops. A scrape must not be
 able to interfere with a put, and the whole argument for exposing metrics is that watching a broker
 should not change it.
+
+### The administration API
+
+```bash
+java ... com.relaymq.server.Launcher --data ./relaymq-data --admin-port on
+curl -u alice:alice-password https://localhost:9900/api/v1/queues
+```
+
+Everything the administration CLI can do, as JSON over HTTP, on a port of its own. Off unless
+`--admin-port` asks for it; `on` means 9900, a number means that port, `0` means any free one, and
+`off` means off.
+
+| Route | Method | What it is |
+|---|---|---|
+| `/api/v1/` | `GET` | what this API offers, and whether it offers writes |
+| `/api/v1/queues` | `GET` | every queue, with depth, in flight, held and lifetime totals |
+| `/api/v1/queues/{name}` | `GET` | one queue, as the same object the listing holds |
+| `/api/v1/queues/{name}` | `DELETE` | delete the queue and everything on it |
+| `/api/v1/queues/{name}/purge` | `POST` | delete every message, keep the queue |
+| `/api/v1/subscriptions` | `GET` | every topic subscription, with its filter and selector |
+| `/api/v1/subscriptions/{name}` | `DELETE` | unsubscribe |
+| `/api/v1/broker` | `GET` | version, uptime, log size, body cache, totals |
+| `/api/v1/replication` | `GET` | role, epoch, quorum, every replica's position |
+| `/api/v1/replication/promote` | `POST` | promote this broker to leader |
+| `/api/v1/log/prune` | `POST` | discard log segments nothing still needs |
+| `/api/v1/security/reload` | `POST` | re-read the user file and the policy |
+
+`PUT /api/v1/queues/{name}` answers `501`. Defining a queue takes more arguments than the others —
+a depth limit, a dead-letter queue, a lease duration — and how they should arrive is not settled;
+answering `501` says so rather than inventing an encoding that would then be the interface.
+
+A refusal comes back as the status that means what the refusal means: `403` for a permission the
+principal does not hold, `404` for a queue that does not exist, `409` for a command that reached a
+broker which is not the leader, `400` for a request that was not understood. An API that answered
+`200` with the failure in the body would make every client write its own error handling and make
+every proxy, log and dashboard look as though nothing had gone wrong — and a purge that was refused
+would look exactly like one that happened.
+
+#### There is one gate, and HTTP queues behind it
+
+No route touches the queue manager. Each one builds the same `Command` the wire protocol builds,
+marks a session with the principal the request authenticated as, and hands both to the same
+`CommandHandler` every other client goes through.
+
+That is more code than calling the manager directly, and the reason is that an administrative
+command carries four things besides its own work: a permission check against the policy, a
+leadership check so a follower does not purge a queue it does not own, an audit entry, and a
+refusal written in words a person can act on. A second path to the same operations would have to
+repeat all four. The repetition is not hypothetical — this broker has already had the bug where
+commands that bypassed the dispatcher were not refused the way the ones going through it were, and
+`SecurityIntegrationTest` exists because of it. An HTTP route reaching past the handler would be
+that bug again, with a browser in front of it.
+
+So a purge from the console and a purge from the CLI are the same purge, refused by the same policy,
+and the audit log records both the same way.
+
+#### Reads and writes are split by method, so a deployment can withhold half
+
+`--admin-read-only` serves the reading half and refuses everything else with `403` — before
+authenticating, because the answer does not depend on who is asking: the operator withheld writes
+from everybody. Refusing first also means a read-only endpoint cannot be made to spend a PBKDF2
+derivation by anyone who can reach the port.
+
+`GET` and `HEAD` read; everything else writes. That is a rule of one line, and it cannot fall out of
+step with the routing table the way a hand-maintained list of read-only paths would — the first time
+a route was added by somebody who did not know the list existed. The failure mode of forgetting
+matters here: a route left off a deny-list is a write that a read-only deployment performs.
+
+The API's index reports which half is on offer, because there is no harmless write to probe with.
+Finding out whether purging is permitted by purging something is not a question anybody asks twice.
+
+#### Signing in
+
+**HTTP Basic**, checked against the same user file and the same policy as every other client. A name
+and password that work on the wire work in a browser, the roles behind them are the same roles, and
+an action taken from the console appears in the audit log beside one taken from the CLI.
+
+There is no token, no cookie and no login form. Each of those is a second credential with its own
+lifetime, its own revocation story and its own ways of being wrong, and the broker would then have
+two answers to "who is this" that could disagree.
+
+| Answer | When |
+|---|---|
+| `401` with `WWW-Authenticate: Basic` | no credentials, or they were not accepted |
+| `400` | the `Authorization` header could not be read at all |
+| `403` | a password was offered to an **unencrypted** admin endpoint, or the principal is not allowed the operation |
+
+A wrong password and an unknown user are refused in exactly the same words, so a browser cannot be
+used to find out which names exist. Which it was goes to the audit log, where an operator needs it.
+
+#### A password still may not cross a network in the clear
+
+The broker refuses a password offered on an unencrypted connection unless the operator has set
+`allowPasswordsOverPlaintext`, and the admin endpoint applies that rule too — *before* the password
+is checked, because verifying a password somebody has already read off the wire confirms to them
+that it is the right one.
+
+The endpoint decides this for itself rather than asking whether the broker has TLS. A broker can
+serve TLS to its clients and a plain HTTP admin port at the same time, and that combination is the
+one the rule exists for. Basic also re-sends the password on *every* request, where the wire
+protocol sends it once per connection, so an admin endpoint that waived the rule would be the
+largest plaintext-password exposure in the product and would be reached by opening a browser.
+
+`--admin-transport` says what the port really is: `TLS` (the default when the broker has a
+certificate), `PLAINTEXT`, or `TLS_TERMINATED_BY_A_PROXY` for a port that is plain HTTP because
+something in front of it already encrypted the path. The third exists because the broker cannot tell
+the difference and will not guess in either direction. A broker configured for `TLS` with no
+certificate refuses to start, rather than starting and serving plaintext on a port whose users
+believe it is encrypted.
+
+#### A write may not be set going by another site
+
+Basic credentials are cached by the browser and attached to every later request to the same origin,
+including one that a page on an unrelated site caused. So an operator who has signed into the console
+at all today can be made to purge a queue by visiting a page containing nothing but a form pointed at
+this port: their browser supplies the credential, and the broker sees an authenticated, authorised
+request from an administrator — because that is precisely what it is. Nothing in the authentication
+can tell the difference. The credential is genuine and the person really does hold the permission.
+
+So a write is refused when the browser says the request was set going elsewhere. The test is
+`Sec-Fetch-Site`, which is set by the browser and cannot be set by the document making the request —
+unlike `Origin` or `Referer`, it is a statement by the browser about the page rather than by the page
+about itself, and it needs no knowledge of what address the broker is reached at, which is the other
+reason to prefer it behind a proxy. `same-origin` and `none` (typed, or a bookmark) go through;
+`cross-site` and `same-site` do not. A sibling subdomain counts as another site: a broker on an
+internal network shares its domain with everything else on that network, so "somewhere else in the
+company" is not a weaker attacker position than "somewhere else entirely" and is often a stronger
+one.
+
+A request that does not carry the header at all is not treated as suspicious, because every
+non-browser client is in that position — `curl`, a script, the CLI, a monitoring job — and refusing
+them would make the API usable only from a browser, which is the opposite of what it is for. Reads
+are not checked either: a browser will not hand the answer to the page that asked for it without CORS
+headers this broker does not send.
+
+Like the read-only split, this is decided before authenticating. The answer does not depend on who is
+asking, so finding it out should not cost a key derivation.
+
+#### Verified passwords are remembered for thirty seconds
+
+Checking a password costs one PBKDF2 derivation at 210,000 iterations — about 95 ms on the machine
+this was written on, which is what the iteration count is for. A connection pays that once. A Basic
+client pays it on every request, so a successful verification is remembered for 30 seconds, keyed by
+an HMAC of the credential under a key made fresh at startup. An HMAC rather than a digest because a
+heap full of digests of real credentials is a wordlist attack waiting for a core dump.
+
+**A revocation does not wait for that.** What is remembered includes the user file's generation,
+which a reload increments, so every remembered verification stops counting the moment an account is
+taken away — whichever path ran the reload, because the counter lives in the user store rather than
+in the HTTP layer. Refusals are never remembered: the cost of a wrong password is the only defence a
+password file has.
+
+### The console
+
+```bash
+java ... com.relaymq.server.Launcher --data ./relaymq-data --admin-port on
+# then open https://localhost:9900/
+```
+
+A page that shows the queues, the subscriptions, the broker and — when there is one — the cluster,
+refreshing every five seconds, with a button to purge or delete a queue, unsubscribe, prune the log,
+reload security and promote a follower.
+
+It ships inside the broker's jar: three files, no framework, no npm, no build step, and `mvn
+package` stays self-contained. Every kilobyte of it is a kilobyte in every deployment, served by a
+process whose job is something else, so a dependency would also have to be vendored, audited and
+upgraded on the broker's release schedule. That is a poor trade for a handful of tables.
+
+#### It is a client of its own API, with no privileges of any kind
+
+The console calls the routes above over the same authenticated connection a script would. Everything
+it can do, `curl` can do; everything it is refused, `curl` is refused too. A read-only deployment
+serves it without any of the buttons, and a principal holding `browse` and not `admin` sees the
+buttons and is refused by the policy when they press one — which is the right outcome, because
+whether the policy permits something is the policy's answer to give, not the page's to guess.
+
+That is the point of serving it from the broker rather than giving it a back door. The alternative —
+a console with its own session, its own notion of an administrator, its own path to the queue
+manager — is the second gate the previous section is about.
+
+#### Four paths, served from a list
+
+`/`, `/index.html`, `/console.css` and `/console.js`. Nothing from a request is ever joined with a
+resource name: the path is looked up in a table of four, and anything else is `404`.
+
+Every static file server that builds a resource name from a request has the same bug waiting in it,
+and it is always written the same way — somebody sanitises `..`, somebody else notices `%2e%2e`, and
+a third person finds that the classpath will happily hand over a resource from a different jar
+entirely. Adding a file to the console means adding a line to that table, which is the cost of there
+being no way to ask for a file nobody meant to serve.
+
+The files are read into memory at startup, so a jar packaged without its console is a broker that
+refuses to start rather than one with a blank page nobody finds until they need it. They go out with
+an `ETag` taken from their bytes — not their timestamp, which differs between machines — and
+`Cache-Control: no-cache`, which together mean "ask every time, but keep what you have if nothing
+changed". Letting a browser hold them for an hour instead would mean an operator who has just
+upgraded a broker reading last version's console against this version's API, which is the sort of
+problem that gets diagnosed as a broker fault.
+
+The page is behind the same password as the API, and not because three static files are secret. A
+browser raises its sign-in dialog on a navigation and not on a `fetch`, so the page being
+authenticated is what gets the credentials cached for the requests the page then makes. A console
+served anonymously in front of an authenticated API would load, look fine, and show nothing but
+refusals.
+
+#### What it will not do
+
+It never builds a row with `innerHTML`. Queue names, subscription names, topic filters and selectors
+all come from whoever connected, and a broker whose console runs a queue name as markup has handed
+the browser to anybody who can create a queue. Everything goes in through `textContent`, and the page
+is served under a content security policy that forbids everything it does not need — which it can
+afford, because it was written to need nothing: no inline script, no inline style, no fonts, no
+images, and no host but the one it came from.
+
+It never shows a number without saying when it was true. A refresh that fails puts a banner at the
+top and changes the footer from "as of" to "last reached", leaving the previous numbers on screen
+rather than blanking them: figures that stopped being true ten minutes ago are worse than none, but
+only if nothing says so.
+
+It never lets a refusal be wiped by the clock. A refusal of something you asked for stays on screen
+until you act again — another button, or Refresh — because the page reloads itself every five
+seconds and a refusal a timer erases is a refusal nobody reads. That is exactly the case of pressing
+Purge, being told no, and being left looking at a page that resembles one where the purge went
+through.
+
+It never asks "are you sure?" without saying how much. A confirmation names the queue and the number
+of messages that will be deleted, because the number is the entire reason to ask.
 
 ### Reloading security
 
@@ -3647,6 +3879,23 @@ Security, specifically:
   themselves anything by editing the policy file and reloading it. That is inherent in letting the
   files be reloaded at all, and is why the operation is audited and why `$broker` has to be granted
   by name.
+- **A browser too old to send `Sec-Fetch-Site` is not protected from a cross-site write to the admin
+  API.** The header is what distinguishes a request the console made from one another site caused, and
+  a client that omits it is let through so that `curl`, the CLI and every script keep working. The
+  alternative — a token in the page — is the second credential the Basic-only design exists to avoid.
+- **The console shows buttons the policy may refuse.** The API's index reports whether the
+  *deployment* offers writes, which is why a read-only endpoint serves the console without any
+  buttons at all; it does not report what the *principal* may do. A user holding `browse` and not
+  `admin` therefore sees the buttons and is refused when they press one. Whether the policy permits
+  something is the policy's answer to give rather than the page's to guess, but it does mean a
+  refusal can be the first sign of it.
+- **The console polls; the broker does not push.** Five requests every five seconds per open page,
+  and nothing tells it that a depth changed in between. A queue drained and refilled inside one
+  interval is never seen.
+- **Defining a queue over HTTP is not implemented.** `PUT /api/v1/queues/{name}` answers `501`.
+  Defining takes more arguments than the other routes — a depth limit, a dead-letter queue, a lease
+  duration — and how they should arrive is not settled; `501` says so rather than inventing an
+  encoding that would then be the interface. Use the CLI.
 - **Not independently reviewed.** There is no formal threat model and no third-party assessment. The
   reasoning behind each decision is written down above and in the code so that it can be argued with,
   which is not the same as it having been checked.

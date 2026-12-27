@@ -1,5 +1,7 @@
 package com.relaymq.server;
 
+import com.relaymq.server.admin.AdminAuthentication;
+import com.relaymq.server.admin.AdminConfig;
 import com.relaymq.server.replication.ReplicationConfig;
 import com.relaymq.server.security.SecurityConfig;
 
@@ -38,6 +40,10 @@ import java.time.Duration;
  * @param security           who may connect and what they may do; see {@link SecurityConfig}
  * @param replication        whether this broker leads, follows, or stands alone; see
  *                           {@link ReplicationConfig}
+ * @param metricsPort        where to serve Prometheus metrics, unauthenticated; see
+ *                           {@link #metricsPort()}
+ * @param admin              whether to serve the administration API, and how much of it; see
+ *                           {@link AdminConfig}
  */
 public record ServerConfig(
         String bindAddress,
@@ -52,7 +58,8 @@ public record ServerConfig(
         Duration maxGetWait,
         SecurityConfig security,
         ReplicationConfig replication,
-        int metricsPort) {
+        int metricsPort,
+        AdminConfig admin) {
 
     public static final String LOOPBACK = "127.0.0.1";
     public static final String ALL_INTERFACES = "0.0.0.0";
@@ -109,6 +116,25 @@ public record ServerConfig(
     }
 
     public ServerConfig {
+        java.util.Objects.requireNonNull(admin, "admin");
+        if (admin.isEnabled() && admin.transport() == AdminConfig.Transport.TLS
+                && (security == null || security.tls() == null)) {
+            // Refused at startup, in the spirit of the check SecurityConfig makes: a broker that
+            // bound an admin port it could not encrypt would either serve plaintext on a port whose
+            // users believe it is encrypted, or fail every request while looking healthy to its
+            // monitoring. Both are worse than not starting.
+            throw new IllegalArgumentException(
+                    "the admin API is configured for TLS but this broker has no TLS configuration. "
+                            + "Configure TLS, or set the admin transport to "
+                            + AdminConfig.Transport.PLAINTEXT + " or "
+                            + AdminConfig.Transport.TLS_TERMINATED_BY_A_PROXY);
+        }
+        if (admin.isEnabled() && admin.port() != 0 && admin.port() == metricsPort) {
+            // Caught here rather than at bind time, where it surfaces as "address already in use"
+            // from whichever of the two happened to be second.
+            throw new IllegalArgumentException("the admin API and the metrics endpoint cannot share "
+                    + "port " + metricsPort);
+        }
         if (metricsPort != METRICS_DISABLED && (metricsPort < 0 || metricsPort > 65535)) {
             throw new IllegalArgumentException(
                     "metricsPort must be 0..65535 or METRICS_DISABLED, got " + metricsPort);
@@ -185,7 +211,7 @@ public record ServerConfig(
                 Duration.ofSeconds(5), DEFAULT_PRUNE_PERIOD,
                 com.relaymq.protocol.Protocol.MAX_FRAME_BYTES,
                 Duration.ofSeconds(30), SecurityConfig.insecureDevelopment(),
-                ReplicationConfig.standalone(), METRICS_DISABLED);
+                ReplicationConfig.standalone(), METRICS_DISABLED, AdminConfig.disabled());
     }
 
     /** Loopback on an operating-system-chosen port, for tests. */
@@ -196,12 +222,12 @@ public record ServerConfig(
                 Duration.ofSeconds(1), Duration.ZERO,
                 com.relaymq.protocol.Protocol.MAX_FRAME_BYTES,
                 Duration.ofSeconds(30), SecurityConfig.insecureDevelopment(),
-                ReplicationConfig.standalone(), METRICS_DISABLED);
+                ReplicationConfig.standalone(), METRICS_DISABLED, AdminConfig.disabled());
     }
 
     public ServerConfig withPort(int port) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin);
     }
 
     /**
@@ -213,7 +239,7 @@ public record ServerConfig(
     public ServerConfig withAmqpPort(int amqpPort) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads,
                 brokerThreads, housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait,
-                security, replication, metricsPort);
+                security, replication, metricsPort, admin);
     }
 
     /** Whether an AMQP 1.0 listener is configured at all. */
@@ -223,12 +249,12 @@ public record ServerConfig(
 
     public ServerConfig withSecurity(SecurityConfig security) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin);
     }
 
     public ServerConfig withBindAddress(String bindAddress) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin);
     }
 
     /**
@@ -238,12 +264,12 @@ public record ServerConfig(
      */
     public ServerConfig exposedOnAllInterfaces() {
         return new ServerConfig(ALL_INTERFACES, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin);
     }
 
     public ServerConfig withPrunePeriod(Duration prunePeriod) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin);
     }
 
     /**
@@ -255,7 +281,7 @@ public record ServerConfig(
      */
     public ServerConfig withBrokerThreads(int brokerThreads) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin);
     }
 
     /**
@@ -279,7 +305,7 @@ public record ServerConfig(
     public ServerConfig withMetricsPort(int metricsPort) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
                 housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication,
-                metricsPort);
+                metricsPort, admin);
     }
 
     /** Whether a metrics listener is configured at all. */
@@ -287,9 +313,29 @@ public record ServerConfig(
         return metricsPort != METRICS_DISABLED;
     }
 
+    /**
+     * Whether and how to serve the administration API.
+     *
+     * <p>Off by default. Unlike the metrics endpoint this one is authenticated and accepts
+     * commands, so what it exposes is governed by the same user file and the same policy as the
+     * wire protocol -- see {@link AdminAuthentication}. What the configuration adds on top is a
+     * deployment-wide read/write split, so an endpoint can be opened wide enough to watch a broker
+     * without being wide enough to change it.
+     */
+    public ServerConfig withAdmin(AdminConfig admin) {
+        return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication,
+                metricsPort, admin);
+    }
+
+    /** Whether an administration endpoint is configured at all. */
+    public boolean isAdminEnabled() {
+        return admin.isEnabled();
+    }
+
     public ServerConfig withReplication(ReplicationConfig replication) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin);
     }
 
     public boolean isExposedBeyondLoopback() {

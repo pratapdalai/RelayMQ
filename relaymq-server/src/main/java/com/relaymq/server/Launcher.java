@@ -6,6 +6,7 @@ import com.relaymq.core.wal.SyncPolicy;
 import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.protocol.Protocol;
 import com.relaymq.core.ReplicationRole;
+import com.relaymq.server.admin.AdminConfig;
 import com.relaymq.server.replication.ReplicationConfig;
 import com.relaymq.server.security.AccessPolicy;
 import com.relaymq.server.security.Authenticator;
@@ -17,6 +18,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 
 /**
@@ -58,6 +60,9 @@ public final class Launcher {
         int port = ServerConfig.DEFAULT_PORT;
         int amqpPort = ServerConfig.DEFAULT_AMQP_PORT;
         int metricsPort = ServerConfig.METRICS_DISABLED;
+        int adminPort = AdminConfig.DISABLED;
+        AdminConfig.Access adminAccess = AdminConfig.Access.READ_WRITE;
+        AdminConfig.Transport adminTransport = null;
         String bindAddress = ServerConfig.LOOPBACK;
         SyncPolicy syncPolicy = SyncPolicy.ALWAYS;
         Path userFile = null;
@@ -89,6 +94,10 @@ public final class Launcher {
                 case "--amqp-port" -> amqpPort = parseAmqpPort(requireValue(args, ++i, flag));
                 case "--metrics-port" -> metricsPort =
                         parseMetricsPort(requireValue(args, ++i, flag));
+                case "--admin-port" -> adminPort = parseAdminPort(requireValue(args, ++i, flag));
+                case "--admin-read-only" -> adminAccess = AdminConfig.Access.READ_ONLY;
+                case "--admin-transport" -> adminTransport = AdminConfig.Transport.valueOf(
+                        requireValue(args, ++i, flag).toUpperCase(Locale.ROOT));
                 case "--bind" -> bindAddress = requireValue(args, ++i, flag);
                 case "--sync" -> syncPolicy = SyncPolicy.valueOf(
                         requireValue(args, ++i, flag).toUpperCase());
@@ -142,7 +151,8 @@ public final class Launcher {
                 minimumReplicas, replicaUser, replicaPassword, leaderTrust, peers, electionTimeout);
         ServerConfig serverConfig = new ServerConfig(bindAddress, port, amqpPort, 1, 0, brokerThreads,
                 Duration.ofSeconds(5), prunePeriod, Protocol.MAX_FRAME_BYTES,
-                Duration.ofSeconds(30), security, replication, metricsPort);
+                Duration.ofSeconds(30), security, replication, metricsPort,
+                buildAdmin(adminPort, adminAccess, adminTransport, security));
 
         if (syncPolicy != SyncPolicy.ALWAYS) {
             System.err.println("WARNING: --sync " + syncPolicy
@@ -212,6 +222,45 @@ public final class Launcher {
         if (port < 0) {
             throw new IllegalArgumentException(
                     "--amqp-port takes a port or 'off', not " + value);
+        }
+        return port;
+    }
+
+    /**
+     * How to serve the admin API, with a transport chosen for the operator when they did not say.
+     *
+     * <p>The default is the one that cannot be wrong: TLS where this broker has a certificate,
+     * plaintext where it has none. Defaulting to plaintext throughout would hand the console's
+     * passwords to the network on a broker that had gone to the trouble of configuring TLS;
+     * defaulting to TLS throughout would refuse to start a development broker that has no
+     * certificate. Neither silently weakens anything, because the one remaining case -- plaintext in
+     * front of a proxy that encrypts -- has to be asked for by name.
+     */
+    static AdminConfig buildAdmin(int port, AdminConfig.Access access,
+                                  AdminConfig.Transport transport, SecurityConfig security) {
+        if (port == AdminConfig.DISABLED) {
+            return AdminConfig.disabled();
+        }
+        AdminConfig.Transport chosen = transport != null
+                ? transport
+                : security.tls() != null
+                        ? AdminConfig.Transport.TLS
+                        : AdminConfig.Transport.PLAINTEXT;
+        return new AdminConfig(port, access, chosen);
+    }
+
+    /** The admin port, or {@code on} for the conventional one, or {@code off}. */
+    static int parseAdminPort(String value) {
+        if ("off".equalsIgnoreCase(value) || "none".equalsIgnoreCase(value)) {
+            return AdminConfig.DISABLED;
+        }
+        if ("on".equalsIgnoreCase(value)) {
+            return AdminConfig.DEFAULT_PORT;
+        }
+        int port = Integer.parseInt(value);
+        if (port < 0) {
+            throw new IllegalArgumentException(
+                    "--admin-port takes a port, 'on' or 'off', not " + value);
         }
         return port;
     }
@@ -513,6 +562,17 @@ public final class Launcher {
                   --amqp-port N   TCP port for AMQP 1.0, 0 for any free port, or 'off'
                   --metrics-port N  serve Prometheus metrics on this port, 'on' for 9099, or 'off'
                                   (default off; the endpoint is unauthenticated)
+                  --admin-port N  serve the admin API and console on this port, 'on' for 9900,
+                                  or 'off' (default off). Authenticated against --users and
+                                  --policy, exactly as the wire protocol is.
+                  --admin-read-only
+                                  serve only the reads: GET works, everything else is refused
+                                  whoever asks. For an endpoint that may be watched and not
+                                  changed.
+                  --admin-transport TLS | PLAINTEXT | TLS_TERMINATED_BY_A_PROXY
+                                  default: TLS when --tls-cert is set, PLAINTEXT otherwise.
+                                  A password sent to a PLAINTEXT endpoint is refused, since
+                                  Basic re-sends it on every request.
                                   (default: 5672, the port IANA assigns to AMQP). A
                                   separate listener, because the two protocols have
                                   different first bytes and guessing is not a handshake.

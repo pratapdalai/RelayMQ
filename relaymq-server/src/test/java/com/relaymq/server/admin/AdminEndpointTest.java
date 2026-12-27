@@ -1,0 +1,767 @@
+package com.relaymq.server.admin;
+
+import com.relaymq.core.QueueManager;
+import com.relaymq.core.queue.QueueConfig;
+import com.relaymq.core.wal.WriteAheadLog;
+import com.relaymq.protocol.Protocol;
+import com.relaymq.server.RelayMqServer;
+import com.relaymq.server.ServerConfig;
+import com.relaymq.server.security.AccessPolicy;
+import com.relaymq.server.security.Audit;
+import com.relaymq.server.security.PasswordFileAuthenticator;
+import com.relaymq.server.security.PasswordHash;
+import com.relaymq.server.security.Permission;
+import com.relaymq.server.security.SecurityConfig;
+import com.relaymq.server.security.TestCertificates;
+import com.relaymq.server.security.TlsConfig;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManagerFactory;
+import java.io.InputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyStore;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.text.MessageFormat;
+import java.time.Clock;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * The admin API over a real socket: who gets in, what they may do, and that doing it through a
+ * browser is the same as doing it over the wire.
+ */
+class AdminEndpointTest {
+
+    /** Cheap hashing: these tests check who is let in, not how long a hash takes. */
+    private static final int FAST = 10_000;
+
+    private static final String ORDERS = "ORDERS.NEW";
+
+    @TempDir
+    Path tempDir;
+
+    private QueueManager manager;
+    private RelayMqServer server;
+    private Handler auditHandler;
+
+    private SecurityConfig security(TlsConfig tls) throws Exception {
+        Path users = tempDir.resolve("users");
+        Files.writeString(users, String.join("\n",
+                "admin:" + PasswordHash.hash("admin-password".toCharArray(), FAST) + ":admin",
+                "watcher:" + PasswordHash.hash("watcher-password".toCharArray(), FAST) + ":watcher",
+                ""));
+        AccessPolicy policy = AccessPolicy.of(List.of(
+                AccessPolicy.rule("admin", "*",
+                        Permission.ADMIN, Permission.BROWSE, Permission.PUT),
+                // A rule of its own, because a wildcard deliberately never covers $broker: an
+                // operator who writes admin:* means every queue, and reading that as "and also
+                // reload the user file" would grant more than was asked for. The admin API reaches
+                // broker-level commands, so it needs what a wildcard will not give it.
+                AccessPolicy.rule("admin", Protocol.BROKER_TARGET,
+                        Permission.ADMIN, Permission.BROWSE),
+                // Allowed to look and not to touch, which is the interesting principal: every
+                // refusal it meets has to come from the policy and not from the endpoint.
+                AccessPolicy.rule("watcher", "*", Permission.BROWSE),
+                AccessPolicy.rule("watcher", Protocol.BROKER_TARGET, Permission.BROWSE)));
+        return new SecurityConfig(PasswordFileAuthenticator.load(users), policy, tls,
+                tls == null);
+    }
+
+    private void startBroker(AdminConfig admin, TlsConfig tls) throws Exception {
+        manager = QueueManager.open(tempDir.resolve("data"), WriteAheadLog.Config.durable(),
+                Clock.systemUTC());
+        manager.defineQueue(new QueueConfig(ORDERS, true, 5, null, Duration.ofSeconds(30)));
+        server = RelayMqServer.start(manager, ServerConfig.ephemeral()
+                .withSecurity(security(tls))
+                .withAdmin(admin));
+    }
+
+    /** The common case: an authenticated, writable, plaintext endpoint on a loopback broker. */
+    private void startBroker() throws Exception {
+        startBroker(AdminConfig.on(0).withTransport(AdminConfig.Transport.PLAINTEXT), null);
+    }
+
+    @AfterEach
+    void stopBroker() throws Exception {
+        if (auditHandler != null) {
+            Logger.getLogger(Audit.LOGGER_NAME).removeHandler(auditHandler);
+            auditHandler = null;
+        }
+        if (server != null) {
+            server.close();
+        }
+        if (manager != null) {
+            manager.close();
+        }
+    }
+
+    // ---------------------------------------------------------------- requests
+
+    private String url(String path) {
+        return "http://127.0.0.1:" + server.adminPort() + path;
+    }
+
+    private HttpResponse<String> get(String path, String credentials) throws Exception {
+        return send("GET", path, credentials, HttpClient.newHttpClient(), url(path));
+    }
+
+    private HttpResponse<String> send(String method, String path, String credentials,
+                                      HttpClient client, String target, String... headers)
+            throws Exception {
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(target))
+                .method(method, HttpRequest.BodyPublishers.noBody());
+        if (credentials != null) {
+            request.header("Authorization", "Basic " + Base64.getEncoder()
+                    .encodeToString(credentials.getBytes(StandardCharsets.UTF_8)));
+        }
+        for (int i = 0; i < headers.length; i += 2) {
+            request.header(headers[i], headers[i + 1]);
+        }
+        return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private HttpResponse<String> post(String path, String credentials) throws Exception {
+        return send("POST", path, credentials, HttpClient.newHttpClient(), url(path));
+    }
+
+    // ---------------------------------------------------------------- who gets in
+
+    @Test
+    @DisplayName("a request with no credentials is challenged")
+    void unauthenticatedIsChallenged() throws Exception {
+        startBroker();
+
+        HttpResponse<String> response = get("/api/v1/queues", null);
+
+        assertEquals(401, response.statusCode());
+        // Without this header a browser never prompts, and the console could not be used at all.
+        assertTrue(response.headers().firstValue("WWW-Authenticate").orElse("")
+                .startsWith("Basic "), response.headers().map().toString());
+        assertEquals("application/json; charset=utf-8",
+                response.headers().firstValue("Content-Type").orElseThrow());
+    }
+
+    @Test
+    @DisplayName("a wrong password is refused and says nothing about why")
+    void aWrongPasswordIsRefused() throws Exception {
+        startBroker();
+
+        HttpResponse<String> response = get("/api/v1/queues", "admin:not-the-password");
+
+        assertEquals(401, response.statusCode());
+        assertFalse(response.body().contains("no such user"));
+        assertFalse(response.body().contains("wrong password"));
+    }
+
+    @Test
+    @DisplayName("the right password reads the queues")
+    void aGoodPasswordReadsTheQueues() throws Exception {
+        startBroker();
+
+        HttpResponse<String> response = get("/api/v1/queues", "admin:admin-password");
+
+        assertEquals(200, response.statusCode());
+        assertTrue(response.body().contains(ORDERS), response.body());
+        // An administrative answer describes one moment; a cached one describes a moment that has
+        // passed.
+        assertEquals("no-store", response.headers().firstValue("Cache-Control").orElseThrow());
+    }
+
+    // ---------------------------------------------------------------- what they may do
+
+    @Test
+    @DisplayName("the policy that governs the wire governs the browser")
+    void thePolicyIsTheSamePolicy() throws Exception {
+        startBroker();
+        manager.put(ORDERS, "a message".getBytes(StandardCharsets.UTF_8));
+
+        // watcher holds BROWSE and not ADMIN, so it may read a queue and not empty one. Nothing in
+        // the endpoint knows that; it comes back from the same CommandHandler the wire goes through.
+        assertEquals(200, get("/api/v1/queues/" + ORDERS, "watcher:watcher-password").statusCode());
+        HttpResponse<String> refused = post("/api/v1/queues/" + ORDERS + "/purge",
+                "watcher:watcher-password");
+
+        assertEquals(403, refused.statusCode());
+        assertTrue(refused.body().contains("NOT_AUTHORIZED"), refused.body());
+        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("a purge over HTTP really purges, and is written to the audit log")
+    void aPurgeOverHttpIsARealPurge() throws Exception {
+        startBroker();
+        manager.put(ORDERS, "a message".getBytes(StandardCharsets.UTF_8));
+        List<String> audited = captureAudit();
+
+        HttpResponse<String> response = post("/api/v1/queues/" + ORDERS + "/purge",
+                "admin:admin-password");
+
+        assertEquals(200, response.statusCode());
+        assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth());
+        // The whole justification for routing through CommandHandler rather than reaching the queue
+        // manager directly: "who emptied this queue" has an answer, and it is the same answer a
+        // purge from the CLI would have left.
+        assertTrue(audited.stream().anyMatch(line -> line.contains("principal=admin")
+                        && line.contains("operation=purge")),
+                "audit log held: " + audited);
+    }
+
+    @Test
+    @DisplayName("the subscriptions listing is served")
+    void subscriptionsAreServed() throws Exception {
+        startBroker();
+
+        HttpResponse<String> response = get("/api/v1/subscriptions", "admin:admin-password");
+
+        assertEquals(200, response.statusCode());
+        assertTrue(response.body().contains("subscriptions"), response.body());
+    }
+
+    // ---------------------------------------------------------------- the read/write split
+
+    @Test
+    @DisplayName("a read-only endpoint refuses a write however good the credentials")
+    void readOnlyRefusesAWrite() throws Exception {
+        startBroker(AdminConfig.on(0)
+                .withTransport(AdminConfig.Transport.PLAINTEXT).readOnly(), null);
+        manager.put(ORDERS, "a message".getBytes(StandardCharsets.UTF_8));
+
+        HttpResponse<String> response = post("/api/v1/queues/" + ORDERS + "/purge",
+                "admin:admin-password");
+
+        // 403 and not 404: the route exists, this deployment withholds it. admin holds every
+        // permission there is, so nothing but the configuration is refusing here.
+        assertEquals(403, response.statusCode());
+        assertTrue(response.body().contains("read-only"), response.body());
+        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("a read-only endpoint still reads")
+    void readOnlyStillReads() throws Exception {
+        startBroker(AdminConfig.on(0)
+                .withTransport(AdminConfig.Transport.PLAINTEXT).readOnly(), null);
+
+        assertEquals(200, get("/api/v1/queues", "admin:admin-password").statusCode());
+        assertEquals(200, get("/api/v1/broker", "admin:admin-password").statusCode());
+    }
+
+    @Test
+    @DisplayName("a read-only endpoint serves HEAD, which reads nothing and changes nothing")
+    void readOnlyServesHead() throws Exception {
+        startBroker(AdminConfig.on(0)
+                .withTransport(AdminConfig.Transport.PLAINTEXT).readOnly(), null);
+
+        HttpResponse<String> response = send("HEAD", "/api/v1/queues", "admin:admin-password",
+                HttpClient.newHttpClient(), url("/api/v1/queues"));
+
+        // The case that pins HEAD's membership of the read methods. On a writable endpoint it makes
+        // no difference which set HEAD is in, so only a read-only one can tell -- and classifying it
+        // as a write would have a deployment refuse a request that cannot change anything.
+        assertEquals(200, response.statusCode());
+        assertEquals("", response.body());
+    }
+
+    @Test
+    @DisplayName("a read-only endpoint refuses a write before asking who is asking")
+    void readOnlyRefusesBeforeAuthenticating() throws Exception {
+        startBroker(AdminConfig.on(0)
+                .withTransport(AdminConfig.Transport.PLAINTEXT).readOnly(), null);
+
+        HttpResponse<String> response = post("/api/v1/queues/" + ORDERS + "/purge", null);
+
+        // No credentials at all, and still 403 rather than 401. The answer does not depend on who is
+        // asking, so a read-only endpoint cannot be made to derive a password by anyone who can
+        // reach the port.
+        assertEquals(403, response.statusCode());
+        assertTrue(response.headers().firstValue("WWW-Authenticate").isEmpty());
+    }
+
+    // ---------------------------------------------------------------- the transport
+
+    @Test
+    @DisplayName("a password sent to a plaintext endpoint is refused when TLS is configured")
+    void aPasswordOverPlaintextIsRefused() throws Exception {
+        TestCertificates.Issued issued = TestCertificates.issue(tempDir.resolve("pki"));
+        TlsConfig tls = TlsConfig.of(issued.serverCertificate(), issued.serverKey());
+        // TLS on the wire port, plain HTTP on the admin port, and no acknowledgement that plaintext
+        // passwords are acceptable. This is the deployment the rule exists for.
+        startBroker(AdminConfig.on(0).withTransport(AdminConfig.Transport.PLAINTEXT), tls);
+
+        HttpResponse<String> response = get("/api/v1/queues", "admin:admin-password");
+
+        assertEquals(403, response.statusCode());
+        assertTrue(response.body().contains("TLS"), response.body());
+    }
+
+    @Test
+    @DisplayName("the same credentials work once the endpoint itself serves TLS")
+    void httpsServesTheApi() throws Exception {
+        TestCertificates.Issued issued = TestCertificates.issue(tempDir.resolve("pki"));
+        TlsConfig tls = TlsConfig.of(issued.serverCertificate(), issued.serverKey());
+        startBroker(AdminConfig.on(0), tls);
+
+        HttpClient client = HttpClient.newBuilder()
+                .sslContext(trusting(issued.caCertificate()))
+                .build();
+        HttpResponse<String> response = send("GET", "/api/v1/queues", "admin:admin-password",
+                client, "https://localhost:" + server.adminPort() + "/api/v1/queues");
+
+        assertEquals(200, response.statusCode());
+        assertTrue(response.body().contains(ORDERS), response.body());
+    }
+
+    @Test
+    @DisplayName("a proxy may be trusted to have terminated the TLS, if an operator says so")
+    void tlsTerminatedByAProxyIsAccepted() throws Exception {
+        TestCertificates.Issued issued = TestCertificates.issue(tempDir.resolve("pki"));
+        TlsConfig tls = TlsConfig.of(issued.serverCertificate(), issued.serverKey());
+        // The same broker and the same plain HTTP port as aPasswordOverPlaintextIsRefused, differing
+        // only in what the operator said about what is in front of it. That is the whole point of
+        // the third state: the broker cannot tell, and will not guess in either direction.
+        startBroker(AdminConfig.on(0)
+                .withTransport(AdminConfig.Transport.TLS_TERMINATED_BY_A_PROXY), tls);
+
+        HttpResponse<String> response = get("/api/v1/queues", "admin:admin-password");
+
+        assertEquals(200, response.statusCode(), response.body());
+        assertTrue(response.body().contains(ORDERS), response.body());
+    }
+
+    @Test
+    @DisplayName("a broker refuses to start with an admin port it cannot encrypt")
+    void tlsWithoutACertificateIsRefused() {
+        IllegalArgumentException refused = org.junit.jupiter.api.Assertions.assertThrows(
+                IllegalArgumentException.class,
+                () -> ServerConfig.ephemeral().withAdmin(AdminConfig.on(9900)));
+
+        // Refused at construction, not at bind. A broker that started and then served plaintext on a
+        // port whose users believe it is encrypted is the one outcome that must not be reachable.
+        assertTrue(refused.getMessage().contains("no TLS configuration"), refused.getMessage());
+        assertTrue(refused.getMessage().contains("PLAINTEXT"), refused.getMessage());
+    }
+
+    // ---------------------------------------------------------------- the edges
+
+    @Test
+    @DisplayName("an unknown path is a 404 and an unsupported method a 405")
+    void theEdgesAnswerSensibly() throws Exception {
+        startBroker();
+
+        assertEquals(404, get("/api/v1/nonsense", "admin:admin-password").statusCode());
+        assertEquals(405, post("/api/v1/queues", "admin:admin-password").statusCode());
+        assertEquals(404, get("/api/v1/queues/" + ORDERS + "/nonsense",
+                "admin:admin-password").statusCode());
+    }
+
+    @Test
+    @DisplayName("HEAD answers like GET, with headers and no body")
+    void headIsARead() throws Exception {
+        startBroker();
+
+        HttpResponse<String> response = send("HEAD", "/api/v1/queues", "admin:admin-password",
+                HttpClient.newHttpClient(), url("/api/v1/queues"));
+
+        assertEquals(200, response.statusCode());
+        assertEquals("", response.body());
+        // A read, so a read-only endpoint must serve it. Dropping HEAD from the set of read methods
+        // would turn a harmless request into one a read-only deployment refuses.
+        assertEquals("application/json; charset=utf-8",
+                response.headers().firstValue("Content-Type").orElseThrow());
+    }
+
+    @Test
+    @DisplayName("a request body is ignored rather than left unread")
+    void aRequestBodyIsIgnored() throws Exception {
+        startBroker();
+        manager.put(ORDERS, "a message".getBytes(StandardCharsets.UTF_8));
+
+        // No route reads a body, but clients send them anyway -- curl -d '' being the common one.
+        // What this pins is that sending one is harmless: the route runs and the answer is the
+        // normal answer. It does not pin the drain itself, which is unobservable from a single
+        // request; see the note on AdminEndpoint.MAX_IGNORED_BODY.
+        HttpResponse<String> response = HttpClient.newHttpClient().send(
+                HttpRequest.newBuilder(URI.create(url("/api/v1/queues/" + ORDERS + "/purge")))
+                        .header("Authorization", "Basic " + Base64.getEncoder().encodeToString(
+                                "admin:admin-password".getBytes(StandardCharsets.UTF_8)))
+                        .POST(HttpRequest.BodyPublishers.ofString("{\"ignored\":true}"))
+                        .build(),
+                HttpResponse.BodyHandlers.ofString());
+
+        assertEquals(200, response.statusCode(), response.body());
+        assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("the prefix itself lists what is on offer")
+    void theIndexIsNotADeadEnd() throws Exception {
+        startBroker();
+
+        HttpResponse<String> response = get("/api/v1/", "admin:admin-password");
+
+        assertEquals(200, response.statusCode());
+        assertTrue(response.body().contains("queues"), response.body());
+        assertTrue(response.body().contains("subscriptions"), response.body());
+    }
+
+    @Test
+    @DisplayName("an admin port is not opened unless one was asked for")
+    void theEndpointIsOffByDefault() throws Exception {
+        manager = QueueManager.open(tempDir.resolve("data"), WriteAheadLog.Config.durable(),
+                Clock.systemUTC());
+        server = RelayMqServer.start(manager, ServerConfig.ephemeral());
+
+        assertEquals(AdminConfig.DISABLED, server.adminPort());
+    }
+
+    @Test
+    @DisplayName("the admin port and the metrics port may not be the same port")
+    void twoEndpointsMayNotShareAPort() {
+        IllegalArgumentException refused = org.junit.jupiter.api.Assertions.assertThrows(
+                IllegalArgumentException.class,
+                () -> ServerConfig.ephemeral()
+                        .withMetricsPort(9099)
+                        .withAdmin(AdminConfig.on(9099)
+                                .withTransport(AdminConfig.Transport.PLAINTEXT)));
+
+        // Caught here rather than surfacing as "address already in use" from whichever of the two
+        // happened to bind second.
+        assertTrue(refused.getMessage().contains("cannot share"), refused.getMessage());
+    }
+
+    // ---------------------------------------------------------------- another site's doing
+
+    @Test
+    @DisplayName("a write a browser says came from another site is refused")
+    void aCrossSiteWriteIsRefused() throws Exception {
+        startBroker();
+        manager.put(ORDERS, "a message".getBytes(StandardCharsets.UTF_8));
+
+        HttpResponse<String> response = send("POST", "/api/v1/queues/" + ORDERS + "/purge",
+                "admin:admin-password", HttpClient.newHttpClient(),
+                url("/api/v1/queues/" + ORDERS + "/purge"), "Sec-Fetch-Site", "cross-site");
+
+        // Genuine credentials, every permission there is, and still refused. Basic is cached by the
+        // browser and attached to whatever later asks for this origin, so an operator who has signed
+        // into the console today can otherwise be made to purge a queue by visiting a page that
+        // holds nothing but a form. Nothing in the authentication can tell that apart -- the
+        // credential is real and the permission is held -- which is why this is decided from the one
+        // header the page making the request cannot set.
+        assertEquals(403, response.statusCode());
+        assertTrue(response.body().contains("another site"), response.body());
+        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("the console's own writes are not")
+    void aSameOriginWriteIsAllowed() throws Exception {
+        startBroker();
+        manager.put(ORDERS, "a message".getBytes(StandardCharsets.UTF_8));
+
+        HttpResponse<String> response = send("POST", "/api/v1/queues/" + ORDERS + "/purge",
+                "admin:admin-password", HttpClient.newHttpClient(),
+                url("/api/v1/queues/" + ORDERS + "/purge"), "Sec-Fetch-Site", "same-origin");
+
+        assertEquals(200, response.statusCode(), response.body());
+        assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("a client that sends no such header is not treated as suspicious")
+    void aClientWithoutTheHeaderIsAllowed() throws Exception {
+        startBroker();
+        manager.put(ORDERS, "a message".getBytes(StandardCharsets.UTF_8));
+
+        HttpResponse<String> response = post("/api/v1/queues/" + ORDERS + "/purge",
+                "admin:admin-password");
+
+        // Every non-browser client is absent here: curl, a script, the CLI, a monitoring job.
+        // Refusing those would make the API usable only from a browser, which is the opposite of
+        // what it is for.
+        assertEquals(200, response.statusCode(), response.body());
+        assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("a cross-site write is refused before any password is checked")
+    void aCrossSiteWriteIsRefusedBeforeAuthenticating() throws Exception {
+        startBroker();
+
+        HttpResponse<String> response = send("POST", "/api/v1/queues/" + ORDERS + "/purge",
+                null, HttpClient.newHttpClient(),
+                url("/api/v1/queues/" + ORDERS + "/purge"), "Sec-Fetch-Site", "cross-site");
+
+        // No credentials at all and still 403 rather than 401: the answer does not depend on who is
+        // asking, so finding it out should not cost a key derivation.
+        assertEquals(403, response.statusCode());
+        assertTrue(response.headers().firstValue("WWW-Authenticate").isEmpty());
+    }
+
+    @Test
+    @DisplayName("a sibling site is another site")
+    void aSameSiteWriteIsRefused() throws Exception {
+        startBroker();
+        manager.put(ORDERS, "a message".getBytes(StandardCharsets.UTF_8));
+
+        HttpResponse<String> response = send("POST", "/api/v1/queues/" + ORDERS + "/purge",
+                "admin:admin-password", HttpClient.newHttpClient(),
+                url("/api/v1/queues/" + ORDERS + "/purge"), "Sec-Fetch-Site", "same-site");
+
+        // same-site means a different origin under the same registrable domain -- a sibling
+        // subdomain. A broker on an internal network shares its domain with everything else on that
+        // network, so "somewhere else in the company" is not a weaker attacker position than
+        // "somewhere else entirely"; it is often a stronger one.
+        assertEquals(403, response.statusCode(), response.body());
+        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("the header's value is read without caring about its case")
+    void theHeaderIsReadLeniently() throws Exception {
+        startBroker();
+        manager.put(ORDERS, "a message".getBytes(StandardCharsets.UTF_8));
+
+        HttpResponse<String> response = send("POST", "/api/v1/queues/" + ORDERS + "/purge",
+                "admin:admin-password", HttpClient.newHttpClient(),
+                url("/api/v1/queues/" + ORDERS + "/purge"), "Sec-Fetch-Site", "Same-Origin");
+
+        // Browsers send these lower case, and a value spelled otherwise is the only way to tell
+        // whether the comparison folds case. It is tested on a value that should be *allowed*:
+        // matching case-sensitively refuses everything it does not recognise, so a capitalised
+        // refusal is refused either way and pins nothing. What this pins is that a path which
+        // normalised the value differently does not lock an operator out of their own console.
+        assertEquals(200, response.statusCode(), response.body());
+        assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("a read from another site is not refused, because reading changes nothing")
+    void aCrossSiteReadIsAllowed() throws Exception {
+        startBroker();
+
+        HttpResponse<String> response = send("GET", "/api/v1/queues", "admin:admin-password",
+                HttpClient.newHttpClient(), url("/api/v1/queues"), "Sec-Fetch-Site", "cross-site");
+
+        // A browser will not hand the answer to the page that asked for it without this broker
+        // sending the CORS headers it does not send, so nothing is leaked by answering. Refusing
+        // would only break a reader that puts the header on everything.
+        assertEquals(200, response.statusCode(), response.body());
+    }
+
+    // ---------------------------------------------------------------- the console
+
+    @Test
+    @DisplayName("the port's root is the console")
+    void theConsoleIsServedAtTheRoot() throws Exception {
+        startBroker();
+
+        HttpResponse<String> response = get("/", "admin:admin-password");
+
+        assertEquals(200, response.statusCode());
+        assertEquals("text/html; charset=utf-8",
+                response.headers().firstValue("Content-Type").orElseThrow());
+        assertTrue(response.body().contains("<title>RelayMQ</title>"), response.body());
+        // The console was written to need nothing from anywhere else, so it is served under a policy
+        // that forbids everything it does not ask for.
+        assertTrue(response.headers().firstValue("Content-Security-Policy").orElse("")
+                .contains("default-src 'none'"), response.headers().map().toString());
+    }
+
+    @Test
+    @DisplayName("the console's stylesheet and script are served as what they are")
+    void theConsoleCarriesItsOwnFiles() throws Exception {
+        startBroker();
+
+        assertEquals("text/css; charset=utf-8", get("/console.css", "admin:admin-password")
+                .headers().firstValue("Content-Type").orElseThrow());
+        assertEquals("text/javascript; charset=utf-8", get("/console.js", "admin:admin-password")
+                .headers().firstValue("Content-Type").orElseThrow());
+    }
+
+    @Test
+    @DisplayName("the console is behind the same password as the API")
+    void theConsoleIsBehindTheSameGate() throws Exception {
+        startBroker();
+
+        HttpResponse<String> response = get("/", null);
+
+        // Not because three static files are secret. A browser raises its sign-in dialog on a
+        // navigation and not on a fetch, so the page being authenticated is what gets the
+        // credentials cached for the requests the page then makes; a console served anonymously in
+        // front of an authenticated API would load, look fine, and show nothing but refusals.
+        assertEquals(401, response.statusCode());
+        assertTrue(response.headers().firstValue("WWW-Authenticate").orElse("")
+                .startsWith("Basic "), response.headers().map().toString());
+    }
+
+    @Test
+    @DisplayName("a console the browser already has is not sent again")
+    void theConsoleRevalidates() throws Exception {
+        startBroker();
+        HttpResponse<String> first = get("/", "admin:admin-password");
+        String etag = first.headers().firstValue("ETag").orElseThrow();
+        assertEquals("no-cache", first.headers().firstValue("Cache-Control").orElseThrow());
+
+        HttpResponse<String> again = send("GET", "/", "admin:admin-password",
+                HttpClient.newHttpClient(), url("/"), "If-None-Match", etag);
+
+        // no-cache plus an ETag: ask every time, but keep what you have if nothing changed. The
+        // alternative -- letting a browser hold the files -- means an operator who has just upgraded
+        // reads last version's console against this version's API.
+        assertEquals(304, again.statusCode());
+        assertEquals("", again.body());
+    }
+
+    @Test
+    @DisplayName("the console's two addresses are the same document")
+    void theConsoleHasOneEtagForOneFile() throws Exception {
+        startBroker();
+
+        String root = get("/", "admin:admin-password").headers().firstValue("ETag").orElseThrow();
+        String named = get("/index.html", "admin:admin-password")
+                .headers().firstValue("ETag").orElseThrow();
+
+        // Both serve index.html, so both must carry the same tag; a browser that moved between the
+        // two and was told they differed would download the page again for nothing.
+        assertEquals(root, named);
+    }
+
+    @Test
+    @DisplayName("there is no path out of the console")
+    void theConsoleIsAnAllowList() throws Exception {
+        startBroker();
+
+        // Nothing from the request is ever joined with a resource name: the path is looked up in a
+        // table of four. So a traversal has nothing to traverse, the jar's own layout is not
+        // reachable, and a file nobody listed is not served because nobody listed it.
+        assertEquals(404, get("/console/index.html", "admin:admin-password").statusCode());
+        assertEquals(404, get("/..%2fpom.xml", "admin:admin-password").statusCode());
+        assertEquals(404, get("/console.js.map", "admin:admin-password").statusCode());
+    }
+
+    @Test
+    @DisplayName("an unknown page says where the console and the API are")
+    void anUnknownPageIsNotFound() throws Exception {
+        startBroker();
+
+        HttpResponse<String> response = get("/dashboard", "admin:admin-password");
+
+        assertEquals(404, response.statusCode());
+        assertTrue(response.body().contains(AdminApi.PREFIX), response.body());
+    }
+
+    @Test
+    @DisplayName("the console answers HEAD and refuses a write")
+    void theConsoleReadsOnly() throws Exception {
+        startBroker();
+
+        HttpResponse<String> head = send("HEAD", "/", "admin:admin-password",
+                HttpClient.newHttpClient(), url("/"));
+        HttpResponse<String> written = post("/", "admin:admin-password");
+
+        assertEquals(200, head.statusCode());
+        assertEquals("", head.body());
+        // A writable endpoint, so the deployment's split let POST through. There is still nothing
+        // here to write, and saying 405 is how a client learns that rather than guessing.
+        assertEquals(405, written.statusCode());
+    }
+
+    @Test
+    @DisplayName("the index says that a writable deployment is writable")
+    void theIndexReportsThatWritesAreOffered() throws Exception {
+        startBroker();
+
+        String body = get(AdminApi.PREFIX, "admin:admin-password").body();
+
+        // There is no harmless write to probe with -- finding out whether purging is permitted by
+        // purging something is not a question anybody asks twice -- so the console is told.
+        assertTrue(body.contains("\"writesAllowed\":true"), body);
+        assertTrue(body.contains("read-write"), body);
+    }
+
+    @Test
+    @DisplayName("the index says that a read-only deployment is not")
+    void theIndexReportsThatWritesAreWithheld() throws Exception {
+        startBroker(AdminConfig.on(0)
+                .withTransport(AdminConfig.Transport.PLAINTEXT).readOnly(), null);
+
+        String body = get(AdminApi.PREFIX, "admin:admin-password").body();
+
+        assertTrue(body.contains("\"writesAllowed\":false"), body);
+        assertTrue(body.contains("read-only"), body);
+    }
+
+    @Test
+    @DisplayName("the API's index is a read, and nothing else")
+    void theIndexIsARead() throws Exception {
+        startBroker();
+
+        assertEquals(405, post(AdminApi.PREFIX, "admin:admin-password").statusCode());
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    /** Collects the audit log for the duration of a test. */
+    private List<String> captureAudit() {
+        List<String> lines = new ArrayList<>();
+        auditHandler = new Handler() {
+            @Override
+            public void publish(LogRecord record) {
+                // Formatted, not concatenated. Audit messages are {0}-style templates, so a test
+                // that joined the parameters on the end would be asserting against a string no
+                // operator will ever read -- and would pass just as happily if the principal and
+                // the operation had been logged against the wrong placeholders.
+                lines.add(record.getParameters() == null
+                        ? record.getMessage()
+                        : MessageFormat.format(record.getMessage(), record.getParameters()));
+            }
+
+            @Override
+            public void flush() {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        Logger.getLogger(Audit.LOGGER_NAME).addHandler(auditHandler);
+        return lines;
+    }
+
+    /** An SSL context that trusts one PEM-encoded certificate authority and nothing else. */
+    private static SSLContext trusting(Path caCertificate) throws Exception {
+        KeyStore trust = KeyStore.getInstance(KeyStore.getDefaultType());
+        trust.load(null, null);
+        try (InputStream pem = Files.newInputStream(caCertificate)) {
+            X509Certificate certificate = (X509Certificate) CertificateFactory.getInstance("X.509")
+                    .generateCertificate(pem);
+            trust.setCertificateEntry("relaymq-test-ca", certificate);
+        }
+        TrustManagerFactory trustManagers =
+                TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        trustManagers.init(trust);
+        SSLContext context = SSLContext.getInstance("TLS");
+        context.init(null, trustManagers.getTrustManagers(), null);
+        return context;
+    }
+}

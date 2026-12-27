@@ -1,5 +1,6 @@
 package com.relaymq.client.admin;
 
+import com.relaymq.api.json.Json;
 import com.relaymq.client.BrokerException;
 import com.relaymq.client.BrokerStatistics;
 import com.relaymq.client.ClientConfig;
@@ -12,6 +13,7 @@ import com.relaymq.client.ReplicationStatus;
 import com.relaymq.client.PutOptions;
 import com.relaymq.client.QueueDefinition;
 import com.relaymq.client.QueueStatistics;
+import com.relaymq.client.SubscriptionStatistics;
 
 import java.io.BufferedReader;
 import java.io.Console;
@@ -135,6 +137,7 @@ public final class AdminCli {
         }
         switch (options.command()) {
             case "queues" -> listQueues(client, options);
+            case "subscriptions" -> listSubscriptions(client, options);
             case "queue" -> showQueue(client, options, requireArgument(arguments, 0, "queue name"));
             case "info" -> showInfo(client, options);
             case "define" -> defineQueue(client, options, arguments);
@@ -189,6 +192,31 @@ public final class AdminCli {
                     Long.toString(queue.held()),
                     Long.toString(queue.totalEnqueued()),
                     Long.toString(queue.totalAcknowledged()));
+        }
+        table.print(out);
+    }
+
+    private void listSubscriptions(RelayMqClient client, Options options) {
+        List<SubscriptionStatistics> subscriptions = client.subscriptionStatistics();
+        if (options.json()) {
+            out.println(Json.array(subscriptions.stream().map(AdminCli::subscriptionJson).toList()));
+            return;
+        }
+        if (subscriptions.isEmpty()) {
+            out.println("no subscriptions (or none this user may browse)");
+            return;
+        }
+        Table table = new Table("SUBSCRIPTION", "TOPIC FILTER", "SELECTOR", "TYPE",
+                "DEPTH", "IN-FLIGHT");
+        for (SubscriptionStatistics subscription : subscriptions) {
+            table.row(subscription.name(),
+                    subscription.topicFilter(),
+                    // A dash, not a blank. A blank cell in a table reads as a value that failed to
+                    // print rather than one that is not there.
+                    subscription.selector() == null ? "-" : subscription.selector(),
+                    subscription.durable() ? "durable" : "non-durable",
+                    Long.toString(subscription.depth()),
+                    Long.toString(subscription.inFlight()));
         }
         table.print(out);
     }
@@ -542,6 +570,27 @@ public final class AdminCli {
                 "totalAcknowledged", Json.number(queue.totalAcknowledged()));
     }
 
+    /**
+     * One subscription, with the same field names the administration API uses.
+     *
+     * <p>Deliberately the same, because a script written against one should read the other without
+     * being rewritten. The two renderings are separate code for now; the names are the interface.
+     */
+    private static String subscriptionJson(SubscriptionStatistics subscription) {
+        return Json.object(
+                "name", Json.string(subscription.name()),
+                "topicFilter", Json.string(subscription.topicFilter()),
+                // Nothing to translate: the client normalises an absent selector to null before
+                // this sees it, and Json.string renders a null as null. Asking hasSelector() here
+                // as well would be a second place deciding the same thing, and the branch it added
+                // could not be reached through this tool.
+                "selector", Json.string(subscription.selector()),
+                "durable", Json.bool(subscription.durable()),
+                "queue", Json.string(subscription.queue()),
+                "depth", Json.number(subscription.depth()),
+                "inFlight", Json.number(subscription.inFlight()));
+    }
+
     private static String requireArgument(List<String> arguments, int index, String what) {
         if (arguments.size() <= index) {
             throw new IllegalArgumentException("this command needs a " + what);
@@ -590,6 +639,7 @@ public final class AdminCli {
 
                   info                     what the broker is and what it is holding
                   queues                   every queue you may browse, with depths
+                  subscriptions            every topic subscription you may browse
                   queue NAME               one queue in detail
                   define NAME              create a queue
                   purge NAME               discard every message on a queue

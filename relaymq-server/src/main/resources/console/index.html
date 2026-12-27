@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RelayMQ</title>
+<link rel="stylesheet" href="console.css">
+</head>
+<body>
+<header>
+  <h1>RelayMQ</h1>
+  <div id="broker" class="broker">
+    <span class="muted">connecting…</span>
+  </div>
+</header>
+
+<!--
+  One banner, at the top, for whatever went wrong last. A console that shows stale numbers and no
+  sign that refreshing has been failing for ten minutes is worse than one that shows nothing.
+-->
+<div id="problem" class="problem" hidden></div>
+
+<main>
+  <section>
+    <h2>Queues <span id="queueCount" class="count"></span></h2>
+    <table id="queues">
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th class="n">Depth</th>
+          <th class="n">In flight</th>
+          <th class="n">Held</th>
+          <th class="n">Enqueued</th>
+          <th class="n">Acknowledged</th>
+          <th>Durability</th>
+          <th class="actions"></th>
+        </tr>
+      </thead>
+      <tbody><tr><td colspan="8" class="muted">loading…</td></tr></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>Subscriptions <span id="subscriptionCount" class="count"></span></h2>
+    <table id="subscriptions">
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Topic filter</th>
+          <th>Selector</th>
+          <th class="n">Depth</th>
+          <th class="n">In flight</th>
+          <th>Durability</th>
+          <th class="actions"></th>
+        </tr>
+      </thead>
+      <tbody><tr><td colspan="7" class="muted">loading…</td></tr></tbody>
+    </table>
+  </section>
+
+  <section id="clusterSection" hidden>
+    <h2>Replication</h2>
+    <div id="cluster" class="cards"></div>
+  </section>
+
+  <section>
+    <h2>Broker</h2>
+    <div id="brokerCards" class="cards"></div>
+    <div class="row" id="brokerActions"></div>
+  </section>
+</main>
+
+<footer>
+  <span id="refreshed" class="muted"></span>
+  <button id="refresh" type="button">Refresh</button>
+</footer>
+
+<script src="console.js"></script>
+</body>
+</html>

@@ -848,6 +848,34 @@ public final class RelayMqClient implements AutoCloseable {
         return toStatistics(stats.queues().get(0));
     }
 
+    /**
+     * Every topic subscription this user may browse.
+     *
+     * <p>The same listing the administration API serves, through the same command, because a route
+     * that reached past the wire protocol would be a second answer to the same question. A client
+     * that can read it is a client that can show it without knowing how the broker names the queue
+     * behind a subscription.
+     */
+    public List<SubscriptionStatistics> subscriptionStatistics() {
+        Response.Subscriptions answer =
+                expect(send(new Command.SubscriptionStats()), Response.Subscriptions.class);
+        List<SubscriptionStatistics> result = new ArrayList<>(answer.subscriptions().size());
+        for (Response.SubscriptionInfo subscription : answer.subscriptions()) {
+            result.add(new SubscriptionStatistics(
+                    subscription.name(),
+                    subscription.topicFilter(),
+                    // Normalised to null here rather than passed through, so that every caller does
+                    // not have to decide for itself whether an empty string means "no selector".
+                    subscription.selector() == null || subscription.selector().isEmpty()
+                            ? null : subscription.selector(),
+                    subscription.durable(),
+                    subscription.queue(),
+                    subscription.depth(),
+                    subscription.inFlight()));
+        }
+        return List.copyOf(result);
+    }
+
     private static QueueStatistics toStatistics(Response.QueueDepth depth) {
         return new QueueStatistics(depth.queue(), depth.persistent(), depth.depth(),
                 depth.inFlight(), depth.held(), depth.totalEnqueued(), depth.totalAcknowledged());

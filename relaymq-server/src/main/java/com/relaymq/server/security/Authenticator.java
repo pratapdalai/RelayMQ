@@ -37,6 +37,24 @@ public interface Authenticator {
     }
 
     /**
+     * Which revision of the user store is in force, incremented by every successful
+     * {@link #reload()}.
+     *
+     * <p>Exists so that something which remembers the result of an authentication can tell whether
+     * that result is still the truth. Without it the only safe cache is no cache: a principal
+     * verified a moment ago may since have had its account removed, and the whole point of
+     * {@link #reload()} is that removing it takes effect immediately rather than at the next
+     * restart.
+     *
+     * <p>A counter rather than a timestamp, because two reloads within the same clock tick are two
+     * different user stores and a cache must notice both. It never goes backwards and it is never
+     * compared between authenticators -- only with an earlier reading of the same one.
+     */
+    default long generation() {
+        return 0;
+    }
+
+    /**
      * Accepts every connection as {@link Principal#anonymous()}.
      *
      * <p>For development and for the tests. A password sent to a broker configured this way is

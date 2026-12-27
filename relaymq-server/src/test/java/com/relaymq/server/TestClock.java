@@ -12,7 +12,7 @@ import java.time.ZoneId;
  * from the core purely so two small test helpers could be one, which is more build machinery than
  * twenty lines of clock is worth.
  */
-final class TestClock extends Clock {
+public final class TestClock extends Clock {
 
     private final ZoneId zone;
     private Instant now;
@@ -22,11 +22,11 @@ final class TestClock extends Clock {
         this.zone = zone;
     }
 
-    static TestClock startingAt(long epochMillis) {
+    public static TestClock startingAt(long epochMillis) {
         return new TestClock(Instant.ofEpochMilli(epochMillis), ZoneId.of("UTC"));
     }
 
-    void advance(Duration amount) {
+    public void advance(Duration amount) {
         now = now.plus(amount);
     }
 

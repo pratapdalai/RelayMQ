@@ -169,6 +169,7 @@ public final class CommandHandler {
                 case Command.CommitTransaction c -> commit(session, c);
                 case Command.RollbackTransaction c -> rollback(session, c);
                 case Command.QueueStats c -> queueStats(session, c);
+                case Command.SubscriptionStats ignored -> subscriptionStats(session);
                 case Command.Ping ignored -> new Response.Pong();
                 case Command.PurgeQueue c -> purgeQueue(session, c);
                 case Command.DeleteQueue c -> deleteQueue(session, c);
@@ -847,6 +848,40 @@ public final class CommandHandler {
      * unusable. What it must never do is name a queue the caller has no business knowing exists,
      * which is why the filter is on the same permission as the single-queue form.
      */
+    /**
+     * Lists the subscriptions the caller is allowed to see.
+     *
+     * <p>Filtered rather than refused, which is the same choice the queue listing makes: a principal
+     * that may browse two topics out of ten gets two rows, not a 403. A listing that refuses outright
+     * tells a caller only that somebody else has subscriptions, and an operator with partial rights
+     * still has a job to do.
+     *
+     * <p>The check is {@link Permission#BROWSE} on the <em>topic filter</em>, not on the backing
+     * queue. Authorizing against {@code RelayMQ.SUB.<name>} would mean every policy naming an
+     * internal queue, and would let a principal that happens to hold a rule matching that prefix
+     * enumerate subscriptions on topics it cannot read.
+     */
+    private Response subscriptionStats(Session session) {
+        List<Response.SubscriptionInfo> visible = new ArrayList<>();
+        for (Subscription subscription : manager.subscriptions()) {
+            if (!security.policy().isAllowed(session.principal(), Permission.BROWSE,
+                    subscription.filter().text())) {
+                continue;
+            }
+            QueueManager.QueueStats stats =
+                    manager.queueStats(subscription.queueName()).orElse(null);
+            visible.add(new Response.SubscriptionInfo(
+                    subscription.name(),
+                    subscription.filter().text(),
+                    subscription.selector(),
+                    subscription.durable(),
+                    subscription.queueName(),
+                    stats == null ? 0 : stats.depth(),
+                    stats == null ? 0 : stats.inFlight()));
+        }
+        return new Response.Subscriptions(visible);
+    }
+
     private Response queueStats(Session session, Command.QueueStats c) {
         if (!c.isForAllQueues()) {
             requirePermission(session, Permission.BROWSE, c.queue());

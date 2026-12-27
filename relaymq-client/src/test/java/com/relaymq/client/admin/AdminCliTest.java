@@ -3,6 +3,7 @@ package com.relaymq.client.admin;
 import com.relaymq.client.ClientConfig;
 import com.relaymq.client.RelayMqClient;
 import com.relaymq.client.QueueDefinition;
+import com.relaymq.client.SubscriptionStatistics;
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.server.RelayMqServer;
@@ -23,6 +24,7 @@ import java.time.Clock;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -86,6 +88,58 @@ class AdminCliTest {
 
     private String errors() {
         return err.toString(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * The one printed line that names something.
+     *
+     * <p>Assertions go against a row rather than the whole table, because the whole table contains
+     * more than it looks: {@code "non-durable"} contains {@code "durable"}, and the rule under the
+     * header is made of dashes, so a test for either against {@code output()} passes whatever the
+     * tool printed.
+     */
+    private String row(String marker) {
+        for (String line : output().split("\\R")) {
+            if (line.contains(marker)) {
+                return line;
+            }
+        }
+        throw new AssertionError("no line mentioning " + marker + " in:\\n" + output());
+    }
+
+    /**
+     * One cell of a printed table, found by its column heading.
+     *
+     * <p>Columns are read from the rule line under the header, which marks each one's span exactly.
+     * Asserting this way rather than on a substring is what catches a table whose values are printed
+     * under the wrong headings -- two numeric columns swapped read perfectly well as text, and a
+     * test looking for "1" somewhere in the row passes either way, while an operator reading
+     * "in flight: 400" when the queue is 400 deep acts on it.
+     */
+    private String cell(String marker, String column) {
+        String[] lines = output().split("\\R");
+        int rule = -1;
+        for (int i = 0; i < lines.length; i++) {
+            if (lines[i].startsWith("--")) {
+                rule = i;
+                break;
+            }
+        }
+        if (rule < 1) {
+            throw new AssertionError("no table in:\\n" + output());
+        }
+        String header = lines[rule - 1];
+        String row = row(marker);
+        int at = 0;
+        for (String span : lines[rule].split(" +")) {
+            int end = at + span.length();
+            if (header.substring(at, Math.min(end, header.length())).trim().equals(column)) {
+                return row.length() <= at ? "" : row.substring(at, Math.min(end, row.length())).trim();
+            }
+            // Columns are separated by two spaces; see Table.
+            at = end + 2;
+        }
+        throw new AssertionError("no column " + column + " in:\\n" + output());
     }
 
     private RelayMqClient client() {
@@ -316,6 +370,97 @@ class AdminCliTest {
         assertEquals(0, status);
         assertTrue(output().contains("leader"), output());
         assertTrue(output().contains("no replica has fetched from this broker"), output());
+    }
+
+    @Test
+    @DisplayName("subscriptions lists what subscribed, with its filter and its selector")
+    void listsSubscriptions() {
+        try (RelayMqClient client = client()) {
+            client.subscribe("shipping", "orders/+/shipped", null, true);
+            client.subscribe("big-orders", "orders/#", "amount > 1000", false);
+        }
+
+        assertEquals(0, cli("subscriptions"));
+
+        assertTrue(output().contains("SUBSCRIPTION"), output());
+        assertTrue(output().contains("SELECTOR"), "the selector is a column: " + output());
+
+        String durable = row("shipping");
+        assertTrue(durable.contains("orders/+/shipped"), durable);
+        assertTrue(durable.contains("durable"), durable);
+        assertFalse(durable.contains("non-durable"),
+                "a durable subscription must not be printed as a non-durable one: " + durable);
+        // A dash, not a blank: a blank cell reads as a value that failed to print rather than one
+        // that is not there. Asserted on the row, because the rule under the header is dashes.
+        assertTrue(durable.contains(" - "), "an absent selector prints as a dash: " + durable);
+
+        String selected = row("big-orders");
+        assertTrue(selected.contains("orders/#"), selected);
+        assertTrue(selected.contains("amount > 1000"), selected);
+        assertTrue(selected.contains("non-durable"), selected);
+    }
+
+    @Test
+    @DisplayName("subscriptions says so in words when there are none")
+    void listsNoSubscriptions() {
+        assertEquals(0, cli("subscriptions"));
+
+        // An empty table looks like a tool that failed quietly.
+        assertTrue(output().contains("no subscriptions"), output());
+    }
+
+    @Test
+    @DisplayName("subscriptions --json names every field, and null for an absent selector")
+    void subscriptionsJsonIsComplete() {
+        try (RelayMqClient client = client()) {
+            client.subscribe("shipping", "orders/+/shipped", null, true);
+        }
+
+        assertEquals(0, cli("--json", "subscriptions"));
+
+        String json = output();
+        for (String field : new String[]{"\"name\"", "\"topicFilter\"", "\"selector\"",
+                "\"durable\"", "\"queue\"", "\"depth\"", "\"inFlight\""}) {
+            assertTrue(json.contains(field), field + " missing from " + json);
+        }
+        // null rather than "", so that a script can tell "no selector" from one it cannot see.
+        assertTrue(json.contains("\"selector\":null"), json);
+    }
+
+    @Test
+    @DisplayName("the client reports an absent selector as absent, not as an empty one")
+    void anAbsentSelectorIsNull() {
+        try (RelayMqClient client = client()) {
+            client.subscribe("shipping", "orders/+/shipped", null, true);
+
+            SubscriptionStatistics subscription = client.subscriptionStatistics().get(0);
+
+            // The broker sends an empty string where there is no selector; the client turns that
+            // into null once, here, so that no caller has to decide for itself what an empty
+            // selector would mean. Everything downstream -- the table's dash, the JSON null, a
+            // console's "none" -- is reading this.
+            assertNull(subscription.selector());
+            assertFalse(subscription.hasSelector());
+        }
+    }
+
+    @Test
+    @DisplayName("the CLI and the admin API answer the same question the same way")
+    void theCliAgreesWithTheApi() {
+        try (RelayMqClient client = client()) {
+            client.subscribe("shipping", "orders/+/shipped", null, true);
+            client.publish("orders/eu/shipped", "one".getBytes(StandardCharsets.UTF_8));
+
+            assertEquals(0, cli("subscriptions"));
+
+            // Both go through the same command, so the depth the table prints is the depth the
+            // broker holds -- not a number the tool worked out from a queue name it guessed.
+            assertEquals(1, client.subscriptionStatistics().get(0).depth());
+            // Read by column, so that the one message is under DEPTH and not under IN-FLIGHT. The
+            // two are different facts about a subscriber and an operator acts differently on each.
+            assertEquals("1", cell("shipping", "DEPTH"));
+            assertEquals("0", cell("shipping", "IN-FLIGHT"));
+        }
     }
 
     @Test

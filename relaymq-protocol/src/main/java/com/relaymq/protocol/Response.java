@@ -41,6 +41,7 @@ public sealed interface Response {
     byte CODE_RESEED = (byte) 0x93;
     byte CODE_PUBLISHED = (byte) 0x94;
     byte CODE_SUBSCRIBED = (byte) 0x95;
+    byte CODE_SUBSCRIPTIONS = (byte) 0x96;
 
     byte code();
 
@@ -178,6 +179,37 @@ public sealed interface Response {
             int held,
             long totalEnqueued,
             long totalAcknowledged) {
+    }
+
+    /**
+     * One subscription, as an operator needs to see it.
+     *
+     * <p>The queue is reported even though it is derivable from the name, because it is the name an
+     * operator will see in the queue listing, in the metrics and in the log, and leaving them to
+     * join the two by hand is how a support call starts.
+     *
+     * @param selector the selector text, or empty for all messages
+     */
+    record SubscriptionInfo(
+            String name,
+            String topicFilter,
+            String selector,
+            boolean durable,
+            String queue,
+            int depth,
+            int inFlight) {
+    }
+
+    record Subscriptions(List<SubscriptionInfo> subscriptions) implements Response {
+
+        public Subscriptions {
+            subscriptions = List.copyOf(subscriptions);
+        }
+
+        @Override
+        public byte code() {
+            return CODE_SUBSCRIPTIONS;
+        }
     }
 
     record Stats(List<QueueDepth> queues) implements Response {
