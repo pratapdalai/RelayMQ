@@ -1,6 +1,7 @@
 package com.relaymq.core;
 
 import com.relaymq.api.PropertyValue;
+import com.relaymq.api.selector.Selector;
 
 import com.relaymq.core.queue.BodyCache;
 import com.relaymq.core.queue.Message;
@@ -349,6 +350,19 @@ public final class QueueManager implements AutoCloseable {
 
     private ReplicationRole role = ReplicationRole.LEADER;
     private long epoch;
+
+    /**
+     * Every ready message a selector has been evaluated against, across all gets.
+     *
+     * <p>Counted because it is the one cost a selector adds that an operator cannot see any other
+     * way. Divided into the number of gets, it says how far the average delivery had to look; far
+     * above one on a deep queue means consumers are asking for something the queue mostly has not
+     * got, and the broker is walking the queue to tell them so.
+     *
+     * <p>A plain long under {@code lock}, like the other counters here, rather than an atomic: every
+     * get holds the lock to poll anyway, so there is no contention to relieve.
+     */
+    private long selectorScans;
     private String leaderId = "";
 
     /**
@@ -1239,6 +1253,24 @@ public final class QueueManager implements AutoCloseable {
      * @return the message, or empty if the queue has nothing ready
      */
     public Optional<Message> get(String queueName) throws IOException {
+        return get(queueName, Selector.ALL);
+    }
+
+    /**
+     * Takes the next message a selector accepts and leases it to the caller.
+     *
+     * <p>The selector arrives compiled, because this is called once per message delivered and
+     * parsing is the expensive half. Whoever took it off the wire parses it -- and so finds out about
+     * a malformed one while answering that client, rather than here where the only thing to do with
+     * the news would be to fail a delivery.
+     *
+     * <p>What a selector does to ordering, to leases, and to the messages it passes over is
+     * {@link MessageQueue#poll(long, long, Selector)}'s business and is described there.
+     *
+     * @return the message, or empty if the queue has nothing ready that matches
+     */
+    public Optional<Message> get(String queueName, Selector selector) throws IOException {
+        Objects.requireNonNull(selector, "selector");
         Optional<Message> taken;
         synchronized (lock) {
             requireOpen();
@@ -1246,7 +1278,8 @@ public final class QueueManager implements AutoCloseable {
             MessageQueue queue = requireQueue(queueName);
             long now = clock.millis();
             sweep(queue, now);
-            taken = queue.poll(now, queue.config().visibilityTimeoutMillis());
+            taken = queue.poll(now, queue.config().visibilityTimeoutMillis(), selector);
+            selectorScans += queue.lastScanLength();
             if (taken.isEmpty() || taken.get().hasResidentBody()) {
                 return taken;
             }
@@ -2392,6 +2425,13 @@ public final class QueueManager implements AutoCloseable {
      * never be able to queue behind a write -- an exporter that contends with the hot path is a
      * monitoring system that makes the thing it is monitoring slower.
      */
+    /** Ready messages evaluated against a selector, across every get; see {@link #selectorScans}. */
+    public long selectorScans() {
+        synchronized (lock) {
+            return selectorScans;
+        }
+    }
+
     public WriteAheadLog.ForceStats forceStats() {
         return log.forceStats();
     }

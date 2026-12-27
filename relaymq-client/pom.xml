@@ -15,6 +15,10 @@
   <description>Java client for the RelayMQ wire protocol</description>
 
   <dependencies>
+    <dependency>
+      <groupId>com.relaymq</groupId>
+      <artifactId>relaymq-api</artifactId>
+    </dependency>
     <!-- The protocol and a transport. Deliberately NOT relaymq-core: a client has no business
          being able to open a queue manager in its own process. -->
     <dependency>

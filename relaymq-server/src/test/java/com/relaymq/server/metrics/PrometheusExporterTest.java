@@ -1,5 +1,9 @@
 package com.relaymq.server.metrics;
 
+import com.relaymq.api.PropertyValue;
+
+import com.relaymq.api.selector.Selector;
+
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
@@ -15,6 +19,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -203,6 +208,28 @@ class PrometheusExporterTest {
         assertEquals("2", valueOf(scrape, "relaymq_queue_enqueued_total{queue=\"ORDERS\"}"));
         assertEquals("1", valueOf(scrape, "relaymq_queue_acknowledged_total{queue=\"ORDERS\"}"));
         assertEquals("1", valueOf(scrape, "relaymq_queue_persistent{queue=\"ORDERS\"}"));
+    }
+
+    @Test
+    @DisplayName("the selector scan counter reports what filtering cost")
+    void selectorScansAreExported() throws IOException {
+        manager.defineQueue(QueueConfig.persistent(ORDERS));
+        for (int i = 0; i < 5; i++) {
+            manager.put(ORDERS, bytes("message-" + i),
+                    QueueManager.PutOptions.defaults()
+                            .withProperties(Map.of("region", PropertyValue.of("EU"))));
+        }
+
+        assertEquals("0", valueOf(exporter.render(), "relaymq_selector_scanned_messages_total"),
+                "nothing has been scanned before any get");
+
+        // A selector nothing matches walks the whole queue, which is the cost worth exporting: the
+        // consumer gets NoMessage and the broker did five evaluations to decide it.
+        assertTrue(manager.get(ORDERS, Selector.parse("region = 'US'")).isEmpty());
+
+        assertEquals("5", valueOf(exporter.render(), "relaymq_selector_scanned_messages_total"));
+        assertTrue(exporter.render().contains("# TYPE relaymq_selector_scanned_messages_total counter"),
+                "it is a total the scraper divides, not a rate computed here");
     }
 
     @Test

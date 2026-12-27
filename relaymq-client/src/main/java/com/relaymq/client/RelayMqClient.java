@@ -1,5 +1,7 @@
 package com.relaymq.client;
 
+import com.relaymq.api.selector.Selector;
+
 import com.relaymq.client.internal.ClientChannelHandler;
 import com.relaymq.client.internal.CommandFrameEncoder;
 import com.relaymq.client.internal.PendingRequests;
@@ -536,7 +538,27 @@ public final class RelayMqClient implements AutoCloseable {
      * leased to this client until it is acknowledged or the lease lapses.
      */
     public Optional<RelayMqMessage> get(String queue) {
-        Response response = send(Command.Get.immediate(queue));
+        return get(queue, Command.Get.ANY);
+    }
+
+    /**
+     * Takes the next message matching a selector, or returns empty at once if there is none.
+     *
+     * <p>Messages the selector does not match are left on the queue, untouched, for a consumer that
+     * wants them. A selector cannot reorder a queue: among the messages it does match, priority and
+     * arrival order hold as they always do.
+     *
+     * <p>The selector is parsed here before it is sent, so a malformed one is a
+     * {@link com.relaymq.api.selector.SelectorException} from this call rather than a refusal
+     * arriving later from the broker. The broker parses it again -- a client's word about its own
+     * input is not evidence -- but a mistake is reported where it was made.
+     *
+     * @param selector a conditional expression over the messages' properties, or empty for any
+     *                 message; see {@link com.relaymq.api.selector.Selector} for the language
+     */
+    public Optional<RelayMqMessage> get(String queue, String selector) {
+        Selector.parse(selector);
+        Response response = send(new Command.Get(queue, Command.Get.NO_WAIT, selector));
         if (response instanceof Response.NoMessage) {
             return Optional.empty();
         }
@@ -552,13 +574,19 @@ public final class RelayMqClient implements AutoCloseable {
      * to the caller.
      */
     public Optional<RelayMqMessage> receive(String queue, Duration timeout) {
+        return receive(queue, timeout, Command.Get.ANY);
+    }
+
+    /** Waits up to {@code timeout} for a message matching a selector. */
+    public Optional<RelayMqMessage> receive(String queue, Duration timeout, String selector) {
+        Selector.parse(selector);
         long deadline = System.nanoTime() + timeout.toNanos();
         while (true) {
             long remainingMillis = (deadline - System.nanoTime()) / 1_000_000;
             if (remainingMillis <= 0) {
                 return Optional.empty();
             }
-            Optional<RelayMqMessage> message = waitForMessage(queue, remainingMillis);
+            Optional<RelayMqMessage> message = waitForMessage(queue, remainingMillis, selector);
             if (message.isPresent()) {
                 return message;
             }
@@ -572,8 +600,14 @@ public final class RelayMqClient implements AutoCloseable {
      * the waiting thread is interrupted, since otherwise there is nothing to report.
      */
     public Optional<RelayMqMessage> receive(String queue) {
+        return receive(queue, Command.Get.ANY);
+    }
+
+    /** Waits indefinitely for a message matching a selector. */
+    public Optional<RelayMqMessage> receive(String queue, String selector) {
+        Selector.parse(selector);
         while (!closed && !Thread.currentThread().isInterrupted()) {
-            Optional<RelayMqMessage> message = waitForMessage(queue, Long.MAX_VALUE);
+            Optional<RelayMqMessage> message = waitForMessage(queue, Long.MAX_VALUE, selector);
             if (message.isPresent()) {
                 return message;
             }
@@ -588,12 +622,13 @@ public final class RelayMqClient implements AutoCloseable {
      * equal, a request the broker was still legitimately holding would be abandoned by the client at
      * the same moment, and every idle consumer would see a spurious timeout.
      */
-    private Optional<RelayMqMessage> waitForMessage(String queue, long remainingMillis) {
+    private Optional<RelayMqMessage> waitForMessage(String queue, long remainingMillis,
+                                                    String selector) {
         long headroomMillis = Math.max(POLL_MINIMUM.toMillis(),
                 config.requestTimeout().toMillis() - WAIT_HEADROOM.toMillis());
         long waitMillis = Math.min(remainingMillis, headroomMillis);
 
-        Response response = send(new Command.Get(queue, waitMillis));
+        Response response = send(new Command.Get(queue, waitMillis, selector));
         if (response instanceof Response.NoMessage) {
             return Optional.empty();
         }

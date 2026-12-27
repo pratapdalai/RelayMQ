@@ -151,20 +151,36 @@ public sealed interface Command {
      *
      * <p>The broker caps the wait at its own limit, so a client cannot pin a request open forever.
      */
-    record Get(String queue, long waitMillis) implements Command {
+    record Get(String queue, long waitMillis, String selector) implements Command {
 
         /** Answer at once, even if the queue is empty. */
         public static final long NO_WAIT = 0L;
+
+        /** No selector: any message will do. */
+        public static final String ANY = "";
 
         public Get {
             if (waitMillis < 0) {
                 throw new IllegalArgumentException("waitMillis must not be negative, got " + waitMillis);
             }
+            // Normalised here rather than at each reader, so that "no selector" has one spelling on
+            // the wire and a client that sends a null and one that sends "" are the same request.
+            selector = selector == null ? ANY : selector;
+        }
+
+        /** A Get with no selector. */
+        public Get(String queue, long waitMillis) {
+            this(queue, waitMillis, ANY);
         }
 
         /** A Get that does not wait. */
         public static Get immediate(String queue) {
-            return new Get(queue, NO_WAIT);
+            return new Get(queue, NO_WAIT, ANY);
+        }
+
+        /** Whether this get is limited to messages matching a selector. */
+        public boolean hasSelector() {
+            return !selector.isEmpty();
         }
 
         public boolean wantsToWait() {

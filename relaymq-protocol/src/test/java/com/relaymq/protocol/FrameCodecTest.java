@@ -344,6 +344,47 @@ class FrameCodecTest {
                 () -> WireFormat.readProperties(properties, "put.properties"));
     }
 
+    @Test
+    @DisplayName("a get carries its selector")
+    void roundTripsGetSelector() {
+        Command.Get decoded = (Command.Get) roundTrip(
+                new Command.Get("ORDERS", 5_000L, "region = 'EU' AND retries > 2"));
+
+        assertEquals("ORDERS", decoded.queue());
+        assertEquals(5_000L, decoded.waitMillis());
+        assertEquals("region = 'EU' AND retries > 2", decoded.selector());
+        assertTrue(decoded.hasSelector());
+    }
+
+    @Test
+    @DisplayName("a get with no selector says so rather than carrying a null")
+    void getWithoutASelector() {
+        Command.Get decoded = (Command.Get) roundTrip(Command.Get.immediate("ORDERS"));
+
+        assertEquals(Command.Get.ANY, decoded.selector());
+        assertFalse(decoded.hasSelector());
+        assertEquals(decoded, roundTrip(new Command.Get("ORDERS", 0L, null)),
+                "a client that sends a null and one that sends an empty string mean the same thing");
+    }
+
+    @Test
+    @DisplayName("a get frame from a client older than selectors reads as no selector")
+    void getFrameWithoutTheSelectorField() {
+        // The field was added to a format already in use. A frame that ends before it is not
+        // malformed; it is a client that has nothing to say about selectors, which is the same thing
+        // as having no selector.
+        ByteBuf frame = Unpooled.buffer();
+        frame.writeByte(Command.CODE_GET).writeByte(0).writeInt(CORRELATION);
+        WireFormat.writeString(frame, "ORDERS");
+        frame.writeLong(5_000L);
+
+        Command.Get decoded = (Command.Get) FrameCodec.decodeCommand(frame).command();
+
+        assertEquals("ORDERS", decoded.queue());
+        assertEquals(5_000L, decoded.waitMillis());
+        assertFalse(decoded.hasSelector());
+    }
+
     // ----------------------------------------------------------------------------------------
     // Frames a hostile or broken client might send
     // ----------------------------------------------------------------------------------------

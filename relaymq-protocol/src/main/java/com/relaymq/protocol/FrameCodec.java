@@ -62,6 +62,7 @@ public final class FrameCodec {
             case Command.Get c -> {
                     WireFormat.writeString(out, c.queue());
                     out.writeLong(c.waitMillis());
+                    WireFormat.writeString(out, c.selector());
                 }
             case Command.Ack c -> {
                 WireFormat.writeString(out, c.queue());
@@ -304,7 +305,13 @@ public final class FrameCodec {
                 if (waitMillis < 0) {
                     throw new ProtocolException("get.waitMillis: negative wait " + waitMillis);
                 }
-                yield new Command.Get(queue, waitMillis);
+                // Absent on a frame from a client older than selectors, which reads as no selector:
+                // exactly what such a client means. See readTrailingInt in the log's codec for the
+                // same argument about a field added to a format already in use.
+                String selector = in.isReadable()
+                        ? WireFormat.readString(in, "get.selector")
+                        : Command.Get.ANY;
+                yield new Command.Get(queue, waitMillis, selector);
             }
             case Command.CODE_ACK -> {
                 String queue = WireFormat.readString(in, "ack.queue");

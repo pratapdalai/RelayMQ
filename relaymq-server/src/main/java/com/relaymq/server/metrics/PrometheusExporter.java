@@ -125,6 +125,14 @@ public final class PrometheusExporter {
         for (QueueManager.QueueStats queue : queues) {
             queueSample(out, "queue_persistent", queue.name(), queue.persistent() ? 1 : 0);
         }
+
+        // Not per queue: the scan is counted where it happens, across every get, because what an
+        // operator is watching for is the ratio of this to deliveries rather than a figure per queue.
+        // Far above one means consumers are asking for something the queues mostly have not got, and
+        // the broker is walking them to say so.
+        counter(out, "selector_scanned_messages_total",
+                "Ready messages a selector has been evaluated against, across every get.",
+                manager.selectorScans());
     }
 
     private void renderLog(StringBuilder out) throws IOException {

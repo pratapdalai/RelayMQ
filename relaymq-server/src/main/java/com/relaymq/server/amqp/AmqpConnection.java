@@ -1,5 +1,9 @@
 package com.relaymq.server.amqp;
 
+import com.relaymq.api.selector.SelectorException;
+
+import com.relaymq.api.selector.Selector;
+
 import com.relaymq.amqp.codec.AmqpDecodeException;
 import com.relaymq.amqp.codec.Binary;
 import com.relaymq.amqp.codec.Described;
@@ -92,12 +96,25 @@ import java.util.logging.Logger;
  *
  * <p>No distributed transactions: a {@code declare} carrying a {@code global-id} is refused rather
  * than treated as a local one, because a client that enlisted this broker in a two-phase commit and
- * was told nothing would believe its commit was coordinated. No dynamic nodes, no link resumption,
- * no filters. See the README.
+ * was told nothing would believe its commit was coordinated. No dynamic nodes, no link resumption.
+ *
+ * <p>Of AMQP's filters, exactly one is honoured: the JMS selector filter, which is applied on
+ * delivery. Any other filter is dropped from the echoed source rather than returned unchanged, so a
+ * receiver is told which of what it asked for is in force. See the README.
  */
 public final class AmqpConnection {
 
     private static final Logger LOG = Logger.getLogger(AmqpConnection.class.getName());
+
+    /**
+     * The filter a receiver attaches to ask for a message selector.
+     *
+     * <p>Registered as {@code apache.org:selector-filter:string} and as the numeric descriptor
+     * beside it. Both spellings are accepted because a peer may send either, and qpid-jms sends the
+     * number.
+     */
+    private static final Symbol SELECTOR_FILTER = Symbol.of("apache.org:selector-filter:string");
+    private static final long SELECTOR_FILTER_CODE = 0x0000468C00000004L;
 
     /** What this broker calls itself in an {@code open}. */
     public static final String CONTAINER_ID = "relaymq-broker";
@@ -871,12 +888,30 @@ public final class AmqpConnection {
                 return;
             }
 
+            Selector selector = Selector.ALL;
+            Map<Symbol, Object> appliedFilter = null;
+            if (clientIsReceiver && terminus != null && terminus.filter() != null) {
+                try {
+                    selector = selectorFrom(terminus.filter());
+                } catch (SelectorException e) {
+                    // Refused rather than attached-and-ignored. A receiver that asked to be filtered
+                    // and was attached anyway would believe the messages it is not shown do not
+                    // exist, which is a worse answer than being told the selector is wrong.
+                    refuseAttach(attach, AmqpError.of(AmqpError.INVALID_FIELD,
+                            "the selector in this attach cannot be read: " + e.getMessage()));
+                    return;
+                }
+                appliedFilter = appliedFilter(terminus.filter());
+            }
+
             LinkState link = new LinkState(handle, attach.name(), queue, clientIsReceiver,
                     settleMode(attach.sendSettleMode()));
             link.twoPhase = secondMode(attach.receiveSettleMode());
             if (clientIsReceiver) {
                 link.resumable = keepsItsDeliveries(terminus);
                 link.hold = grantedHold(terminus);
+                link.selector = selector;
+                link.appliedFilter = appliedFilter;
             }
             links.put(handle, link);
 
@@ -1002,11 +1037,58 @@ public final class AmqpConnection {
         }
 
         /**
-         * The terminus echoed back, carrying the hold this broker actually granted.
+         * The selector a receiver's filter asks for, or {@link Selector#ALL} if it asks for none.
+         *
+         * <p>A filter map may hold several entries under names the client chose; the one that matters
+         * is whichever carries the selector descriptor. Entries this broker does not recognise are
+         * ignored here and dropped from the echo by {@link #appliedFilter}, which is how AMQP has a
+         * sender say which filters it actually applied.
+         *
+         * @throws SelectorException if the selector is there but cannot be parsed
+         */
+        private Selector selectorFrom(Map<Symbol, Object> filter) {
+            for (Object value : filter.values()) {
+                if (value instanceof Described described && isSelector(described)) {
+                    Object text = described.value();
+                    return Selector.parse(text == null ? null : String.valueOf(text));
+                }
+            }
+            return Selector.ALL;
+        }
+
+        /**
+         * The filter entries to echo back: the ones that were applied, and no others.
+         *
+         * <p>AMQP has the sender report the filter it actually applied, and this broker applies only
+         * the selector. Echoing an unrecognised filter unchanged -- which is what happened before
+         * there were selectors at all -- tells a receiver its filter is in force when it is not, and
+         * a receiver that believes that reads the messages it is shown as though they were all there
+         * are. Dropping the entry is how it finds out.
+         *
+         * @return the applied entries, or null when none were
+         */
+        private Map<Symbol, Object> appliedFilter(Map<Symbol, Object> filter) {
+            Map<Symbol, Object> applied = new LinkedHashMap<>();
+            filter.forEach((name, value) -> {
+                if (value instanceof Described described && isSelector(described)) {
+                    applied.put(name, value);
+                }
+            });
+            return applied.isEmpty() ? null : applied;
+        }
+
+        private static boolean isSelector(Described described) {
+            return SELECTOR_FILTER.equals(described.descriptor())
+                    || described.code() == SELECTOR_FILTER_CODE;
+        }
+
+        /**
+         * The terminus echoed back, carrying the hold and the filter this broker actually granted.
          *
          * <p>Echoing the client's own number back would be the easy thing and the wrong one: a
          * client that asked to be waited for an hour and is told 'yes' would plan around an hour.
-         * AMQP has the sender state what it will do, and this is where that is done.
+         * AMQP has the sender state what it will do, and this is where that is done -- for the
+         * hold, for durable unsettled state, and for the filter.
          */
         private Terminus grantedTerminus(LinkState link, Terminus terminus) {
             if (terminus == null) {
@@ -1024,13 +1106,17 @@ public final class AmqpConnection {
                 durable = UInt.of(1);
             }
             UInt timeout = link.resumable ? UInt.of(link.hold.toSeconds()) : terminus.timeoutSeconds();
-            if (durable == terminus.durable() && timeout == terminus.timeoutSeconds()) {
+            Map<Symbol, Object> filter = link.clientIsReceiver
+                    ? link.appliedFilter
+                    : terminus.filter();
+            if (durable == terminus.durable() && timeout == terminus.timeoutSeconds()
+                    && filter == terminus.filter()) {
                 return terminus;
             }
             return new Terminus(terminus.isSource(), terminus.address(), durable,
                     terminus.expiryPolicy(), timeout, terminus.dynamic(),
                     terminus.dynamicNodeProperties(), terminus.distributionMode(),
-                    terminus.filter(), terminus.defaultOutcome(), terminus.outcomes(),
+                    filter, terminus.defaultOutcome(), terminus.outcomes(),
                     terminus.capabilities());
         }
 
@@ -1265,7 +1351,7 @@ public final class AmqpConnection {
                 }
                 Optional<Message> next;
                 try {
-                    next = manager.get(link.queue);
+                    next = manager.get(link.queue, link.selector);
                 } catch (IOException e) {
                     LOG.log(Level.WARNING, "could not read " + link.queue + " for AMQP delivery", e);
                     return;
@@ -2092,6 +2178,17 @@ public final class AmqpConnection {
 
         /** Whether this link is a transaction coordinator rather than a link to a queue. */
         private boolean isCoordinator;
+
+        /**
+         * What this receiver will take, from the selector filter on its attach.
+         *
+         * <p>Per link, not per connection: two receivers on one connection may be filtered
+         * differently, which is exactly what a JMS application with two consumers produces.
+         */
+        private Selector selector = Selector.ALL;
+
+        /** The filter entries echoed back, being the ones actually applied; see appliedFilter. */
+        private Map<Symbol, Object> appliedFilter;
 
         private long deliveryCount;
         private long credit;

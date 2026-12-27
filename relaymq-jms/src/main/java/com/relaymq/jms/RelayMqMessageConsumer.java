@@ -47,14 +47,33 @@ final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver {
     private final Destination destination;
     private final String queue;
 
+    /**
+     * This consumer's selector, or the empty string for none.
+     *
+     * <p>Sent with every get rather than registered once. The broker keeps no per-consumer state, so
+     * a consumer is nothing but the selector it repeats -- which is also why a dropped connection
+     * costs this consumer nothing to re-establish.
+     */
+    private final String selector;
+
     private volatile boolean closed;
     private volatile MessageListener listener;
     private volatile Thread deliveryThread;
 
     RelayMqMessageConsumer(RelayMqSession session, Destination destination, String queue) {
+        this(session, destination, queue, null);
+    }
+
+    RelayMqMessageConsumer(RelayMqSession session, Destination destination, String queue,
+                           String selector) {
         this.session = session;
         this.destination = destination;
         this.queue = queue;
+        // Blank counts as absent, not just null. Selector.parse already treats whitespace as no
+        // selector, so a consumer created with "   " filters nothing; without this it would still
+        // report "   " as its selector, and an application comparing against null would be misled
+        // about a consumer that is in fact taking everything.
+        this.selector = selector == null || selector.isBlank() ? "" : selector;
     }
 
     private void ensureOpen() throws JMSException {
@@ -78,10 +97,15 @@ final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver {
                 "this consumer's destination is not a queue");
     }
 
-    /** Always null: this provider refuses a selector at creation rather than ignoring one. */
+    /**
+     * This consumer's selector, or null if it has none.
+     *
+     * <p>Null rather than an empty string for "none", because that is what the specification says and
+     * what an application comparing against null expects.
+     */
     @Override
     public String getMessageSelector() {
-        return null;
+        return selector.isEmpty() ? null : selector;
     }
 
     // ----------------------------------------------------------------------------------------
@@ -114,7 +138,7 @@ final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver {
             return null;
         }
         Optional<RelayMqMessage> wire =
-                JmsSupport.translating(() -> session.client().get(queue));
+                JmsSupport.translating(() -> session.client().get(queue, selector));
         return wire.isPresent() ? deliver(wire.get()) : null;
     }
 
@@ -141,7 +165,7 @@ final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver {
 
             long slice = Math.min(remaining, POLL_CHUNK.toMillis());
             Optional<RelayMqMessage> wire = JmsSupport.translating(
-                    () -> session.client().receive(queue, Duration.ofMillis(slice)));
+                    () -> session.client().receive(queue, Duration.ofMillis(slice), selector));
             if (wire.isPresent()) {
                 return deliver(wire.get());
             }

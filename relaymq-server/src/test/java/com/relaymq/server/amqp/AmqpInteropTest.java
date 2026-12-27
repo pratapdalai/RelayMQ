@@ -557,4 +557,95 @@ class AmqpInteropTest {
             throw new AssertionError(e);
         }
     }
+
+    // ----------------------------------------------------------------------------------------
+    // Message selectors, which AMQP carries as a filter on the attach
+    // ----------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("a selector sent as an AMQP filter is applied, not merely echoed")
+    void selectorFilterIsApplied() throws Exception {
+        try (Connection connection = factory.createConnection()) {
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            Queue queue = session.createQueue(QUEUE);
+            MessageProducer producer = session.createProducer(queue);
+
+            TextMessage eu = session.createTextMessage("eu");
+            eu.setStringProperty("region", "EU");
+            producer.send(eu);
+            TextMessage us = session.createTextMessage("us");
+            us.setStringProperty("region", "US");
+            producer.send(us);
+
+            MessageConsumer consumer = session.createConsumer(queue, "region = 'US'");
+
+            // qpid-jms checks that the broker echoed the filter it asked for, and refuses the attach
+            // if it did not, so merely reaching this line means the handshake was honest. That the
+            // message is the right one means the filter was also obeyed.
+            TextMessage received = (TextMessage) consumer.receive(5_000);
+            assertNotNull(received, "the matching message should have been delivered");
+            assertEquals("us", received.getText());
+            assertNull(consumer.receiveNoWait(), "and nothing else matches this consumer");
+        }
+    }
+
+    @Test
+    @DisplayName("a message an AMQP selector passed over is still there for another consumer")
+    void unmatchedMessagesRemain() throws Exception {
+        try (Connection connection = factory.createConnection()) {
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            Queue queue = session.createQueue(QUEUE);
+
+            TextMessage eu = session.createTextMessage("eu");
+            eu.setStringProperty("region", "EU");
+            session.createProducer(queue).send(eu);
+
+            assertNull(session.createConsumer(queue, "region = 'US'").receive(500));
+
+            TextMessage received = (TextMessage) session.createConsumer(queue).receive(5_000);
+            assertNotNull(received, "an unfiltered consumer should still find it");
+            assertEquals("eu", received.getText());
+        }
+    }
+
+    @Test
+    @DisplayName("a selector on a numeric property works across AMQP's own typing")
+    void numericSelectorsCrossTheProtocol() throws Exception {
+        try (Connection connection = factory.createConnection()) {
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            Queue queue = session.createQueue(QUEUE);
+            MessageProducer producer = session.createProducer(queue);
+
+            TextMessage few = session.createTextMessage("few");
+            few.setIntProperty("retries", 1);
+            producer.send(few);
+            TextMessage many = session.createTextMessage("many");
+            many.setIntProperty("retries", 7);
+            producer.send(many);
+
+            // An int sent by an AMQP sender, stored as an int, and compared as a number. Before the
+            // property types went into the format this comparison had nothing to work with.
+            TextMessage received =
+                    (TextMessage) session.createConsumer(queue, "retries > 3").receive(5_000);
+            assertNotNull(received);
+            assertEquals("many", received.getText());
+        }
+    }
+
+    @Test
+    @DisplayName("a malformed selector is refused at the attach, where the client can report it")
+    void malformedSelectorIsRefusedAtAttach() throws Exception {
+        try (Connection connection = factory.createConnection()) {
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            Queue queue = session.createQueue(QUEUE);
+
+            // Attached-and-ignored would be the worse answer: the receiver would read the messages it
+            // is shown as though they were all there are.
+            assertThrows(JMSException.class, () -> session.createConsumer(queue, "region ="));
+        }
+    }
 }

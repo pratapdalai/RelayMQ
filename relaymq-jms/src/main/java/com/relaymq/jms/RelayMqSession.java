@@ -1,5 +1,9 @@
 package com.relaymq.jms;
 
+import com.relaymq.api.selector.Selector;
+import com.relaymq.api.selector.SelectorException;
+import jakarta.jms.InvalidSelectorException;
+
 import com.relaymq.client.ClientTransaction;
 import com.relaymq.client.RelayMqClient;
 import com.relaymq.client.RelayMqMessage;
@@ -308,16 +312,19 @@ final class RelayMqSession implements Session, QueueSession {
     @Override
     public MessageConsumer createConsumer(Destination destination, String selector, boolean noLocal)
             throws JMSException {
-        if (selector != null && !selector.isBlank()) {
-            throw JmsSupport.unsupported("message selectors",
-                    "the broker delivers in priority and arrival order and cannot filter, so a "
-                            + "selector would have to be applied after delivery, which would "
-                            + "silently consume messages meant for another consumer");
+        // Parsed here, where the mistake was made. The specification requires this call to fail on a
+        // malformed selector, and a consumer that instead received nothing for ever would be a far
+        // harder thing to diagnose. The broker parses it again on arrival regardless.
+        try {
+            Selector.parse(selector);
+        } catch (SelectorException e) {
+            throw new InvalidSelectorException(e.getMessage());
         }
         synchronized (lock) {
             ensureOpen();
             String queue = JmsSupport.queueNameOf(destination);
-            RelayMqMessageConsumer consumer = new RelayMqMessageConsumer(this, destination, queue);
+            RelayMqMessageConsumer consumer =
+                    new RelayMqMessageConsumer(this, destination, queue, selector);
             consumers.add(consumer);
             return consumer;
         }

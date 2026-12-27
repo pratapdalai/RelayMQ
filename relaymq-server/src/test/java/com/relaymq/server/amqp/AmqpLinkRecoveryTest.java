@@ -516,6 +516,59 @@ class AmqpLinkRecoveryTest {
     }
 
     @Test
+    @DisplayName("a filter this broker does not apply is dropped from the echo")
+    void unappliedFiltersAreNotEchoed() throws IOException {
+        manager = openManager();
+        connect();
+        Symbol selectorName = Symbol.of("selector");
+        Symbol noLocalName = Symbol.of("no-local");
+        Map<Symbol, Object> asked = Map.of(
+                selectorName,
+                new Described(Symbol.of("apache.org:selector-filter:string"), "colour = 'red'"),
+                noLocalName,
+                new Described(Symbol.of("apache.org:no-local-filter:list"), List.of()));
+        perform(new Performative.Attach("consumer", UInt.of(5), Boolean.TRUE,
+                UByte.of(0), UByte.of(0),
+                new Terminus(true, ORDERS, null, null, null, null, null, null, asked, null,
+                        null, null),
+                Terminus.of(false, null),
+                null, null, UInt.ZERO, null, null, null, null));
+
+        assertNull(driver.last(Performative.Detach.class).orElse(null),
+                "an unknown filter is not a reason to refuse the link");
+        Map<Symbol, Object> echoed = attachEcho().source().filter();
+
+        // AMQP has the sender report the filter it applied, not the filter it was handed. This
+        // broker applies the selector and nothing else, so no-local has to be missing here. If it
+        // came back the client would read a queue it believes excludes its own messages, and would
+        // be wrong about every one it then saw -- a silent wrong answer, which is the worst kind.
+        assertNotNull(echoed, "the selector was applied, so there is a filter to report");
+        assertTrue(echoed.containsKey(selectorName), "the applied filter is reported: " + echoed);
+        assertFalse(echoed.containsKey(noLocalName),
+                "no-local was not applied and must not be claimed: " + echoed);
+        assertEquals(1, echoed.size(), "nothing else belongs in the echo: " + echoed);
+    }
+
+    @Test
+    @DisplayName("a receiver that applies no filter is told so by an absent one")
+    void anUnappliedOnlyFilterIsEchoedAsNothing() throws IOException {
+        manager = openManager();
+        connect();
+        Map<Symbol, Object> asked = Map.of(Symbol.of("no-local"),
+                new Described(Symbol.of("apache.org:no-local-filter:list"), List.of()));
+        perform(new Performative.Attach("consumer", UInt.of(6), Boolean.TRUE,
+                UByte.of(0), UByte.of(0),
+                new Terminus(true, ORDERS, null, null, null, null, null, null, asked, null,
+                        null, null),
+                Terminus.of(false, null),
+                null, null, UInt.ZERO, null, null, null, null));
+
+        assertNull(driver.last(Performative.Detach.class).orElse(null));
+        assertNull(attachEcho().source().filter(),
+                "no filter was applied, and an absent field is how AMQP says that");
+    }
+
+    @Test
     @DisplayName("an untagged delivery is stored, and claims nothing")
     void untaggedDeliveriesClaimNothing() throws IOException {
         manager = openManager();

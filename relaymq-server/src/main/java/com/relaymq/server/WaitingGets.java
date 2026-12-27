@@ -7,6 +7,7 @@ import com.relaymq.protocol.Response;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -39,14 +40,25 @@ final class WaitingGets implements QueueManager.ActivityListener, AutoCloseable 
 
     private static final Logger LOG = Logger.getLogger(WaitingGets.class.getName());
 
-    /** One consumer parked on one queue. */
-    private record Waiter(Session session, String queue, CompletableFuture<Response> answer) {
+    /**
+     * One consumer parked on one queue.
+     *
+     * <p>The selector is the consumer's, not the queue's: two consumers parked on the same queue may
+     * be waiting for different messages, and a message that answers one of them does not answer the
+     * other.
+     */
+    private record Waiter(Session session, String queue, String selector,
+                          CompletableFuture<Response> answer) {
+
+        boolean hasSelector() {
+            return !selector.isEmpty();
+        }
     }
 
-    /** Takes one message for a session, or reports that there was none. */
+    /** Takes one message matching a selector for a session, or reports that there was none. */
     @FunctionalInterface
     interface Delivery {
-        Response tryTake(Session session, String queue);
+        Response tryTake(Session session, String queue, String selector);
     }
 
     /** Hands a message back when nobody could be given it. */
@@ -83,7 +95,7 @@ final class WaitingGets implements QueueManager.ActivityListener, AutoCloseable 
     CompletableFuture<Response> await(Session session, Command.Get get) {
         long waitMillis = Math.min(get.waitMillis(), maxWaitMillis);
         CompletableFuture<Response> answer = new CompletableFuture<>();
-        Waiter waiter = new Waiter(session, get.queue(), answer);
+        Waiter waiter = new Waiter(session, get.queue(), get.selector(), answer);
 
         Deque<Waiter> queue = waitersFor(get.queue());
         synchronized (queue) {
@@ -131,39 +143,66 @@ final class WaitingGets implements QueueManager.ActivityListener, AutoCloseable 
     private void drain(String queue) {
         Deque<Waiter> waiters = waitersFor(queue);
         synchronized (waiters) {
-            while (true) {
-                Waiter waiter = waiters.peekFirst();
-                if (waiter == null) {
-                    return;
-                }
-                if (waiter.answer().isDone()) {
-                    // Timed out, or its connection went away. Drop it and look at the next.
-                    waiters.removeFirst();
-                    continue;
-                }
-
-                Response response;
-                try {
-                    response = delivery.tryTake(waiter.session(), queue);
-                } catch (RuntimeException e) {
-                    waiters.removeFirst();
-                    waiter.answer().completeExceptionally(e);
-                    continue;
-                }
-
-                if (response instanceof Response.NoMessage) {
-                    return; // nothing to give; the waiter stays parked
-                }
-
-                waiters.removeFirst();
-                if (!waiter.answer().complete(response)) {
-                    // It timed out in the instant between the check above and now, so this message
-                    // was taken for nobody. Hand it back rather than leave it leased to a request
-                    // that no longer exists.
-                    giveBack(queue, response);
-                }
+            // Restarted after every successful delivery, because the deque has changed and the
+            // oldest waiter is again the one with first claim.
+            while (deliverOneRound(queue, waiters)) {
+                // keep going while something was handed over
             }
         }
+    }
+
+    /**
+     * Offers the queue to each parked waiter in turn, oldest first.
+     *
+     * <p>Walked rather than drained from the front, because a waiter that gets nothing is not
+     * necessarily the end of the matter. Without selectors it was: if the oldest consumer could not
+     * be given a message, the queue was empty and nobody else could be either. A selector breaks
+     * that. The oldest consumer may be waiting for something the queue has not got while the next
+     * one along is waiting for something sitting at the head of it, and stopping at the first
+     * disappointed waiter would let one consumer with a rare selector starve every consumer behind
+     * it -- on a queue that is not even empty.
+     *
+     * <p>So a waiter with a selector that matched nothing is stepped over and left parked, and only
+     * a waiter with <em>no</em> selector finding nothing ends the round: that one does mean the
+     * queue is empty, and there is then nothing for anybody.
+     *
+     * @return true if a message was handed over, so the round should be run again
+     */
+    private boolean deliverOneRound(String queue, Deque<Waiter> waiters) {
+        for (Iterator<Waiter> each = waiters.iterator(); each.hasNext(); ) {
+            Waiter waiter = each.next();
+            if (waiter.answer().isDone()) {
+                // Timed out, or its connection went away. Drop it and look at the next.
+                each.remove();
+                continue;
+            }
+
+            Response response;
+            try {
+                response = delivery.tryTake(waiter.session(), queue, waiter.selector());
+            } catch (RuntimeException e) {
+                each.remove();
+                waiter.answer().completeExceptionally(e);
+                continue;
+            }
+
+            if (response instanceof Response.NoMessage) {
+                if (waiter.hasSelector()) {
+                    continue;   // nothing for this one; somebody behind it may still be served
+                }
+                return false;   // the queue is empty, so there is nothing for anybody
+            }
+
+            each.remove();
+            if (!waiter.answer().complete(response)) {
+                // It timed out in the instant between the check above and now, so this message
+                // was taken for nobody. Hand it back rather than leave it leased to a request
+                // that no longer exists.
+                giveBack(queue, response);
+            }
+            return true;
+        }
+        return false;
     }
 
     private void giveBack(String queue, Response response) {

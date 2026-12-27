@@ -1,5 +1,8 @@
 package com.relaymq.server;
 
+import com.relaymq.api.selector.Selector;
+import com.relaymq.api.selector.SelectorException;
+
 import com.relaymq.core.NotLeaderException;
 import com.relaymq.core.Membership;
 import com.relaymq.core.QueueManager;
@@ -46,6 +49,9 @@ public final class CommandHandler {
     private static final Logger LOG = Logger.getLogger(CommandHandler.class.getName());
 
     private final QueueManager manager;
+
+    /** Compiled selectors, so a polling consumer parses its selector once; see {@link SelectorCache}. */
+    private final SelectorCache selectors = new SelectorCache();
     private final SecurityConfig security;
     private final BrokerMetrics metrics;
     private final ReplicationService replication;
@@ -377,7 +383,16 @@ public final class CommandHandler {
 
     private Response get(Session session, Command.Get c) throws IOException {
         requirePermission(session, Permission.CONSUME, c.queue());
-        Optional<Message> message = manager.get(c.queue());
+        Selector selector;
+        try {
+            selector = selector(c.selector());
+        } catch (SelectorException e) {
+            // Answered to this client rather than thrown. The text says where in the selector the
+            // trouble is, which is the only thing anybody can act on, and the code is the one JMS
+            // turns into InvalidSelectorException.
+            return new Response.Error(ErrorCode.INVALID_SELECTOR, e.getMessage());
+        }
+        Optional<Message> message = manager.get(c.queue(), selector);
         if (message.isEmpty()) {
             return new Response.NoMessage();
         }
@@ -393,6 +408,20 @@ public final class CommandHandler {
                 delivered.abandonedCount(),
                 delivered.properties(),
                 delivered.body());
+    }
+
+    /**
+     * Compiles a selector, reusing the last few.
+     *
+     * <p>Synchronized on the cache itself: gets arrive on several connection threads at once, and
+     * the cache is a plain LinkedHashMap whose access order is mutated by a read. The critical
+     * section is a map lookup, or a parse on a miss -- both far shorter than the delivery that
+     * follows, which takes the queue manager's lock.
+     */
+    private Selector selector(String text) {
+        synchronized (selectors) {
+            return selectors.get(text);
+        }
     }
 
     private Response acknowledge(Session session, Command.Ack c) throws IOException {

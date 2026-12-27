@@ -2,7 +2,7 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 17** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 30** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
 administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
@@ -20,7 +20,12 @@ backlog is bounded by the disk and not by the broker's memory: 192 MiB of messag
 thread while its record is forced, so the number of writes at the disk at once is the number of
 clients writing rather than the size of the thread pool: on four threads, a pool that carried
 1,700 puts a second when each one waited carries over 100,000 when none of them does. Explicit
-promotion is still there for the deployments that want a fencing agent to decide instead. It is not wire-compatible with IBM MQ and does not try to be.
+promotion is still there for the deployments that want a fencing agent to decide instead. A cluster
+changes its own membership while it serves, through joint consensus, and brings a replica that has
+fallen behind the leader's pruned log back by **reseeding** it — a pruned log already being a
+snapshot and a tail. It reports itself over **Prometheus**, and a message property carries its
+**type** on the wire and in the log, which is what lets a consumer ask for only the messages it
+wants with a JMS **message selector**. It is not wire-compatible with IBM MQ and does not try to be.
 
 ## What it guarantees today
 
@@ -37,6 +42,10 @@ promotion is still there for the deployments that want a fencing agent to decide
   larger limit, because the broker cannot tell such a delivery from one that was never read, and a
   client's prefetch means most of them were not. See
   [What a returned delivery counts](#what-a-returned-delivery-counts).
+- **A consumer takes only the messages it asked for.** A message selector is evaluated by the
+  broker, and a message it does not match is left on the queue, untouched, for a consumer that wants
+  it. Among the messages a selector does match, priority and arrival order hold exactly as they
+  otherwise would: a selector can skip, but it cannot reorder.
 - **Nothing is permitted that was not granted.** A queue operation is refused unless a policy rule
   covers the caller's role, the queue and the operation. There are no deny rules to reason about and
   no ordering: the answer is yes only if something said yes.
@@ -137,6 +146,63 @@ a protocol module that depended on the broker, and the broker already depends on
 
 **Everything durable is written and forced before it is visible.** In-memory state is never ahead
 of disk. Disk ahead of memory is fine and is exactly what recovery resolves.
+
+### A property carries its type
+
+A message property is a name and a typed value: a boolean, one of four signed integer widths, one of
+two floating point widths, or a string. The type travels with the value — in the protocol, and in the
+log record.
+
+Properties were text here for twenty-nine milestones, and nothing was lost by it while only the two
+ends read them. A producer wrote `retries=3` and a consumer read it back; the JMS layer converted on
+the way in and parsed on the way out, and the conversion table in the specification was satisfied
+well enough that no test could tell.
+
+Message selectors ended that, because a selector is evaluated **by the broker**, against a message
+whose producer is long gone, and the answer depends on the type. The specification's own worked
+example is this:
+
+```java
+message.setStringProperty("NumberOfOrders", "2");   // selector "NumberOfOrders > 1" is FALSE
+message.setIntProperty("NumberOfOrders", 2);        // selector "NumberOfOrders > 1" is TRUE
+```
+
+Drop the type and those two messages are identical, so there is no answer a broker can give that is
+right for both. A string is not a number however numeric it looks — that is the whole of it.
+
+**One record per type, not a tag beside a string.** `PropertyValue` is a sealed interface with eight
+records, and an `IntValue` holds an `int`. The alternative — a type code and the text — permits
+values that cannot exist, an `INT` whose text is `oops`, and would make every reader re-parse and
+re-handle the failure. Here a decoded property is correct by construction and the selector evaluator
+parses nothing.
+
+**Values go down in their natural width**, one byte for a boolean and eight for a long, rather than
+as text. For the two floating point types that is also the only exact encoding.
+
+**The type codes are the format** and are never renumbered. Several of these types are the same
+width, so a renumbering would read old logs as the wrong type *silently*; `PropertyTypeTest` pins
+each code so that moving one is a failing build.
+
+This was done now because nothing is released. A property's type belongs in the format the way its
+name does, and putting it there costs a couple of days today against a migration after the first
+customer. The WAL magic had already changed in the rename, so a data directory written before either
+change does not open regardless.
+
+#### What it changed above the format
+
+- **JMS implements the conversion table properly.** An `int` reads back as an `int`, a `long`, a
+  `float`, a `double` or a `String`, and not as a `short` or a `boolean`. `getIntProperty` on a
+  property set with `setLongProperty` now fails, as it must — which was not expressible before.
+- **AMQP keeps its own types where they correspond.** Eight of AMQP's eighteen application-property
+  types are property types too; those are stored as themselves and dropped from the `amqp.types`
+  side-table, so a selector can ask `retries > 2` of a message an AMQP sender produced. The other ten
+  — symbol, UUID, the unsigned family, timestamp, binary, character — have no counterpart and keep
+  their AMQP code, because storing a symbol as a string would hand a receiver the wrong type, and the
+  projection's rule is byte for byte or not at all.
+- **A property typed by a JMS or native producer reaches an AMQP receiver typed**, which it never
+  did before.
+- **The dead letter annotations are typed**, so `RELAYMQ_RedeliveryCount` is a number. Selecting on
+  it is exactly what a dead letter queue is for.
 
 ### On-disk format
 
@@ -723,8 +789,8 @@ the string pool before the provider is called and cannot be taken back out;
 
 Point-to-point queues, `TextMessage` and `BytesMessage`, priority, time to live, transacted
 sessions, `AUTO_ACKNOWLEDGE`, `CLIENT_ACKNOWLEDGE` and `DUPS_OK_ACKNOWLEDGE`, synchronous
-`receive()`, `MessageListener`, `start()`/`stop()` gating, `recover()`, and messages copied in from
-another provider.
+`receive()`, `MessageListener`, `start()`/`stop()` gating, `recover()`, message selectors, and
+messages copied in from another provider.
 
 ### What is refused, and why
 
@@ -734,7 +800,6 @@ silently ignored, because an application that is told nothing assumes it got wha
 | Not supported | Why |
 |---|---|
 | Topics, durable and shared subscriptions | There is no topic store, no subscription state and no fan-out; emulating them would mean dropping the guarantees the API promises. |
-| Message selectors | The broker cannot filter, so a selector could only be applied after delivery — which would consume messages meant for another consumer. |
 | `QueueBrowser` | No command reads a message without leasing it, so browsing would take messages away from real consumers. |
 | `ObjectMessage` | It would deserialise whatever a sender put on a queue. Serialise into a `BytesMessage` instead. |
 | `MapMessage`, `StreamMessage` | The wire format carries bytes and string properties; `BytesMessage` covers it. |
@@ -1365,8 +1430,13 @@ act as though it did.
   nothing about that survives the broker restarting, and a source asking for `durable: 2` is answered
   with `durable: 1` to say so. The *sending* direction — a client producing into this broker — does
   recover across a restart, durably. The asymmetry is deliberate and the reasoning is below.
-- **Filters**, **topics and pub/sub** — this broker has no topics — and SASL mechanisms beyond
-  `PLAIN` and `ANONYMOUS`.
+- **Filters other than the JMS selector.** The `apache.org:selector-filter:string` filter is
+  honoured and applied on delivery; see [Message selectors](#message-selectors). Any other filter is
+  **dropped from the echoed source** rather than returned unchanged, which is how AMQP has a sender
+  report which filters it actually applied. Echoing one it ignored — which is what this broker did
+  before there were selectors at all — tells a receiver its filter is in force when it is not.
+- **Topics and pub/sub** — this broker has no topics — and SASL mechanisms beyond `PLAIN` and
+  `ANONYMOUS`.
 
 ### The frame details that bite
 
@@ -1381,6 +1451,144 @@ fails against one real peer.
   writer produces passes its whole test suite. `AmqpCodecTest` weighs reading over writing for
   exactly this reason, and accepts a signed integer where a `uint` was expected, a string where a
   symbol was, and a bare value where a `multiple` was.
+
+## Message selectors
+
+A selector is a conditional expression over a message's properties, handed to the broker by a
+consumer, which then receives only the messages it matches:
+
+```java
+// JMS
+MessageConsumer urgent = session.createConsumer(queue, "region IN ('EU', 'UK') AND retries > 2");
+
+// the native client
+client.receive("ORDERS", Duration.ofSeconds(30), "region = 'EU'");
+```
+
+The language is the SQL-92 subset the Jakarta Messaging specification defines: comparison
+(`=`, `<>`, `<`, `<=`, `>`, `>=`), `AND`/`OR`/`NOT`, `BETWEEN`, `IN`, `LIKE` with `%`, `_` and
+`ESCAPE`, `IS NULL`, arithmetic, and brackets. Keywords are case-insensitive; property names are
+not. The header fields `JMSPriority`, `JMSTimestamp`, `JMSExpiration`, `JMSDeliveryMode`,
+`JMSRedelivered`, `JMSMessageID`, `JMSCorrelationID` and `JMSType` may be named alongside properties.
+
+The first six of those are answered from the broker's own header, which every client has whether it
+speaks JMS or not. The last two are answered from the property of that name, because the JMS provider
+stores them there — so they work for a JMS sender and, for a native or AMQP sender, only if it sets a
+property called `JMSCorrelationID` itself. That is a consequence of where those two fields live and
+not a rule, and it is stated here because the alternative — a native client whose `JMSType` selector
+is quietly always unknown — is the kind of thing that is found late.
+
+### Three answers, and only one of them delivers
+
+Evaluating a selector gives **true, false, or unknown**, and only true selects a message. This is
+SQL's three-valued logic and it is the part that surprises people, so it is worth being plain about.
+
+A comparison that mentions a property the message has not got is *unknown*, not false. The difference
+shows the moment somebody writes `NOT`:
+
+| Message | `region = 'EU'` | `NOT (region = 'EU')` | `region IS NULL` |
+|---|---|---|---|
+| `region='EU'` | **true** | false | false |
+| `region='US'` | false | **true** | false |
+| no `region` at all | unknown | unknown | **true** |
+
+So two consumers, one asking for `region = 'EU'` and one asking for `NOT (region = 'EU')`, do **not**
+between them drain the queue: a message with no region answers neither and stays put. That looks like
+a bug and is the specification's rule, and the alternative is worse — treating absent as false would
+make those two selectors *overlap*, and the message would go to both. `IS NULL` is how such messages
+are reached, and it is the one test that is never unknown.
+
+A comparison between two values of **unlike type** is a different case, and here the specification
+says *false* rather than unknown — which is what makes `NumberOfOrders > 1` false for a string
+property rather than coerced. See [A property carries its type](#a-property-carries-its-type).
+
+### What a selector does to ordering and to leases
+
+**Nothing, beyond choosing which message is taken.** The ready set is walked in the delivery order it
+is already kept in — priority, then arrival — and the first match is taken. Among matching messages
+the order is exactly what it would have been without a selector. A selector can skip; it cannot
+reorder.
+
+A message a selector passed over is left **untouched**: not leased, not counted as delivered, its
+redelivery and abandonment counts not advanced. A consumer's selector is not a claim, and it leaves
+no trace on a message it declined. That is what lets several consumers with different selectors read
+one queue without any of them knowing about the others.
+
+A message that *no* consumer's selector matches therefore stays ready indefinitely. That is the
+feature and not a leak — it is waiting for a consumer that wants it — and it is why a queue's depth
+can stay high while every connected consumer sees nothing. Such a message still **expires on time**:
+expiry is swept before the selector is consulted and does not consult it.
+
+### What it costs
+
+A scan, bounded by the ready depth. No selector takes the first message without evaluating anything;
+a selector that most messages match stops within a few. The expensive case is a selector almost
+nothing matches on a deep queue, which walks the whole of it on every poll and finds nothing — so the
+cost is paid per *unsuccessful* get, by the consumer that asked for something rare.
+
+`relaymq_selector_scanned_messages_total` counts it. Divided into the deliveries, it says how far the
+average get had to look; far above one means consumers are asking for something the queues mostly
+have not got, and the broker is walking them to say so.
+
+There are no per-selector indexes or sub-queues. A message can match any number of selectors, so an
+index would be a set per message rather than a bucket, and the scan is honest about what it costs
+while an index would be a second structure to keep in step with the queue.
+
+### A malformed selector fails where it was written
+
+A selector is parsed by the client as well as by the broker. JMS requires `createConsumer` to throw
+`InvalidSelectorException` for a selector it cannot parse, and a consumer that instead learned about
+it on its first receive — or worse, simply received nothing — would be far harder to diagnose. The
+refusal names the character the parser stopped at.
+
+The broker parses the text again on arrival regardless: a client's word about its own input is not
+evidence. Its refusal carries `RelayMQ-INVALID_SELECTOR`, which is the code the JMS layer turns back
+into `InvalidSelectorException`, and the connection stays up.
+
+Two things are refused that SQL would merely find never-true, because being told is more useful:
+`x = NULL`, which is how people write `x IS NULL` and which can never be satisfied, and a chained
+comparison like `1 < n < 5`, which has no defined meaning.
+
+### Parsed once, matched many
+
+A selector arrives as text on **every** get, because the protocol is deliberately stateless about
+consumers: a get says everything about itself, so a client that reconnects needs no re-establishment
+and the broker has no per-consumer state to lose. The cost of that is the same string arriving
+thousands of times a second, and parsing is far dearer than matching, so the broker keeps the last
+few hundred compiled.
+
+That cache is **bounded**, because its keys are text a client chose: a loop sending `n = 1`,
+`n = 2`, `n = 3` would otherwise be a client-controlled allocation. Parse failures are not cached at
+all — they are rare, cheap to repeat, and caching them would let a client fill the cache with
+rubbish as easily as with selectors, which is the thing the bound exists to prevent.
+
+### One consumer with a rare selector must not starve the queue behind it
+
+Parked requests needed a change that is invisible until selectors exist. When a message arrives, the
+broker offers it to the consumers waiting on that queue, oldest first, and it used to stop at the
+first consumer it could not serve — correctly, because without selectors a consumer that could not be
+given a message meant the queue was empty, so nobody else could be served either.
+
+A selector breaks that reasoning. The oldest consumer may be waiting for something the queue has not
+got while the next one along is waiting for something sitting at the head of it. So a waiter whose
+*selector* matched nothing is now stepped over and left parked, and only a waiter with **no**
+selector finding nothing ends the round — that one does still mean the queue is empty.
+`SelectorIntegrationTest` parks a consumer asking for `region = 'MARS'` ahead of one asking for
+`region = 'EU'` and then sends an `EU` message.
+
+### On each protocol
+
+| | How a selector is given | Notes |
+|---|---|---|
+| Native client | `get`/`receive` take one | Parsed client-side first; sent with every request |
+| JMS | `createConsumer(destination, selector)` | `getMessageSelector()` reports it; a blank selector is no selector and reports `null` |
+| AMQP 1.0 | the `apache.org:selector-filter:string` filter on attach | Applied on delivery; a malformed one refuses the attach with `amqp:invalid-field` |
+
+The AMQP side also fixed something that predates selectors: the broker used to echo a receiver's
+filter back **unchanged** while applying none of it, which tells a receiver its filter is in force
+when it is not — and a receiver that believes that reads the messages it is shown as though they were
+all there are. The echoed source now carries only the filters actually applied, which is how AMQP has
+a sender say so, and the only filter this broker applies is the selector.
 
 ## Security
 
@@ -1711,6 +1919,7 @@ make a counter survive a restart, because a counter that survived one would hide
 | `relaymq_queue_held{queue}` | gauge | held for a consumer that asked to wait |
 | `relaymq_queue_enqueued_total{queue}` | counter | arrivals, for `rate()` |
 | `relaymq_queue_acknowledged_total{queue}` | counter | acknowledgements, for `rate()` |
+| `relaymq_selector_scanned_messages_total` | counter | ready messages a selector was evaluated against; far above the delivery count means consumers want what the queues have not got |
 | `relaymq_log_segments`, `relaymq_log_bytes` | gauge | what pruning is bounding |
 | `relaymq_log_next_sequence`, `relaymq_log_oldest_sequence` | gauge | the ends of the log; the oldest is above zero once pruned |
 | `relaymq_log_live_messages` | gauge | put records recovery would still have to read |
@@ -2543,7 +2752,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 836 tests
+mvn test        # 1,044 tests
 mvn package
 ```
 
@@ -2573,7 +2782,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-836 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,044 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -2700,7 +2909,14 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `QueueAdministrationTest` | purge and delete across a kill, in-flight messages, a purge that must not reach forwards, delete refused during a transaction, a reused queue name honouring its *second* definition, and an empty queue reporting no outstanding work however the messages left it |
 | `GroupCommitTest` | the write path with several producers on it, which is the one place the lock is let go mid-operation: that forces really are shared rather than one per record, that every put which returned survives a kill, that priority order is indifferent to the order applies land in, and that a purge, a delete or a commit racing concurrent puts leaves memory and replay describing the same queue |
 | `RedeliveryTest` | lapsed leases, acknowledgement after a lapse, poison messages, dead-letter atomicity across a crash, arrival counts that a redelivery must not inflate, and the two counts kept apart: twenty lapses not reaching a redelivery limit of two, either limit dead-lettering, and both surviving a restart along with the limit they are measured against |
-| `FrameCodecTest` | every command and response round-tripped, truncated frames, declared lengths that exceed the frame |
+| `FrameCodecTest` | every command and response round-tripped, truncated frames, declared lengths that exceed the frame, one property of every type surviving the wire, an unknown property type code answered as a protocol error rather than an exception, and a get frame from a client older than selectors reading as no selector |
+| `PropertyTypeTest` | the eight type codes pinned as format — several of these types are the same width, so a renumbering would read old logs as the wrong type in silence — plus that nothing is exact without being numeric, and that a string is not numeric however numeric it looks |
+| `PropertyValueTest` | that an `int` and a `long` holding the same number are not the same property, which is the distinction a text store cannot make; locale-independent rendering checked under a comma-decimal locale; and that `ofText` reads every value as the string it is rather than the number it looks like |
+| `SelectorTest` | the selector language, in eight nested groups: the specification's worked example both ways round, unlike-type comparison being *false* while an absent property is *unknown*, every row of the three-valued truth tables reached through `NOT` because that is the only way to tell unknown from false, `LIKE` patterns whose ordinary characters must stay literal, exact against approximate division, and thirty-odd selectors that are refused — each naming the character it stopped at |
+| `SelectorDeliveryTest` | delivering under a selector: the matching message taken and the rest left ready, a passed-over message still a *first* attempt with no counts advanced, ordering among matches holding against an interleaved priority/arrival set, an expired message swept before any selector sees it, the broker's own header fields selectable, the scan counter, and the one that closes the loop — two messages carrying `"2"` and `2`, answering `n > 1` differently after a restart |
+| `SelectorCacheTest` | that the same text compiles once, that the bound binds, that the least recently used entry is the one dropped, and that a parse failure is refused without being remembered — because its keys are text a client chose |
+| `SelectorIntegrationTest` | selectors over a real socket: a malformed one answered with `INVALID_SELECTOR` without taking the connection down, a parked consumer not woken by a message it does not want, and the case only a parked consumer shows — a consumer asking for `region = 'MARS'` parked ahead of one asking for `region = 'EU'`, which must not starve it |
+| `JmsPropertyTypeTest` | the specification's property conversion table, with no broker: an `int` that reads as an `int`, a `long`, a `float`, a `double` and a `String` but not as a `short` or a `boolean`, a `long` that cannot be read as an `int`, and a string that still parses into any numeric type it fits — the direction that kept working |
 | `CommandHandlerTest` | one command at a time, with no Netty in the way -- including what each way of returning a message costs it (a nack a backout, a release neither count) and who may say it: every settlement refused from a session that was handed the message by nobody, refused again once the lease has lapsed, and refused identically whether the message is held elsewhere or never existed |
 | `LauncherTest` | the two command-line flags that take a number with a unit attached, because a flag read wrongly misconfigures a broker in production rather than failing in a build: megabytes read as megabytes and not overflowing, `--body-cache 0` accepted — the setting that proves the cache is not load-bearing — where `--prune-period 0` is refused in favour of spelling `off`, and every refusal quoting back what was typed |
 | `PutConcurrencyTest` | the same thing over a socket against a broker with **one** broker thread: five hundred pipelined puts sharing their forces -- asserted on the force count, because a blocking put on one thread would cost one force each and the clock is a poor witness -- a ping and a queue-stats answered from behind two hundred puts, eight connections sharing the one thread, refusals still refused, and every acknowledged put still on the disk after a kill |
@@ -2727,6 +2943,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, a replica below the pruned base told where to start again rather than refused, a parked fetch woken by a write, a write concern satisfied on a broker with **one** broker thread, and a commit held open until a replica has it — distinguished from an outright refusal by which of the two messages comes back, so the test cannot pass by the write never happening |
 | `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch. Also a follower made to believe a dead broker leads it -- by a real vote, the only way in from outside, since granting one counts as contact with the candidate -- which must find the live leader again before that leader loses its majority and stands down. Every wait in it re-asks who leads instead of being handed an answer, which is what it got wrong for three milestones: see [What the flaky election suite turned out to be](#what-the-flaky-election-suite-turned-out-to-be) |
 | `PrometheusExporterTest` | the scrape read as a string, with no socket: every sample line matched against the format’s grammar, HELP and TYPE declared once per family rather than once per sample, counters named `_total` and gauges not, and the two mistakes that are silently fatal — histogram buckets emitted non-cumulatively, which makes every quantile wrong while nothing complains, and a decimal comma, which makes the metric vanish on exactly the hosts nobody tested on. Plus a queue name that would otherwise close its own label, and replica lag floored at zero for a replica ahead of its leader |
+| `AmqpInteropTest` (selectors) | somebody else's client sending a selector as an AMQP filter: qpid-jms refuses the attach unless the broker echoes the filter it asked for, so reaching the assertion at all proves the handshake was honest, and the message being the right one proves the filter was obeyed. Plus an int sent by an AMQP sender compared as a number, which had nothing to work with before the property types went into the format |
 | `MetricsEndpointTest` | the part only a socket shows: the content type a scraper checks before parsing, `/healthz`, an unknown path refused without leaking metrics, every write method refused because no route here changes anything, `HEAD` with no body, the port gone when the broker stops, and no listener at all unless one was asked for |
 | `ForceStatsTest` | the count, the buckets and the total agreeing with each other; the average landing inside the buckets that were filled, which is the weakest assertion that still catches timing and bucketing measuring different things; housekeeping forces deliberately uncounted; the snapshot being a copy, since an exporter holds one every scrape; and the interval flusher counting its forces, which it did not before this milestone |
 | `ReseedTest` | reseeding at the level it is decided: a replica pruned past catching itself up, and holding the **bodies** afterwards rather than only the sequence numbers; a reseed discarding a history of its own and renumbering; the epoch floor surviving a restart, which is why it is written before the deletion and not after; a superseded leadership refused the one instruction that destroys a log; an epoch floor of zero and one from the future both refused; the membership re-stated by a prune and kept across a reseed; and the three cases of agreement at a log’s own base — vacuously agreed for a replica claiming nothing below it, refused for one that claims an epoch there, and still refused one record lower |
@@ -2743,7 +2960,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `AmqpMessageMappingTest` | both halves of the storage bargain: a plain message projected so a native consumer reads it as text, every scalar property type surviving storage, and a footer, an `amqp-sequence`, a map-valued property or a property named like one of the broker's own fields sending the whole message down the byte-for-byte path instead |
 | `AmqpInteropTest` | **Apache Qpid's JMS client against this broker, over a socket.** A send stored and readable natively; a native put received as AMQP; a round trip with typed properties, priority and delivery mode; a 400 kB message fragmented across frames and reassembled; credit holding a queue back; an unsettled delivery returned when its connection dies; a `MapMessage` carried through the byte-for-byte path; two sessions not seeing each other's deliveries; fifty sends still on disk after `stopAbruptly()`; and **eight transaction tests** — sends invisible until the commit, a rollback leaving nothing, uncommitted work dying with the connection, a transacted consume committing and rolling back, a consume and a send committing as one, a commit surviving `stopAbruptly()` while an open transaction does not, and two sessions' transactions staying apart |
 | `AmqpTransactionTest` | the transaction paths a well-behaved client never reaches, driven frame by frame: a transfer and a disposition naming a transaction nobody declared, a discharge arriving twice, a `declare` carrying a `global-id`, a coordinator put where a source belongs, a pre-settled coordinator message, nonsense sent to a coordinator, a transactional *rejection* applied at once rather than held, and a rollback on each of detach, end, close and a dropped socket |
-| `AmqpLinkRecoveryTest` | link recovery in the **producing** direction, driven frame by frame because no JMS client can reach it: the default mode settling on the spot and claiming nothing, `second` holding the delivery open, a reattached link being told what arrived, a resend not stored twice, a resend with no body at all still resolved, a closing detach forgetting the claims where a dropped connection keeps them, `durable: 2` answered rather than refused on a source and honoured on a target, claims kept apart by link and by container, and the claim surviving the broker restarting |
+| `AmqpLinkRecoveryTest` | link recovery in the **producing** direction, driven frame by frame because no JMS client can reach it: the default mode settling on the spot and claiming nothing, `second` holding the delivery open, a reattached link being told what arrived, a resend not stored twice, a resend with no body at all still resolved, a closing detach forgetting the claims where a dropped connection keeps them, `durable: 2` answered rather than refused on a source and honoured on a target, a filter this broker does not apply dropped from the attach echo rather than claimed, claims kept apart by link and by container, and the claim surviving the broker restarting |
 | `AmqpConsumerRecoveryTest` | link recovery in the **consuming** direction, frame by frame for the same reason: a dropped consumer's deliveries kept rather than requeued, a reattach handed the same messages under the same tags with `resume` set and new ids, nothing held under the default expiry policy or any of the other three, a closing detach releasing what a suspending one keeps — including a suspension another connection left under the same link name — the granted hold echoed back and capped, `durable: 2` clamped to 1, resumed deliveries pumped before new ones, a tag never reused while the delivery holding it is open, a hold that ran out not reported and redelivered as new, links kept apart by name and by container, and a pre-settled link having nothing to hold. Plus the hold ending by running out rather than by being detached: in the order production sees it, where the core has already reclaimed the leases and the sweep has only its own record left to clear and nothing to write; in the order it must survive, where the core has not swept yet and the sweep hands twenty deliveries back for one force; and a hold half way through its sixty seconds left exactly where it is |
 | `AmqpLinkRegistryTest` | the two ways a suspension ends badly: the hold running out, and a thousand links holding at once. Every method hands back what it dropped, because a delivery this class forgets is a message nobody would ever put back |
 | `AmqpBackoutCountTest` | what a returned delivery counts: a dropped connection blaming nobody, a twenty-message prefetch coming back as twenty untouched messages rather than twenty failures, eight reconnections not dead-lettering a message no consumer ever looked at — and, the other half of the bargain, a consumer that never succeeds still bounded. Plus each outcome counting what it says it does: `rejected` a backout, `released` nothing at all, `modified` whichever its `delivery-failed` flag claims |
@@ -2917,6 +3134,34 @@ saw it in the first run, which is the argument for having written one.
   first and waits five seconds for it, so this needs a disk that has stopped answering; what is left
   is the ordinary "may or may not have happened" of a failed put, and a producer that retries may
   duplicate.
+- **A selector is answered by scanning, and the scan is the whole ready set when nothing matches.**
+  There is no index on a property and there is not going to be a useful one at this layer: the
+  predicate is arbitrary, the queue is ordered by arrival, and a consumer whose selector matches the
+  tail of a deep queue walks everything in front of it on every `get`. That walk holds the one lock.
+  A selector that matches a reasonable share of the queue costs about what no selector costs; a
+  selector that matches one message in a hundred thousand costs a hundred thousand property
+  evaluations for each attempt, and repeats them for the next. `relaymq_selector_scanned_messages_total`
+  is in the metrics so this is visible rather than inferred — a scan count climbing far faster than
+  the delivery count is the shape of it. The honest guidance is that selectors are for dividing a
+  queue among consumers that each take a real fraction of it, not for finding one message in a large
+  one; that is what a separate queue is for.
+- **Both of milestone 30's sixteen mutations that survived were closed, and both for the same
+  reason: a test reached the right answer without reaching the mutated line.** `LIKE` quotes each run
+  of ordinary characters so a `.` in a pattern is a `.`, and it does that in two places — when a
+  wildcard ends the run, and when the pattern does. The tests only reached the second. `v LIKE 'a.c'`
+  holds no wildcard at all, so the pattern is one trailing run; and `v LIKE '%(x)%'` does reach the
+  first, but it is a positive assertion, and an unquoted `(x)` is a capturing group that still
+  matches the literal `x` — the mutant passed the test by matching for the wrong reason. A negative
+  row with the special character before the wildcard closes it. The AMQP survivor was the echo: the
+  attach reply reports only the filters actually applied, and replacing that with the filters the
+  client asked for broke nothing, because every test attached either with a selector — where the two
+  are the same map — or with no filter at all. A receiver told its `no-local` filter was applied when
+  it was not reads a queue it believes excludes its own messages and is wrong about every message it
+  then sees, which is the quietest kind of wrong. Two attaches carrying a filter this broker does not
+  apply now cover it. Both gaps are the same lesson in different clothes, and it is worth stating
+  plainly: a test that asserts the right outcome is not yet evidence that the code reached that
+  outcome by the route you think, and a positive assertion is the easiest one for a mutant to satisfy
+  by accident.
 - **One of milestone 29's twelve mutations survived, and following it up corrected nothing but the
   comment.** The metrics endpoint answers `HEAD` by passing `-1` to the JDK's HTTP server, meaning
   "no body and no length". Replacing that with the real byte count breaks no test, and at first

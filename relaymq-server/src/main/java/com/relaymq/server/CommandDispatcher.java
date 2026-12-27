@@ -56,7 +56,8 @@ final class CommandDispatcher implements AutoCloseable {
         this.timeouts = timeouts;
         this.maxWaitMillis = maxWaitMillis;
         this.waiting = new WaitingGets(
-                (session, queue) -> commands.handle(session, Command.Get.immediate(queue)),
+                (session, queue, selector) -> commands.handle(session,
+                        new Command.Get(queue, Command.Get.NO_WAIT, selector)),
                 this::returnMessage,
                 workers, timeouts, maxWaitMillis);
         manager.addActivityListener(waiting);

@@ -90,7 +90,17 @@ public enum ErrorCode {
      * tell. The message may still be delivered — it is on this broker's disk — so a producer that
      * retries should expect a duplicate rather than assume nothing happened.
      */
-    NOT_REPLICATED(15);
+    NOT_REPLICATED(15),
+
+    /**
+     * The message selector could not be parsed.
+     *
+     * <p>Its own code rather than {@link #INVALID_ARGUMENT} because the client's correct response is
+     * specific and JMS names it: {@code InvalidSelectorException}, raised where the consumer was
+     * created. Retrying is pointless and the text says where in the selector the trouble is, so the
+     * one useful thing a client can do is show it to whoever wrote the selector.
+     */
+    INVALID_SELECTOR(16);
 
     private final int wireValue;
 

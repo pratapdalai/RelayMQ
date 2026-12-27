@@ -1,5 +1,7 @@
 package com.relaymq.core.queue;
 
+import com.relaymq.api.selector.Selector;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -78,6 +80,9 @@ public final class MessageQueue {
      */
     private int suspended;
 
+    /** How far the last poll had to scan; see {@link #lastScanLength()}. */
+    private int lastScanLength;
+
     public MessageQueue(QueueConfig config) {
         this.config = config;
     }
@@ -155,13 +160,79 @@ public final class MessageQueue {
      * @return the message, or empty if nothing is ready
      */
     public Optional<Message> poll(long nowMillis, long leaseMillis) {
-        Message next = ready.pollFirst();
+        return poll(nowMillis, leaseMillis, Selector.ALL);
+    }
+
+    /**
+     * Hands over the first ready message the selector accepts, and starts its lease.
+     *
+     * <h2>What a selector does and does not change</h2>
+     *
+     * <p>It changes which message is taken, and nothing else. The ready set is walked in the delivery
+     * order it is already kept in, and the first match is taken, so <em>among the messages a selector
+     * accepts</em> priority and arrival order hold exactly as they would without one. A selector
+     * cannot reorder a queue; it can only skip.
+     *
+     * <p>Skipped messages are left ready, untouched: not leased, not counted as delivered, not
+     * advanced in any way. A consumer's selector is not a claim on a message and leaves no trace on
+     * one it passed over, which is what lets two consumers with different selectors read the same
+     * queue without either having to know about the other.
+     *
+     * <p>A message no consumer's selector accepts therefore stays ready indefinitely. That is the
+     * feature rather than a leak -- it is waiting for a consumer that wants it -- and it is why a
+     * queue's depth can stay high while every connected consumer sees nothing. Such a message still
+     * expires on time, because expiry is swept before this is called and does not consult selectors.
+     *
+     * <h2>What it costs</h2>
+     *
+     * <p>A scan, bounded by the ready depth. The common cases are cheap: no selector returns the
+     * first message without evaluating anything, and a selector most messages match stops within a
+     * few. The expensive case is a selector almost nothing matches on a deep queue, which walks the
+     * whole of it on every poll and finds nothing -- so the cost is paid per <em>unsuccessful</em>
+     * get, by the consumer that asked for something rare. {@link #lastScanLength()} reports it.
+     *
+     * @param selector which messages this consumer will take; {@link Selector#ALL} for any
+     * @return the message, or empty if nothing ready matches
+     */
+    public Optional<Message> poll(long nowMillis, long leaseMillis, Selector selector) {
+        Message next = firstMatch(selector);
         if (next == null) {
             return Optional.empty();
         }
+        ready.remove(next);
         readyById.remove(next.id());
         lease(new Lease(next, nowMillis + leaseMillis));
         return Optional.of(next);
+    }
+
+    /** The first ready message this selector accepts, or null. Records the scan length. */
+    private Message firstMatch(Selector selector) {
+        if (selector.matchesEverything()) {
+            lastScanLength = ready.isEmpty() ? 0 : 1;
+            return ready.isEmpty() ? null : ready.first();
+        }
+        int scanned = 0;
+        for (Message candidate : ready) {
+            scanned++;
+            if (selector.matches(MessageFields.of(candidate))) {
+                lastScanLength = scanned;
+                return candidate;
+            }
+        }
+        lastScanLength = scanned;
+        return null;
+    }
+
+    /**
+     * How many messages the last {@link #poll} looked at before it answered.
+     *
+     * <p>The figure that says what a selector is costing. One means it took the first message it
+     * saw; the ready depth means it walked the whole queue, and if it then delivered nothing, that
+     * work bought nothing. An operator watching this climb is watching a selector that wants
+     * something the queue mostly has not got.
+     */
+    public int lastScanLength() {
+        return lastScanLength;
     }
 
     /**

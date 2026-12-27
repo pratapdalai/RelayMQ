@@ -3,6 +3,7 @@ package com.relaymq.jms;
 import jakarta.jms.BytesMessage;
 import jakarta.jms.Connection;
 import jakarta.jms.DeliveryMode;
+import jakarta.jms.InvalidSelectorException;
 import jakarta.jms.JMSException;
 import jakarta.jms.JMSSecurityException;
 import jakarta.jms.Message;
@@ -305,6 +306,67 @@ class JmsMessagingTest extends JmsTestBase {
     }
 
     @Test
+    @DisplayName("a selector is accepted and filters what the consumer receives")
+    void selectorsFilterDeliveries() throws Exception {
+        definePersistent("orders");
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Queue orders = session.createQueue("orders");
+            MessageProducer producer = session.createProducer(orders);
+
+            TextMessage ordinary = session.createTextMessage("ordinary");
+            ordinary.setIntProperty("attempt", 1);
+            producer.send(ordinary);
+            TextMessage retried = session.createTextMessage("retried");
+            retried.setIntProperty("attempt", 7);
+            producer.send(retried);
+
+            MessageConsumer consumer = session.createConsumer(orders, "attempt > 3");
+            assertEquals("attempt > 3", consumer.getMessageSelector());
+
+            Message received = consumer.receive(5_000);
+            assertNotNull(received, "the matching message should have been delivered");
+            assertEquals("retried", ((TextMessage) received).getText());
+
+            assertNull(consumer.receiveNoWait(),
+                    "the message that did not match should not reach this consumer");
+            assertNotNull(session.createConsumer(orders).receive(5_000),
+                    "but it is still on the queue for a consumer that wants it");
+        }
+    }
+
+    @Test
+    @DisplayName("a malformed selector fails where the consumer is created")
+    void malformedSelectorFailsAtCreateConsumer() throws Exception {
+        definePersistent("orders");
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Queue orders = session.createQueue("orders");
+
+            // The specification requires this call to fail. A consumer that instead received nothing
+            // for ever would be a far harder thing to diagnose than an exception at the point of the
+            // mistake, which is why the client parses the selector itself as well as the broker.
+            InvalidSelectorException refused = assertThrows(InvalidSelectorException.class,
+                    () -> session.createConsumer(orders, "attempt >"));
+            assertTrue(refused.getMessage().contains("character"), refused.getMessage());
+        }
+    }
+
+    @Test
+    @DisplayName("a consumer with no selector reports null, not an empty string")
+    void noSelectorReportsNull() throws Exception {
+        definePersistent("orders");
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Queue orders = session.createQueue("orders");
+
+            assertNull(session.createConsumer(orders).getMessageSelector());
+            assertNull(session.createConsumer(orders, "   ").getMessageSelector(),
+                    "a blank selector is no selector");
+        }
+    }
+
+    @Test
     @DisplayName("what the provider cannot do, it refuses with a reason")
     void unsupportedFeaturesExplainThemselves() throws Exception {
         Connection connection = openConnection();
@@ -312,7 +374,6 @@ class JmsMessagingTest extends JmsTestBase {
             Queue queue = session.createQueue("anything");
 
             assertRefused(() -> session.createTopic("events"), "topic");
-            assertRefused(() -> session.createConsumer(queue, "attempt > 3"), "selector");
             assertRefused(() -> session.createBrowser(queue), "leasing");
             assertRefused(session::createObjectMessage, "deserialisation");
             assertRefused(session::createMapMessage, "BytesMessage");
