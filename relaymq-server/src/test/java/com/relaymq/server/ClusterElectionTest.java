@@ -325,18 +325,48 @@ class ClusterElectionTest {
         throw new AssertionError("not every follower found " + leader.id() + "; " + states());
     }
 
-    /** Waits until {@code follower} holds everything whoever leads at the time holds. */
-    private void awaitCaughtUp(Broker follower) throws Exception {
+    /**
+     * Waits until {@code broker} holds everything whoever leads at the time holds.
+     *
+     * <p>Which it does at once if it is the one leading. This used to require that it was not, and
+     * so waited fifteen seconds for a broker to catch up with itself: the same mistake
+     * {@link #currentLeader} describes, left in the one helper that still took for granted which
+     * broker would be following. A build on Linux found it, with the cluster in perfect health --
+     * one leader, three identical logs -- and the test reporting that the leader "never caught up
+     * with the leader".
+     */
+    private void awaitCaughtUp(Broker broker) throws Exception {
         long deadline = System.currentTimeMillis() + 15_000;
         while (System.currentTimeMillis() < deadline) {
             Broker leader = currentLeader();
-            if (leader != null && leader != follower
-                    && follower.manager().nextSequence() >= leader.manager().nextSequence()) {
+            if (leader != null
+                    && broker.manager().nextSequence() >= leader.manager().nextSequence()) {
                 return;
             }
             Thread.sleep(25);
         }
-        throw new AssertionError(follower.id() + " never caught up with the leader; " + states());
+        throw new AssertionError(broker.id() + " never caught up with the leader; " + states());
+    }
+
+    /**
+     * Waits until one broker leads and every other holds everything it holds, and says which leads.
+     *
+     * <p>For a test that is about to pick a broker by its role. Not "every broker but the one that
+     * led when the test last looked": that one may be following by now, and is then the broker
+     * nobody waited for. And the answer is returned because the leader a test was given earlier is
+     * exactly as stale.
+     */
+    private Broker awaitEveryoneCaughtUp() throws Exception {
+        long deadline = System.currentTimeMillis() + 15_000;
+        while (System.currentTimeMillis() < deadline) {
+            Broker leader = currentLeader();
+            if (leader != null && brokers.values().stream().allMatch(broker ->
+                    broker.manager().nextSequence() >= leader.manager().nextSequence())) {
+                return leader;
+            }
+            Thread.sleep(25);
+        }
+        throw new AssertionError("the brokers never came to hold the same log; " + states());
     }
 
     // ----------------------------------------------------------------------------------------
@@ -456,13 +486,9 @@ class ClusterElectionTest {
         startAll();
         Broker first = awaitLeaderAcceptingWrites();
         defineThrough();
-        first = putThroughLeader("written-before-the-failure");
+        putThroughLeader("written-before-the-failure");
         // Acknowledged means a majority holds it, so every survivor of a single failure has it.
-        for (Broker broker : brokers.values()) {
-            if (broker != first) {
-                awaitCaughtUp(broker);
-            }
-        }
+        first = awaitEveryoneCaughtUp();
 
         long epochBefore = first.manager().epoch();
         kill(first);
@@ -488,13 +514,10 @@ class ClusterElectionTest {
     @DisplayName("a cluster reduced to a minority elects nobody and accepts nothing")
     void aMinorityCannotElect() throws Exception {
         startAll();
-        Broker leader = awaitLeader();
+        awaitLeader();
         defineThrough();
-        for (Broker broker : brokers.values()) {
-            if (broker != leader) {
-                awaitCaughtUp(broker);
-            }
-        }
+        // Whoever leads now, which need not be whoever led when the queue was defined.
+        Broker leader = awaitEveryoneCaughtUp();
 
         // Two of three gone: the survivor cannot reach a majority, so it must not take over. A
         // cluster that elected on a minority could elect two leaders in two partitions.
@@ -519,12 +542,8 @@ class ClusterElectionTest {
         startAll();
         Broker leader = awaitLeaderAcceptingWrites();
         defineThrough();
-        leader = putThroughLeader("one");
-        for (Broker broker : brokers.values()) {
-            if (broker != leader) {
-                awaitCaughtUp(broker);
-            }
-        }
+        putThroughLeader("one");
+        leader = awaitEveryoneCaughtUp();
 
         // Asked in the name of a real member, from a log that is plainly behind: epoch 0 at sequence
         // 0 is an empty log. The rule being checked is the one the whole guarantee rests on.
