@@ -2,7 +2,7 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 32** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 33** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
 administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
@@ -31,8 +31,10 @@ nobody is listening — built so that a subscription *is* a queue and therefore 
 guarantee above it rather than restating any of them. All of it can be driven from a **JSON
 administration API and a console** that ship inside the jar — the console being a client of that API
 with no privileges of its own, so that a purge from a browser is the same purge the CLI performs,
-refused by the same policy and written to the same audit log. It is not wire-compatible with IBM MQ
-and does not try to be.
+refused by the same policy and written to the same audit log. It takes part in **distributed
+transactions**: a branch it has answered "prepared" for stays held through a dropped connection, a
+restart and a promotion alike, until a transaction manager or an operator says which way it went.
+It is not wire-compatible with IBM MQ and does not try to be.
 
 ## What it guarantees today
 
@@ -150,12 +152,21 @@ needing exactly-once deduplicate on `Message.id()`, which is stable across redel
                                                |
                                            LogSegment
                                     framing, CRC32C, torn tails
+
+   ----------------------------------------------------------------
+   PropertyValue   Selector   TopicFilter   Xid           relaymq-api
+   the value types every module but relaymq-amqp shares
+   ----------------------------------------------------------------
 ```
 
-Six modules, in dependency order: `relaymq-core` knows nothing of the network, `relaymq-protocol` and
-`relaymq-amqp` know nothing of the broker — each is a codec and nothing else, depending only on
-Netty's buffers — `relaymq-server` joins them, `relaymq-client` speaks the native protocol, and
-`relaymq-jms` maps Jakarta Messaging onto the client. Each depends only on the ones above it.
+Seven modules, in dependency order. `relaymq-api` depends on nothing and holds the vocabulary the
+others share: a typed property value, a selector, a topic filter, the name of a transaction branch.
+They sit below the core because the log, the wire and both clients all have to mean the same thing
+by them. `relaymq-core` knows nothing of the network; `relaymq-protocol` and `relaymq-amqp` know
+nothing of the broker — each is a codec and nothing else, depending on Netty's buffers and, for the
+native protocol, on those shared types — `relaymq-server` joins them, `relaymq-client` speaks the
+native protocol, and `relaymq-jms` maps Jakarta Messaging onto the client. Each depends only on the
+ones above it.
 
 `relaymq-amqp` holds no listener on purpose. A protocol module that knew how to serve itself would be
 a protocol module that depended on the broker, and the broker already depends on it.

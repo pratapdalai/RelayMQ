@@ -59,7 +59,7 @@ because of a failure written up there.
 
 Every milestone commit updates it: the section for the feature, the test count (under *Building* and
 again under *Tests*), the milestone number in the introduction, the protocol version where that moved, and
-*Roadmap* / *Known limits*. Its *Design* diagram and "six modules" predate `relaymq-api`.
+*Roadmap* / *Known limits*.
 
 ## Architecture
 
