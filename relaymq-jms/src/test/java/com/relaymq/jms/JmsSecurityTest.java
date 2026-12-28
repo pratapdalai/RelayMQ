@@ -7,6 +7,7 @@ import com.relaymq.core.QueueManager;
 import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.server.RelayMqServer;
 import com.relaymq.server.ServerConfig;
+import com.relaymq.server.TestPorts;
 import com.relaymq.server.security.AccessPolicy;
 import com.relaymq.server.security.PasswordFileAuthenticator;
 import com.relaymq.server.security.PasswordHash;
@@ -27,7 +28,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
-import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -65,7 +65,7 @@ class JmsSecurityTest {
     @BeforeEach
     void startBroker() throws Exception {
         TestCertificates.Issued certificates = TestCertificates.issue(tempDir.resolve("pki"));
-        port = findFreePort();
+        port = TestPorts.next();
 
         Path users = tempDir.resolve("users");
         Files.writeString(users, String.join("\n",
@@ -107,12 +107,6 @@ class JmsSecurityTest {
         }
         if (manager != null) {
             manager.close();
-        }
-    }
-
-    private static int findFreePort() throws IOException {
-        try (ServerSocket probe = new ServerSocket(0)) {
-            return probe.getLocalPort();
         }
     }
 

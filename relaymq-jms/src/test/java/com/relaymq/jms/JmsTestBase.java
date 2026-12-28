@@ -7,6 +7,7 @@ import com.relaymq.core.QueueManager;
 import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.server.RelayMqServer;
 import com.relaymq.server.ServerConfig;
+import com.relaymq.server.TestPorts;
 import jakarta.jms.Connection;
 import jakarta.jms.JMSException;
 import org.junit.jupiter.api.AfterEach;
@@ -14,7 +15,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
-import java.net.ServerSocket;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -49,7 +49,7 @@ abstract class JmsTestBase {
 
     @BeforeEach
     void startBroker() throws Exception {
-        port = findFreePort();
+        port = TestPorts.next();
         manager = QueueManager.open(dataDirectory, WriteAheadLog.Config.durable(), Clock.systemUTC());
         server = RelayMqServer.start(manager, ServerConfig.ephemeral().withPort(port));
         factory = new RelayMqConnectionFactory("127.0.0.1", port)
@@ -112,12 +112,6 @@ abstract class JmsTestBase {
 
     protected QueueStatistics stats(String queue) {
         return admin.queueStatistics(queue);
-    }
-
-    private static int findFreePort() throws IOException {
-        try (ServerSocket probe = new ServerSocket(0)) {
-            return probe.getLocalPort();
-        }
     }
 
     protected static void awaitTrue(String what, BooleanSupplier condition) {

@@ -3660,7 +3660,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,419 tests
+mvn test        # 1,422 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -3696,7 +3696,8 @@ and no quarantine list: a suite that fails on a loaded runner is a
 
 #### What the first runs on Linux found
 
-Nothing in the broker, and three things in the build, which is the argument for having run it.
+Nothing in the broker, and four things in the build and its tests, which is the argument for having
+run it.
 
 The packaged broker started and recovered on Linux at the first attempt. The smoke test did not
 pass on Windows: the runners' `bash` has no `unzip`, and the script had only ever been run on a
@@ -3720,13 +3721,33 @@ two of the eight failed, in two different suites:
   election timeouts, which still fails for a broker that never finds its leader.
 
 With both changed the same eight builds all passed, and so did `master` on both platforms; 0.1.0
-was tagged on that commit. Eight is a sample and not a proof. It is enough to say that a failure
-rate of one build in four is gone, and not enough to say nothing rarer is left.
+was tagged on that commit. Eight is a sample and not a proof: enough to say that a failure rate of
+one build in four was gone, and not enough to say nothing rarer was left. Something was, and the
+very next build found it — the commit after the release, which again changed nothing but version
+numbers:
 
-Neither was visible on the machine the suite was written on, and neither could be read from the
-failed run: a job's log needs a sign-in. So a failed build now puts each failing test, Maven's own
-errors when no test failed, or the class that was started and never finished, on the run's summary
-page (`.github/scripts/report-failures.sh`).
+- **A broker was promised a port that the operating system then gave to something else.**
+  `aChangeIsWrittenAsTwoRecordsTheFirstJoint` failed with "Address already in use". A cluster test
+  has to know every member's port before any member starts, and it found them by binding port 0
+  four times, reading the numbers and letting go. Those numbers come from the range the system
+  hands out to anyone, and it went on handing them out: each broker already running binds an AMQP
+  listener on port 0, and every connection the brokers open to each other takes a local port from
+  the same range. The fourth broker, started seconds after the other three, is the one with the
+  most time to lose its port. `TestPorts` now gives tests ports from below that range, which
+  nothing receives without asking for by number, and `TestPortsTest` checks that claim against the
+  range the machine actually reports. That one failure was in twenty-four Linux builds, so no
+  number of green runs afterwards will confirm the fix quickly; it rests on the mechanism.
+
+Which broker's bind failed is an inference, and that is its own finding: the annotation said
+"Address already in use" and nothing else. It now carries the first six frames that are this
+project's own.
+
+None of the three was visible on the machine the suite was written on, and none could be read from
+the failed run: a job's log needs a sign-in. So a failed build now puts each failing test, Maven's
+own errors when no test failed, or the class that was started and never finished, on the run's
+summary page (`.github/scripts/report-failures.sh`).
+
+None of the three is a defect in the broker, which is why 0.1.0 stands as tagged.
 
 The multi-threaded group-commit tests — `GroupCommitTest`, `PutConcurrencyTest`,
 `ConsumeConcurrencyTest` and the AMQP continuation suite — still assert "fewer forces than writes"
@@ -3783,7 +3804,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,419 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,422 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see

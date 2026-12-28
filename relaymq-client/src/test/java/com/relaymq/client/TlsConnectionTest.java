@@ -5,6 +5,7 @@ import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.protocol.ErrorCode;
 import com.relaymq.server.RelayMqServer;
 import com.relaymq.server.ServerConfig;
+import com.relaymq.server.TestPorts;
 import com.relaymq.server.security.AccessPolicy;
 import com.relaymq.server.security.PasswordFileAuthenticator;
 import com.relaymq.server.security.PasswordHash;
@@ -19,7 +20,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
-import java.net.ServerSocket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -57,7 +57,7 @@ class TlsConnectionTest {
     @BeforeEach
     void startBroker() throws Exception {
         certificates = TestCertificates.issue(tempDir.resolve("pki"));
-        port = findFreePort();
+        port = TestPorts.next();
         start(TlsConfig.ClientCertificates.NONE);
     }
 
@@ -103,12 +103,6 @@ class TlsConnectionTest {
                 .withRequestTimeout(Duration.ofSeconds(10))
                 .withTls(ClientTlsConfig.trusting(certificates.caCertificate()))
                 .withCredentials("alice", "alice-password".toCharArray());
-    }
-
-    private static int findFreePort() throws IOException {
-        try (ServerSocket probe = new ServerSocket(0)) {
-            return probe.getLocalPort();
-        }
     }
 
     @Test

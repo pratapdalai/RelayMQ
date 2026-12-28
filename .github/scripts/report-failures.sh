@@ -23,15 +23,32 @@ while IFS= read -r report; do
         found=$((found + 1))
         printf '::error title=Test failed%%3A %s::%s\n' "$test" "$(printf '%s' "$message" | unxml | escape)"
     done < <(awk '
+        # The message, and under it the first few frames that are this project'"'"'s own. "Address
+        # already in use" says what happened; only the frames say which of four brokers it
+        # happened to, and the first time it was reported there were none.
+        function flush() {
+            if (pending != "") { print pending (frames != "" ? "&#10;" frames : "") }
+            pending = ""; frames = ""; kept = 0
+        }
         /<testcase / {
+            flush()
             name = $0; sub(/.* name="/, "", name); sub(/".*/, "", name)
             class = $0; sub(/.* classname="/, "", class); sub(/".*/, "", class)
         }
         /<(failure|error)[ >]/ {
+            flush()
             message = "(no message)"
             if ($0 ~ /message="/) { message = $0; sub(/.*message="/, "", message); sub(/" type=.*/, "", message); sub(/".*/, "", message) }
-            print class "#" name "\t" substr(message, 1, 600)
-        }' "$report")
+            pending = class "#" name "\t" substr(message, 1, 600)
+            if ($0 ~ /<\/(failure|error)>/ || $0 ~ /\/>[[:space:]]*$/) flush()
+            next
+        }
+        pending != "" && kept < 6 && /^[[:space:]]*at com\.relaymq\./ {
+            frame = $0; sub(/^[[:space:]]+/, "", frame); sub(/[[:space:]]+$/, "", frame)
+            frames = frames (frames == "" ? "" : "&#10;") frame; kept++
+        }
+        pending != "" && /<\/(failure|error)>/ { flush() }
+        END { flush() }' "$report")
 done < <(find . -path '*/target/surefire-reports/TEST-*.xml' 2>/dev/null)
 
 # A build can fail without a test failing: a dependency that would not download, a compiler error,

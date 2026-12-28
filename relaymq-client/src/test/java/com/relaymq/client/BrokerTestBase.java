@@ -4,12 +4,12 @@ import com.relaymq.core.QueueManager;
 import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.server.RelayMqServer;
 import com.relaymq.server.ServerConfig;
+import com.relaymq.server.TestPorts;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
-import java.net.ServerSocket;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
@@ -38,7 +38,7 @@ abstract class BrokerTestBase {
 
     @BeforeEach
     void startBroker() throws Exception {
-        port = findFreePort();
+        port = TestPorts.next();
         openBroker();
     }
 
@@ -90,12 +90,6 @@ abstract class BrokerTestBase {
 
     protected RelayMqClient connect(String clientId) {
         return RelayMqClient.connect(clientConfig(clientId));
-    }
-
-    private static int findFreePort() throws IOException {
-        try (ServerSocket probe = new ServerSocket(0)) {
-            return probe.getLocalPort();
-        }
     }
 
     /** Waits for something another thread does, such as a reconnection. */

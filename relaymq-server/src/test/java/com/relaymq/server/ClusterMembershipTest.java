@@ -23,7 +23,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
-import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -97,10 +96,8 @@ class ClusterMembershipTest {
 
         List<ReplicationConfig.Peer> reserved = new ArrayList<>();
         for (int i = 1; i <= 4; i++) {
-            try (ServerSocket probe = new ServerSocket(0)) {
-                reserved.add(new ReplicationConfig.Peer("broker-" + i, "127.0.0.1",
-                        probe.getLocalPort()));
-            }
+            reserved.add(new ReplicationConfig.Peer("broker-" + i, "127.0.0.1",
+                    TestPorts.next()));
         }
         addresses = List.copyOf(reserved);
     }

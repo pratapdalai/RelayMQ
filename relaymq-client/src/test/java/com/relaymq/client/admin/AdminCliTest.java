@@ -9,6 +9,7 @@ import com.relaymq.core.QueueManager;
 import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.server.RelayMqServer;
 import com.relaymq.server.ServerConfig;
+import com.relaymq.server.TestPorts;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -17,7 +18,6 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
-import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Clock;
@@ -52,9 +52,7 @@ class AdminCliTest {
 
     @BeforeEach
     void startBroker() throws Exception {
-        try (ServerSocket probe = new ServerSocket(0)) {
-            port = probe.getLocalPort();
-        }
+        port = TestPorts.next();
         manager = QueueManager.open(dataDirectory, WriteAheadLog.Config.durable(), Clock.systemUTC());
         server = RelayMqServer.start(manager, ServerConfig.ephemeral().withPort(port));
         out = new ByteArrayOutputStream();

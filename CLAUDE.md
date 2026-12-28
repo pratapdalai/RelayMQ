@@ -14,7 +14,7 @@ JDK 21 and Maven 3.9+. `mvn` and `java` are **not** on `PATH` in a tool shell he
 source the untracked, machine-specific helper first, in the same command:
 
 ```bash
-. ./env.sh && mvn test                 # all 1,419 tests, about 5 minutes; most of it is relaymq-server
+. ./env.sh && mvn test                 # all 1,422 tests, about 5 minutes; most of it is relaymq-server
 . ./env.sh && mvn -pl relaymq-core test    # one module that has no upstream changes to pick up
 
 # One class, or one method, in a module that depends on others. -am builds the upstream modules
@@ -190,6 +190,10 @@ are worded so they cannot be used to probe for queues, transactions or other con
   committer with `HeldCommitter` (core tests) and expect exactly two forces; "fewer forces than
   writes" from one thread fails on a machine whose fsync is faster than the loop, which CI's Linux
   runners are.
+- A test that must know a broker's port before starting it (a cluster, a restart on the same port)
+  takes it from `TestPorts.next()` (server test-jar). Never bind port 0, read the number and bind
+  it again later: the system hands that number to the next AMQP listener or outbound connection,
+  and the test fails with "Address already in use" one build in dozens.
 - Interoperability is tested against Apache Qpid JMS, a client this project did not write.
 - The whole suite runs in **one JVM**, and the cluster tests measure wall-clock election timeouts.
   A fixture that starts a broker per test can make `ClusterElectionTest` or `ClusterMembershipTest`
