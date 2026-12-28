@@ -4,15 +4,51 @@ What changed in each release of RelayMQ, for somebody deciding whether to take i
 behind each piece is in the [README](README.md); this file says what a release contains and what
 moving to it costs.
 
-Versions follow `MAJOR.MINOR.PATCH`. **Until 1.0.0 there is no compatibility promise between minor
-versions**: the log format and the wire protocol may change from 0.1 to 0.2, and when they do the
-entry here says so. Formats are versioned, so the result of a mismatch is a refusal with a reason —
-a broker that will not open a data directory it cannot read, a handshake answered
-`UNSUPPORTED_VERSION` — and never a broker that reads old bytes as new ones.
+Versions follow `MAJOR.MINOR.PATCH`. Until 1.0.0 the log format and the wire protocol may change
+between minor versions, and when either does the entry here says so. They cost different things:
+
+- **The log format.** A release reads the data directory any earlier release left, back to 0.1.0,
+  as it stands. Upgrading across a format change is replacing the release and starting it. Going
+  back across one means restoring a copy of the directory taken beforehand.
+- **The wire protocol.** A client and a broker, and two brokers in a cluster, must be the same
+  version. A release that changes it is taken by all of them together.
+
+Both are versioned, so the result of a mismatch is a refusal with a reason — a broker that will not
+open a data directory newer than itself, a handshake answered `UNSUPPORTED_VERSION` — and never a
+broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- **Upgrading in place.** A release now opens the data directory an earlier release left, back to
+  0.1.0, with no migration step: stop the broker, replace the release, start it on the same
+  directory. An older log is read where it lies and is never rewritten; the newer release's own
+  records go into new segments beside it. The procedure, for one broker and for a cluster, is
+  under [Upgrading](README.md#upgrading) in the README.
+
+### Changed
+
+- **A data directory written by a newer release is refused as that, not as corruption.** An older
+  release pointed at one stops before replaying any of it, names the log format it found and the ones
+  it reads, and says to start the release that wrote it. The directory is left exactly as it was.
+  The same condition used to be reported with the wording of a damaged log.
+- **A replica behind a leader on a newer release says so.** It refuses a batch holding a record it
+  cannot read without writing any of the batch, and logs that upgrading it is the fix, where it
+  used to log that it could not make the records durable.
+- **A log record with bytes after its last field is refused.** It was read as far as the fields the
+  broker knew and the rest ignored, which is how an older release would have dropped, without a
+  word, whatever a newer one had added. No release has written such a record.
+
+### Compatibility
+
+- Wire protocol version **12** and log segment format **1**, both unchanged: interchangeable with
+  0.1.0 and 0.1.1 in both directions, data directories, clients and replicas alike.
+- From here on a release that changes the log format reads the older one in place. Going **back**
+  across such a release means restoring a copy of the data directory taken before it; an older
+  release refuses a directory a newer format has been written into.
+- A client and a broker, and two brokers in a cluster, must still be the same protocol version. A
+  release that changes it has to be taken by clients and brokers together.
 
 ## [0.1.1] - 2026-12-28
 

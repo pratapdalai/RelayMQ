@@ -12,6 +12,9 @@ cp*.txt
 # Queue manager data directories
 data/
 *.seg
+# ...except the ones kept on purpose: data directories written by released brokers, which every
+# later build has to go on opening. See UpgradeFromReleaseTest.
+!relaymq-*/src/test/resources/golden/**/*.seg
 
 .idea/
 *.iml

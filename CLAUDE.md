@@ -14,7 +14,7 @@ JDK 21 and Maven 3.9+. `mvn` and `java` are **not** on `PATH` in a tool shell he
 source the untracked, machine-specific helper first, in the same command:
 
 ```bash
-. ./env.sh && mvn test                 # all 1,427 tests, about 5 minutes; most of it is relaymq-server
+. ./env.sh && mvn test                 # all 1,452 tests, about 5 minutes; most of it is relaymq-server
 . ./env.sh && mvn -pl relaymq-core test    # one module that has no upstream changes to pick up
 
 # One class, or one method, in a module that depends on others. -am builds the upstream modules
@@ -178,9 +178,25 @@ are worded so they cannot be used to probe for queues, transactions or other con
 - `Protocol.VERSION` is bumped whenever any payload changes shape, not only when a command is
   added. Its javadoc carries the history; add to it.
 - `RecordCodec` discriminators and `PropertyType` codes are the on-disk format and are never
-  renumbered. `LogSegment.FORMAT_VERSION` and the segment magic gate old data directories.
+  renumbered or reused.
+- **A newer build reads every older data directory in place; nothing is migrated.** That holds only
+  while record changes stay additive: a field is appended to the end of a record and read with a
+  default where an older record stops (`readTrailingInt`), and a record whose shape must change any
+  other way becomes a new discriminator, with the old one decoded for ever. One decoder, no table.
+- **`LogSegment.FORMAT_VERSION` is raised for any change to what is written under the data
+  directory**, including an appended field an older build could parse — that build would read the
+  record short and say nothing. The version is what makes it refuse instead. A segment written by
+  an older build is never appended to (`WriteAheadLog.startNewSegmentIfNeeded`), so a header says
+  what its newest record may contain. The first bump must also bump `Protocol.VERSION`
+  (`FormatAndProtocolTest` says why).
+- `ReleasedFormatTest` fails a change to any record's encoding that does not raise the version. Do
+  not "fix" it by regenerating a fixture: the files under `relaymq-core/src/test/resources/released`
+  and `relaymq-client/src/test/resources/golden` were written by published releases and are never
+  rewritten by a later build. A release that changes the format gets fixtures of its own, written
+  by its archive after it is published; `ReleasedRecords` and `ReleasedDirectory` carry the commands.
 - `Command`, `Response`, `LogRecord` and `PropertyValue` are sealed interfaces of records, so adding
-  a case surfaces every switch that has to handle it.
+  a case surfaces every switch that has to handle it. A new `LogRecord` also goes at the end of
+  `ReleasedRecords.all()`.
 
 ## Tests
 
@@ -198,6 +214,11 @@ are worded so they cannot be used to probe for queues, transactions or other con
   it again later: the system hands that number to the next AMQP listener or outbound connection,
   and the test fails with "Address already in use" one build in dozens.
 - Interoperability is tested against Apache Qpid JMS, a client this project did not write.
+- Compatibility across releases is tested against bytes a released broker wrote, for the same
+  reason: a round trip through one build's encoder and decoder passes when both are wrong together.
+  `UpgradeFromReleaseTest` starts this build on a data directory the 0.1.0 broker left. `*.seg` is
+  git-ignored except under `src/test/resources/golden`; a new fixture elsewhere will not be
+  committed and nothing local will notice.
 - The whole suite runs in **one JVM**, and the cluster tests measure wall-clock election timeouts.
   A fixture that starts a broker per test can make `ClusterElectionTest` or `ClusterMembershipTest`
   fail without touching them. Share a broker between tests that only read, and treat a timeout in

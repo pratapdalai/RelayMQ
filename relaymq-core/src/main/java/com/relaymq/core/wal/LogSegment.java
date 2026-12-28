@@ -5,6 +5,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
@@ -40,8 +41,44 @@ import java.util.zip.CRC32C;
  */
 public final class LogSegment implements AutoCloseable {
 
-    /** Bumped only for an incompatible change to the framing or record encoding. */
+    /**
+     * The format this build writes, stamped into the header of every segment it creates.
+     *
+     * <p>Bumped for <em>any</em> change to what a broker writes beneath its data directory: a new
+     * record type, a field appended to an existing one, a new property type, a change to the
+     * framing, a change to the consensus file. Not only for a change an older build could not
+     * parse. An older build parses a record with a field appended to it perfectly well -- it reads
+     * the fields it knows and stops -- and that is the case the number exists for: the field it
+     * skipped meant something, and nothing told it so. With the version raised, the older build
+     * refuses the segment at its header and says which release to start instead.
+     *
+     * <p>Raising it costs an upgrade nothing, because a build reads every version from
+     * {@link #OLDEST_READABLE_VERSION} up to its own, in place. Nothing is migrated and nothing is
+     * rewritten: an older segment is read as it stands for as long as it lives, and is never
+     * appended to again -- see {@code WriteAheadLog.startNewSegmentIfNeeded}. So a header's version
+     * says what the newest record in that segment may contain, and a directory becomes unreadable to
+     * an older release at the first record a newer one writes, not before.
+     *
+     * <p>That works with one decoder, and no table of them, because record changes are additive. A
+     * discriminator is never renumbered or reused; a field is only ever appended, and read with a
+     * default where an older record ends (see {@code RecordCodec.readTrailingInt}); and a record
+     * whose shape has to change in any other way gets a new discriminator, with the old one decoded
+     * for ever. The fixtures written by the released brokers themselves -- a data directory under
+     * {@code relaymq-client/src/test/resources/golden} and every record type in
+     * {@code ReleasedFormatTest} -- are read by every build, which is what holds this to its word.
+     *
+     * <p>Version 1 is what 0.1.0 and 0.1.1 write. Those two releases predate the replica's check on
+     * what its leader sends, so the release that first raises this has to raise
+     * {@code Protocol.VERSION} with it; {@code FormatAndProtocolTest} in the server module holds
+     * that, and says why.
+     */
     public static final int FORMAT_VERSION = 1;
+
+    /**
+     * The oldest format this build reads. Raising it abandons data directories, so it is raised only
+     * with a release that says so and names the release to upgrade through first.
+     */
+    public static final int OLDEST_READABLE_VERSION = 1;
 
     static final int HEADER_BYTES = 20;
     static final int FRAME_PREFIX_BYTES = 8;
@@ -64,6 +101,9 @@ public final class LogSegment implements AutoCloseable {
     private final Path path;
     private final FileChannel channel;
     private final long baseSequence;
+
+    /** The version in this segment's header: what wrote it, not necessarily what is reading it. */
+    private final int formatVersion;
 
     /**
      * The logical end of this segment: what has been appended, whether or not the operating system
@@ -104,10 +144,12 @@ public final class LogSegment implements AutoCloseable {
     /** Guards {@link #pending}, {@link #pendingLength} and {@link #writePosition}. Never held across I/O. */
     private final Object pendingLock = new Object();
 
-    private LogSegment(Path path, FileChannel channel, long baseSequence, long writePosition) {
+    private LogSegment(Path path, FileChannel channel, long baseSequence, int formatVersion,
+                       long writePosition) {
         this.path = path;
         this.channel = channel;
         this.baseSequence = baseSequence;
+        this.formatVersion = formatVersion;
         this.writePosition = writePosition;
     }
 
@@ -116,23 +158,81 @@ public final class LogSegment implements AutoCloseable {
      *
      * <p>The header of a newly created segment is forced before the segment is returned, so a
      * crash can never leave a file that exists but cannot be identified.
+     *
+     * @throws UnsupportedLogFormatException if the segment exists and was written in a format this
+     *                                       build does not read
      */
     public static LogSegment createOrOpen(Path path, long baseSequence) throws IOException {
+        return createOrOpen(path, baseSequence, FORMAT_VERSION);
+    }
+
+    /**
+     * Opens or creates a segment as a build writing {@code writeVersion} would.
+     *
+     * <p>The version is a parameter so that the behaviour of two releases towards each other's
+     * segments can be tested with one build: a test opens a directory as version 2 and then as
+     * version 1, and sees what a downgrade would see. Outside tests it is always
+     * {@link #FORMAT_VERSION}.
+     *
+     * @param writeVersion the version stamped into a segment this call creates, and the newest one
+     *                     it will open
+     */
+    static LogSegment createOrOpen(Path path, long baseSequence, int writeVersion)
+            throws IOException {
         boolean existed = Files.exists(path) && Files.size(path) > 0;
         FileChannel channel = FileChannel.open(path,
                 StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
-        if (!existed) {
-            ByteBuffer header = ByteBuffer.allocate(HEADER_BYTES);
-            header.put(MAGIC).putInt(FORMAT_VERSION).putLong(baseSequence).flip();
-            writeFully(channel, header, 0);
-            channel.force(true);
-            return new LogSegment(path, channel, baseSequence, HEADER_BYTES);
+        try {
+            if (!existed) {
+                writeFully(channel, header(writeVersion, baseSequence), 0);
+                channel.force(true);
+                return new LogSegment(path, channel, baseSequence, writeVersion, HEADER_BYTES);
+            }
+            Header header = verifyHeader(path, channel, writeVersion);
+            return new LogSegment(path, channel, header.baseSequence(), header.formatVersion(),
+                    HEADER_BYTES);
+        } catch (IOException | RuntimeException e) {
+            // A segment that is refused must not be left open: on Windows an open handle stops the
+            // file being moved or deleted, and a refused data directory is exactly the one somebody
+            // is about to copy elsewhere.
+            channel.close();
+            throw e;
         }
-        long declaredBase = verifyHeader(path, channel);
-        return new LogSegment(path, channel, declaredBase, HEADER_BYTES);
     }
 
-    private static long verifyHeader(Path path, FileChannel channel) throws IOException {
+    /**
+     * Replaces a segment that holds no records with one stamped {@code writeVersion}.
+     *
+     * <p>For the one case in which rolling to a new segment is not possible: the active segment was
+     * written by an older build and is empty, so the segment that would follow it has the same
+     * first sequence and therefore the same name. Its header is replaced instead.
+     *
+     * <p>Written whole and moved into place, not overwritten where it lies. The file is twenty
+     * bytes and only four of them change, but a header caught half written is a segment that cannot
+     * be identified, and if it is the only segment the log has, the sequence the log is numbered
+     * from goes with it. Deleting the file and creating another has the same hole in it.
+     */
+    static void replaceEmpty(Path path, long baseSequence, int writeVersion) throws IOException {
+        Path temp = path.resolveSibling(path.getFileName() + ".tmp");
+        try (FileChannel channel = FileChannel.open(temp, StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+            writeFully(channel, header(writeVersion, baseSequence), 0);
+            channel.force(true);
+        }
+        Files.move(temp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    private static ByteBuffer header(int version, long baseSequence) {
+        ByteBuffer header = ByteBuffer.allocate(HEADER_BYTES);
+        header.put(MAGIC).putInt(version).putLong(baseSequence).flip();
+        return header;
+    }
+
+    private record Header(int formatVersion, long baseSequence) {
+    }
+
+    private static Header verifyHeader(Path path, FileChannel channel, int writeVersion)
+            throws IOException {
         if (channel.size() < HEADER_BYTES) {
             throw new CorruptLogException(path + ": shorter than a segment header");
         }
@@ -147,11 +247,28 @@ public final class LogSegment implements AutoCloseable {
             }
         }
         int version = header.getInt();
-        if (version != FORMAT_VERSION) {
-            throw new CorruptLogException(
-                    path + ": log format version " + version + ", this build understands " + FORMAT_VERSION);
+        if (version > writeVersion) {
+            // The message an operator who has just rolled a release back will read, so it says what
+            // happened and what to do, and does not use the word "corrupt": nothing is.
+            throw new UnsupportedLogFormatException(path + ": written in log format " + version
+                    + " by a newer release of RelayMQ than this one, which reads "
+                    + describeReadable(writeVersion) + ". Nothing is wrong with the data"
+                    + " directory and this release has not changed it; start it with the release"
+                    + " that last wrote to it, or a later one.");
         }
-        return header.getLong();
+        if (version < OLDEST_READABLE_VERSION) {
+            throw new UnsupportedLogFormatException(path + ": written in log format " + version
+                    + ", which is older than this release reads (" + describeReadable(writeVersion)
+                    + "). This release has not changed the data directory; see the changelog for"
+                    + " the release to upgrade through first.");
+        }
+        return new Header(version, header.getLong());
+    }
+
+    private static String describeReadable(int writeVersion) {
+        return OLDEST_READABLE_VERSION == writeVersion
+                ? "format " + writeVersion
+                : "formats " + OLDEST_READABLE_VERSION + " to " + writeVersion;
     }
 
     /**
@@ -505,6 +622,11 @@ public final class LogSegment implements AutoCloseable {
 
     public long baseSequence() {
         return baseSequence;
+    }
+
+    /** The format version in this segment's header. */
+    public int formatVersion() {
+        return formatVersion;
     }
 
     public Path path() {

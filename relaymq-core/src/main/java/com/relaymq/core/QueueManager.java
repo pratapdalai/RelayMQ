@@ -18,6 +18,7 @@ import com.relaymq.core.wal.CorruptLogException;
 import com.relaymq.core.wal.DeliveryKey;
 import com.relaymq.core.wal.LogRecord;
 import com.relaymq.core.wal.RecordCodec;
+import com.relaymq.core.wal.UnsupportedLogFormatException;
 import com.relaymq.core.wal.WriteAheadLog;
 
 import java.io.IOException;
@@ -4319,6 +4320,9 @@ public final class QueueManager implements AutoCloseable {
      * @return the sequence this replica now wants next
      * @throws StaleEpochException    if the sender's epoch has been superseded
      * @throws IllegalArgumentException if the batch does not begin where this log ends
+     * @throws UnsupportedLogFormatException if a record in the batch is one this build cannot read,
+     *                                       which is what a leader on a newer release sends;
+     *                                       nothing from the batch has been written
      */
     public long applyReplicated(long epoch, long fromSequence, List<byte[]> records)
             throws IOException {
@@ -4358,7 +4362,21 @@ public final class QueueManager implements AutoCloseable {
             // with no way to say so.
             List<LogRecord> decoded = new ArrayList<>(records.size());
             for (byte[] encoded : records) {
-                decoded.add(RecordCodec.decode(encoded, 0, encoded.length));
+                try {
+                    decoded.add(RecordCodec.decode(encoded, 0, encoded.length));
+                } catch (CorruptLogException e) {
+                    // These bytes are the leader's own, read back off its disk under a checksum, so
+                    // a record this broker cannot read is far more likely to be one it has never
+                    // heard of than one that was damaged: the leader is running a newer release.
+                    // That happens in the middle of a rolling upgrade, to whichever broker has not
+                    // been upgraded yet, and it needs telling what to do rather than that something
+                    // is corrupt.
+                    throw new UnsupportedLogFormatException("the leader sent a record this broker"
+                            + " cannot read (" + e.getMessage() + "). A leader on a newer release"
+                            + " writes records an older one does not know; if that is what"
+                            + " happened, upgrade this broker to the leader's release and it will"
+                            + " catch up. Nothing from this batch was written.", e);
+                }
             }
             // Where each record landed in *this* log, learned as it is written. A replica's messages
             // live in its own segments at its own offsets; the leader's are no use to it.

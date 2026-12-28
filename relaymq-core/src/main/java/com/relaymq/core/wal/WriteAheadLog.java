@@ -79,6 +79,7 @@ public final class WriteAheadLog implements AutoCloseable {
 
     private final Path directory;
     private final Config config;
+    private final int formatVersion;
     private final ScheduledExecutorService flusher;
     private final AtomicReference<IOException> flusherFailure = new AtomicReference<>();
 
@@ -190,9 +191,11 @@ public final class WriteAheadLog implements AutoCloseable {
     private volatile long nextSequence;
     private boolean recovered;
 
-    private WriteAheadLog(Path directory, Config config, ScheduledExecutorService flusher) {
+    private WriteAheadLog(Path directory, Config config, int formatVersion,
+                          ScheduledExecutorService flusher) {
         this.directory = directory;
         this.config = config;
+        this.formatVersion = formatVersion;
         this.flusher = flusher;
     }
 
@@ -203,6 +206,18 @@ public final class WriteAheadLog implements AutoCloseable {
 
     /** Opens, or creates, a log directory. The caller must then call {@link #recover}. */
     public static WriteAheadLog open(Path directory, Config config) throws IOException {
+        return open(directory, config, LogSegment.FORMAT_VERSION);
+    }
+
+    /**
+     * Opens a log as a build writing {@code formatVersion} would.
+     *
+     * <p>A parameter for the reason {@link LogSegment#createOrOpen(Path, long, int)} has one: so
+     * that a test can be two releases in turn over the same directory. Outside tests it is always
+     * {@link LogSegment#FORMAT_VERSION}.
+     */
+    static WriteAheadLog open(Path directory, Config config, int formatVersion)
+            throws IOException {
         Files.createDirectories(directory);
         ScheduledExecutorService flusher = null;
         if (config.syncPolicy() == SyncPolicy.INTERVAL) {
@@ -212,7 +227,7 @@ public final class WriteAheadLog implements AutoCloseable {
                 return thread;
             });
         }
-        WriteAheadLog log = new WriteAheadLog(directory, config, flusher);
+        WriteAheadLog log = new WriteAheadLog(directory, config, formatVersion, flusher);
         if (flusher != null) {
             long period = config.flushIntervalMillis();
             flusher.scheduleAtFixedRate(log::flushQuietly, period, period, TimeUnit.MILLISECONDS);
@@ -283,15 +298,24 @@ public final class WriteAheadLog implements AutoCloseable {
         List<Path> segments = listSegments();
         long records = 0;
 
+        // Every header before any record. Replaying a segment can change it -- a torn final frame
+        // is truncated away -- and a directory this build is about to refuse, because a newer
+        // release has written to it, has to be refused exactly as it was found. The newer segments
+        // are the last ones, so without this pass the refusal would come after every older segment
+        // had already been replayed.
+        for (Path path : segments) {
+            LogSegment.createOrOpen(path, sequenceOf(path), formatVersion).close();
+        }
+
         if (segments.isEmpty()) {
-            active = LogSegment.createOrOpen(segmentPath(0), 0);
+            active = LogSegment.createOrOpen(segmentPath(0), 0, formatVersion);
             nextSequence = 0;
         } else {
             // Every segment but the last is replayed and closed; the last stays open for appends.
             for (int i = 0; i < segments.size(); i++) {
                 Path path = segments.get(i);
                 long base = sequenceOf(path);
-                LogSegment segment = LogSegment.createOrOpen(path, base);
+                LogSegment segment = LogSegment.createOrOpen(path, base, formatVersion);
                 long count = segment.replay(visitor);
                 records += count;
                 if (i == segments.size() - 1) {
@@ -369,7 +393,7 @@ public final class WriteAheadLog implements AutoCloseable {
     public synchronized Location appendLocating(LogRecord record) throws IOException {
         requireRecovered();
         propagateFlusherFailure();
-        rollIfFull();
+        startNewSegmentIfNeeded();
         byte[] encoded = RecordCodec.encode(record);
         // The buffer first, the sequence second, and not the other way round. A forcing thread reads
         // nextSequence to decide what its force will have made durable, without holding this
@@ -696,7 +720,7 @@ public final class WriteAheadLog implements AutoCloseable {
             if (base == active.baseSequence()) {
                 records += active.replay(visitor);
             } else {
-                try (LogSegment segment = LogSegment.createOrOpen(path, base)) {
+                try (LogSegment segment = LogSegment.createOrOpen(path, base, formatVersion)) {
                     records += segment.replay(visitor);
                 }
             }
@@ -842,7 +866,7 @@ public final class WriteAheadLog implements AutoCloseable {
         if (encoded.length == 0) {
             throw new IllegalArgumentException("an encoded record cannot be empty");
         }
-        rollIfFull();
+        startNewSegmentIfNeeded();
         long segmentBase = active.baseSequence();
         // Buffer before sequence; see append(LogRecord) for why that order matters.
         long offset = active.append(encoded);
@@ -996,7 +1020,7 @@ public final class WriteAheadLog implements AutoCloseable {
                 Path path = segments.get(i);
                 long base = sequenceOf(path);
                 if (base >= sequence && i > 0) {
-                    try (LogSegment doomed = LogSegment.createOrOpen(path, base)) {
+                    try (LogSegment doomed = LogSegment.createOrOpen(path, base, formatVersion)) {
                         removed += doomed.countRecords();
                     }
                     Files.delete(path);
@@ -1004,14 +1028,14 @@ public final class WriteAheadLog implements AutoCloseable {
                 }
                 survivor = path;
                 survivorBase = base;
-                try (LogSegment segment = LogSegment.createOrOpen(path, base)) {
+                try (LogSegment segment = LogSegment.createOrOpen(path, base, formatVersion)) {
                     removed += segment.truncateFromSequence(sequence);
                     segment.force();
                 }
                 break;
             }
 
-            active = LogSegment.createOrOpen(survivor, survivorBase);
+            active = LogSegment.createOrOpen(survivor, survivorBase, formatVersion);
             // Counted from the file rather than assumed, so that nextSequence describes what is actually
             // on disk even if the truncation did not land where it was asked to.
             long surviving = active.replay((ignoredLocation, ignoredRecord) -> { });
@@ -1068,7 +1092,7 @@ public final class WriteAheadLog implements AutoCloseable {
 
             for (Path path : listSegments()) {
                 long base = sequenceOf(path);
-                try (LogSegment doomed = LogSegment.createOrOpen(path, base)) {
+                try (LogSegment doomed = LogSegment.createOrOpen(path, base, formatVersion)) {
                     discarded += doomed.countRecords();
                 } catch (IOException e) {
                     // A segment too damaged to count is still a segment to delete. The count is for
@@ -1079,7 +1103,8 @@ public final class WriteAheadLog implements AutoCloseable {
                 Files.delete(path);
             }
 
-            active = LogSegment.createOrOpen(segmentPath(baseSequence), baseSequence);
+            active = LogSegment.createOrOpen(
+                    segmentPath(baseSequence), baseSequence, formatVersion);
             nextSequence = baseSequence;
             // The log is empty, so everything in it is durable, and the mark has to come back down:
             // left above the new base it would claim records that were just deleted.
@@ -1259,8 +1284,24 @@ public final class WriteAheadLog implements AutoCloseable {
         }
     }
 
-    private void rollIfFull() throws IOException {
-        if (active.sizeBytes() < config.maxSegmentBytes()) {
+    /**
+     * Called before every append: moves to a new segment if the active one is full, or if it was
+     * written by an older build.
+     *
+     * <p>The second is what lets a newer build read an older log in place. A segment's header says
+     * what format its records are in, and an older build decides from the header alone whether it
+     * may open the file; a record of this build's appended beneath an older header would be one it
+     * opened and then misread. So an older segment is closed as it stands and never grows again.
+     *
+     * <p>Here, on the way into an append, and not once when the log is recovered, for two reasons.
+     * It is the one place every write passes through, so a segment that becomes active later -- a
+     * replica truncating its log back into an older segment is how -- is covered without anybody
+     * remembering to. And it means a build that opens an older directory and writes nothing leaves
+     * it as it found it, still readable by the release that wrote it.
+     */
+    private void startNewSegmentIfNeeded() throws IOException {
+        if (active.sizeBytes() < config.maxSegmentBytes()
+                && active.formatVersion() == formatVersion) {
             return;
         }
         startNewSegment();
@@ -1280,8 +1321,16 @@ public final class WriteAheadLog implements AutoCloseable {
         synchronized (forceLock) {
             awaitNoForce();
             active.force();
+            // An empty segment is only ever left behind for its format: one that is merely full
+            // holds records, and roll() declines an empty one. The segment that would follow it
+            // begins at the same sequence, so it is the same file, and its header is replaced.
+            boolean empty = active.isEmpty();
             active.close();
-            active = LogSegment.createOrOpen(segmentPath(nextSequence), nextSequence);
+            Path next = segmentPath(nextSequence);
+            if (empty) {
+                LogSegment.replaceEmpty(next, nextSequence, formatVersion);
+            }
+            active = LogSegment.createOrOpen(next, nextSequence, formatVersion);
             // Forced immediately above, so everything written so far is on stable storage.
             forcedBefore = nextSequence;
         }

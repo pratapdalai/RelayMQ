@@ -171,7 +171,7 @@ public final class RecordCodec {
     public static LogRecord decode(byte[] frame, int offset, int length) throws IOException {
         DataInputStream in = new DataInputStream(new ByteArrayInputStream(frame, offset, length));
         byte type = in.readByte();
-        return switch (type) {
+        LogRecord record = switch (type) {
             case TYPE_PUT -> decodePut(in);
             case TYPE_ACK -> new LogRecord.Ack(in.readLong(), readString(in), in.readLong());
             case TYPE_REDELIVER -> new LogRecord.Redeliver(readString(in), in.readLong(),
@@ -222,6 +222,17 @@ public final class RecordCodec {
             case TYPE_SUBSCRIPTION_DELETE -> new LogRecord.SubscriptionDelete(readString(in));
             default -> throw new CorruptLogException("unknown record type " + type);
         };
+        if (in.available() > 0) {
+            // Every decoder above reads to the end of what this build writes, so bytes left over
+            // are a field this build has never heard of. Reading the record without it is the
+            // quiet way to be wrong: the record parses, the broker carries on, and whatever the
+            // field meant is dropped. A segment stamped with a newer format is refused at its
+            // header long before this, so on replay this is damage; from a leader, it is how a
+            // replica on an older release finds out, and applyReplicated says so.
+            throw new CorruptLogException("a record of type " + type + " has " + in.available()
+                    + " byte(s) after the last field this build reads");
+        }
+        return record;
     }
 
     private static LogRecord.Put decodePut(DataInputStream in) throws IOException {
@@ -376,16 +387,18 @@ public final class RecordCodec {
      * Reads a delivery key, treating the end of the payload as 'none'.
      *
      * <p>The end-of-payload case is what lets a broker carrying this change open a log written
-     * before it. The alternative was to bump the segment format version, which would refuse such a
-     * log outright and turn an upgrade into a migration -- for a field that is absent from almost
-     * every record anyway.
+     * before it, with no migration -- for a field that is absent from almost every record anyway.
      */
     /**
      * Reads a field added to the end of a record type after that type was already being written.
      *
      * <p>Same device as {@link #readDeliveryKey}: a record written by an older build simply ends
-     * here, and gets the default. The alternative is a version number on the segment format, which
-     * would turn every upgrade into a migration of files the broker is still recovering from.
+     * here, and gets the default. This is how every change to a record is made, so that one decoder
+     * reads every format this build opens and an upgrade rewrites nothing.
+     *
+     * <p>It is half of the arrangement. The device lets a newer build read an older record; it does
+     * nothing to stop an older build reading a newer one, which it would do happily, dropping the
+     * field. That half is {@link LogSegment#FORMAT_VERSION}, raised with every field added here.
      *
      * @param absent what a record written before this field existed should be read as
      */

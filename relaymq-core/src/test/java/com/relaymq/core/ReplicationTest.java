@@ -4,6 +4,7 @@ import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.core.wal.DivergedBeyondRepairException;
 import com.relaymq.core.wal.SyncPolicy;
+import com.relaymq.core.wal.UnsupportedLogFormatException;
 import com.relaymq.core.wal.WriteAheadLog;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -207,6 +208,41 @@ class ReplicationTest {
                     () -> follower.applyReplicated(leader.epoch(), 1, all));
             assertTrue(refused.getMessage().contains("ends at 0"), refused.getMessage());
             assertEquals(0, follower.nextSequence());
+        }
+    }
+
+    @Test
+    @DisplayName("a record from a newer leader is refused whole, and as a matter of release, not damage")
+    void aRecordFromANewerLeaderIsRefused() throws IOException {
+        try (QueueManager leader = openLeader(); QueueManager follower = openFollower()) {
+            leader.beginEpoch("leader-1");
+            leader.defineQueue(QueueConfig.persistent(ORDERS));
+            replicate(leader, follower);
+            long at = follower.nextSequence();
+
+            leader.put(ORDERS, bytes("one this follower can read"));
+            leader.put(ORDERS, bytes("one written by a later release"));
+            List<byte[]> batch = new ArrayList<>(leader.readReplicationRecords(at, 64, 1 << 20));
+            assertEquals(2, batch.size());
+            // What a field added by a later release looks like to this one: the record it knows,
+            // and then more. Every change to a record is made this way, so that a newer build
+            // reads an older record; this is the other direction.
+            byte[] newer = java.util.Arrays.copyOf(batch.get(1), batch.get(1).length + 4);
+            batch.set(1, newer);
+
+            UnsupportedLogFormatException refused = assertThrows(
+                    UnsupportedLogFormatException.class,
+                    () -> follower.applyReplicated(leader.epoch(), at, batch));
+
+            assertTrue(refused.getMessage().contains("upgrade this broker"), refused.getMessage());
+            assertEquals(at, follower.nextSequence(),
+                    "not even the record it could read: a batch is written whole or not at all");
+            assertEquals(0, follower.queueStats(ORDERS).orElseThrow().depth());
+
+            // And it is not stuck. The same position, offered records it can read, carries on.
+            follower.applyReplicated(leader.epoch(), at,
+                    leader.readReplicationRecords(at, 64, 1 << 20));
+            assertEquals(leader.nextSequence(), follower.nextSequence());
         }
     }
 

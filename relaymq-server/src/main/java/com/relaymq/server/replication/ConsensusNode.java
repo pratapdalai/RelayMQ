@@ -5,6 +5,7 @@ import com.relaymq.core.QueueManager;
 import com.relaymq.core.ReplicationRole;
 import com.relaymq.core.StaleEpochException;
 import com.relaymq.core.wal.DivergedBeyondRepairException;
+import com.relaymq.core.wal.UnsupportedLogFormatException;
 import com.relaymq.protocol.Command;
 import com.relaymq.protocol.ErrorCode;
 import com.relaymq.protocol.Response;
@@ -477,6 +478,15 @@ final class ConsensusNode implements AutoCloseable {
         } catch (IllegalStateException e) {
             // Promoted underneath the loop. A leader does not follow.
             lastError = String.valueOf(e.getMessage());
+            return false;
+        } catch (UnsupportedLogFormatException e) {
+            // Not a failure to write: nothing was written, and trying again will get the same
+            // answer for as long as this broker is older than its leader. Said in those words,
+            // because "could not make replicated records durable" sends an operator to look at a
+            // disk. The loop goes on asking: a leader that wrote the record without a majority
+            // can still be superseded by one that never had it.
+            lastError = String.valueOf(e.getMessage());
+            LOG.log(Level.SEVERE, () -> "cannot follow " + believedLeader + ": " + e.getMessage());
             return false;
         } catch (IOException e) {
             lastError = String.valueOf(e.getMessage());

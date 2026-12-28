@@ -1,0 +1,7 @@
+# RelayMQ consensus state. Not replicated; see ConsensusState.
+epoch=12
+votedFor=broker-b
+epochFloorSequence=4096
+epochFloorEpoch=9
+members=broker-a@10.0.0.1:7001,broker-b@broker-b.example.com:7002,broker-d@10.0.0.4:7004
+membersLeaving=broker-a@10.0.0.1:7001,broker-b@broker-b.example.com:7002,broker-c@10.0.0.3:7003

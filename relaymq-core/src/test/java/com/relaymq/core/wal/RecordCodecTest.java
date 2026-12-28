@@ -305,12 +305,43 @@ class RecordCodecTest {
         // migration, for a field almost no record carries.
         byte[] current = RecordCodec.encode(new LogRecord.Put(0L, 9L, "Q", (byte) 4, 100L, 0L, 0,
                 Map.of("k", PropertyValue.of("v")), "body".getBytes(StandardCharsets.UTF_8)));
-        byte[] older = java.util.Arrays.copyOf(current, current.length - 1);
+        // Two fields have been appended to a put since then, and both go: the key's flag byte and,
+        // after it, the abandoned count. This test took off one byte, which was right when the
+        // flag was the last thing in the record and stopped being right when the count was added
+        // behind it -- what it then decoded was a record ending three bytes into a field, which no
+        // build ever wrote and which the decoder now refuses.
+        byte[] older = java.util.Arrays.copyOf(current, current.length - 1 - Integer.BYTES);
 
         LogRecord.Put read = (LogRecord.Put) RecordCodec.decode(older, 0, older.length);
         assertEquals(9L, read.messageId());
         assertEquals(Map.of("k", PropertyValue.of("v")), read.properties());
         assertNull(read.deliveryKey());
+        assertEquals(0, read.abandonedCount());
+    }
+
+    @Test
+    @DisplayName("a put written before the abandoned count existed still reads")
+    void readsAPutFromBeforeTheAbandonedCount() throws IOException {
+        byte[] current = RecordCodec.encode(new LogRecord.Put(0L, 9L, "Q", (byte) 4, 100L, 0L, 0,
+                Map.of(), "body".getBytes(StandardCharsets.UTF_8),
+                DeliveryKey.of("c", "l", new byte[] {1, 2, 3}), 6));
+        byte[] older = java.util.Arrays.copyOf(current, current.length - Integer.BYTES);
+
+        LogRecord.Put read = (LogRecord.Put) RecordCodec.decode(older, 0, older.length);
+        assertEquals(DeliveryKey.of("c", "l", new byte[] {1, 2, 3}), read.deliveryKey());
+        assertEquals(0, read.abandonedCount(), "absent, so never abandoned");
+    }
+
+    @Test
+    @DisplayName("a record that ends partway through a field is refused, not read as an older one")
+    void refusesARecordEndingInsideAField() {
+        byte[] current = RecordCodec.encode(new LogRecord.Put(0L, 9L, "Q", (byte) 4, 100L, 0L, 0,
+                Map.of(), "body".getBytes(StandardCharsets.UTF_8)));
+        // An older record ends where a field ends. One byte short of the abandoned count is not
+        // that: it is three bytes of something, and a default is not what they mean.
+        byte[] torn = java.util.Arrays.copyOf(current, current.length - 1);
+
+        assertThrows(CorruptLogException.class, () -> RecordCodec.decode(torn, 0, torn.length));
     }
 
     @Test
@@ -331,6 +362,49 @@ class RecordCodecTest {
         byte[] bogus = {99, 0, 0, 0, 0};
 
         assertThrows(CorruptLogException.class, () -> RecordCodec.decode(bogus, 0, bogus.length));
+    }
+
+    @Test
+    @DisplayName("a record with more in it than this build reads is refused, not read short")
+    void refusesARecordWithFieldsItDoesNotKnow() throws IOException {
+        // Every record type, because each has its own decoder and each is where a later release
+        // would append a field. An older build that read these would get a record back, and that
+        // is the danger: it parses, and whatever the extra bytes meant is silently gone.
+        List<LogRecord> everyType = List.of(
+                new LogRecord.Put(0L, 9L, "Q", (byte) 4, 100L, 0L, 0,
+                        Map.of("k", PropertyValue.of("v")), "body".getBytes(StandardCharsets.UTF_8),
+                        DeliveryKey.of("c", "l", new byte[] {1}), 2),
+                new LogRecord.Ack(0L, "Q", 9L),
+                new LogRecord.Redeliver("Q", 9L, 1, 2),
+                new LogRecord.TxnPrepare(7L, new Xid(1, new byte[] {1}, new byte[] {2})),
+                new LogRecord.TxnCommit(7L),
+                new LogRecord.TxnRollback(7L),
+                new LogRecord.QueueDefine("Q", 3, 5, "DLQ", 30_000L),
+                new LogRecord.QueuePurge("Q"),
+                new LogRecord.QueueDelete("Q"),
+                new LogRecord.EpochBegin(3L, "broker-1"),
+                new LogRecord.DeliverySettled(DeliveryKey.of("c", "l", new byte[] {1})),
+                new LogRecord.MembershipChange(
+                        new Membership(List.of(broker("a", 7001)), List.of())),
+                new LogRecord.Publish(0L, "orders.eu", (byte) 4, 100L, 0L, Map.of(),
+                        "body".getBytes(StandardCharsets.UTF_8),
+                        List.of(new LogRecord.Publish.Fanout("sub", 11L))),
+                new LogRecord.SubscriptionCreate("sub", "orders.*", ""),
+                new LogRecord.SubscriptionDelete("sub"));
+        assertEquals(15, everyType.stream().map(Object::getClass).distinct().count(),
+                "one of each record type there is");
+
+        for (LogRecord record : everyType) {
+            byte[] current = RecordCodec.encode(record);
+            assertEquals(record.getClass(), RecordCodec.decode(current, 0, current.length).getClass());
+
+            byte[] later = java.util.Arrays.copyOf(current, current.length + 1);
+            CorruptLogException refused = assertThrows(CorruptLogException.class,
+                    () -> RecordCodec.decode(later, 0, later.length),
+                    record.getClass().getSimpleName() + " with a byte after its last field");
+            assertTrue(refused.getMessage().contains("1 byte(s) after the last field"),
+                    refused.getMessage());
+        }
     }
 
     // ----------------------------------------------------------------------------------------
