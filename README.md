@@ -3719,6 +3719,10 @@ two of the eight failed, in two different suites:
   following the winner, and on a loaded runner that came to 2.9 seconds. The test now waits ten
   election timeouts, which still fails for a broker that never finds its leader.
 
+With both changed the same eight builds all passed, and so did `master` on both platforms; 0.1.0
+was tagged on that commit. Eight is a sample and not a proof. It is enough to say that a failure
+rate of one build in four is gone, and not enough to say nothing rarer is left.
+
 Neither was visible on the machine the suite was written on, and neither could be read from the
 failed run: a job's log needs a sign-in. So a failed build now puts each failing test, Maven's own
 errors when no test failed, or the class that was started and never finished, on the run's summary
