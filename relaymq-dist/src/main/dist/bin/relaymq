@@ -1,0 +1,18 @@
+#!/bin/sh
+# Starts the RelayMQ broker.
+#
+# Arguments are passed straight through; --help lists them.
+#   JAVA_HOME      the JVM to run, when set; otherwise java is taken from PATH. Needs Java 21.
+#   RELAYMQ_OPTS   extra JVM options, for example -Xmx2g
+home=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit 1
+# Under Git Bash or Cygwin the JVM is a Windows program and does not understand /c/... paths.
+case "$(uname -s)" in
+    CYGWIN*|MINGW*|MSYS*) home=$(cygpath -m "$home") ;;
+esac
+if [ -n "$JAVA_HOME" ]; then
+    java="$JAVA_HOME/bin/java"
+else
+    java=java
+fi
+# exec, so that a signal sent to this script's process reaches the JVM and not a shell in front of it.
+exec "$java" $RELAYMQ_OPTS -cp "$home/lib/*" com.relaymq.server.Launcher "$@"

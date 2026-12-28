@@ -32,20 +32,27 @@ mvn -pl relaymq-server -am test -Dtest='SessionTest#methodName' -Dsurefire.failI
 
 ### Running things
 
-The modules build plain jars; nothing is shaded. Build a classpath once, then run a `main` class.
-The separator is `;` on Windows and `:` elsewhere.
+`mvn package` builds the distribution: `relaymq-dist/target/relaymq-<version>.zip` and `.tar.gz`,
+holding `bin/` scripts and every jar in `lib/`. Nothing is shaded. Unpack one and run the scripts;
+they need `JAVA_HOME` set or `java` on `PATH`.
 
 ```bash
-mvn -q install -DskipTests       # sibling modules on the classpath below come from ~/.m2
-mvn -q -pl relaymq-server dependency:build-classpath -Dmdep.outputFile=cp.txt   # cp*.txt is ignored
-java -cp "relaymq-server/target/classes;$(cat cp.txt)" com.relaymq.server.Launcher \
-     --data ./relaymq-data --port 7999 --amqp-port off
+. ./env.sh && mvn -q clean package -DskipTests
+tar -xzf relaymq-dist/target/relaymq-0.1.0-SNAPSHOT.tar.gz -C <somewhere outside the repo>
+<somewhere>/relaymq-0.1.0-SNAPSHOT/bin/relaymq --data ./relaymq-data --port 7999 --amqp-port off
 ```
 
-- `com.relaymq.server.Launcher` — the broker. `--help` lists every flag. It refuses to bind beyond
-  loopback without `--users` and `--policy`.
-- `com.relaymq.client.admin.AdminCli` — the administration CLI (`relaymq-client`).
-- `com.relaymq.server.security.PasswordTool` — writes a user-file line.
+- `bin/relaymq` — the broker, `com.relaymq.server.Launcher`. `--help` lists every flag. It refuses
+  to bind beyond loopback without `--users` and `--policy`.
+- `bin/relaymq-admin` — the administration CLI, `com.relaymq.client.admin.AdminCli`.
+- `bin/relaymq-passwd` — writes a user-file line, `com.relaymq.server.security.PasswordTool`.
+- Each has a `.cmd` twin. The scripts live in `relaymq-dist/src/main/dist/bin`; `relaymq-dist` has
+  no code, only those, the third-party licence texts and the assembly descriptor.
+- Use `clean package` after changing a pom: the jar plugin does not rebuild a jar whose classes are
+  unchanged, so a manifest change (which is where the broker's reported version comes from) is
+  silently left out. `-pl relaymq-dist` without `-am` packages whatever jars are in `~/.m2`.
+- RelayMQ is proprietary (`LICENSE`). A new bundled dependency needs an entry in
+  `relaymq-dist/src/main/dist/THIRD-PARTY-NOTICES.txt`.
 - Benchmarks are `main` classes in the *test* trees (`...server.bench.Throughput`,
   `...server.bench.AmqpThroughput`, `...client.bench.WireThroughput`), so `mvn test` compiles them
   and never runs them.
@@ -63,7 +70,7 @@ again under *Tests*), the milestone number in the introduction, the protocol ver
 
 ## Architecture
 
-Seven Maven modules. Dependencies run one way:
+Seven code modules, and `relaymq-dist`, which only packages them. Dependencies run one way:
 
 ```
 relaymq-api        value types every layer shares: PropertyValue, the selector parser and

@@ -655,11 +655,31 @@ single broker thread, where any such wait is a certain deadlock rather than a co
 
 ## Running the broker
 
+Unpack the distribution — `relaymq-<version>.zip` or `.tar.gz`, built as described under
+[Building](#building) — and run the script in `bin`. It needs Java 21, found through `JAVA_HOME` or
+on the `PATH`, and nothing else.
+
 ```bash
-mvn -q package
-java -cp "relaymq-server/target/classes:relaymq-protocol/target/classes:relaymq-core/target/classes:$(cat cp.txt)" \
-     com.relaymq.server.Launcher --data ./relaymq-data --port 7999
+relaymq-0.1.0-SNAPSHOT/bin/relaymq --data ./relaymq-data --port 7999
 ```
+
+```
+bin/relaymq          the broker                     (relaymq.cmd on Windows)
+bin/relaymq-admin    the administration CLI
+bin/relaymq-passwd   prints a line for a user file
+lib/                 every jar: the broker, the client, the JMS provider, and what they need
+LICENSE, THIRD-PARTY-NOTICES.txt, licenses/
+```
+
+Every command in this document written as `relaymq`, `relaymq-admin` or `relaymq-passwd` is one of
+those three scripts, with `bin` on the `PATH`. `RELAYMQ_OPTS` passes options to the JVM, so
+`RELAYMQ_OPTS=-Xmx2g` is how the heap is sized. A broker started this way reports the version it was
+built as; one run from a development tree's classes reports `development`, because there is no jar
+to read it from.
+
+An application takes what it links against from `lib/` as well: `relaymq-client`, `relaymq-protocol`,
+`relaymq-api` and the Netty jars for the native client, and `relaymq-jms` with `jakarta.jms-api` on
+top of those for JMS. Nothing is shaded, so the client can be taken without the broker.
 
 ```
   --data DIR      data directory (default: ./relaymq-data)
@@ -911,7 +931,7 @@ specification allows — so they are a reasonable expectation and not a claim. I
 work, that is a defect here until shown otherwise.
 
 ```bash
-java ... com.relaymq.server.Launcher --data ./relaymq-data --port 7999 --amqp-port 5672
+relaymq --data ./relaymq-data --port 7999 --amqp-port 5672
 ```
 
 ```java
@@ -2074,7 +2094,7 @@ certificate.
 
 ```bash
 # One line per user. The file never holds a password, only a PBKDF2 hash of one.
-java -cp relaymq-server.jar com.relaymq.server.security.PasswordTool warehouse producer,consumer \
+relaymq-passwd warehouse producer,consumer \
     >> users.txt
 
 cat > policy.txt <<'RULES'
@@ -2085,7 +2105,7 @@ operator:ORDERS.*:admin,put,consume,browse
 auditor:ORDERS.*:browse
 RULES
 
-java -cp relaymq-server.jar com.relaymq.server.Launcher \
+relaymq \
     --bind 0.0.0.0 \
     --users users.txt --policy policy.txt \
     --tls-cert server.crt --tls-key server.key
@@ -2203,7 +2223,7 @@ WARNING denied session=2a04f0cc principal=warehouse permission=admin queue=ORDER
 ### The administration CLI
 
 ```bash
-java -cp "...:$(cat cp.txt)" com.relaymq.client.admin.AdminCli \
+relaymq-admin \
      --host broker.internal --port 7999 --user opsadmin \
      --tls-trust ca.crt info
 ```
@@ -2358,7 +2378,7 @@ for what a commit against a deleted queue should mean. The refusal says so, and 
 ### Metrics
 
 ```bash
-java ... com.relaymq.server.Launcher --data ./relaymq-data --metrics-port on
+relaymq --data ./relaymq-data --metrics-port on
 curl -s localhost:9099/metrics
 ```
 
@@ -2478,7 +2498,7 @@ should not change it.
 ### The administration API
 
 ```bash
-java ... com.relaymq.server.Launcher --data ./relaymq-data --admin-port on
+relaymq --data ./relaymq-data --admin-port on
 curl -u alice:alice-password https://localhost:9900/api/v1/queues
 ```
 
@@ -2632,7 +2652,7 @@ password file has.
 ### The console
 
 ```bash
-java ... com.relaymq.server.Launcher --data ./relaymq-data --admin-port on
+relaymq --data ./relaymq-data --admin-port on
 # then open https://localhost:9900/
 ```
 
@@ -2730,9 +2750,9 @@ including itself — that list is what each of them counts a majority against.
 
 ```bash
 # The same three flags on all three brokers, only --broker-id differing.
-echo "$REPLICA_PASSWORD" | java -cp ... com.relaymq.server.Launcher \
+echo "$REPLICA_PASSWORD" | relaymq \
   --data /var/lib/relaymq/qm1 --port 7999 \
-  --users users.txt --policy policy.txt --tls-certificate cert.pem --tls-key key.pem \
+  --users users.txt --policy policy.txt --tls-cert cert.pem --tls-key key.pem \
   --peer broker-1@mq1.example:7999 \
   --peer broker-2@mq2.example:7999 \
   --peer broker-3@mq3.example:7999 \
@@ -3479,8 +3499,14 @@ Needs JDK 21 and Maven 3.9+.
 
 ```bash
 mvn test        # 1,340 tests
-mvn package
+mvn package     # the same, and then the distribution
 ```
+
+`mvn package` leaves `relaymq-<version>.zip` and `relaymq-<version>.tar.gz` in
+`relaymq-dist/target`. `relaymq-dist` holds no code: it is the start scripts, the third-party
+licences, and an assembly that puts them beside the jars. The two archives differ only in format;
+both carry both sets of scripts, with the line endings each platform needs set by the build rather
+than trusted to whoever checked the tree out.
 
 `JAVA_HOME`, `MAVEN_HOME` and `PATH` are set for the current user, so a newly opened terminal has
 the toolchain already. `env.sh` does the same for a shell started before that was configured; it is
@@ -4196,3 +4222,10 @@ Security, specifically:
 - The provider has not been run against the Jakarta Messaging TCK; the suites here are our own.
 - A replicated broker has no JMS-visible notion of failover: a client whose broker is promoted away
   reconnects as a new session, and `RelayMqConnectionFactory` takes one address, not a list.
+
+## Licence
+
+RelayMQ is proprietary software: copyright © 2026 pratapdalai, all rights reserved. Using, copying,
+modifying or distributing it needs a written licence agreement; the terms are in [LICENSE](LICENSE).
+The distribution also carries Netty and the Jakarta Messaging API, each under its own licence, as
+listed in `THIRD-PARTY-NOTICES.txt`.

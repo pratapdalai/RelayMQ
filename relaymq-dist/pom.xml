@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>com.relaymq</groupId>
+    <artifactId>relaymq-parent</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+  </parent>
+
+  <artifactId>relaymq-dist</artifactId>
+  <packaging>pom</packaging>
+  <name>RelayMQ Distribution</name>
+  <description>The archive an operator unpacks: start scripts, every jar, and the licences</description>
+
+  <!--
+    No code lives here. The three dependencies are the three things somebody outside this
+    repository runs or links against - the broker, the client with its administration CLI, and the
+    JMS provider - and their runtime dependencies are what fills lib/. Nothing is shaded: one jar
+    per module is what lets an application take relaymq-client without taking the broker.
+  -->
+  <dependencies>
+    <dependency>
+      <groupId>com.relaymq</groupId>
+      <artifactId>relaymq-server</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.relaymq</groupId>
+      <artifactId>relaymq-client</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.relaymq</groupId>
+      <artifactId>relaymq-jms</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-assembly-plugin</artifactId>
+        <executions>
+          <execution>
+            <id>distribution</id>
+            <phase>package</phase>
+            <goals>
+              <goal>single</goal>
+            </goals>
+            <configuration>
+              <finalName>relaymq-${project.version}</finalName>
+              <appendAssemblyId>false</appendAssemblyId>
+              <descriptors>
+                <descriptor>src/assembly/dist.xml</descriptor>
+              </descriptors>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
+</project>

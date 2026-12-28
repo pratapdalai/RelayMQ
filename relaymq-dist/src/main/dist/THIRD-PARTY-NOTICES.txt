@@ -1,0 +1,24 @@
+Third-party software in this distribution
+=========================================
+
+The jars under lib/ whose names begin with "relaymq-" are RelayMQ itself and are covered by the
+LICENSE file beside this one. The others are redistributed unmodified, under their own licences:
+
+Netty 4.2.22.Final  (lib/netty-*.jar)
+    Copyright The Netty Project
+    Apache License, Version 2.0
+    The licence text is in licenses/Apache-2.0.txt and Netty's own notices, which the licence
+    requires to travel with it, are in licenses/netty-NOTICE.txt.
+    https://netty.io/
+
+Jakarta Messaging API 3.1.0  (lib/jakarta.jms-api-3.1.0.jar)
+    Copyright Eclipse Foundation and its contributors
+    Eclipse Public License 2.0, or GNU General Public License version 2 with the GNU Classpath
+    Exception
+    https://projects.eclipse.org/license/epl-2.0
+    https://projects.eclipse.org/license/secondary-gpl-2.0-cp
+    The full licence and notice texts are inside the jar, at META-INF/LICENSE.md and
+    META-INF/NOTICE.md.
+
+Nothing else is bundled. RelayMQ's tests use further libraries (JUnit, Apache Qpid JMS, SLF4J,
+Bouncy Castle by way of Netty's test PKI), none of which is in this archive.
