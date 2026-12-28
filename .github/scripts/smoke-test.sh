@@ -75,9 +75,24 @@ start_broker() {
 }
 
 step "unpack $(basename "$archive")"
+# A zip is unpacked with unzip where there is one and with the JDK's jar tool where there is not.
+# The Windows runners' bash has no unzip, which the first run of this script there found out; a JDK
+# is the one thing this script can count on, since nothing in the archive runs without it.
+unpack_zip() {
+    if command -v unzip > /dev/null 2>&1; then
+        unzip -q "$1" -d "$work"
+    else
+        local jar=jar
+        [ -n "${JAVA_HOME:-}" ] && jar="$JAVA_HOME/bin/jar"
+        local absolute
+        absolute="$(cd "$(dirname -- "$1")" && pwd)/$(basename -- "$1")" || return 1
+        case "$(uname -s)" in CYGWIN*|MINGW*|MSYS*) absolute=$(cygpath -m "$absolute") ;; esac
+        (cd "$work" && "$jar" xf "$absolute")
+    fi
+}
 case "$archive" in
-    *.tar.gz) tar -xzf "$archive" -C "$work" || fail "could not unpack the archive" ;;
-    *.zip)    unzip -q "$archive" -d "$work" || fail "could not unpack the archive" ;;
+    *.tar.gz) out=$(tar -xzf "$archive" -C "$work" 2>&1) || fail "could not unpack the archive" ;;
+    *.zip)    out=$(unpack_zip "$archive" 2>&1) || fail "could not unpack the archive" ;;
     *)        fail "expected a .tar.gz or a .zip, not $archive" ;;
 esac
 home=$(find "$work" -mindepth 1 -maxdepth 1 -type d -name 'relaymq-*' | head -n 1)
