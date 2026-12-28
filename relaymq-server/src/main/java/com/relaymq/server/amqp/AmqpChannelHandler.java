@@ -50,6 +50,17 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
 
     private static final Logger LOG = Logger.getLogger(AmqpChannelHandler.class.getName());
 
+    /**
+     * How long a peer is given to answer a close this broker started, before the socket is closed
+     * under it.
+     *
+     * <p>Long enough for a client on a slow link to read the close and reply; short enough that a
+     * peer which never replies holds a socket and nothing else for a few seconds. By then it holds
+     * no messages and no place in the connection count: both were given back when the close was
+     * sent, so a refused client waiting here does not keep the next one out.
+     */
+    static final long CLOSE_LINGER_MILLIS = 5_000;
+
     private final QueueManager manager;
     private final SecurityConfig security;
     private final AmqpFrameDecoder decoder;
@@ -264,6 +275,16 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
         public void closeWhenFlushed() {
             ctx.flush();
             ctx.close();
+        }
+
+        @Override
+        public void closeOncePeerHasClosed() {
+            ctx.flush();
+            // The peer hanging up closes the channel by itself, and its close frame brings the
+            // connection back to closeWhenFlushed. This is for the peer that does neither.
+            ScheduledFuture<?> giveUp = ctx.executor().schedule(
+                    () -> { ctx.close(); }, CLOSE_LINGER_MILLIS, TimeUnit.MILLISECONDS);
+            ctx.channel().closeFuture().addListener(closed -> giveUp.cancel(false));
         }
 
         @Override

@@ -14,7 +14,7 @@ JDK 21 and Maven 3.9+. `mvn` and `java` are **not** on `PATH` in a tool shell he
 source the untracked, machine-specific helper first, in the same command:
 
 ```bash
-. ./env.sh && mvn test                 # all 1,422 tests, about 5 minutes; most of it is relaymq-server
+. ./env.sh && mvn test                 # all 1,427 tests, about 5 minutes; most of it is relaymq-server
 . ./env.sh && mvn -pl relaymq-core test    # one module that has no upstream changes to pick up
 
 # One class, or one method, in a module that depends on others. -am builds the upstream modules
@@ -164,6 +164,9 @@ are worded so they cannot be used to probe for queues, transactions or other con
 - **Selectors** are parsed and evaluated in `relaymq-api`, by the broker, against typed properties.
 - **AMQP** (`server.amqp.AmqpConnection`) maps sessions, links, credit, outcomes and coordinator
   transactions onto the same core operations; `AmqpMessageMapping` projects messages both ways.
+  A `close` the broker starts is not followed by closing the socket: `closeWithError` waits for the
+  peer's `close` (`Output.closeOncePeerHasClosed`, five seconds), because closing over unread
+  frames is a reset that can cost the client the reason.
 - **Replication** ships the log itself: a follower fetches records and its log is byte-identical to
   the leader's. `ConsensusNode` (server) elects by epoch over durable `ConsensusState` (core);
   membership changes by joint consensus; a replica behind a pruned log is reseeded.

@@ -12,7 +12,15 @@ a broker that will not open a data directory it cannot read, a handshake answere
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+
+- **An AMQP client refused with an error is now told why, every time.** The broker closed the socket
+  as soon as it had written its `close`. A client that had already sent its next frame could have
+  that turned into a connection reset, and on Windows the reset discarded the `close` before the
+  client read it: a client refused for `--max-connections` saw "connection aborted" instead of
+  `amqp:resource-limit-exceeded`. The broker now keeps reading until the client's own `close`
+  arrives, or the client hangs up, or five seconds pass. The refusal itself was never in doubt, and
+  no message was affected.
 
 ## [0.1.0] - 2026-12-28
 

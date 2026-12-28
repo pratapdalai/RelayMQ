@@ -182,6 +182,19 @@ public final class AmqpConnection {
         void closeWhenFlushed();
 
         /**
+         * Closes once the peer has had the chance to read what was written: when it closes its own
+         * side, or after a wait that bounds how long a peer that never does can hold the socket.
+         *
+         * <p>For a close this broker starts. Closing a socket that still has the peer's frames
+         * unread in it is not a close but a reset, and a reset can overtake the frames written
+         * just before it: the peer is told its connection was aborted and never sees why. An
+         * output with no socket behind it has nothing to reset, hence the default.
+         */
+        default void closeOncePeerHasClosed() {
+            closeWhenFlushed();
+        }
+
+        /**
          * Tells the frame decoder that the next bytes inbound are a protocol header, not a frame.
          *
          * <p>Part of this interface rather than something the channel handler works out afterwards,
@@ -227,6 +240,9 @@ public final class AmqpConnection {
     private boolean opened;
     private boolean closing;
     private boolean closed;
+
+    /** This broker sent a {@code close} with an error and the peer's has not arrived yet. */
+    private boolean awaitingPeerClose;
 
     private int remoteMaxFrameSize = AmqpFraming.MIN_MAX_FRAME_SIZE;
     private long remoteIdleTimeoutMillis;
@@ -601,6 +617,13 @@ public final class AmqpConnection {
     /** Handles one AMQP frame body on one channel. */
     public void onPerformative(int channel, Performative performative, ByteBuf payload) {
         if (closed) {
+            // Whatever the peer had already sent when this broker closed is read and dropped,
+            // which is the point of still reading. Its close is the one frame that matters: it
+            // has seen ours, there is nothing more coming, and the socket can go.
+            if (awaitingPeerClose && performative instanceof Performative.Close) {
+                awaitingPeerClose = false;
+                out.closeWhenFlushed();
+            }
             return;
         }
         try {
@@ -762,13 +785,26 @@ public final class AmqpConnection {
         LOG.fine(() -> "closing AMQP connection from " + remoteAddress + ": "
                 + error.condition() + " " + error.description());
         releaseEverything();
-        if (opened) {
-            send(0, new Performative.Close(error));
-        }
-        out.flush();
         closed = true;
         closing = true;
-        out.closeWhenFlushed();
+        if (!opened) {
+            // No close was sent, because a close means nothing to a peer that has seen no open.
+            // There is nothing for it to read, so nothing to wait for.
+            out.closeWhenFlushed();
+            return;
+        }
+        send(0, new Performative.Close(error));
+        out.flush();
+        // "After writing this frame the peer SHOULD continue to read from the connection until
+        // it receives the partner's close frame" (AMQP 1.0, 2.4.3), with a timeout. Not doing so
+        // cost a client its reason, once, in a build on Windows: a Qpid connection
+        // refused for the connection limit reported "an established connection was aborted"
+        // instead of the limit. What fits is that the client had sent its next frame on seeing
+        // the broker's open, the frame met a socket already closed, and the reset that came back
+        // discarded the close the client had not yet read -- which Windows does and Linux does
+        // not. That sequence is reasoned from the symptom; AmqpCloseTest holds the behaviour.
+        awaitingPeerClose = true;
+        out.closeOncePeerHasClosed();
     }
 
     /**

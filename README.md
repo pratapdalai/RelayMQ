@@ -1034,6 +1034,34 @@ A client may open several sessions on a connection and several links on a sessio
 interfere with another. A connection is pinned to one broker thread for its life, so the state of
 all three needs no locking.
 
+### Closing with an error, so that the error arrives
+
+When the broker ends a connection for a reason — the connection limit, a frame it cannot decode, a
+second `open` — the reason travels in its `close`, and it is all the client is told. It is only told
+if it gets to read it.
+
+Writing the `close` and closing the socket straight after looks like the same thing and is not. A
+client that has already sent its next frame has put bytes in a socket nobody will read; closing a
+socket in that state is a reset, the reset can overtake the `close` that was written just before
+it, and on Windows it discards what the client had received and not yet read. The client reports
+an aborted connection, and whoever is looking at it has no idea the broker was full.
+
+So after a `close` of its own the broker goes on reading, which is what AMQP asks for (2.4.3). It
+acts on nothing it reads; the client's `close` is the one frame it is waiting for, and the socket
+goes when that arrives or when the client hangs up. A client that does neither is given five
+seconds. What it holds for those seconds is a socket and nothing else: its messages went back to
+their queues and its place in the [connection count](#connections) was given up when the `close`
+was written, so a refused client being slow does not keep the next one out.
+
+A `close` the client starts is answered and closed at once, since the client has by definition
+finished sending. So is an error before any `open`, where no `close` is written because a peer that
+has seen no `open` could not make sense of one. `AmqpCloseTest` holds both halves: what the
+connection asks of its output, frame by frame with no clock in it, and what a real socket then
+does, where the only assertion about time is a lower bound.
+
+This was found by CI and not by reasoning: see
+[what the first runs found](#what-the-first-runs-found).
+
 ### Credit, which the native protocol does not have
 
 An AMQP sender may not send until the receiver has said how much it will take. That is the one
@@ -3660,7 +3688,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,422 tests
+mvn test        # 1,427 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -3694,9 +3722,9 @@ Two platforms because the project is written on one and mostly run on the other.
 and no quarantine list: a suite that fails on a loaded runner is a
 [load problem to be understood](#a-new-suites-fixtures-can-break-a-suite-it-never-touches).
 
-#### What the first runs on Linux found
+#### What the first runs found
 
-Nothing in the broker, and four things in the build and its tests, which is the argument for having
+One thing in the broker and the rest in the build and its tests, which is the argument for having
 run it.
 
 The packaged broker started and recovered on Linux at the first attempt. The smoke test did not
@@ -3747,7 +3775,26 @@ the failed run: a job's log needs a sign-in. So a failed build now puts each fai
 own errors when no test failed, or the class that was started and never finished, on the run's
 summary page (`.github/scripts/report-failures.sh`).
 
-None of the three is a defect in the broker, which is why 0.1.0 stands as tagged.
+None of those three is a defect in the broker.
+
+The check on the port range then failed in the first build it ran in, for a reason of its own: Java
+reads `/proc/sys/net/ipv4/ip_local_port_range` a byte at a time, because the file claims to be
+empty, and the kernel answers the second read with end-of-file. The test saw one number where there
+are two. It asks once now, for more than the file holds.
+
+**And then Windows found something in the broker.** `anAmqpConnectionPastTheLimitIsRefused` failed
+once: a Qpid client refused for the connection limit was told "an established connection was
+aborted by the software in your host machine" instead of the limit. The broker had written its
+`close` and closed the socket in the same breath, and the client's next frame turned that into a
+reset which discarded the reason. The broker now
+[waits for the client's `close`](#closing-with-an-error-so-that-the-error-arrives). The sequence is
+reasoned from the symptom and from what each operating system does with a reset, since the run
+left nothing else to read; the behaviour it led to is what AMQP asks for either way, and it is
+tested directly.
+
+That one is in 0.1.0 as released. It loses no message and admits nobody it should not: a refused
+client is still refused, and sometimes, on Windows, is not told why. It is fixed in the next
+release and listed in the changelog.
 
 The multi-threaded group-commit tests — `GroupCommitTest`, `PutConcurrencyTest`,
 `ConsumeConcurrencyTest` and the AMQP continuation suite — still assert "fewer forces than writes"
@@ -3804,7 +3851,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,422 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,427 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
