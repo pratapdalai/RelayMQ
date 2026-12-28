@@ -660,12 +660,12 @@ single broker thread, where any such wait is a certain deadlock rather than a co
 
 ## Running the broker
 
-Unpack the distribution — `relaymq-<version>.zip` or `.tar.gz`, built as described under
-[Building](#building) — and run the script in `bin`. It needs Java 21, found through `JAVA_HOME` or
-on the `PATH`, and nothing else.
+Unpack the distribution — `relaymq-<version>.zip` or `.tar.gz`, from the repository's releases or
+built as described under [Building](#building) — and run the script in `bin`. It needs Java 21,
+found through `JAVA_HOME` or on the `PATH`, and nothing else.
 
 ```bash
-relaymq-0.1.0-SNAPSHOT/bin/relaymq --data ./relaymq-data --port 7999
+relaymq-<version>/bin/relaymq --data ./relaymq-data --port 7999
 ```
 
 ```
@@ -673,7 +673,7 @@ bin/relaymq          the broker                     (relaymq.cmd on Windows)
 bin/relaymq-admin    the administration CLI
 bin/relaymq-passwd   prints a line for a user file
 lib/                 every jar: the broker, the client, the JMS provider, and what they need
-LICENSE, THIRD-PARTY-NOTICES.txt, licenses/
+LICENSE, CHANGELOG.md, THIRD-PARTY-NOTICES.txt, licenses/
 ```
 
 Every command in this document written as `relaymq`, `relaymq-admin` or `relaymq-passwd` is one of
@@ -3694,6 +3694,34 @@ Two platforms because the project is written on one and mostly run on the other.
 and no quarantine list: a suite that fails on a loaded runner is a
 [load problem to be understood](#a-new-suites-fixtures-can-break-a-suite-it-never-touches).
 
+### Releasing
+
+A release is a tag. Pushing `v0.1.0` runs `.github/workflows/release.yml`, which builds that commit,
+runs every test, smoke-tests both archives, and publishes them with their SHA-256 checksums and the
+version's section of [`CHANGELOG.md`](CHANGELOG.md) as the notes. It refuses, before publishing
+anything, if the tag and the poms disagree about the version, if the version is a snapshot, or if
+the changelog has nothing under that version's heading.
+
+```bash
+mvn versions:set -DnewVersion=0.2.0 -DgenerateBackupPoms=false    # every pom, in one step
+# CHANGELOG.md: move what is under [Unreleased] to a heading for the version, with the date
+mvn clean verify
+.github/scripts/smoke-test.sh relaymq-dist/target/relaymq-0.2.0.tar.gz 0.2.0
+git commit -am "..." && git tag -a v0.2.0 -m "RelayMQ 0.2.0"
+git push origin master v0.2.0
+
+mvn versions:set -DnewVersion=0.3.0-SNAPSHOT -DgenerateBackupPoms=false    # and commit that too
+```
+
+`master` always carries a `-SNAPSHOT` version except at the one commit a tag points to, so a broker
+built from a development tree can never report itself as a release.
+
+Until 1.0.0 a minor version may change the log format or the wire protocol, and the changelog entry
+says when one does. Both are versioned — `LogSegment.FORMAT_VERSION`, `Protocol.VERSION` — so what a
+mismatch produces is a refusal with a reason, not a broker reading old bytes as new ones. What it
+does not yet produce is a migration: there is no tool that carries a data directory across a format
+change, and [Known limits](#known-limits) says so.
+
 ### Benchmarks
 
 Three, all `main` classes in test trees so that `mvn test` compiles them and does not run them. They
@@ -4444,6 +4472,10 @@ Security, specifically:
 - **The limits are not in `relaymq-admin info`.** They are printed when the broker starts and
   exported as metrics. Putting them in `BrokerInfo` changes a payload's shape and so the protocol
   version, which was not worth spending on three numbers an operator set themselves.
+- **There is no upgrade path between format versions.** A release that changes the log format
+  refuses an older data directory outright, which is safe and is all it is. Moving a broker with
+  messages on it across such a release means draining it first. A migration tool, or a promise that
+  1.x reads every 1.x log, has to exist before the version number says 1.
 - **Not independently reviewed.** There is no formal threat model and no third-party assessment. The
   reasoning behind each decision is written down above and in the code so that it can be argued with,
   which is not the same as it having been checked.

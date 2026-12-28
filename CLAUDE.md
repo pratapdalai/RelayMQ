@@ -5,7 +5,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 RelayMQ is a durable, transactional message broker in Java 21: a write-ahead-logged core, a native
 binary protocol and an AMQP 1.0 listener over Netty, a Java client, a Jakarta Messaging 3.1
 provider, single-leader replication with consensus-based failover, and an HTTP admin API and
-console. Nothing is released, so formats may still change — deliberately, with a version bump.
+console. Released as 0.x: formats may still change between minor versions — deliberately, with a
+version bump and an entry in `CHANGELOG.md`.
 
 ## Toolchain and commands
 
@@ -41,8 +42,8 @@ they need `JAVA_HOME` set or `java` on `PATH`.
 
 ```bash
 . ./env.sh && mvn -q clean package -DskipTests
-tar -xzf relaymq-dist/target/relaymq-0.1.0-SNAPSHOT.tar.gz -C <somewhere outside the repo>
-<somewhere>/relaymq-0.1.0-SNAPSHOT/bin/relaymq --data ./relaymq-data --port 7999 --amqp-port off
+tar -xzf relaymq-dist/target/relaymq-*.tar.gz -C <somewhere outside the repo>
+<somewhere>/relaymq-*/bin/relaymq --data ./relaymq-data --port 7999 --amqp-port off
 ```
 
 - `bin/relaymq` — the broker, `com.relaymq.server.Launcher`. `--help` lists every flag. It refuses
@@ -59,6 +60,15 @@ tar -xzf relaymq-dist/target/relaymq-0.1.0-SNAPSHOT.tar.gz -C <somewhere outside
 - Benchmarks are `main` classes in the *test* trees (`...server.bench.Throughput`,
   `...server.bench.AmqpThroughput`, `...client.bench.WireThroughput`), so `mvn test` compiles them
   and never runs them.
+
+### Releases
+
+A release is a pushed tag `vX.Y.Z`; `.github/workflows/release.yml` builds, tests, smoke-tests and
+publishes it, and refuses if the tag and the poms disagree, the version is a snapshot, or
+`CHANGELOG.md` has no section for it. The procedure is in the README under *Releasing*. `master`
+carries a `-SNAPSHOT` version except at the tagged commit; set versions with
+`mvn versions:set -DnewVersion=... -DgenerateBackupPoms=false`, never by editing one pom. Anything a
+user of the broker would notice goes under `[Unreleased]` in `CHANGELOG.md` in the same commit.
 
 ## The README is the design record
 

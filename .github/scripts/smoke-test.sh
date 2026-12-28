@@ -11,6 +11,7 @@
 set -u
 
 archive="${1:?usage: smoke-test.sh <archive> [expected version]}"
+out=""
 expected_version="${2:-}"
 port="${RELAYMQ_SMOKE_PORT:-17999}"
 
@@ -27,9 +28,23 @@ trap cleanup EXIT
 
 fail() {
     echo "FAIL: $*" >&2
-    if [ -f "$log" ]; then
+    if [ -n "${out:-}" ]; then
+        echo "--- the last command printed" >&2
+        printf '%s\n' "$out" >&2
+    fi
+    if [ -s "$log" ]; then
         echo "--- the broker's output" >&2
         tail -n 40 "$log" >&2
+    fi
+    # On GitHub the reason goes on the run's summary page as well as into the log, so that whoever
+    # is told a build failed can see why without opening a job and scrolling. An annotation is one
+    # line, so newlines are escaped the way workflow commands expect.
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then
+        {
+            echo "$* ($(uname -s), $(basename "$archive"))"
+            [ -n "${out:-}" ] && printf 'the last command printed:\n%s\n' "$out"
+            [ -s "$log" ] && { echo "the broker's output:"; tail -n 25 "$log"; }
+        } | sed -e 's/%/%25/g' -e 's/\r//g' | awk 'BEGIN { printf "::error title=Smoke test failed::" } { printf "%s%%0A", $0 } END { print "" }'
     fi
     exit 1
 }
@@ -47,6 +62,7 @@ expect_status() { [ "$status" -eq "$1" ] || fail "$2: expected exit status $1, g
 expect_output() { case "$out" in *"$1"*) ;; *) fail "$2: expected the output to contain '$1'" ;; esac; }
 
 start_broker() {
+    out=""
     : > "$log"
     "$home/bin/relaymq" --data "$work/data" --port "$port" --amqp-port off >> "$log" 2>&1 &
     broker=$!
@@ -68,7 +84,7 @@ home=$(find "$work" -mindepth 1 -maxdepth 1 -type d -name 'relaymq-*' | head -n 
 [ -n "$home" ] || fail "the archive has no relaymq-<version> directory at its root"
 
 step "what the archive must contain"
-for file in LICENSE README.md THIRD-PARTY-NOTICES.txt licenses/Apache-2.0.txt \
+for file in LICENSE README.md CHANGELOG.md THIRD-PARTY-NOTICES.txt licenses/Apache-2.0.txt \
             bin/relaymq bin/relaymq-admin bin/relaymq-passwd \
             bin/relaymq.cmd bin/relaymq-admin.cmd bin/relaymq-passwd.cmd; do
     [ -f "$home/$file" ] || fail "$file is missing from the archive"
@@ -82,10 +98,11 @@ ls "$home"/lib/relaymq-server-*.jar "$home"/lib/relaymq-client-*.jar "$home"/lib
     > /dev/null 2>&1 || fail "lib/ does not hold the broker, the client and the JMS provider"
 
 step "the launcher's own refusals"
-"$home/bin/relaymq" --help > "$work/help.txt" 2>&1 || fail "--help did not exit 0"
-grep -q -- '--max-queue-depth' "$work/help.txt" || fail "--help does not list the flags"
-"$home/bin/relaymq" --data "$work/data" --max-connections 0 > /dev/null 2>&1
-[ $? -eq 2 ] || fail "a bad command line should exit 2"
+out=$("$home/bin/relaymq" --help 2>&1) || fail "--help did not exit 0"
+case "$out" in *--max-queue-depth*) ;; *) fail "--help does not list the flags" ;; esac
+out=$("$home/bin/relaymq" --data "$work/data" --max-connections 0 2>&1)
+status=$?
+[ "$status" -eq 2 ] || fail "a bad command line should exit 2, not $status"
 
 step "start the broker"
 start_broker
