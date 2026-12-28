@@ -51,7 +51,15 @@ jobs:
         run: .github/scripts/release-notes.sh "$VERSION" > "$RUNNER_TEMP/release-notes.md"
 
       - name: Build, test and package
-        run: mvn -B -ntp clean verify
+        shell: bash
+        run: mvn -B -ntp clean verify 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      # A job's log can only be read by somebody signed in. This puts the failing tests, or the
+      # class that hung, on the run's summary page where anybody told the build is red can see them.
+      - name: Say what failed
+        if: failure() || cancelled()
+        shell: bash
+        run: .github/scripts/report-failures.sh "$RUNNER_TEMP/build.log"
 
       # With the version, so that a broker which does not know what it is cannot be released.
       - name: Smoke-test the distribution
