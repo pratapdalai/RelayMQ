@@ -3,6 +3,7 @@ package com.relaymq.server;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.io.BufferedReader;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
@@ -13,6 +14,7 @@ import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -30,7 +32,16 @@ class TestPortsTest {
     void thePortsAreOutsideTheRangeTheSystemPicksFrom() throws Exception {
         assumeTrue(Files.isReadable(LOCAL_PORT_RANGE),
                 "only Linux publishes its range in a file; elsewhere the default is taken on trust");
-        String[] range = Files.readString(LOCAL_PORT_RANGE, StandardCharsets.US_ASCII).trim().split("\\s+");
+        // Read in one call with room to spare. Files.readString returned a single number here, in
+        // the first build this ran in. The explanation that fits: the file reports a length of
+        // zero, so readString feels its way in a byte at a time, and the kernel answers any read
+        // of this file that does not start at the beginning with end-of-file.
+        String line;
+        try (BufferedReader reader = Files.newBufferedReader(LOCAL_PORT_RANGE, StandardCharsets.US_ASCII)) {
+            line = reader.readLine();
+        }
+        String[] range = line == null ? new String[0] : line.trim().split("\\s+");
+        assertEquals(2, range.length, "expected two numbers in " + LOCAL_PORT_RANGE + " and read: " + line);
         int low = Integer.parseInt(range[0]);
         int high = Integer.parseInt(range[1]);
         int last = TestPorts.FIRST + TestPorts.COUNT - 1;
