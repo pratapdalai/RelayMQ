@@ -3,6 +3,7 @@ package com.relaymq.protocol;
 import java.util.Arrays;
 import java.util.List;
 import com.relaymq.api.PropertyValue;
+import com.relaymq.api.txn.Xid;
 
 import java.util.Map;
 import java.util.Objects;
@@ -42,6 +43,7 @@ public sealed interface Response {
     byte CODE_PUBLISHED = (byte) 0x94;
     byte CODE_SUBSCRIBED = (byte) 0x95;
     byte CODE_SUBSCRIPTIONS = (byte) 0x96;
+    byte CODE_PREPARED_TRANSACTIONS = (byte) 0x97;
 
     byte code();
 
@@ -170,6 +172,11 @@ public sealed interface Response {
      * @param held messages in flight that are being kept for consumers which have gone, waiting to
      *             see whether their links come back. Part of {@code inFlight}, reported separately
      *             because a held delivery and a leaked lease look identical without it.
+     * @param inDoubt messages in flight that a prepared transaction has promised away. Also part of
+     *                {@code inFlight}, and reported separately for the same reason: nobody is going
+     *                to acknowledge one of these, because its outcome was decided elsewhere and has
+     *                not arrived. A figure that will not come down without a transaction manager's
+     *                help, or an administrator's.
      */
     record QueueDepth(
             String queue,
@@ -177,6 +184,7 @@ public sealed interface Response {
             int depth,
             int inFlight,
             int held,
+            int inDoubt,
             long totalEnqueued,
             long totalAcknowledged) {
     }
@@ -221,6 +229,24 @@ public sealed interface Response {
         @Override
         public byte code() {
             return CODE_STATS;
+        }
+    }
+
+    /**
+     * Every branch the broker has prepared and not yet resolved, in the order it prepared them.
+     *
+     * <p>An empty list is the ordinary answer and is not an error: it means a transaction manager
+     * that crashed had nothing outstanding here.
+     */
+    record PreparedTransactions(List<Xid> branches) implements Response {
+
+        public PreparedTransactions {
+            branches = List.copyOf(branches);
+        }
+
+        @Override
+        public byte code() {
+            return CODE_PREPARED_TRANSACTIONS;
         }
     }
 

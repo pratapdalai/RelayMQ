@@ -1,6 +1,7 @@
 package com.relaymq.protocol;
 
 import com.relaymq.api.PropertyValue;
+import com.relaymq.api.txn.Xid;
 import io.netty.buffer.ByteBuf;
 
 import java.util.ArrayList;
@@ -95,6 +96,13 @@ public final class FrameCodec {
             case Command.BeginTransaction ignored -> { }
             case Command.CommitTransaction c -> out.writeLong(c.txnId());
             case Command.RollbackTransaction c -> out.writeLong(c.txnId());
+            case Command.PrepareTransaction c -> {
+                out.writeLong(c.txnId());
+                WireFormat.writeXid(out, c.xid());
+            }
+            case Command.CommitPrepared c -> WireFormat.writeXid(out, c.xid());
+            case Command.RollbackPrepared c -> WireFormat.writeXid(out, c.xid());
+            case Command.PreparedTransactions ignored -> { }
             case Command.QueueStats c -> WireFormat.writeString(out, c.queue() == null ? "" : c.queue());
             case Command.Ping ignored -> { }
             case Command.PurgeQueue c -> WireFormat.writeString(out, c.queue());
@@ -164,6 +172,7 @@ public final class FrameCodec {
                     out.writeInt(queue.depth());
                     out.writeInt(queue.inFlight());
                     out.writeInt(queue.held());
+                    out.writeInt(queue.inDoubt());
                     out.writeLong(queue.totalEnqueued());
                     out.writeLong(queue.totalAcknowledged());
                 }
@@ -178,6 +187,12 @@ public final class FrameCodec {
                     WireFormat.writeString(out, subscription.queue());
                     out.writeInt(subscription.depth());
                     out.writeInt(subscription.inFlight());
+                }
+            }
+            case Response.PreparedTransactions r -> {
+                out.writeInt(r.branches().size());
+                for (Xid branch : r.branches()) {
+                    WireFormat.writeXid(out, branch);
                 }
             }
             case Response.Pong ignored -> { }
@@ -390,6 +405,16 @@ public final class FrameCodec {
                 WireFormat.require(in, Long.BYTES, "rollback.txnId");
                 yield new Command.RollbackTransaction(in.readLong());
             }
+            case Command.CODE_PREPARE_TRANSACTION -> {
+                WireFormat.require(in, Long.BYTES, "prepare.txnId");
+                long txnId = in.readLong();
+                yield new Command.PrepareTransaction(txnId, WireFormat.readXid(in, "prepare.xid"));
+            }
+            case Command.CODE_COMMIT_PREPARED ->
+                    new Command.CommitPrepared(WireFormat.readXid(in, "commitPrepared.xid"));
+            case Command.CODE_ROLLBACK_PREPARED ->
+                    new Command.RollbackPrepared(WireFormat.readXid(in, "rollbackPrepared.xid"));
+            case Command.CODE_PREPARED_TRANSACTIONS -> new Command.PreparedTransactions();
             case Command.CODE_QUEUE_STATS ->
                     new Command.QueueStats(WireFormat.readString(in, "queueStats.queue"));
             case Command.CODE_PING -> new Command.Ping();
@@ -518,9 +543,9 @@ public final class FrameCodec {
                 List<Response.QueueDepth> queues = new ArrayList<>(Math.min(count, 1024));
                 for (int i = 0; i < count; i++) {
                     String queue = WireFormat.readString(in, "stats.queue");
-                    WireFormat.require(in, 1 + Integer.BYTES * 3 + Long.BYTES * 2, "stats.counters");
+                    WireFormat.require(in, 1 + Integer.BYTES * 4 + Long.BYTES * 2, "stats.counters");
                     queues.add(new Response.QueueDepth(queue, WireFormat.readBoolean(in),
-                            in.readInt(), in.readInt(), in.readInt(),
+                            in.readInt(), in.readInt(), in.readInt(), in.readInt(),
                             in.readLong(), in.readLong()));
                 }
                 yield new Response.Stats(queues);
@@ -545,6 +570,19 @@ public final class FrameCodec {
                             queue, in.readInt(), in.readInt()));
                 }
                 yield new Response.Subscriptions(subscriptions);
+            }
+            case Response.CODE_PREPARED_TRANSACTIONS -> {
+                WireFormat.require(in, Integer.BYTES, "preparedTransactions.count");
+                int count = in.readInt();
+                if (count < 0) {
+                    throw new ProtocolException(
+                            "preparedTransactions.count: negative count " + count);
+                }
+                List<Xid> branches = new ArrayList<>(Math.min(count, 1024));
+                for (int i = 0; i < count; i++) {
+                    branches.add(WireFormat.readXid(in, "preparedTransactions.xid"));
+                }
+                yield new Response.PreparedTransactions(branches);
             }
             case Response.CODE_PONG -> new Response.Pong();
             case Response.CODE_PURGED -> {

@@ -1,5 +1,6 @@
 package com.relaymq.server;
 
+import com.relaymq.api.txn.Xid;
 import com.relaymq.server.security.Principal;
 
 import java.util.ArrayList;
@@ -60,6 +61,7 @@ public final class Session {
     private final Set<Long> openTransactions = new LinkedHashSet<>();
     private final Map<String, Set<Long>> leasedByQueue = new LinkedHashMap<>();
     private final Map<Long, List<Lease>> acknowledgedInTransaction = new LinkedHashMap<>();
+    private final Set<Xid> preparedHere = new LinkedHashSet<>();
 
     private final boolean encrypted;
     private final String remoteAddress;
@@ -164,6 +166,40 @@ public final class Session {
             if (released != null) {
                 released.forEach(lease -> removeLease(lease.queue(), lease.messageId()));
             }
+        }
+    }
+
+    /**
+     * Records that this session prepared a branch, so it may resolve it without being an
+     * administrator.
+     *
+     * <p>The ordinary shape of a distributed transaction is prepare and then commit on the same
+     * connection, moments apart. Making that the privileged operation -- the one that needs rights
+     * over the whole broker -- would put two-phase commit out of reach of the applications it
+     * exists for. Rights are needed to resolve a branch this session did not prepare, which is
+     * recovery after a crash, and is an operational act done by an operational principal.
+     *
+     * <p>Kept per session and not per principal: the claim is "I am the connection that was told
+     * prepared", which is as specific as this broker can be without inventing an owner for a
+     * transaction that outlives every connection.
+     */
+    public void addPreparedBranch(Xid xid) {
+        synchronized (lock) {
+            preparedHere.add(xid);
+        }
+    }
+
+    /** Whether this session is the one that prepared this branch. */
+    public boolean preparedBranch(Xid xid) {
+        synchronized (lock) {
+            return preparedHere.contains(xid);
+        }
+    }
+
+    /** Forgets a branch this session prepared, once it has been resolved. */
+    public void removePreparedBranch(Xid xid) {
+        synchronized (lock) {
+            preparedHere.remove(xid);
         }
     }
 

@@ -12,6 +12,9 @@ package com.relaymq.client;
  *                           nothing is being consumed is a queue waiting on clients that are not
  *                           coming back, which is a different problem from a leaked lease and
  *                           wants a different answer
+ * @param inDoubt            of those, the ones a prepared transaction has promised away. Nobody is
+ *                           going to acknowledge one of these: its outcome was decided elsewhere
+ *                           and has not arrived yet, so the figure will not come down on its own
  * @param totalEnqueued      messages accepted since the broker last started
  * @param totalAcknowledged  messages acknowledged since the broker last started
  */
@@ -21,6 +24,7 @@ public record QueueStatistics(
         int depth,
         int inFlight,
         int held,
+        int inDoubt,
         long totalEnqueued,
         long totalAcknowledged) {
 

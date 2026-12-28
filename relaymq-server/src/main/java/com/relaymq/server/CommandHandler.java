@@ -11,6 +11,7 @@ import com.relaymq.core.QueueManager;
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.core.topic.Subscription;
+import com.relaymq.api.txn.Xid;
 import com.relaymq.protocol.Command;
 import com.relaymq.protocol.ErrorCode;
 import com.relaymq.protocol.Protocol;
@@ -168,6 +169,10 @@ public final class CommandHandler {
                 case Command.BeginTransaction ignored -> beginTransaction(session);
                 case Command.CommitTransaction c -> commit(session, c);
                 case Command.RollbackTransaction c -> rollback(session, c);
+                case Command.PrepareTransaction c -> prepare(session, c);
+                case Command.CommitPrepared c -> commitPrepared(session, c);
+                case Command.RollbackPrepared c -> rollbackPrepared(session, c);
+                case Command.PreparedTransactions ignored -> preparedTransactions(session);
                 case Command.QueueStats c -> queueStats(session, c);
                 case Command.SubscriptionStats ignored -> subscriptionStats(session);
                 case Command.Ping ignored -> new Response.Pong();
@@ -840,6 +845,99 @@ public final class CommandHandler {
     }
 
     /**
+     * Prepares this session's transaction under a transaction manager's branch name.
+     *
+     * <p>Authorized exactly as a commit is -- the session must own the transaction -- because
+     * preparing is something a client does to its own work. The rights needed to resolve somebody
+     * else's branch are a separate question, answered in {@link #resolvePrepared}.
+     *
+     * <p>The transaction leaves the session on success, which is the point easiest to get wrong. A
+     * departing session has every transaction it owns rolled back, and a prepared one must survive
+     * its client going away -- that is the whole promise. Its acknowledged messages leave the
+     * session's lease set with it: the broker is holding them now, reserved, and the session has no
+     * further claim on them.
+     */
+    private Response prepare(Session session, Command.PrepareTransaction c) throws IOException {
+        if (!session.ownsTransaction(c.txnId())) {
+            return notYourTransaction(c.txnId());
+        }
+        // Leadership before write concern, in that order and for the reason given in refusePut.
+        requireLeadership("prepare a transaction");
+        Response unreplicated = refuseIfUnreplicated();
+        if (unreplicated != null) {
+            return unreplicated;
+        }
+        manager.prepare(c.txnId(), c.xid());
+        session.removeTransaction(c.txnId());
+        session.addPreparedBranch(c.xid());
+        Audit.administered(session.sessionId(), session.principal(), "prepare",
+                Protocol.BROKER_TARGET, "branch " + c.xid().canonical());
+        return new Response.Ok();
+    }
+
+    private Response commitPrepared(Session session, Command.CommitPrepared c) throws IOException {
+        return resolvePrepared(session, c.xid(), true);
+    }
+
+    private Response rollbackPrepared(Session session, Command.RollbackPrepared c)
+            throws IOException {
+        return resolvePrepared(session, c.xid(), false);
+    }
+
+    /**
+     * Commits or rolls back a branch, whoever prepared it.
+     *
+     * <h2>Who may do this</h2>
+     *
+     * <p>The session that prepared the branch, with no further rights: that is the ordinary case,
+     * the second half of a distributed transaction a client is in the middle of, and requiring
+     * privileges for it would make two-phase commit an administrator's feature rather than an
+     * application's.
+     *
+     * <p>Anybody else needs {@code admin} on the broker, because resolving a branch this connection
+     * did not prepare is recovery -- a transaction manager coming back after its own crash, or an
+     * operator unblocking a queue by hand. Both decide the fate of work that belongs to somebody
+     * else, and both are done by a principal that was given the broker to look after.
+     *
+     * <p>Audited either way, with the branch named, because the one question asked after a
+     * distributed transaction goes wrong is who decided what and when.
+     */
+    private Response resolvePrepared(Session session, Xid xid, boolean commit) throws IOException {
+        if (!session.preparedBranch(xid)) {
+            requirePermission(session, Permission.ADMIN, Protocol.BROKER_TARGET);
+        }
+        requireLeadership(commit ? "commit a prepared transaction"
+                : "roll back a prepared transaction");
+        if (commit) {
+            Response unreplicated = refuseIfUnreplicated();
+            if (unreplicated != null) {
+                return unreplicated;
+            }
+            manager.commitPrepared(xid);
+        } else {
+            manager.rollbackPrepared(xid);
+        }
+        session.removePreparedBranch(xid);
+        Audit.administered(session.sessionId(), session.principal(),
+                commit ? "commit-prepared" : "rollback-prepared",
+                Protocol.BROKER_TARGET, "branch " + xid.canonical());
+        return new Response.Ok();
+    }
+
+    /**
+     * Lists the branches in doubt: XA's {@code recover}.
+     *
+     * <p>Requires {@code admin} on the broker even though it only reads. A branch identifier names a
+     * distributed transaction somebody else is in the middle of, and the list of them is a list of
+     * what is currently stuck -- neither of which is any client's business. A transaction manager
+     * recovering from its own crash is an operational principal and has the rights.
+     */
+    private Response preparedTransactions(Session session) {
+        requirePermission(session, Permission.ADMIN, Protocol.BROKER_TARGET);
+        return new Response.PreparedTransactions(manager.preparedTransactions());
+    }
+
+    /**
      * Reports one queue's statistics, or every queue the caller may see.
      *
      * <p>Asking about one queue without permission is refused. Asking about all of them is
@@ -899,7 +997,7 @@ public final class CommandHandler {
         List<Response.QueueDepth> depths = new ArrayList<>(stats.size());
         for (QueueManager.QueueStats stat : stats) {
             depths.add(new Response.QueueDepth(stat.name(), stat.persistent(), stat.depth(),
-                    stat.inFlight(), stat.held(),
+                    stat.inFlight(), stat.held(), stat.inDoubt(),
                     stat.totalEnqueued(), stat.totalAcknowledged()));
         }
         return new Response.Stats(depths);

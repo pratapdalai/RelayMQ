@@ -56,6 +56,12 @@ and does not try to be.
   broker, and a message it does not match is left on the queue, untouched, for a consumer that wants
   it. Among the messages a selector does match, priority and arrival order hold exactly as they
   otherwise would: a selector can skip, but it cannot reorder.
+- **A prepared transaction is nobody's to lose.** Once the broker has answered "prepared" for a
+  branch of a distributed transaction, only a commit or a rollback naming that branch ends it. A
+  dropped connection, a client that never returns, a `kill -9`, a promotion of a replica: none of
+  them decides it, and its messages stay held, out of every consumer's reach, until a transaction
+  manager or an operator says which way it went. See
+  [Distributed transactions](#distributed-transactions).
 - **Nothing is permitted that was not granted.** A queue operation is refused unless a policy rule
   covers the caller's role, the queue and the operation. There are no deny rules to reason about and
   no ordering: the answer is yes only if something said yes.
@@ -242,6 +248,11 @@ Replay is a pure function of the log. Records carrying a transaction id are buff
 fate is known; a commit record applies them and a rollback discards them. Anything still buffered
 when the log ends belonged to a transaction that was open when the broker stopped, and is
 discarded — no commit record means the client was never told it committed.
+
+Unless a prepare record says otherwise. That one record is the only one in this log whose absence and
+whose presence both mean something durable: a transaction it names is rebuilt rather than discarded,
+and goes back into doubt holding everything it held. See
+[Distributed transactions](#distributed-transactions).
 
 Leases are deliberately **not** logged. A delivery attempt is not durable state, and logging one
 would double the write cost of every message for no guarantee gained. A message that was in flight
@@ -499,11 +510,12 @@ The length prefix comes first so a reader can frame the stream without understan
 Response codes have the high bit set, so a captured frame is obviously a request or an answer.
 `correlationId` carries no meaning for the server; it exists so a client can pipeline.
 
-The version is **11**. It is bumped whenever a payload changes shape, not only when a command is
+The version is **12**. It is bumped whenever a payload changes shape, not only when a command is
 added, because a client that reads a new field as an old one reports numbers that are wrong rather
-than missing — which is worse than failing at the handshake. Version 11 added the body-cache
-counters to `BrokerInfo`, version 10 the `Release` command, and version 9 split a delivery's
-redelivery count in two; `Protocol.VERSION` carries the full history.
+than missing — which is worse than failing at the handshake. Version 12 added two-phase commit and,
+with it, an in-doubt count to each queue's statistics; version 11 added the body-cache counters to
+`BrokerInfo`, version 10 the `Release` command, and version 9 split a delivery's redelivery count in
+two. `Protocol.VERSION` carries the full history.
 
 | Command | Answer |
 |---|---|
@@ -514,6 +526,9 @@ redelivery count in two; `Protocol.VERSION` carries the full history.
 | `Ack` / `Nack` / `Release` | `Ok`, or `Error(LEASE_LAPSED)` |
 | `BeginTransaction` | `TransactionBegun(txnId)` |
 | `CommitTransaction` / `RollbackTransaction` | `Ok` |
+| `PrepareTransaction(txnId, xid)` | `Ok`, or `Error(UNKNOWN_TRANSACTION / INVALID_ARGUMENT)` |
+| `CommitPrepared(xid)` / `RollbackPrepared(xid)` | `Ok`, or `Error(INVALID_ARGUMENT)` if no such branch is in doubt |
+| `PreparedTransactions` | `PreparedTransactions(branches)` |
 | `QueueStats` | `Stats` |
 | `Ping` | `Pong` |
 | `PurgeQueue` / `DeleteQueue` | `Purged(messagesRemoved)` |
@@ -541,8 +556,13 @@ Rules worth stating:
 - **Transactions belong to a connection.** One client cannot commit, roll back or write to another's
   transaction. An id belonging to another session and an id that never existed are answered
   identically, so transaction ids cannot be probed for.
-- **A disconnect releases everything.** Open transactions are rolled back and leased messages are
-  returned at once, rather than after every lease has lapsed.
+- **Until it is prepared, and then it belongs to its branch.** A prepared transaction leaves the
+  session that prepared it, and its old transaction id stops naming anything — the same answer as for
+  a transaction that was never this client's, which is the honest one. See
+  [Distributed transactions](#distributed-transactions).
+- **A disconnect releases everything except a promise.** Open transactions are rolled back and leased
+  messages are returned at once, rather than after every lease has lapsed. A prepared transaction is
+  left exactly where it is, holding its messages, because a socket going away is not an outcome.
 - **A malformed frame is answered, then the connection closes.** Framing is lost after a protocol
   error, so nothing after it can be trusted to be a frame boundary — but the client is told what was
   wrong first, because a dropped connection is indistinguishable from a network fault.
@@ -709,6 +729,13 @@ or a thrown exception cannot strand messages. Committing has to be said explicit
 right way round, since forgetting to commit loses work that was never promised, while forgetting to
 roll back hides messages from every other consumer.
 
+The one exception is `prepare`, which hands the transaction to a distributed transaction's
+coordinator. After it, this handle can no longer resolve the transaction — not `commit`, not
+`rollback`, and not `close` — and resolving it means naming the branch, from any connection and after
+a restart of either end. It is therefore also the one thing here that closing cannot clean up after:
+a prepared transaction nobody resolves holds its messages indefinitely, on purpose. See
+[Distributed transactions](#distributed-transactions).
+
 ### Reconnection restores the connection, not the session
 
 This is the part worth reading before using the client in anger. When a connection drops, the broker
@@ -822,6 +849,7 @@ silently ignored, because an application that is told nothing assumes it got wha
 | Temporary destinations | The broker has no queue or topic whose life is tied to a connection. A non-durable subscription is close, but it is named and it is not a destination. |
 | `JMSContext` | The simplified API hides when an acknowledgement is sent, which is the thing worth seeing. |
 | Asynchronous send, delivery delay | The broker makes a message available as soon as it is logged, and this provider sends on the caller's thread. |
+| `XAConnectionFactory`, `XASession`, `XAResource` | The broker does two-phase commit — see [Distributed transactions](#distributed-transactions) — but the JMS mapping onto it is not written yet. It is the next milestone, and until then a transaction manager that asked this provider to enlist would be told it had, by an object that only ever commits locally. |
 
 ### Delivery mode against a per-queue store
 
@@ -1432,11 +1460,14 @@ gate — so every rule in [Security](#security) has an AMQP test of its own.
 Each of these is **refused with a reason**, not ignored. A client told its request succeeded will
 act as though it did.
 
-- **Distributed transactions.** A `declare` carrying a `global-id` is refused with
+- **Distributed transactions, over AMQP.** A `declare` carrying a `global-id` is refused with
   `amqp:not-implemented`, and the broker offers `amqp:local-transactions` and neither
   `amqp:multi-txns-per-ssn` nor `amqp:multi-ssns-per-txn`. Enlisting in a two-phase transaction and
   silently getting a local one is worse than being told no: the client's other resource manager
-  would commit against a promise this broker never made.
+  would commit against a promise this broker never made. The broker itself now does two-phase commit
+  — see [Distributed transactions](#distributed-transactions) — so what is missing here is the
+  mapping from AMQP's distributed `declare` onto it, which is the next milestone, and until it exists
+  the refusal is still the honest answer.
 - **Dynamic nodes.** `dynamic: true` asks the broker to create a node and name it. Refused with
   `amqp:not-implemented`, because attaching it would hand back a link to a queue that does not
   exist. Define the queue first.
@@ -1826,6 +1857,204 @@ Durable subscriptions follow the mapping rather than this broker's own idea of o
 That last one is not obvious from the specification and cost this milestone a diagnostic print to
 find: one `createDurableConsumer` sends two attaches, and the second carries a null source.
 
+## Distributed transactions
+
+A transaction that spans this broker and something else — a database, a second broker, another
+RelayMQ — cannot be decided by either side alone. Either both commit or neither does, and the only
+way to get that is for somebody else to decide: a transaction manager asks each resource whether it
+*could* commit, and then tells each one what actually happened. This is two-phase commit, and the
+broker's half of it is three operations and one new log record.
+
+```java
+try (ClientTransaction txn = client.beginTransaction()) {
+    RelayMqMessage order = client.get("ORDERS").orElseThrow();
+    txn.acknowledge(order);
+    txn.put("SHIPPING", shipmentFor(order));
+
+    // Phase one. After this returns, the broker will not decide this transaction's outcome.
+    txn.prepare(branch);
+}
+
+// Phase two, possibly from another connection, possibly after either end has restarted.
+client.commitPrepared(branch);
+```
+
+### What `prepare` promises, and what it costs
+
+`prepare` answers one question: *if you tell me to commit, can I?* Answering yes is a promise the
+broker cannot take back. From that moment the transaction is **in doubt**, and nothing ends it except
+a commit or a rollback naming its branch. Not a dropped connection, not a client that never comes
+back, not `kill -9`, not an idle week. A broker that could lose a prepared transaction would be a
+broker whose "yes" meant nothing, and the transaction manager that believed it would have committed
+the database's half of a transaction this broker then discarded.
+
+Three things follow, and each of them is a cost somewhere:
+
+**The record is forced before the answer leaves.** Exactly as a commit is. A transaction manager told
+"prepared" may immediately commit another resource manager's branch on the strength of it, so the
+promise has to be on the disk first. A prepare therefore costs the same `fsync` a commit costs, and a
+distributed transaction costs two of them where a local one costs one.
+
+**The acknowledged messages come out of circulation.** An acknowledgement inside an *open*
+transaction leaves its message in flight under the lease of the consumer that acknowledged it, and a
+lease can lapse: the message goes back to the ready set, another consumer can be handed it, and the
+eventual commit discards it from wherever it ended up. For a local transaction that race has a
+visible outcome and no promise attached. Once the broker has answered "prepared" it cannot allow it,
+so the message is **reserved** — held with no deadline, invisible to `get`, untouched by the lease
+sweeper and by the poison-message sweeper, until the outcome arrives. `MessageQueue.reserve` is that,
+and the thing it deliberately is not is a lease with a deadline far in the future, which is the same
+idea with a bug in it: the sweeper would eventually reclaim a message the broker has promised away.
+
+A reservation *is* an in-flight message, just one with no consumer, which is why
+`MessageQueue.isInFlight` sees it. That is not a detail. `beginRollback` returns only the messages a
+transaction holds that are still in flight, so a reservation invisible there would make a rollback
+*silently drop* the messages it was meant to hand back — the exact failure two-phase commit exists to
+prevent, reached through the rollback path instead of the commit path.
+
+**The transaction leaves its session.** A departing client has every transaction it owned rolled
+back, promptly, so its messages do not sit invisible for the length of a visibility timeout. A
+prepared transaction must survive its client going away — that is the promise — so `prepare` takes it
+out of the session's hands. Its acknowledged messages leave the session's lease set with it: the
+broker is holding them now. The same rule is enforced in the core rather than only at the wire
+layer, because a shutdown, a step-down and a disconnect all reach for the same "roll back what is
+open" loop, and only one of the three goes through a session.
+
+### Recovery is the point
+
+A prepare record is the only record in this log whose *absence* and whose presence both mean
+something durable. Replay buffers a transaction's records as it walks the log, exactly as it always
+did; at the end of the log an open transaction's buffer is thrown away, because no commit record
+means its client was never told it committed. A prepared one is not. It is rebuilt as the thing it
+was — its puts back in the transaction, unenqueued and pinned, its acknowledged messages reserved
+again — registered under its original transaction id, and put back in doubt under its branch name.
+
+The broker says so on the way up, because it is something an operator has to act on:
+
+```
+recovered 4 message(s) across 2 queue(s) from 12 log record(s)
+recovered 1 prepared transaction(s) still in doubt; they hold messages until resolved
+```
+
+Rebuilding it *as an ordinary transaction* is deliberate: the commit and rollback paths need no idea
+that a restart happened in the middle, and a prepared transaction resolved an hour after the broker
+that prepared it died goes through the same code as one resolved a millisecond after. Three things
+are easy to get wrong here and each has a test of its own:
+
+- its records must stay pinned, or a prune between the prepare and the commit takes away the put the
+  commit was going to apply;
+- its message ids must advance the broker's counter, even though no queue ever saw them, or the next
+  put reuses one and two different messages share an id;
+- its acknowledged messages must be reserved again on the way back, or the first lease sweep hands a
+  promised message to somebody else.
+
+Failover inherits the doubt too. A replica buffers a prepare like any other transactional record, and
+a promotion — which drops every *open* transaction the previous leader left behind — leaves the
+prepared ones exactly where they are. Whoever leads next owes the same answers.
+
+### Resolving one
+
+A branch is named by an X/Open `Xid`: a format identifier and two byte strings, a global transaction
+id shared by every branch of one distributed transaction and a branch qualifier that distinguishes
+this broker's branch from the database's. Both are at most 64 bytes, which is XA's limit and not this
+broker's choice. It is a value with real equality, not a record — a record holding `byte[]` compares
+by array identity, and a transaction manager asking to commit the branch it prepared would be told
+there is no such branch.
+
+An operator sees and types the canonical form, `formatId:globalHex:branchHex`:
+
+```
+$ relaymq-admin transactions
+BRANCH                                       FORMAT  GLOBAL TRANSACTION
+-------------------------------------------  ------  ------------------
+131077:4d3f8c21...:72656c61796d712d31         131077  4d3f8c21...
+131077:4d3f8c21...:72656c61796d712d32         131077  4d3f8c21...
+
+$ relaymq-admin commit-prepared 131077:4d3f8c21...:72656c61796d712d31
+committed 131077:4d3f8c21...:72656c61796d712d31
+```
+
+Hex rather than base64, and never abbreviated in any listing, because of what those two rows are: two
+branches of the *same* global transaction, differing only at the end. Resolving the wrong one because
+a table shortened it is the one mistake none of these interfaces may help anybody make.
+
+Asking about a branch that is not in doubt is refused, and it is refused with the same answer whether
+it was never prepared or was resolved a minute ago. A transaction manager recovering from its own
+crash asks about branches it may already have finished, and distinguishing the two would mean keeping
+a record of resolved branches for ever in order to describe them differently.
+
+### Who may do which half
+
+| Operation | Who |
+|---|---|
+| `prepare` | the session that owns the transaction — exactly as `commit` is authorized |
+| `commitPrepared` / `rollbackPrepared` | the session that prepared the branch, with no further rights |
+| ... anybody else | `admin` on `$broker` |
+| `recover` (the list) | `admin` on `$broker` |
+
+The split matters. Prepare-then-commit on one connection moments apart is the ordinary shape of a
+distributed transaction, and making it the privileged operation would put two-phase commit out of
+reach of the applications it exists for. Resolving a branch this connection did *not* prepare is
+something else: it is recovery — a transaction manager coming back after its own crash, or an
+operator unblocking a queue by hand — and it decides the fate of work that belongs to somebody else.
+The list of in-doubt branches is privileged for the same reason: it names distributed transactions
+other people are in the middle of.
+
+Both halves are audited with the branch named, because the question asked after a distributed
+transaction goes wrong is who decided what, and when.
+
+### Over the wire, over HTTP, and in the console
+
+The native protocol gains four commands — `PrepareTransaction`, `CommitPrepared`,
+`RollbackPrepared`, `PreparedTransactions` — and one response. The branch travels as its three fields
+rather than as its text form: the identifier is written to the broker's log and read back by a
+transaction manager that may be a different process on a different machine, and a value that has to
+survive a text round-trip at every hop is a conversion that can go wrong at every hop.
+
+The administration API adds the read half and the two writes:
+
+```
+GET  /api/v1/transactions
+POST /api/v1/transactions/{xid}/commit
+POST /api/v1/transactions/{xid}/rollback
+```
+
+`{xid}` is the canonical text, which needs no escaping to be a path segment but is decoded like every
+other segment anyway. A read-only deployment serves the listing and refuses both writes, by the same
+rule that governs every other write there.
+
+The console shows a panel for them — branch, format, global transaction, and a Commit and a Roll back
+button — and **hides it when there is nothing in doubt**, which is the normal state. A permanently
+empty panel is one an operator learns to stop looking at, and this is the opposite of that: when it
+has anything in it, every row is a message nobody will ever be offered until a human or a transaction
+manager decides something. It is also hidden for a principal without rights over the broker, because
+the listing is refused rather than empty for them.
+
+Two figures are new in the monitoring, and both answer the same operational question — *why does this
+queue have messages in flight and no consumers?*
+
+- `relaymq_queue_in_doubt` per queue, also `inDoubt` in the API and `IN-DOUBT` in
+  `relaymq-admin queues`. Part of `inFlight`, reported separately because nobody is going to
+  acknowledge one of these.
+- `relaymq_prepared_transactions`, the count of branches in doubt. This one is worth an alert rather
+  than a dashboard: anything above zero for long is a distributed transaction nobody finished.
+
+### What is deliberately not here yet
+
+- **No JMS `XAResource` and no AMQP `global-id`.** The durable core is what every other surface maps
+  onto, so it is built and tested first; `javax.transaction.xa` and AMQP's distributed `declare` are
+  the next milestone. AMQP still refuses a `declare` carrying a `global-id` with
+  `amqp:not-implemented`, which is the honest answer until that mapping exists.
+- **No heuristic outcomes, and no `forget`.** XA lets a resource manager break a deadlock by deciding
+  an in-doubt branch itself and reporting the heuristic afterwards, which the transaction manager then
+  `forget`s. This broker never decides on its own — an in-doubt branch waits — so there is no
+  heuristic to remember and nothing to forget. An administrator resolving one by hand through the CLI
+  or the console *is* the heuristic decision, made by a person with the transaction manager's log in
+  front of them, and the audit record is what remembers it.
+- **A transaction that logged nothing keeps no promise across a restart.** A transaction touching only
+  non-persistent queues writes no records, so it writes no prepare record either, and its branch is
+  gone after a restart. That is not a broken promise: the messages it would have committed did not
+  survive either, so a branch that came back in doubt would be in doubt over nothing.
+
 ## Security
 
 Off by default and loopback-only, because a broker that is unauthenticated *and* reachable is the
@@ -1974,6 +2203,10 @@ queues                   every queue you may browse, with depths
 queue NAME               one queue in detail
 subscriptions            every topic subscription you may browse, with
                          its filter, its selector and how far behind it is
+transactions             distributed transactions prepared here and not
+                         yet resolved, with the identifier to resolve them
+commit-prepared XID      commit one of them
+rollback-prepared XID    roll one of them back
 define NAME              create a queue
 purge NAME               discard every message on a queue
 delete NAME              remove a queue and its messages
@@ -2046,6 +2279,7 @@ should not be one bug away from emptying the queue.
 | Operation | Needs |
 |---|---|
 | `prune`, `reload-security`, `promote` | `admin` on `$broker` |
+| `transactions`, `commit-prepared`, `rollback-prepared` | `admin` on `$broker`, unless this very connection prepared the branch; see [Who may do which half](#who-may-do-which-half) |
 | `info`, `replication` | `browse` on `$broker` — an operator deciding whether to promote has to read the positions first, and a monitoring account that can read and change nothing is the right account to be scraping them |
 | `FetchRecords`, `RequestVote` | `replicate` on `$broker`, which `admin` does **not** imply |
 
@@ -2155,6 +2389,7 @@ make a counter survive a restart, because a counter that survived one would hide
 | `relaymq_queue_depth{queue}` | gauge | messages available to deliver |
 | `relaymq_queue_in_flight{queue}` | gauge | delivered and not yet settled |
 | `relaymq_queue_held{queue}` | gauge | held for a consumer that asked to wait |
+| `relaymq_queue_in_doubt{queue}` | gauge | promised away by a prepared transaction; also part of `in_flight`, and nobody is going to acknowledge one |
 | `relaymq_queue_enqueued_total{queue}` | counter | arrivals, for `rate()` |
 | `relaymq_queue_acknowledged_total{queue}` | counter | acknowledgements, for `rate()` |
 | `relaymq_subscriptions` | gauge | topic subscriptions that exist right now, durable and not |
@@ -2166,6 +2401,7 @@ make a counter survive a restart, because a counter that survived one would hide
 | `relaymq_log_next_sequence`, `relaymq_log_oldest_sequence` | gauge | the ends of the log; the oldest is above zero once pruned |
 | `relaymq_log_live_messages` | gauge | put records recovery would still have to read |
 | `relaymq_log_open_transactions` | gauge | begun and neither committed nor rolled back |
+| `relaymq_prepared_transactions` | gauge | branches prepared and not yet resolved |
 | `relaymq_log_force_seconds` | histogram | how long the disk takes to promise |
 | `relaymq_replication_role{role}` | gauge | `1` on the role held, `0` on the other |
 | `relaymq_replication_epoch` | gauge | the leadership in force |
@@ -2176,11 +2412,12 @@ make a counter survive a restart, because a counter that survived one would hide
 | `relaymq_replica_last_contact_seconds{replica}` | gauge | how long since it last fetched |
 | `relaymq_replica_caught_up{replica}` | gauge | whether it holds everything this broker does |
 
-The three worth an alert: `relaymq_replication_accepting_writes` at zero means the broker is refusing
+The four worth an alert: `relaymq_replication_accepting_writes` at zero means the broker is refusing
 writes, `rate(relaymq_replication_elections_total[15m])` above zero for any length of time means the
-cluster cannot keep a leader, and a `relaymq_replica_lag_records` that climbs without falling means a
-replica that will eventually need
-[reseeding](#reseeding-a-replica).
+cluster cannot keep a leader, a `relaymq_replica_lag_records` that climbs without falling means a
+replica that will eventually need [reseeding](#reseeding-a-replica), and
+`relaymq_prepared_transactions` above zero for long means a distributed transaction nobody finished,
+holding messages no consumer will ever be offered.
 
 #### The fsync histogram
 
@@ -2241,7 +2478,7 @@ Everything the administration CLI can do, as JSON over HTTP, on a port of its ow
 | Route | Method | What it is |
 |---|---|---|
 | `/api/v1/` | `GET` | what this API offers, and whether it offers writes |
-| `/api/v1/queues` | `GET` | every queue, with depth, in flight, held and lifetime totals |
+| `/api/v1/queues` | `GET` | every queue, with depth, in flight, held, in doubt and lifetime totals |
 | `/api/v1/queues/{name}` | `GET` | one queue, as the same object the listing holds |
 | `/api/v1/queues/{name}` | `DELETE` | delete the queue and everything on it |
 | `/api/v1/queues/{name}/purge` | `POST` | delete every message, keep the queue |
@@ -2250,6 +2487,9 @@ Everything the administration CLI can do, as JSON over HTTP, on a port of its ow
 | `/api/v1/broker` | `GET` | version, uptime, log size, body cache, totals |
 | `/api/v1/replication` | `GET` | role, epoch, quorum, every replica's position |
 | `/api/v1/replication/promote` | `POST` | promote this broker to leader |
+| `/api/v1/transactions` | `GET` | every branch prepared here and not resolved |
+| `/api/v1/transactions/{xid}/commit` | `POST` | commit one of them |
+| `/api/v1/transactions/{xid}/rollback` | `POST` | roll one of them back |
 | `/api/v1/log/prune` | `POST` | discard log segments nothing still needs |
 | `/api/v1/security/reload` | `POST` | re-read the user file and the policy |
 
@@ -2385,9 +2625,15 @@ java ... com.relaymq.server.Launcher --data ./relaymq-data --admin-port on
 # then open https://localhost:9900/
 ```
 
-A page that shows the queues, the subscriptions, the broker and — when there is one — the cluster,
-refreshing every five seconds, with a button to purge or delete a queue, unsubscribe, prune the log,
-reload security and promote a follower.
+A page that shows the queues, the subscriptions, the broker and — when there is one — the cluster or
+a distributed transaction left in doubt, refreshing every five seconds, with a button to purge or
+delete a queue, unsubscribe, prune the log, reload security, promote a follower, and commit or roll
+back a prepared transaction.
+
+Two of those panels are hidden until they have something in them, and for the same reason: a broker
+that is not replicating and a broker with nothing in doubt are both the normal state, and a
+permanently empty panel is one an operator learns to stop looking at. See
+[Distributed transactions](#distributed-transactions).
 
 It ships inside the broker's jar: three files, no framework, no npm, no build step, and `mvn
 package` stays self-contained. Every kilobyte of it is a kilobyte in every deployment, served by a
@@ -3221,7 +3467,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,173 tests
+mvn test        # 1,340 tests
 mvn package
 ```
 
@@ -3251,7 +3497,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,173 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,340 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -3374,6 +3620,8 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `BodyCacheTest` | the accelerator on its own, where every case is a way of losing track of bytes: the budget held under load, eviction in access order, a body too large to admit refused rather than evicting everything, replacing a body not counting it twice, forgetting releasing exactly what it held, a zero budget holding nothing, and a negative one refused |
 | `QueueManagerTest` | put/get/acknowledge, priority and FIFO ordering, transaction visibility, expiry |
 | `RecoveryTest` | every test kills the broker with `stopAbruptly()` — no clean shutdown, nothing forced on the way out |
+| `TwoPhaseCommitTest` | the promise, and everything that must stop happening once it is made: a prepared transaction's puts still invisible, its acknowledged message surviving five lease sweeps and a poison limit of one, the branch still in doubt after a `kill -9` while the *open* transaction beside it is discarded, commit and rollback both working after a restart, either resolution surviving the restart after that, a prune on both sides of a restart that must not take away the record the commit needs, a purged branch's records held in the log by nothing but the pin recovery installed for them, a prepared message's id not being handed out twice, a branch forgotten once resolved so a second answer is refused, `rollback(txnId)` refused for a prepared transaction — which is what a disconnect would have done — one branch refused for two transactions, preparing twice writing nothing, and a promoted replica inheriting the doubt |
+| `XidTest` | the branch identifier as a map key, a log field and something an operator types: value equality on all three fields, arrays copied in and out so nobody can rename a prepared branch after the fact, the canonical form round-tripping including an empty branch qualifier and a negative format id, and every malformed text refused with the form quoted back |
 | `LogPruningTest` | the only operation that destroys log records: every test prunes, kills the broker, reopens, and checks what comes back — a live message in the middle of the log, a dead letter target whose define record was dropped, a backout count, an open transaction pinning the log, a prefix-truncated log still readable |
 | `QueueAdministrationTest` | purge and delete across a kill, in-flight messages, a purge that must not reach forwards, delete refused during a transaction, a reused queue name honouring its *second* definition, and an empty queue reporting no outstanding work however the messages left it |
 | `GroupCommitTest` | the write path with several producers on it, which is the one place the lock is let go mid-operation: that forces really are shared rather than one per record, that every put which returned survives a kill, that priority order is indifferent to the order applies land in, and that a purge, a delete or a commit racing concurrent puts leaves memory and replay describing the same queue |
@@ -3411,6 +3659,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `TlsConnectionTest` | real certificates: a wrong authority refused, a hostname the certificate does not cover refused, plaintext refused by a TLS listener, mutual TLS, re-authentication on reconnect |
 | `JmsSecurityTest` | `createConnection(user, password)` end to end, `JMSSecurityException` for both kinds of refusal, a session surviving a refusal |
 | `ControlPlaneTest` | who may send an administrative command: a consumer that cannot purge, `admin:*` that does not grant `$broker`, a queue that cannot be named `$broker`, a refused purge changing nothing, a policy reload taking effect on a live session, a claimed delivery showing up in the broker's own statistics, because a claim that pins the log and cannot be seen is a support call, and the body cache reported with a put-then-get costing no disk read at all |
+| `PreparedTransactionTest` | two-phase commit as a client sees it, where the session is the part that only exists at this layer: a prepared transaction surviving `onDisconnect` while an open one beside it is rolled back, its reserved message not handed back by that disconnect, its old transaction id naming nothing afterwards, an application with `put` on one queue and no broker rights still able to prepare and commit its own branch, the same application refused on somebody else's branch and on the list, an operator resolving what it left behind, and a 64-byte branch qualifier arriving unmangled |
 | `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise -- and costing it nothing to do so, six looks at a message whose limit is two with the dead letter queue still empty afterwards -- a prune that removed nothing explaining why, and `info` showing the body cache and its hit rate |
 | `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, a follower refusing every client operation |
 | `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, a replica below the pruned base told where to start again rather than refused, a parked fetch woken by a write, a write concern satisfied on a broker with **one** broker thread, and a commit held open until a replica has it — distinguished from an outright refusal by which of the two messages comes back, so the test cannot pass by the write never happening |
@@ -3482,8 +3731,7 @@ deliveries made it obvious that *returning* them had been counted wrongly all al
 came back with nothing said was counted as a reported failure, and a client that prefetches a
 thousand messages turns one dropped socket into a thousand failures — five reconnections from
 dead-lettering work nobody had read. The counts are now two, and only the one a consumer speaks for
-reaches `maxRedelivery`. What is left on the AMQP side is distributed transactions, which are a
-different piece of work again.
+reaches `maxRedelivery`.
 
 Milestone 15 was three small corrections that the previous two turned up, and each one is the same
 shape: a broker that was blaming the wrong party. `relaymq-admin get` handed a message back with a
@@ -3579,6 +3827,17 @@ its own base, so it read a reseeded replica's first fetch as a disagreement and 
 base it had just reached. Both halves were right and the pair looped for ever. The integration test
 saw it in the first run, which is the argument for having written one.
 
+Milestone 33 is two-phase commit, and it is the durable core of it: prepare, in-doubt recovery, and
+resolution by branch, with the wire protocol, the administration API, the CLI and the console on top.
+The core first and deliberately, because every remaining surface is a mapping onto it — JMS's
+`XAResource` and AMQP's distributed `declare` are next, and the AMQP listener still answers a
+`global-id` with `amqp:not-implemented` until then. What the work turned up is that the interesting
+half is not the prepare record at all but everything that has to stop happening once it is written:
+the lease sweeper, the poison-message sweeper, the disconnect that rolls back a session's
+transactions, the shutdown, the step-down, and the end of recovery where an open transaction's
+buffered records are thrown away. Six paths that all meant "nobody is waiting for this, let it go",
+and every one of them had to learn the exception.
+
 ### Known limits
 
 - One lock serialises every operation except the `fsync`, which happens with it released; see
@@ -3648,6 +3907,25 @@ saw it in the first run, which is the argument for having written one.
   cannot be applied retrospectively to what is already on the queue. A resubscribe with a different
   filter or selector is refused rather than applied to half the data; unsubscribe and subscribe again
   if that is really what is wanted, accepting that the queue goes with it.
+- **All twenty-nine of milestone 33's mutations were caught, two of them only after the prepared
+  path's tests were extended, and both gaps were the same kind of gap.** Each was a test that set up
+  the right situation and then stopped one step short of the step that would have shown the bug. The
+  first: a prepared transaction that is *rolled back* across a restart. There was a test for a commit
+  that survives a restart, so the commit side of the resolution record was covered, and the rollback
+  side looked covered by symmetry — but a rollback that failed to clear the prepared buffer leaves the
+  branch in the log's replay with its name already forgotten, and the next recovery adopts a
+  transaction with no branch to prepare it under. Nothing failed until a test resolved the branch,
+  crashed again, and reopened.
+  The second is more interesting, because the first attempt at closing it did not work. The pin a
+  recovered transaction installs over its own log records was mutated away, and the obvious test — a
+  prune while a branch is in doubt — still passed, twice: once because the default 64 MiB segment
+  meant the prune removed nothing at all and the test was vacuous, and then, with small segments,
+  because a prepared *put* is pinned by the message index whether its transaction pins it or not.
+  The pin only becomes load-bearing for a branch whose records nothing else holds: one that merely
+  acknowledges, whose single other pin is the put record of the message it acknowledged, after a
+  purge has taken that message away. That is the test now in place, and it is the shape worth
+  remembering — a prune that erases a prepare record is a promise lost, and the broker cannot even
+  tell afterwards that it made one.
 - **One of milestone 31's twenty-two mutations survives, and it is the same defensive check the
   `Put` path already had.** `materialise` reads the record a message's body lives in
   and checks that it really is the record that stored *this* message — a `Put` whose `messageId`

@@ -30,13 +30,14 @@
           <th class="n">Depth</th>
           <th class="n">In flight</th>
           <th class="n">Held</th>
+          <th class="n">In doubt</th>
           <th class="n">Enqueued</th>
           <th class="n">Acknowledged</th>
           <th>Durability</th>
           <th class="actions"></th>
         </tr>
       </thead>
-      <tbody><tr><td colspan="8" class="muted">loading…</td></tr></tbody>
+      <tbody><tr><td colspan="9" class="muted">loading…</td></tr></tbody>
     </table>
   </section>
 
@@ -55,6 +56,27 @@
         </tr>
       </thead>
       <tbody><tr><td colspan="7" class="muted">loading…</td></tr></tbody>
+    </table>
+  </section>
+
+  <!--
+    Hidden unless there is something in it. A broker with nothing in doubt is the normal state, and a
+    permanently empty panel is one an operator learns to stop looking at -- which is the opposite of
+    what this one is for. It is also hidden for a principal without rights over the broker, because
+    the list is refused rather than empty for them.
+  -->
+  <section id="transactionsSection" hidden>
+    <h2>In doubt <span id="transactionCount" class="count"></span></h2>
+    <table id="transactions">
+      <thead>
+        <tr>
+          <th>Branch</th>
+          <th class="n">Format</th>
+          <th>Global transaction</th>
+          <th class="actions"></th>
+        </tr>
+      </thead>
+      <tbody></tbody>
     </table>
   </section>
 

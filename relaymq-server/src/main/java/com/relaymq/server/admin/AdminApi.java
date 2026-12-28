@@ -1,6 +1,7 @@
 package com.relaymq.server.admin;
 
 import com.relaymq.api.json.Json;
+import com.relaymq.api.txn.Xid;
 import com.relaymq.protocol.Command;
 import com.relaymq.protocol.ErrorCode;
 import com.relaymq.protocol.Response;
@@ -88,6 +89,7 @@ public final class AdminApi {
             case "subscriptions" -> subscriptions(method, segments, session);
             case "broker" -> only(method, "GET", () -> dispatch(new Command.BrokerInfo(), session));
             case "replication" -> replication(method, segments, session);
+            case "transactions" -> transactions(method, segments, session);
             case "log" -> log(method, segments, session);
             case "security" -> security(method, segments, session);
             default -> error(404, "no such resource: " + segments.get(0));
@@ -134,6 +136,42 @@ public final class AdminApi {
                     () -> dispatch(new Command.Unsubscribe(segments.get(1)), session));
         }
         return error(404, "no such subscription route: " + String.join("/", segments));
+    }
+
+    /**
+     * The branches this broker has prepared and not resolved, and the two ways to resolve one.
+     *
+     * <p>The branch identifier is a path segment, in the canonical text form the listing reports.
+     * It is hex and colons, so it needs no escaping to be a segment -- but it is decoded like every
+     * other segment all the same, because a client that percent-encodes the colons is not wrong.
+     *
+     * <p>Resolving is a {@code POST} to {@code commit} or {@code rollback} rather than a method on
+     * the branch itself, because the two are different decisions and a deployment that exposes the
+     * read half and withholds the write half should not have to tell them apart by verb alone.
+     */
+    private Result transactions(String method, List<String> segments, Session session) {
+        if (segments.size() == 1) {
+            return only(method, "GET",
+                    () -> dispatch(new Command.PreparedTransactions(), session));
+        }
+        if (segments.size() == 3) {
+            Xid xid;
+            try {
+                xid = Xid.parse(segments.get(1));
+            } catch (IllegalArgumentException e) {
+                // 400 rather than 404: the path does not name a branch at all, which is a different
+                // mistake from naming one this broker does not hold.
+                return error(400, e.getMessage());
+            }
+            return switch (segments.get(2)) {
+                case "commit" -> only(method, "POST",
+                        () -> dispatch(new Command.CommitPrepared(xid), session));
+                case "rollback" -> only(method, "POST",
+                        () -> dispatch(new Command.RollbackPrepared(xid), session));
+                default -> error(404, "a prepared transaction answers commit or rollback");
+            };
+        }
+        return error(404, "no such transaction route: " + String.join("/", segments));
     }
 
     private Result replication(String method, List<String> segments, Session session) {
@@ -217,6 +255,7 @@ public final class AdminApi {
                 "subscriptions", Json.string(PREFIX + "subscriptions"),
                 "broker", Json.string(PREFIX + "broker"),
                 "replication", Json.string(PREFIX + "replication"),
+                "transactions", Json.string(PREFIX + "transactions"),
                 "console", Json.string("/"),
                 "access", Json.string(writes ? "read-write" : "read-only"),
                 "writesAllowed", Json.bool(writes));

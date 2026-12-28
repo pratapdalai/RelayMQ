@@ -1,6 +1,7 @@
 package com.relaymq.server.admin;
 
 import com.relaymq.api.json.Json;
+import com.relaymq.api.txn.Xid;
 import com.relaymq.protocol.Response;
 
 import java.util.List;
@@ -27,6 +28,8 @@ import java.util.List;
  */
 final class JsonResponses {
 
+    private static final java.util.HexFormat HEX = java.util.HexFormat.of();
+
     private JsonResponses() {
     }
 
@@ -49,6 +52,8 @@ final class JsonResponses {
                     "nextSequence", Json.number(r.nextSequence()));
             case Response.BrokerInfo r -> broker(r);
             case Response.Replication r -> replication(r);
+            case Response.PreparedTransactions r -> Json.object("transactions",
+                    Json.array(r.branches().stream().map(JsonResponses::branch).toList()));
             case Response.Membership r -> Json.object(
                     "succeeded", Json.bool(r.succeeded()),
                     "detail", Json.string(r.detail()),
@@ -78,8 +83,25 @@ final class JsonResponses {
                 "depth", Json.number(queue.depth()),
                 "inFlight", Json.number(queue.inFlight()),
                 "held", Json.number(queue.held()),
+                "inDoubt", Json.number(queue.inDoubt()),
                 "totalEnqueued", Json.number(queue.totalEnqueued()),
                 "totalAcknowledged", Json.number(queue.totalAcknowledged()));
+    }
+
+    /**
+     * One branch in doubt.
+     *
+     * <p>The canonical text, and the three fields it is made of. The text because that is what an
+     * operator reads, pastes into the command that resolves it, and matches against their
+     * transaction manager's own log; the fields because a client that has a real transaction manager
+     * behind it should not have to parse the text to find out which global transaction this is.
+     */
+    private static String branch(Xid xid) {
+        return Json.object(
+                "xid", Json.string(xid.canonical()),
+                "formatId", Json.number(xid.formatId()),
+                "globalTransactionId", Json.string(HEX.formatHex(xid.globalTransactionId())),
+                "branchQualifier", Json.string(HEX.formatHex(xid.branchQualifier())));
     }
 
     private static String subscription(Response.SubscriptionInfo subscription) {

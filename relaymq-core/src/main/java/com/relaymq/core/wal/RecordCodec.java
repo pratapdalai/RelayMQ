@@ -4,6 +4,7 @@ import com.relaymq.api.PropertyType;
 import com.relaymq.api.PropertyValue;
 
 import com.relaymq.core.Membership;
+import com.relaymq.api.txn.Xid;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -44,6 +45,7 @@ public final class RecordCodec {
     static final byte TYPE_PUBLISH = 12;
     static final byte TYPE_SUBSCRIPTION_CREATE = 13;
     static final byte TYPE_SUBSCRIPTION_DELETE = 14;
+    static final byte TYPE_TXN_PREPARE = 15;
 
     private RecordCodec() {
     }
@@ -80,6 +82,16 @@ public final class RecordCodec {
                     out.writeLong(r.messageId());
                     out.writeInt(r.redeliveryCount());
                     out.writeInt(r.abandonedCount());
+                }
+                case LogRecord.TxnPrepare r -> {
+                    out.writeByte(TYPE_TXN_PREPARE);
+                    out.writeLong(r.txnId());
+                    out.writeInt(r.xid().formatId());
+                    // Length-prefixed, both of them. XA caps each at 64 bytes, so a byte would do
+                    // for the length, but a short costs one more byte per prepare and means a
+                    // reader never has to care whether the cap was enforced by the writer.
+                    writeBytes(out, r.xid().globalTransactionId());
+                    writeBytes(out, r.xid().branchQualifier());
                 }
                 case LogRecord.TxnCommit r -> {
                     out.writeByte(TYPE_TXN_COMMIT);
@@ -164,6 +176,20 @@ public final class RecordCodec {
             case TYPE_ACK -> new LogRecord.Ack(in.readLong(), readString(in), in.readLong());
             case TYPE_REDELIVER -> new LogRecord.Redeliver(readString(in), in.readLong(),
                     in.readInt(), readTrailingInt(in, 0));
+            case TYPE_TXN_PREPARE -> {
+                long txnId = in.readLong();
+                int formatId = in.readInt();
+                byte[] global = readBytes(in, "global transaction id");
+                byte[] branch = readBytes(in, "branch qualifier");
+                try {
+                    yield new LogRecord.TxnPrepare(txnId, new Xid(formatId, global, branch));
+                } catch (IllegalArgumentException e) {
+                    // The Xid's own rules, applied to bytes off the disk. A record that breaks them
+                    // was not written by this broker, so it is corruption rather than a bad caller.
+                    throw new CorruptLogException(
+                            "a prepare record named an unusable branch: " + e.getMessage(), e);
+                }
+            }
             case TYPE_TXN_COMMIT -> new LogRecord.TxnCommit(in.readLong());
             case TYPE_TXN_ROLLBACK -> new LogRecord.TxnRollback(in.readLong());
             case TYPE_QUEUE_DEFINE -> {
@@ -446,5 +472,24 @@ public final class RecordCodec {
             throw new CorruptLogException("truncated string: wanted " + length + " got " + utf8.length);
         }
         return new String(utf8, StandardCharsets.UTF_8);
+    }
+
+    /** An opaque identifier, length-prefixed with a short because XA caps these at 64 bytes. */
+    private static void writeBytes(DataOutputStream out, byte[] value) throws IOException {
+        out.writeShort(value.length);
+        out.write(value);
+    }
+
+    private static byte[] readBytes(DataInputStream in, String what) throws IOException {
+        // readShort is signed, and a length never is. Read unsigned so that a corrupt length comes
+        // out as an implausible size rather than a negative one that readNBytes would refuse with a
+        // less helpful message.
+        int length = in.readUnsignedShort();
+        byte[] value = in.readNBytes(length);
+        if (value.length != length) {
+            throw new CorruptLogException("truncated " + what + ": wanted " + length
+                    + " got " + value.length);
+        }
+        return value;
     }
 }

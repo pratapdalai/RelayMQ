@@ -71,8 +71,18 @@ public final class Protocol {
      * an existing payload, and in the middle of it, so this is a bump for the same reason version 8
      * was: a version 10 client reading a version 11 {@code BrokerInfo} would read the cache's byte
      * count where it expects a flag and report nonsense rather than nothing.
+     *
+     * <p>Version 12 added two-phase commit: {@code PrepareTransaction}, {@code CommitPrepared},
+     * {@code RollbackPrepared} and {@code PreparedTransactions}, and with them an in-doubt count to
+     * each queue's statistics. Four new codes, which a version 11 client would simply never send,
+     * but the count is a field added to an existing payload and so bumps the version for the reason
+     * version 8 did: a version 11 client reading a version 12 {@code Stats} frame would take the
+     * in-doubt count for the first half of a total. The handshake matters here beyond the framing,
+     * too. A transaction manager that cannot ask "what is still in doubt?" cannot be told it is
+     * talking to a resource manager that would answer; finding that out partway through a recovery
+     * scan is finding it out too late.
      */
-    public static final int VERSION = 11;
+    public static final int VERSION = 12;
 
     /**
      * What a client asks for when it has no opinion about unanswered deliveries.

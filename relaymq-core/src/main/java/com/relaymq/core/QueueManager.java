@@ -13,6 +13,7 @@ import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.core.topic.Subscription;
 import com.relaymq.core.txn.Transaction;
 import com.relaymq.core.txn.TransactionManager;
+import com.relaymq.api.txn.Xid;
 import com.relaymq.core.wal.CorruptLogException;
 import com.relaymq.core.wal.DeliveryKey;
 import com.relaymq.core.wal.LogRecord;
@@ -155,6 +156,7 @@ public final class QueueManager implements AutoCloseable {
             int queuesRecovered,
             long messagesRecovered,
             int transactionsDiscarded,
+            int transactionsInDoubt,
             long danglingAcks,
             long highestMessageId) {
     }
@@ -199,6 +201,10 @@ public final class QueueManager implements AutoCloseable {
      *             is work somebody is doing, held is work nobody is doing yet. Without the
      *             distinction a held delivery looks exactly like a leaked lease, which is the
      *             first thing an operator would try to fix.
+     * @param inDoubt messages in flight that a prepared transaction has promised away. Also part of
+     *                {@code inFlight}, and reported separately for the same reason: nobody is going
+     *                to acknowledge one of these, because its outcome was decided elsewhere and has
+     *                not arrived yet. A figure that will not come down on its own.
      */
     public record QueueStats(
             String name,
@@ -206,6 +212,7 @@ public final class QueueManager implements AutoCloseable {
             int depth,
             int inFlight,
             int held,
+            int inDoubt,
             long totalEnqueued,
             long totalAcknowledged) {
     }
@@ -362,6 +369,28 @@ public final class QueueManager implements AutoCloseable {
      */
     private final Map<Long, List<Logged>> uncommitted = new TreeMap<>();
 
+    /**
+     * Branches this broker has prepared and not yet resolved, in the order they were prepared.
+     *
+     * <p>Ordered because it is read by an operator and by a recovering transaction manager, and
+     * neither is helped by a different order every time they ask. Keyed by {@link Xid}, which is why
+     * that class compares by value rather than by array identity.
+     */
+    private final Map<Xid, Long> preparedByXid = new LinkedHashMap<>();
+
+    /**
+     * Records of transactions that were prepared, held through recovery.
+     *
+     * <p>The sibling of {@link #uncommitted}, and the difference between them is the whole of what
+     * preparing buys. Both buffer a transaction's records as replay walks the log; at the end of the
+     * log {@link #uncommitted} is thrown away, because an open transaction was never promised
+     * anything, and this is not.
+     */
+    private final Map<Long, List<Logged>> preparedRecords = new TreeMap<>();
+
+    /** The branch name each recovered prepared transaction was prepared under. */
+    private final Map<Long, Xid> recoveredBranches = new HashMap<>();
+
     /** Messages applied, dangling acks, highest message id; shared by recovery and replication. */
     private final long[] counters = new long[3];
 
@@ -513,8 +542,7 @@ public final class QueueManager implements AutoCloseable {
         // Anything still buffered belonged to a transaction that was open when the broker stopped,
         // and is discarded: no commit record means the client was never told it committed. A
         // follower keeps its buffer instead, because its leader may yet commit.
-        int abandoned = uncommitted.size();
-        uncommitted.clear();
+        int abandoned = settleBufferedTransactions();
 
         // The log may have carried the membership further than the file did -- the file is written
         // after the record, so a crash between the two leaves the record as the only copy.
@@ -523,7 +551,7 @@ public final class QueueManager implements AutoCloseable {
         nextMessageId = Math.max(nextMessageId, counters[2] + 1);
         transactions.resumeAfter(highestTxnId);
         recoveryReport = new RecoveryReport(records, queues.size(), counters[0],
-                abandoned, counters[1], counters[2]);
+                abandoned, preparedByXid.size(), counters[1], counters[2]);
     }
 
     /**
@@ -595,15 +623,40 @@ public final class QueueManager implements AutoCloseable {
                     deleted.clear().forEach(this::unpin);
                 }
             }
+            case LogRecord.TxnPrepare prepare -> {
+                // Moved out of the open buffer, not copied: from here on this transaction survives
+                // the end of the log, and leaving it in both places would apply it twice if a
+                // commit followed.
+                List<Logged> buffered = uncommitted.remove(prepare.txnId());
+                List<Logged> held = preparedRecords.computeIfAbsent(prepare.txnId(),
+                        id -> new ArrayList<>());
+                if (buffered != null) {
+                    // Added rather than assigned, so that a second prepare record for the same
+                    // transaction cannot replace the first one's records with nothing. Writing one
+                    // is refused, but replay is where a log this broker did not write is read.
+                    held.addAll(buffered);
+                }
+                recoveredBranches.put(prepare.txnId(), prepare.xid());
+            }
             case LogRecord.TxnCommit commit -> {
+                // Either buffer: a commit may follow a prepare, in which case the records are in
+                // the prepared one. A transaction cannot be in both.
                 List<Logged> buffered = uncommitted.remove(commit.txnId());
+                if (buffered == null) {
+                    buffered = preparedRecords.remove(commit.txnId());
+                }
+                recoveredBranches.remove(commit.txnId());
                 if (buffered != null) {
                     for (Logged buffer : buffered) {
                         applyRecovered(buffer.location(), buffer.record(), counters);
                     }
                 }
             }
-            case LogRecord.TxnRollback rollback -> uncommitted.remove(rollback.txnId());
+            case LogRecord.TxnRollback rollback -> {
+                uncommitted.remove(rollback.txnId());
+                preparedRecords.remove(rollback.txnId());
+                recoveredBranches.remove(rollback.txnId());
+            }
             default -> {
                 if (record.txnId() == LogRecord.AUTOCOMMIT) {
                     applyRecovered(location, record, counters);
@@ -617,6 +670,169 @@ public final class QueueManager implements AutoCloseable {
 
     /** A record together with where it was found, which is what pruning needs to know. */
     private record Logged(WriteAheadLog.Location location, LogRecord record) {
+    }
+
+    /**
+     * Decides the fate of every transaction left buffered by replay.
+     *
+     * <p>Called wherever a buffer of transactional records stops waiting and has to become state:
+     * at the end of recovery, on promotion to leader, and after a divergent tail is repaired. The
+     * two kinds part company here, and the difference is the whole of what preparing buys.
+     *
+     * <p>An open transaction is dropped. No commit record means its client was never told it
+     * committed, so there is nobody to disappoint and nothing to resolve.
+     *
+     * <p>A prepared one is not, ever. It goes back into doubt exactly as it was, holding its
+     * messages, until a transaction manager says which way it went.
+     *
+     * @return how many open transactions were dropped
+     */
+    private int settleBufferedTransactions() {
+        int abandoned = uncommitted.size();
+        uncommitted.clear();
+        restorePreparedTransactions();
+        return abandoned;
+    }
+
+    /**
+     * Forgets every buffered and in-doubt transaction, for a replica about to rebuild from its log.
+     *
+     * <p>Not a resolution: nothing is committed and nothing is rolled back. The caller is about to
+     * replay a log it has just altered, and everything here is about to be rebuilt from it or shown
+     * never to have been in it. Leaving a prepared transaction behind would mean a branch this
+     * broker claims to hold with no record of it anywhere.
+     */
+    private void forgetBufferedTransactions() {
+        uncommitted.clear();
+        preparedRecords.clear();
+        recoveredBranches.clear();
+        for (long txnId : preparedByXid.values()) {
+            transactions.release(txnId);
+        }
+        preparedByXid.clear();
+    }
+
+    /**
+     * Puts every transaction the log says was prepared back into doubt.
+     *
+     * <p>Run once, at the end of recovery, after the open transactions have been thrown away. This
+     * is the half of two-phase commit that the prepare record is written <em>for</em>: without it,
+     * preparing would be a promise that lasted exactly as long as the process did, which is no
+     * promise at all.
+     *
+     * <p>Each transaction is rebuilt as the thing it was, not as a special kind of recovered
+     * object, so that the commit and rollback paths need no idea that a restart happened in the
+     * middle. Its puts go back into the transaction unenqueued and pinned; the messages it
+     * acknowledged are reserved again, which is what stops a consumer being handed one of them
+     * before the outcome arrives.
+     *
+     * <p>A branch whose records are all gone -- every queue it touched was deleted, say -- is still
+     * restored, with nothing in it. The transaction manager is owed an answer to {@code recover} and
+     * a transaction it can resolve, and an empty one resolves either way without doing anything.
+     */
+    private void restorePreparedTransactions() {
+        for (Map.Entry<Long, List<Logged>> entry : preparedRecords.entrySet()) {
+            long txnId = entry.getKey();
+            Xid xid = recoveredBranches.get(txnId);
+            Transaction transaction = transactions.adopt(txnId);
+            // It logged a prepare, so by definition it has records in the log and its resolution
+            // has to be written down too.
+            transaction.markLogged();
+            for (Logged logged : entry.getValue()) {
+                restorePreparedRecord(transaction, logged);
+            }
+            transaction.markPrepared(xid);
+            preparedByXid.put(xid, txnId);
+        }
+        preparedRecords.clear();
+        recoveredBranches.clear();
+    }
+
+    /** Replays one record of a prepared transaction into the transaction, not into a queue. */
+    private void restorePreparedRecord(Transaction transaction, Logged logged) {
+        WriteAheadLog.Location location = logged.location();
+        // Pins the whole transaction's records from its earliest, exactly as logging them did, so a
+        // prune cannot take away what the eventual commit needs to apply.
+        noteTransactionRecord(transaction.id(), location.sequence());
+        switch (logged.record()) {
+            case LogRecord.Put put -> {
+                queueForRecoveredPut(put.queue());
+                transaction.addPut(toMessage(put).at(location).withoutBody());
+                putSequence.put(put.messageId(), location.sequence());
+                if (put.messageId() > counters[2]) {
+                    // Counted here and nowhere else: these ids were never handed to applyRecovered,
+                    // and a broker that reissued one would give two different messages the same id.
+                    counters[2] = put.messageId();
+                }
+                if (put.deliveryKey() != null) {
+                    // Held aside rather than indexed, as it was before the restart. The claim goes
+                    // where the message goes: a commit makes it visible, a rollback drops it, and
+                    // until then a resend of this delivery is a message the broker does not have.
+                    unsettledInTransaction
+                            .computeIfAbsent(transaction.id(), id -> new LinkedHashMap<>())
+                            .put(put.deliveryKey(),
+                                    new Unsettled(put.messageId(), put.queue(),
+                                            location.sequence()));
+                }
+            }
+            case LogRecord.Publish publish -> {
+                for (LogRecord.Publish.Fanout copy : publish.fanout()) {
+                    String queueName = Subscription.queueNameOf(copy.subscription());
+                    queueForRecoveredPut(queueName);
+                    transaction.addPut(toMessage(publish, copy).at(location).withoutBody());
+                    putSequence.put(copy.messageId(), location.sequence());
+                    if (copy.messageId() > counters[2]) {
+                        counters[2] = copy.messageId();
+                    }
+                }
+            }
+            case LogRecord.Ack ack -> {
+                // Recorded whatever became of the queue, so the resolution looks the same as any
+                // other; both resolution paths already tolerate a queue that is no longer there.
+                transaction.addAck(ack.queue(), ack.messageId());
+                MessageQueue queue = queues.get(ack.queue());
+                if (queue == null) {
+                    // The queue went while the transaction was in doubt: nothing to reserve, and
+                    // nothing to count either, since deleting it already took its messages out of
+                    // the broker's totals.
+                    return;
+                }
+                if (!queue.reserve(ack.messageId())) {
+                    // Nothing to hold: the message is not in this queue any more, which a purge or
+                    // a queue delete can do to a prepared transaction. The commit will find nothing
+                    // to discard, which is the same answer it gets when a purge races it live.
+                    counters[1]++;
+                }
+            }
+            default -> throw new IllegalStateException(
+                    "record type cannot belong to a prepared transaction: " + logged.record());
+        }
+    }
+
+    /** The queue a recovered put belongs on, rebuilt with defaults if its define record is gone. */
+    private MessageQueue queueForRecoveredPut(String name) {
+        MessageQueue queue = queues.get(name);
+        if (queue == null) {
+            // The same decision applyRecovered makes for a put with no define: losing a queue's
+            // settings is recoverable, losing a message that was acknowledged as persistent is not.
+            queue = new MessageQueue(QueueConfig.persistent(name));
+            queues.put(name, queue);
+        }
+        return queue;
+    }
+
+    /**
+     * Releases a resolved transaction's branch name, if it had one.
+     *
+     * <p>Called from both resolution paths. Forgetting the branch is what makes a second
+     * {@code commit} of the same branch answer "no such prepared transaction", which is what XA
+     * expects of a resource manager that has already done the work.
+     */
+    private void forgetBranch(Transaction transaction) {
+        Xid xid = transaction.xid();
+        if (xid != null) {
+            preparedByXid.remove(xid);
+        }
     }
 
     /**
@@ -922,7 +1138,7 @@ public final class QueueManager implements AutoCloseable {
             }
             return Optional.of(new QueueStats(queue.name(), queue.config().persistent(),
                     queue.depth(), queue.inFlightCount(), queue.suspendedCount(),
-                    queue.totalEnqueued(), queue.totalAcknowledged()));
+                    queue.reservedCount(), queue.totalEnqueued(), queue.totalAcknowledged()));
         }
     }
 
@@ -1990,7 +2206,11 @@ public final class QueueManager implements AutoCloseable {
             MessageQueue queue = requireQueue(queueName);
 
             if (txnId == LogRecord.AUTOCOMMIT) {
-                if (!queue.isInFlight(messageId)) {
+                if (!queue.isInFlight(messageId) || queue.isReserved(messageId)) {
+                    // A reserved message is in flight, but it belongs to a prepared transaction and
+                    // nobody else may settle it. Answered as "your lease has gone" rather than with
+                    // an error, which is true -- reserving it took the lease away -- and is an
+                    // answer every consumer already knows how to handle.
                     return PendingAck.settled(false);
                 }
                 if (!queue.config().persistent()) {
@@ -2007,7 +2227,10 @@ public final class QueueManager implements AutoCloseable {
             }
 
             Transaction transaction = transactions.require(txnId);
-            if (!queue.contains(messageId)) {
+            if (!queue.contains(messageId) || queue.isReserved(messageId)) {
+                // Same rule inside a transaction: a message another transaction has prepared is
+                // spoken for, and a second transaction acknowledging it would be promised an
+                // outcome the first has already been promised.
                 return PendingAck.settled(false);
             }
             if (queue.config().persistent()) {
@@ -2538,7 +2761,11 @@ public final class QueueManager implements AutoCloseable {
      * no window in which it is half done.
      */
     public void commit(long txnId) throws IOException {
-        PendingCommit pending = beginCommit(txnId);
+        commit(txnId, false);
+    }
+
+    private void commit(long txnId, boolean resolvingBranch) throws IOException {
+        PendingCommit pending = beginCommit(txnId, resolvingBranch);
         if (pending.needsForce()) {
             // The commit record is forced here, with the lock released, and applied below. Up to the
             // force the transaction is not committed and a crash discards it; after it, a crash
@@ -2574,7 +2801,7 @@ public final class QueueManager implements AutoCloseable {
         Objects.requireNonNull(applyOn, "applyOn");
         // Thrown rather than returned as a failed future, for the reason given on acknowledgeAsync:
         // a caller that updates its own records before waiting must not do so for a refused commit.
-        PendingCommit pending = beginCommit(txnId);
+        PendingCommit pending = beginCommit(txnId, false);
         if (!pending.needsForce()) {
             completeCommit(pending);
             return CompletableFuture.completedFuture(null);
@@ -2598,11 +2825,12 @@ public final class QueueManager implements AutoCloseable {
     }
 
     /** Logs the commit record, if there is anything to commit. */
-    private PendingCommit beginCommit(long txnId) throws IOException {
+    private PendingCommit beginCommit(long txnId, boolean resolvingBranch) throws IOException {
         synchronized (lock) {
             requireOpen();
             requireLeader("commit a transaction");
             Transaction transaction = transactions.require(txnId);
+            requireResolvableById(transaction, resolvingBranch, "committed");
 
             if (!transaction.hasLoggedWork()) {
                 return new PendingCommit(txnId, -1);
@@ -2654,6 +2882,7 @@ public final class QueueManager implements AutoCloseable {
         }
 
         transaction.markCommitted();
+        forgetBranch(transaction);
         transactions.release(txnId);
         transactionFirstSequence.remove(txnId);
     }
@@ -2663,7 +2892,11 @@ public final class QueueManager implements AutoCloseable {
      * redelivery, with their backout counts advanced.
      */
     public void rollback(long txnId) throws IOException {
-        PendingRollback pending = beginRollback(txnId);
+        rollback(txnId, false);
+    }
+
+    private void rollback(long txnId, boolean resolvingBranch) throws IOException {
+        PendingRollback pending = beginRollback(txnId, resolvingBranch);
         if (pending.needsForce()) {
             try {
                 log.syncThrough(pending.sequence());
@@ -2701,7 +2934,7 @@ public final class QueueManager implements AutoCloseable {
     public CompletableFuture<Void> rollbackAsync(long txnId, Executor applyOn) throws IOException {
         Objects.requireNonNull(applyOn, "applyOn");
         // Thrown rather than returned as a failed future, as on acknowledgeAsync and commitAsync.
-        PendingRollback pending = beginRollback(txnId);
+        PendingRollback pending = beginRollback(txnId, false);
         if (!pending.needsForce()) {
             completeRollback(pending);
             return CompletableFuture.completedFuture(null);
@@ -2725,11 +2958,12 @@ public final class QueueManager implements AutoCloseable {
     }
 
     /** Logs the abort record and every return it implies, applying none of them. */
-    private PendingRollback beginRollback(long txnId) throws IOException {
+    private PendingRollback beginRollback(long txnId, boolean resolvingBranch) throws IOException {
         synchronized (lock) {
             requireOpen();
             requireLeader("roll back a transaction");
             Transaction transaction = transactions.require(txnId);
+            requireResolvableById(transaction, resolvingBranch, "rolled back");
 
             long sequence = -1;
             if (transaction.hasLoggedWork()) {
@@ -2784,6 +3018,7 @@ public final class QueueManager implements AutoCloseable {
         unsettledInTransaction.remove(pending.txnId());
 
         transaction.markRolledBack();
+        forgetBranch(transaction);
         transactions.release(pending.txnId());
         transactionFirstSequence.remove(pending.txnId());
     }
@@ -2791,6 +3026,198 @@ public final class QueueManager implements AutoCloseable {
     public int openTransactionCount() {
         synchronized (lock) {
             return transactions.openCount();
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Two-phase commit
+    // ----------------------------------------------------------------------------------------
+
+    /**
+     * Promises that a transaction can be committed, under a transaction manager's branch name.
+     *
+     * <p>After this returns, the transaction is <em>in doubt</em>: this broker will not decide its
+     * outcome, and nothing -- a dropped connection, a restart, an idle week -- makes it go away. Only
+     * {@link #commitPrepared(Xid)} or {@link #rollbackPrepared(Xid)} ends it.
+     *
+     * <h2>What preparing has to do beyond writing a record</h2>
+     *
+     * <p>It takes the transaction's acknowledged messages out of circulation. An acknowledgement
+     * inside an open transaction leaves its message in flight under the lease of the consumer that
+     * acknowledged it, and a lease can lapse: the message goes back to the ready set and another
+     * consumer can be handed it, with the eventual commit discarding it from wherever it ended up.
+     * For a local transaction that race has a visible outcome and no promise attached. Once this
+     * broker has answered "prepared" it has promised an outcome it cannot take back, so the messages
+     * are reserved -- held with no deadline, invisible to {@link #get}, untouched by the lease
+     * sweeper -- until the outcome arrives. See {@link MessageQueue#reserve(long)}.
+     *
+     * <p>The record is forced before this returns, exactly as a commit is. A transaction manager
+     * told "prepared" may immediately commit another resource manager's branch on the strength of
+     * it, so the promise must be on the disk before the answer leaves. A prepare lost in a crash
+     * after being acknowledged is the single failure two-phase commit exists to prevent.
+     *
+     * @param txnId the transaction to prepare, which must be open
+     * @param xid   the branch name, which must not already name a prepared transaction here
+     * @throws IllegalArgumentException if there is no such open transaction, or the branch is
+     *                                  already prepared under a different transaction
+     */
+    public void prepare(long txnId, Xid xid) throws IOException {
+        PendingPrepare pending = beginPrepare(txnId, xid);
+        if (pending.needsForce()) {
+            try {
+                log.syncThrough(pending.sequence());
+            } catch (IOException | RuntimeException e) {
+                // The reservations beginPrepare took are deliberately left in place. A force that
+                // threw says nothing about whether the record reached the disk, so this broker may
+                // yet come back with the branch in doubt; giving the messages away now and finding
+                // the prepare record on restart is the one outcome that cannot be repaired. Holding
+                // them costs a rollback, which the transaction manager will ask for anyway once the
+                // prepare comes back a failure.
+                abortLoggedWrite();
+                throw e;
+            }
+        }
+        completePrepare(pending);
+    }
+
+    private record PendingPrepare(long txnId, Xid xid, long sequence) {
+        boolean needsForce() {
+            return sequence >= 0;
+        }
+    }
+
+    private PendingPrepare beginPrepare(long txnId, Xid xid) throws IOException {
+        synchronized (lock) {
+            requireOpen();
+            requireLeader("prepare a transaction");
+            if (xid == null) {
+                throw new IllegalArgumentException("a prepare must name the branch it prepares");
+            }
+            Transaction transaction = transactions.require(txnId);
+            Long already = preparedByXid.get(xid);
+            if (already != null && already != txnId) {
+                throw new IllegalArgumentException("branch " + xid.canonical()
+                        + " is already prepared as transaction " + already);
+            }
+            if (transaction.isPrepared()) {
+                // Nothing to do and, more to the point, nothing to write. A second prepare record
+                // for the same transaction is a record replay would have to reconcile with the
+                // first, and the answer to 'prepare this again' is the answer already given.
+                if (!xid.equals(transaction.xid())) {
+                    throw new IllegalArgumentException("transaction " + txnId
+                            + " is already prepared as branch " + transaction.xid().canonical());
+                }
+                return new PendingPrepare(txnId, xid, -1);
+            }
+
+            // Reserved before the record is written, not after. The reservation is what stops the
+            // lease sweeper handing one of these messages to somebody else, and the window this
+            // closes is exactly the one the force opens.
+            for (Transaction.PendingAck ack : transaction.pendingAcks()) {
+                MessageQueue queue = queues.get(ack.queue());
+                if (queue != null) {
+                    queue.reserve(ack.messageId());
+                }
+            }
+
+            long sequence = -1;
+            if (transaction.hasLoggedWork()) {
+                sequence = log.append(new LogRecord.TxnPrepare(txnId, xid));
+                logWritesInFlight++;
+            }
+            return new PendingPrepare(txnId, xid, sequence);
+        }
+    }
+
+    private void completePrepare(PendingPrepare pending) {
+        synchronized (lock) {
+            try {
+                Transaction transaction = transactions.require(pending.txnId());
+                if (!transaction.isPrepared()) {
+                    transaction.markPrepared(pending.xid());
+                }
+                preparedByXid.put(pending.xid(), pending.txnId());
+            } finally {
+                if (pending.needsForce()) {
+                    finishLogWrite();
+                }
+            }
+        }
+    }
+
+    /**
+     * Commits a branch this broker prepared, whether it prepared it before or after the last restart.
+     *
+     * @throws IllegalArgumentException if no such branch is in doubt here, which is what a
+     *                                 transaction manager is told when it asks twice
+     */
+    public void commitPrepared(Xid xid) throws IOException {
+        commit(requirePrepared(xid, "commit"), true);
+    }
+
+    /** Rolls back a branch this broker prepared, returning its messages for redelivery. */
+    public void rollbackPrepared(Xid xid) throws IOException {
+        rollback(requirePrepared(xid, "roll back"), true);
+    }
+
+    /**
+     * Refuses to resolve a prepared transaction by its local id.
+     *
+     * <p>Once prepared, a transaction belongs to its branch, and the only things that may end it are
+     * {@link #commitPrepared(Xid)} and {@link #rollbackPrepared(Xid)}. Everything else that resolves
+     * transactions by id has to be stopped here, and one of those callers is the reason this check
+     * exists rather than being left to the wire layer: a client that disconnects has every
+     * transaction it owned rolled back, which for a prepared one would be the broker breaking its
+     * promise because a socket went away. A transaction manager prepares and then quite normally
+     * disconnects, perhaps for hours, before coming back to ask what is in doubt.
+     *
+     * @param resolvingBranch whether the caller came in through the prepared path and so is the
+     *                        transaction manager's own answer
+     */
+    private void requireResolvableById(Transaction transaction, boolean resolvingBranch,
+                                       String what) {
+        if (transaction.isPrepared() && !resolvingBranch) {
+            throw new IllegalStateException("transaction " + transaction.id()
+                    + " is prepared as branch " + transaction.xid().canonical()
+                    + " and can only be " + what + " by that branch");
+        }
+    }
+
+    private long requirePrepared(Xid xid, String what) {
+        synchronized (lock) {
+            if (xid == null) {
+                throw new IllegalArgumentException("a branch identifier is required");
+            }
+            Long txnId = preparedByXid.get(xid);
+            if (txnId == null) {
+                // Deliberately the same answer for "never prepared" and "already resolved". A
+                // transaction manager recovering from its own crash asks about branches it may have
+                // already finished, and telling it which of the two it hit would be inventing a
+                // distinction this broker does not keep: once resolved, a branch is forgotten.
+                throw new IllegalArgumentException("no prepared transaction to " + what
+                        + " for branch " + xid.canonical());
+            }
+            return txnId;
+        }
+    }
+
+    /**
+     * Every branch this broker has prepared and not yet resolved: XA's {@code recover}.
+     *
+     * <p>What a transaction manager asks for after its own crash, to find the work it left behind.
+     * Sorted by the order they were prepared in, which is the order they are easiest to read in and
+     * costs nothing to maintain.
+     */
+    public List<Xid> preparedTransactions() {
+        synchronized (lock) {
+            return List.copyOf(preparedByXid.keySet());
+        }
+    }
+
+    /** How many transactions are in doubt, for the metrics endpoint and the broker info. */
+    public int preparedTransactionCount() {
+        synchronized (lock) {
+            return preparedByXid.size();
         }
     }
 
@@ -3668,7 +4095,8 @@ public final class QueueManager implements AutoCloseable {
      *
      * <p>Open transactions are rolled back first, so the messages they were holding are released
      * rather than left invisible. Their rollback records are written to a log that is about to be
-     * the follower's, which is why {@link #repairDivergence} is what runs next.
+     * the follower's, which is why {@link #repairDivergence} is what runs next. Prepared ones stay,
+     * because stepping down is not an outcome either -- whoever leads next inherits the doubt.
      */
     public void demote(String leaderId) throws IOException {
         synchronized (lock) {
@@ -3676,9 +4104,7 @@ public final class QueueManager implements AutoCloseable {
             if (!role.isLeader()) {
                 return;
             }
-            for (long txnId : new ArrayList<>(openTransactionIds())) {
-                rollback(txnId);
-            }
+            rollbackOpenTransactions();
             role = ReplicationRole.FOLLOWER;
             this.leaderId = leaderId;
             LOG.log(Level.WARNING, () -> "stepped down from epoch " + epoch
@@ -3780,8 +4206,7 @@ public final class QueueManager implements AutoCloseable {
             if (role.isLeader()) {
                 throw new IllegalStateException("this broker already leads epoch " + epoch);
             }
-            int abandoned = uncommitted.size();
-            uncommitted.clear();
+            int abandoned = settleBufferedTransactions();
             role = ReplicationRole.LEADER;
             this.epoch = epoch + 1;
             this.leaderId = leaderId;
@@ -3815,8 +4240,7 @@ public final class QueueManager implements AutoCloseable {
             if (role.isLeader() && epoch == this.epoch) {
                 return this.epoch;
             }
-            int abandoned = uncommitted.size();
-            uncommitted.clear();
+            int abandoned = settleBufferedTransactions();
             role = ReplicationRole.LEADER;
             this.epoch = epoch;
             this.leaderId = leaderId;
@@ -3865,7 +4289,7 @@ public final class QueueManager implements AutoCloseable {
             unsettled.clear();
             unsettledInTransaction.clear();
             transactionFirstSequence.clear();
-            uncommitted.clear();
+            forgetBufferedTransactions();
             counters[0] = 0;
             counters[1] = 0;
             counters[2] = 0;
@@ -3878,6 +4302,10 @@ public final class QueueManager implements AutoCloseable {
             // both. This also gets the oldest sequence right for free on a pruned log, which
             // numbering a batch from zero did not.
             long replayed = log.replayAll(this::applyLogRecord);
+            // Whatever the surviving log still says was prepared, and nothing else. A branch whose
+            // prepare record was among the discarded ones is gone, which is correct: those records
+            // existed on no other replica, so nobody was ever told that branch was prepared.
+            settleBufferedTransactions();
             nextMessageId = Math.max(nextMessageId, counters[2] + 1);
             transactions.resumeAfter(highestTxnId);
             long finalReplayed = replayed;
@@ -3995,7 +4423,7 @@ public final class QueueManager implements AutoCloseable {
             unsettled.clear();
             unsettledInTransaction.clear();
             transactionFirstSequence.clear();
-            uncommitted.clear();
+            forgetBufferedTransactions();
             counters[0] = 0;
             counters[1] = 0;
             counters[2] = 0;
@@ -4031,9 +4459,7 @@ public final class QueueManager implements AutoCloseable {
             // them would fail puts whose records are already on the disk, so that recovery would
             // deliver messages this broker had told their producers it could not accept.
             awaitAppliedLog();
-            for (long txnId : new ArrayList<>(openTransactionIds())) {
-                rollback(txnId);
-            }
+            rollbackOpenTransactions();
             closed = true;
             log.close();
         }
@@ -4058,6 +4484,23 @@ public final class QueueManager implements AutoCloseable {
             }
             closed = true;
             log.closeAbruptly();
+        }
+    }
+
+    /**
+     * Rolls back every transaction that is still open, leaving the prepared ones alone.
+     *
+     * <p>What a shutdown and a step-down both do. Neither is an outcome: an open transaction has
+     * been promised nothing and its messages are better released now than left invisible until
+     * their leases lapse, while a prepared one is waiting for a decision that this broker is not
+     * entitled to make on its own.
+     */
+    private void rollbackOpenTransactions() throws IOException {
+        for (long txnId : new ArrayList<>(openTransactionIds())) {
+            if (transactions.find(txnId).map(Transaction::isPrepared).orElse(false)) {
+                continue;
+            }
+            rollback(txnId);
         }
     }
 

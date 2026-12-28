@@ -3,6 +3,7 @@ package com.relaymq.core.wal;
 import com.relaymq.api.PropertyValue;
 
 import com.relaymq.core.Membership;
+import com.relaymq.api.txn.Xid;
 
 import java.util.Map;
 
@@ -218,6 +219,39 @@ public sealed interface LogRecord {
 
     /** All records sharing this transaction id are now durable and must be applied. */
     record TxnCommit(long txnId) implements LogRecord {
+    }
+
+    /**
+     * This transaction is prepared: the broker has promised it can be committed, under a transaction
+     * manager's branch name, and may no longer decide its outcome for itself.
+     *
+     * <p>Everything else in this log is a statement about what happened. This is a statement about
+     * what <em>will</em> happen if asked, and it is the only record whose absence and presence both
+     * mean something durable: without it, replay reaching the end of the log throws the transaction
+     * away, because nobody was ever promised otherwise; with it, replay must keep the transaction
+     * and everything it holds, for as long as it takes somebody to say which way it went.
+     *
+     * <p>Forced like a commit, and for exactly the same reason. The moment a transaction manager is
+     * told "prepared" it may commit another resource manager's branch on the strength of it, so the
+     * promise has to be on the disk before the answer goes out. A prepare that was lost in a crash
+     * after being acknowledged is the one failure two-phase commit exists to prevent.
+     *
+     * <p>The branch name is here rather than in a side file because it is the only thing that can
+     * reunite a recovering transaction manager with the work it left behind. See {@link Xid}.
+     */
+    record TxnPrepare(long txnId, Xid xid) implements LogRecord {
+
+        public TxnPrepare {
+            if (xid == null) {
+                throw new IllegalArgumentException(
+                        "a prepare record must name the branch it prepared");
+            }
+            if (txnId == AUTOCOMMIT) {
+                // There is nothing to prepare: a record outside a transaction has already happened.
+                throw new IllegalArgumentException(
+                        "a prepare record must name a transaction, not " + AUTOCOMMIT);
+            }
+        }
     }
 
     /**

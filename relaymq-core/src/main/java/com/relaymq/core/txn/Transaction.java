@@ -1,5 +1,7 @@
 package com.relaymq.core.txn;
 
+import com.relaymq.api.txn.Xid;
+
 import com.relaymq.core.queue.Message;
 
 import java.util.ArrayList;
@@ -24,6 +26,21 @@ public final class Transaction {
 
     public enum State {
         OPEN,
+
+        /**
+         * Prepared, and therefore in doubt: this broker has promised a transaction manager that it
+         * <em>can</em> commit, and may no longer decide for itself either way.
+         *
+         * <p>That promise is the whole of two-phase commit and it is expensive. An open transaction
+         * is abandoned when its connection drops and discarded when the broker restarts, because
+         * nobody was ever told it would survive. A prepared one is neither: it holds its messages
+         * and its acknowledgements across both, indefinitely, until a transaction manager says which
+         * way it went. Until then the work cannot be thrown away -- another resource manager may
+         * already have committed its own half on the strength of this promise -- and cannot be
+         * applied, because it may yet be rolled back.
+         */
+        PREPARED,
+
         COMMITTED,
         ROLLED_BACK
     }
@@ -37,6 +54,9 @@ public final class Transaction {
     private final List<PendingAck> pendingAcks = new ArrayList<>();
     private State state = State.OPEN;
     private boolean loggedWork;
+
+    /** The branch a transaction manager prepared, or null while this is nobody's branch but ours. */
+    private Xid xid;
 
     public Transaction(long id) {
         this.id = id;
@@ -52,6 +72,32 @@ public final class Transaction {
 
     public boolean isOpen() {
         return state == State.OPEN;
+    }
+
+    /** Whether this is in doubt, awaiting an outcome only a transaction manager may decide. */
+    public boolean isPrepared() {
+        return state == State.PREPARED;
+    }
+
+    /** The branch this was prepared as, or null if it was never prepared. */
+    public Xid xid() {
+        return xid;
+    }
+
+    /**
+     * Records that this transaction is prepared under a transaction manager's branch name.
+     *
+     * <p>Refused unless it is open: preparing twice is a transaction manager that has lost track of
+     * its own branch, and preparing something already resolved would put a decided transaction back
+     * into doubt.
+     */
+    public void markPrepared(Xid branch) {
+        requireOpen();
+        if (branch == null) {
+            throw new IllegalArgumentException("a prepared transaction needs a branch identifier");
+        }
+        this.xid = branch;
+        state = State.PREPARED;
     }
 
     public void addPut(Message message) {
@@ -96,17 +142,31 @@ public final class Transaction {
     }
 
     public void markCommitted() {
-        requireOpen();
+        requireUnresolved();
         state = State.COMMITTED;
     }
 
     public void markRolledBack() {
-        requireOpen();
+        requireUnresolved();
         state = State.ROLLED_BACK;
     }
 
+    /** Refuses work on anything that is not still being built: prepared counts as finished. */
     private void requireOpen() {
         if (state != State.OPEN) {
+            throw new IllegalStateException("transaction " + id + " is already " + state);
+        }
+    }
+
+    /**
+     * Refuses an outcome for a transaction that already has one.
+     *
+     * <p>Separate from {@link #requireOpen()} because a prepared transaction may still be committed
+     * or rolled back -- being able to is what preparing it bought -- while it may not take any more
+     * work.
+     */
+    private void requireUnresolved() {
+        if (state == State.COMMITTED || state == State.ROLLED_BACK) {
             throw new IllegalStateException("transaction " + id + " is already " + state);
         }
     }
@@ -114,6 +174,7 @@ public final class Transaction {
     @Override
     public String toString() {
         return "Transaction[id=" + id + ", state=" + state
+                + (xid == null ? "" : ", branch=" + xid.canonical())
                 + ", puts=" + pendingPuts.size() + ", acks=" + pendingAcks.size() + "]";
     }
 }

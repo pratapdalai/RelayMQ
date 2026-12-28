@@ -8,6 +8,7 @@ import com.relaymq.client.internal.ClientChannelHandler;
 import com.relaymq.client.internal.CommandFrameEncoder;
 import com.relaymq.client.internal.PendingRequests;
 import com.relaymq.client.internal.ResponseFrameDecoder;
+import com.relaymq.api.txn.Xid;
 import com.relaymq.protocol.Command;
 import com.relaymq.protocol.FrameCodec;
 import com.relaymq.protocol.Protocol;
@@ -815,6 +816,39 @@ public final class RelayMqClient implements AutoCloseable {
         return new ClientTransaction(this, begun.txnId(), sessionEpoch.get());
     }
 
+    /**
+     * Commits a branch this broker prepared, whoever prepared it.
+     *
+     * <p>The connection that prepared it may always resolve it. Any other connection -- a
+     * transaction manager that has restarted, an operator unblocking a queue -- needs {@code admin}
+     * on the broker, because it is deciding the fate of somebody else's work.
+     *
+     * @throws BrokerException if no such branch is in doubt, which is also the answer for a branch
+     *                         that was already resolved: the broker keeps no record of which
+     */
+    public void commitPrepared(Xid xid) {
+        expect(send(new Command.CommitPrepared(xid)), Response.Ok.class);
+    }
+
+    /** Rolls back a branch this broker prepared, returning its messages for redelivery. */
+    public void rollbackPrepared(Xid xid) {
+        expect(send(new Command.RollbackPrepared(xid)), Response.Ok.class);
+    }
+
+    /**
+     * Every branch the broker has prepared and not yet resolved: XA's {@code recover}.
+     *
+     * <p>What a transaction manager asks after its own crash, to find the work it left behind. An
+     * empty list is the ordinary answer. Requires {@code admin} on the broker, because the list is a
+     * list of what somebody else is in the middle of.
+     *
+     * <p>In the order the broker prepared them, which is the order they are easiest to read in.
+     */
+    public List<Xid> preparedTransactions() {
+        return expect(send(new Command.PreparedTransactions()),
+                Response.PreparedTransactions.class).branches();
+    }
+
     // Package-private hooks for ClientTransaction, so transaction state stays in one place.
 
     Response sendForTransaction(Command command) {
@@ -878,7 +912,8 @@ public final class RelayMqClient implements AutoCloseable {
 
     private static QueueStatistics toStatistics(Response.QueueDepth depth) {
         return new QueueStatistics(depth.queue(), depth.persistent(), depth.depth(),
-                depth.inFlight(), depth.held(), depth.totalEnqueued(), depth.totalAcknowledged());
+                depth.inFlight(), depth.held(), depth.inDoubt(), depth.totalEnqueued(),
+                depth.totalAcknowledged());
     }
 
     /** What the broker reports about itself: its version, its totals, and its log. */

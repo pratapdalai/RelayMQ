@@ -144,6 +144,154 @@ class AdminEndpointTest {
         return send("POST", path, credentials, HttpClient.newHttpClient(), url(path));
     }
 
+    // ------------------------------------------------------- prepared transactions
+
+    /** Prepares a transaction directly on the broker, as a client would have over the wire. */
+    private com.relaymq.api.txn.Xid prepareABranch(String name) throws Exception {
+        com.relaymq.api.txn.Xid xid = new com.relaymq.api.txn.Xid(1,
+                "global-transaction".getBytes(StandardCharsets.UTF_8),
+                name.getBytes(StandardCharsets.UTF_8));
+        long txn = manager.beginTransaction();
+        manager.put(ORDERS, "order-1".getBytes(StandardCharsets.UTF_8),
+                QueueManager.PutOptions.defaults().inTransaction(txn));
+        manager.prepare(txn, xid);
+        return xid;
+    }
+
+    @Test
+    @DisplayName("the in-doubt branches are listed, with the text an operator will paste back")
+    void listsPreparedTransactions() throws Exception {
+        startBroker();
+        com.relaymq.api.txn.Xid branch = prepareABranch("a");
+
+        HttpResponse<String> response = get("/api/v1/transactions", "admin:admin-password");
+
+        assertEquals(200, response.statusCode());
+        assertTrue(response.body().contains("\"xid\":\"" + branch.canonical() + "\""),
+                response.body());
+        assertTrue(response.body().contains("\"formatId\":1"), response.body());
+    }
+
+    @Test
+    @DisplayName("nothing in doubt is an empty list, not an error")
+    void listsNothingWhenNothingIsInDoubt() throws Exception {
+        startBroker();
+
+        HttpResponse<String> response = get("/api/v1/transactions", "admin:admin-password");
+
+        assertEquals(200, response.statusCode());
+        assertEquals("{\"transactions\":[]}", response.body());
+    }
+
+    @Test
+    @DisplayName("a branch is committed through the API, and is gone afterwards")
+    void commitsAPreparedTransaction() throws Exception {
+        startBroker();
+        com.relaymq.api.txn.Xid branch = prepareABranch("a");
+
+        HttpResponse<String> response = post(
+                "/api/v1/transactions/" + branch.canonical() + "/commit", "admin:admin-password");
+
+        assertEquals(200, response.statusCode());
+        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth(),
+                "its put became visible");
+        assertEquals("{\"transactions\":[]}",
+                get("/api/v1/transactions", "admin:admin-password").body());
+    }
+
+    @Test
+    @DisplayName("a branch is rolled back through the API")
+    void rollsBackAPreparedTransaction() throws Exception {
+        startBroker();
+        com.relaymq.api.txn.Xid branch = prepareABranch("a");
+
+        HttpResponse<String> response = post(
+                "/api/v1/transactions/" + branch.canonical() + "/rollback", "admin:admin-password");
+
+        assertEquals(200, response.statusCode());
+        assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("a percent-encoded branch identifier is the same branch")
+    void acceptsAnEncodedBranchIdentifier() throws Exception {
+        startBroker();
+        com.relaymq.api.txn.Xid branch = prepareABranch("a");
+
+        // Colons need no escaping in a path segment, but a client that escapes them is not wrong,
+        // and a console that round-trips the identifier through encodeURIComponent may well.
+        String encoded = branch.canonical().replace(":", "%3A");
+        assertEquals(200,
+                post("/api/v1/transactions/" + encoded + "/commit", "admin:admin-password")
+                        .statusCode());
+    }
+
+    @Test
+    @DisplayName("text that is not a branch identifier is a bad request, not a missing one")
+    void refusesAMalformedBranchIdentifier() throws Exception {
+        startBroker();
+
+        HttpResponse<String> response =
+                post("/api/v1/transactions/not-an-xid/commit", "admin:admin-password");
+
+        assertEquals(400, response.statusCode());
+        assertTrue(response.body().contains("formatId"), response.body());
+    }
+
+    @Test
+    @DisplayName("a branch this broker does not hold is refused, and says so")
+    void refusesAnUnknownBranch() throws Exception {
+        startBroker();
+
+        HttpResponse<String> response =
+                post("/api/v1/transactions/1:6161:6262/commit", "admin:admin-password");
+
+        assertEquals(400, response.statusCode());
+        assertTrue(response.body().contains("no prepared transaction"), response.body());
+    }
+
+    @Test
+    @DisplayName("a branch answers only commit and rollback")
+    void refusesAnotherBranchRoute() throws Exception {
+        startBroker();
+
+        assertEquals(404,
+                post("/api/v1/transactions/1:6161:6262/forget", "admin:admin-password")
+                        .statusCode());
+        assertEquals(405,
+                get("/api/v1/transactions/1:6161:6262/commit", "admin:admin-password")
+                        .statusCode());
+    }
+
+    @Test
+    @DisplayName("a watcher may not see or resolve what is in doubt")
+    void aWatcherCannotTouchPreparedTransactions() throws Exception {
+        startBroker();
+        com.relaymq.api.txn.Xid branch = prepareABranch("a");
+
+        // Browse on everything, admin on nothing: the list names distributed transactions that are
+        // somebody else's business, and resolving one decides their outcome.
+        assertEquals(403, get("/api/v1/transactions", "watcher:watcher-password").statusCode());
+        assertEquals(403,
+                post("/api/v1/transactions/" + branch.canonical() + "/commit",
+                        "watcher:watcher-password").statusCode());
+        assertFalse(manager.preparedTransactions().isEmpty(), "refused, not resolved");
+    }
+
+    @Test
+    @DisplayName("a read-only endpoint lists what is in doubt and resolves nothing")
+    void aReadOnlyEndpointWillNotResolve() throws Exception {
+        startBroker(AdminConfig.on(0)
+                .withTransport(AdminConfig.Transport.PLAINTEXT).readOnly(), null);
+        com.relaymq.api.txn.Xid branch = prepareABranch("a");
+
+        assertEquals(200, get("/api/v1/transactions", "admin:admin-password").statusCode());
+        assertEquals(403,
+                post("/api/v1/transactions/" + branch.canonical() + "/commit",
+                        "admin:admin-password").statusCode());
+        assertFalse(manager.preparedTransactions().isEmpty());
+    }
+
     // ---------------------------------------------------------------- who gets in
 
     @Test

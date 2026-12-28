@@ -1,5 +1,6 @@
 package com.relaymq.client;
 
+import com.relaymq.api.txn.Xid;
 import com.relaymq.protocol.Command;
 import com.relaymq.protocol.Response;
 
@@ -31,6 +32,14 @@ import java.util.logging.Logger;
  * explicitly, which is the right way round: forgetting to commit loses work that was never
  * promised, while forgetting to roll back strands messages.
  *
+ * <h2>Unless it has been prepared</h2>
+ *
+ * <p>{@link #prepare} hands the transaction to a distributed transaction's coordinator, and from
+ * that moment this handle can no longer resolve it: not {@link #commit}, not {@link #rollback}, and
+ * not {@link #close}. That is the promise preparing makes. Resolving it afterwards means naming the
+ * branch, through {@link RelayMqClient#commitPrepared} or {@link RelayMqClient#rollbackPrepared},
+ * and it can be done from another connection or after a restart of either end.
+ *
  * <p>Not thread safe. A transaction is a conversation, and interleaving two threads' work inside one
  * is almost never what was meant.
  */
@@ -43,6 +52,7 @@ public final class ClientTransaction implements AutoCloseable {
     private final long sessionEpoch;
 
     private boolean resolved;
+    private boolean prepared;
     private boolean sessionLost;
 
     ClientTransaction(RelayMqClient client, long id, long sessionEpoch) {
@@ -59,6 +69,11 @@ public final class ClientTransaction implements AutoCloseable {
     /** Whether this transaction has been committed or rolled back. */
     public boolean isResolved() {
         return resolved;
+    }
+
+    /** Whether this transaction has been prepared, and so is no longer this handle's to resolve. */
+    public boolean isPrepared() {
+        return prepared;
     }
 
     /** Sends a UTF-8 string as part of this transaction. */
@@ -134,6 +149,34 @@ public final class ClientTransaction implements AutoCloseable {
                 Response.Ok.class);
     }
 
+    /**
+     * Promises that this transaction can be committed, under a transaction manager's branch name.
+     *
+     * <p>Returns once the broker has made the promise durable. From then on the broker will not
+     * decide this transaction's outcome on its own: a dropped connection, a restart or an idle week
+     * all leave it exactly where it is, and only a commit or rollback naming {@code xid} ends it.
+     * Which also means that forgetting to resolve it strands its messages until somebody does --
+     * preparing is the one thing here that {@link #close} cannot clean up after.
+     *
+     * <p>If this throws, the transaction was not prepared -- except for
+     * {@link RequestTimeoutException} and {@link ConnectionException}, where the outcome is
+     * genuinely unknown. That case is what {@link RelayMqClient#preparedTransactions} is for: ask
+     * the broker whether the branch is in doubt, and the answer is whether the prepare happened.
+     *
+     * @param xid the branch name, which must not already name a prepared transaction on this broker
+     */
+    public void prepare(Xid xid) {
+        requireUsable();
+        // Set before the answer, not after. A prepare whose answer is lost may well have happened,
+        // and a handle that then let close() roll it back would undo a promise the broker has
+        // already made durable.
+        prepared = true;
+        resolved = true;
+        RelayMqClient.expectFor(
+                client.sendForTransaction(new Command.PrepareTransaction(id, xid)),
+                Response.Ok.class);
+    }
+
     /** Abandons everything in this transaction. */
     public void rollback() {
         requireUsable();
@@ -148,6 +191,10 @@ public final class ClientTransaction implements AutoCloseable {
         // commit in their own code that is not there.
         if (sessionLost) {
             throw sessionLostFailure(client.sessionEpoch());
+        }
+        if (prepared) {
+            throw new IllegalStateException("transaction " + id
+                    + " has been prepared and can only be resolved by its branch");
         }
         if (resolved) {
             throw new IllegalStateException("transaction " + id + " has already been resolved");
@@ -190,6 +237,6 @@ public final class ClientTransaction implements AutoCloseable {
     @Override
     public String toString() {
         return "ClientTransaction[id=" + id + ", session=" + sessionEpoch
-                + ", resolved=" + resolved + "]";
+                + ", resolved=" + resolved + (prepared ? ", prepared" : "") + "]";
     }
 }

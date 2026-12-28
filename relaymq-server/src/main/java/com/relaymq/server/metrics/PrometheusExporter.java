@@ -111,6 +111,11 @@ public final class PrometheusExporter {
         for (QueueManager.QueueStats queue : queues) {
             queueSample(out, "queue_held", queue.name(), queue.held());
         }
+        family(out, "queue_in_doubt", "gauge",
+                "Messages a prepared transaction has promised away, pending its outcome.");
+        for (QueueManager.QueueStats queue : queues) {
+            queueSample(out, "queue_in_doubt", queue.name(), queue.inDoubt());
+        }
         family(out, "queue_enqueued_total", "counter", "Messages that have arrived on this queue.");
         for (QueueManager.QueueStats queue : queues) {
             queueSample(out, "queue_enqueued_total", queue.name(), queue.totalEnqueued());
@@ -167,6 +172,11 @@ public final class PrometheusExporter {
                 log.openTransactions());
         gauge(out, "log_unsettled_deliveries", "Claimed deliveries pinning their put records.",
                 log.unsettledDeliveries());
+        // Worth an alert rather than a dashboard. Anything above zero for long is a distributed
+        // transaction nobody finished, holding messages that no consumer will ever be offered.
+        gauge(out, "prepared_transactions",
+                "Branches prepared and not yet committed or rolled back.",
+                manager.preparedTransactionCount());
 
         renderForces(out, manager.forceStats());
     }

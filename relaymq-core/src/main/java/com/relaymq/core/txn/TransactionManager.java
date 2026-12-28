@@ -31,6 +31,29 @@ public final class TransactionManager {
         }
     }
 
+    /**
+     * Takes back a transaction that was prepared before the last restart, under its original id.
+     *
+     * <p>Recovery's counterpart to {@link #begin()}. The id is not allocated here but read from the
+     * log, because a transaction manager that committed one branch and crashed before committing
+     * this one will come back naming the branch, and this broker has to be able to find the same
+     * transaction it promised rather than a new one.
+     *
+     * @throws IllegalStateException if that id is already open, which would mean the log named the
+     *                               same transaction as prepared twice without resolving it
+     */
+    public Transaction adopt(long txnId) {
+        if (open.containsKey(txnId)) {
+            throw new IllegalStateException("transaction " + txnId + " is already open");
+        }
+        Transaction transaction = new Transaction(txnId);
+        open.put(txnId, transaction);
+        if (txnId >= nextId) {
+            nextId = txnId + 1;
+        }
+        return transaction;
+    }
+
     public Transaction begin() {
         Transaction transaction = new Transaction(nextId++);
         open.put(transaction.id(), transaction);
@@ -70,6 +93,13 @@ public final class TransactionManager {
         open.remove(txnId);
     }
 
+    /**
+     * How many transactions are unresolved, prepared ones included.
+     *
+     * <p>A prepared transaction is counted because it is still holding messages and still has to be
+     * resolved; what it is not is <em>open</em> in the sense of a client being able to add work to
+     * it. How many of these are in doubt is a separate figure.
+     */
     public int openCount() {
         return open.size();
     }

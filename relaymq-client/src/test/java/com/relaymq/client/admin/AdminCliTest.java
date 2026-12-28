@@ -1,5 +1,6 @@
 package com.relaymq.client.admin;
 
+import com.relaymq.api.txn.Xid;
 import com.relaymq.client.ClientConfig;
 import com.relaymq.client.RelayMqClient;
 import com.relaymq.client.QueueDefinition;
@@ -68,6 +69,18 @@ class AdminCliTest {
         if (manager != null) {
             manager.close();
         }
+    }
+
+    /** Prepares a branch on the broker, as a client with a transaction manager behind it would. */
+    private Xid prepareABranch(String name) throws Exception {
+        Xid xid = new Xid(1, "global-transaction".getBytes(StandardCharsets.UTF_8),
+                name.getBytes(StandardCharsets.UTF_8));
+        manager.defineQueue(com.relaymq.core.queue.QueueConfig.persistent(ORDERS));
+        long txn = manager.beginTransaction();
+        manager.put(ORDERS, "order-1".getBytes(StandardCharsets.UTF_8),
+                QueueManager.PutOptions.defaults().inTransaction(txn));
+        manager.prepare(txn, xid);
+        return xid;
     }
 
     /** Runs the tool with the host and port already filled in. */
@@ -550,4 +563,114 @@ class AdminCliTest {
         assertTrue(errors().contains("broker id"), errors());
     }
 
+    // ------------------------------------------------------- prepared transactions
+
+    @Test
+    @DisplayName("the in-doubt list prints the identifier whole, ready to be pasted back")
+    void listsPreparedTransactions() throws Exception {
+        Xid branch = prepareABranch("a");
+
+        assertEquals(0, cli("transactions"));
+
+        // Whole, not elided. Two branches of one global transaction differ only at the end, and an
+        // operator who resolved the wrong one because a table shortened it has no way back.
+        assertEquals(branch.canonical(), cell(branch.canonical(), "BRANCH"));
+        assertEquals("1", cell(branch.canonical(), "FORMAT"));
+    }
+
+    @Test
+    @DisplayName("nothing in doubt is said in words, not with an empty table")
+    void saysWhenNothingIsInDoubt() {
+        assertEquals(0, cli("transactions"));
+        assertTrue(output().contains("no prepared transactions"), output());
+    }
+
+    @Test
+    @DisplayName("the in-doubt list can be read as JSON")
+    void listsPreparedTransactionsAsJson() throws Exception {
+        Xid branch = prepareABranch("a");
+
+        assertEquals(0, cli("--json", "transactions"));
+
+        assertTrue(output().contains("\"xid\":\"" + branch.canonical() + "\""), output());
+        assertTrue(output().contains("\"branchQualifier\":\"61\""), output());
+    }
+
+    @Test
+    @DisplayName("a branch is committed by name")
+    void commitsAPreparedTransaction() throws Exception {
+        Xid branch = prepareABranch("a");
+
+        assertEquals(0, cli("commit-prepared", branch.canonical()));
+
+        assertTrue(output().contains("committed " + branch.canonical()), output());
+        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth());
+        assertTrue(manager.preparedTransactions().isEmpty());
+    }
+
+    @Test
+    @DisplayName("a branch is rolled back by name")
+    void rollsBackAPreparedTransaction() throws Exception {
+        Xid branch = prepareABranch("a");
+
+        assertEquals(0, cli("rollback-prepared", branch.canonical()));
+
+        assertTrue(output().contains("rolled back " + branch.canonical()), output());
+        assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("resolving needs a branch, and a real one")
+    void refusesAMissingOrMalformedBranch() {
+        assertNotEquals(0, cli("commit-prepared"));
+        assertTrue(errors().contains("branch identifier"), errors());
+
+        err.reset();
+        assertNotEquals(0, cli("rollback-prepared", "not-an-xid"));
+        assertTrue(errors().contains("formatId"), errors());
+    }
+
+    @Test
+    @DisplayName("a branch this broker does not hold is reported as a failure")
+    void refusesAnUnknownBranch() {
+        assertNotEquals(0, cli("commit-prepared", "1:6161:6262"));
+        assertTrue(errors().contains("no prepared transaction"), errors());
+    }
+
+    @Test
+    @DisplayName("the queue listing shows what a prepared transaction is holding")
+    void theQueueListingShowsWhatIsInDoubt() throws Exception {
+        manager.defineQueue(com.relaymq.core.queue.QueueConfig.persistent(ORDERS));
+        manager.put(ORDERS, "order-1".getBytes(StandardCharsets.UTF_8));
+        long messageId = manager.get(ORDERS).orElseThrow().id();
+        long txn = manager.beginTransaction();
+        manager.acknowledge(ORDERS, messageId, txn);
+        manager.prepare(txn, new Xid(1, "g".getBytes(StandardCharsets.UTF_8),
+                "a".getBytes(StandardCharsets.UTF_8)));
+
+        assertEquals(0, cli("queues"));
+
+        // The figure an operator needs when a queue has one message in flight and no consumers:
+        // whether anybody is working on it, or whether its outcome was decided somewhere else.
+        assertEquals("0", cell(ORDERS, "DEPTH"));
+        assertEquals("1", cell(ORDERS, "IN-FLIGHT"));
+        assertEquals("0", cell(ORDERS, "HELD"));
+        assertEquals("1", cell(ORDERS, "IN-DOUBT"));
+    }
+
+    @Test
+    @DisplayName("the queue detail shows it too")
+    void theQueueDetailShowsWhatIsInDoubt() throws Exception {
+        manager.defineQueue(com.relaymq.core.queue.QueueConfig.persistent(ORDERS));
+        manager.put(ORDERS, "order-1".getBytes(StandardCharsets.UTF_8));
+        long messageId = manager.get(ORDERS).orElseThrow().id();
+        long txn = manager.beginTransaction();
+        manager.acknowledge(ORDERS, messageId, txn);
+        manager.prepare(txn, new Xid(1, "g".getBytes(StandardCharsets.UTF_8),
+                "a".getBytes(StandardCharsets.UTF_8)));
+
+        assertEquals(0, cli("queue", ORDERS));
+
+        assertEquals("1", cell("in doubt", "VALUE"));
+    }
 }

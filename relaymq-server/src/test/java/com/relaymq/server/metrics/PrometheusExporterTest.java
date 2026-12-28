@@ -4,6 +4,7 @@ import com.relaymq.api.PropertyValue;
 
 import com.relaymq.api.selector.Selector;
 
+import com.relaymq.api.txn.Xid;
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
@@ -210,6 +211,32 @@ class PrometheusExporterTest {
         assertEquals("2", valueOf(scrape, "relaymq_queue_enqueued_total{queue=\"ORDERS\"}"));
         assertEquals("1", valueOf(scrape, "relaymq_queue_acknowledged_total{queue=\"ORDERS\"}"));
         assertEquals("1", valueOf(scrape, "relaymq_queue_persistent{queue=\"ORDERS\"}"));
+    }
+
+    @Test
+    @DisplayName("what a prepared transaction is holding is exported per queue and once overall")
+    void preparedTransactionsAreExported() throws IOException {
+        manager.defineQueue(QueueConfig.persistent(ORDERS));
+        manager.put(ORDERS, bytes("one"));
+        long messageId = manager.get(ORDERS).orElseThrow().id();
+        long txn = manager.beginTransaction();
+        manager.acknowledge(ORDERS, messageId, txn);
+        manager.prepare(txn, new Xid(1, bytes("global-transaction"), bytes("a")));
+
+        String scrape = exporter.render();
+
+        // The alertable one. Anything above zero for long is a distributed transaction nobody
+        // finished, holding messages no consumer will ever be offered.
+        assertEquals("1", valueOf(scrape, "relaymq_prepared_transactions"));
+        assertEquals("1", valueOf(scrape, "relaymq_queue_in_doubt{queue=\"ORDERS\"}"));
+        assertEquals("1", valueOf(scrape, "relaymq_queue_in_flight{queue=\"ORDERS\"}"),
+                "a reserved message is still in flight; in-doubt says how much of it is");
+        assertEquals("0", valueOf(scrape, "relaymq_queue_depth{queue=\"ORDERS\"}"));
+
+        manager.commitPrepared(new Xid(1, bytes("global-transaction"), bytes("a")));
+        String after = exporter.render();
+        assertEquals("0", valueOf(after, "relaymq_prepared_transactions"));
+        assertEquals("0", valueOf(after, "relaymq_queue_in_doubt{queue=\"ORDERS\"}"));
     }
 
     @Test

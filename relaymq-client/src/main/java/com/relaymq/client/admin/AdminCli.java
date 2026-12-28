@@ -1,6 +1,7 @@
 package com.relaymq.client.admin;
 
 import com.relaymq.api.json.Json;
+import com.relaymq.api.txn.Xid;
 import com.relaymq.client.BrokerException;
 import com.relaymq.client.BrokerStatistics;
 import com.relaymq.client.ClientConfig;
@@ -61,6 +62,8 @@ import java.util.Optional;
 public final class AdminCli {
 
     private static final int EXIT_OK = 0;
+
+    private static final java.util.HexFormat HEX = java.util.HexFormat.of();
     private static final int EXIT_FAILED = 1;
     private static final int EXIT_USAGE = 2;
 
@@ -138,6 +141,9 @@ public final class AdminCli {
         switch (options.command()) {
             case "queues" -> listQueues(client, options);
             case "subscriptions" -> listSubscriptions(client, options);
+            case "transactions" -> listTransactions(client, options);
+            case "commit-prepared" -> resolvePrepared(client, options, arguments, true);
+            case "rollback-prepared" -> resolvePrepared(client, options, arguments, false);
             case "queue" -> showQueue(client, options, requireArgument(arguments, 0, "queue name"));
             case "info" -> showInfo(client, options);
             case "define" -> defineQueue(client, options, arguments);
@@ -183,13 +189,15 @@ public final class AdminCli {
             out.println("no queues (or none this user may browse)");
             return;
         }
-        Table table = new Table("QUEUE", "TYPE", "DEPTH", "IN-FLIGHT", "HELD", "ENQUEUED", "ACKED");
+        Table table = new Table("QUEUE", "TYPE", "DEPTH", "IN-FLIGHT", "HELD", "IN-DOUBT",
+                "ENQUEUED", "ACKED");
         for (QueueStatistics queue : queues) {
             table.row(queue.queue(),
                     queue.persistent() ? "persistent" : "memory",
                     Long.toString(queue.depth()),
                     Long.toString(queue.inFlight()),
                     Long.toString(queue.held()),
+                    Long.toString(queue.inDoubt()),
                     Long.toString(queue.totalEnqueued()),
                     Long.toString(queue.totalAcknowledged()));
         }
@@ -221,6 +229,62 @@ public final class AdminCli {
         table.print(out);
     }
 
+    /**
+     * Lists the branches this broker has prepared and not resolved.
+     *
+     * <p>The identifier is printed whole, in the form the two resolving commands take, because the
+     * only thing an operator does with this list is copy a line out of it into one of them. Nothing
+     * is abbreviated for width: resolving the wrong distributed transaction because two identifiers
+     * shared a prefix is the one mistake this table must not help anybody make.
+     */
+    private void listTransactions(RelayMqClient client, Options options) {
+        List<Xid> branches = client.preparedTransactions();
+        if (options.json()) {
+            out.println(Json.array(branches.stream().map(AdminCli::branchJson).toList()));
+            return;
+        }
+        if (branches.isEmpty()) {
+            out.println("no prepared transactions");
+            return;
+        }
+        Table table = new Table("BRANCH", "FORMAT", "GLOBAL TRANSACTION");
+        for (Xid branch : branches) {
+            table.row(branch.canonical(),
+                    Integer.toString(branch.formatId()),
+                    HEX.formatHex(branch.globalTransactionId()));
+        }
+        table.print(out);
+    }
+
+    private void resolvePrepared(RelayMqClient client, Options options, List<String> arguments,
+                                 boolean commit) {
+        String text = requireArgument(arguments, 0, "branch identifier");
+        Xid branch;
+        try {
+            branch = Xid.parse(text);
+        } catch (IllegalArgumentException e) {
+            // Rethrown as a usage error rather than passed to the broker, so the message names the
+            // form rather than coming back as a protocol refusal.
+            throw new IllegalArgumentException(e.getMessage(), e);
+        }
+        if (commit) {
+            client.commitPrepared(branch);
+        } else {
+            client.rollbackPrepared(branch);
+        }
+        report(options, commit ? "committed" : "rolled back", "branch", branch.canonical(),
+                "ok", true,
+                () -> (commit ? "committed " : "rolled back ") + branch.canonical());
+    }
+
+    private static String branchJson(Xid branch) {
+        return Json.object(
+                "xid", Json.string(branch.canonical()),
+                "formatId", Json.number(branch.formatId()),
+                "globalTransactionId", Json.string(HEX.formatHex(branch.globalTransactionId())),
+                "branchQualifier", Json.string(HEX.formatHex(branch.branchQualifier())));
+    }
+
     private void showQueue(RelayMqClient client, Options options, String name) {
         QueueStatistics queue = client.queueStatistics(name);
         if (options.json()) {
@@ -233,6 +297,7 @@ public final class AdminCli {
         table.row("depth", Long.toString(queue.depth()));
         table.row("in flight", Long.toString(queue.inFlight()));
         table.row("held for consumers", Long.toString(queue.held()));
+        table.row("in doubt", Long.toString(queue.inDoubt()));
         table.row("outstanding", Long.toString(queue.outstanding()));
         table.row("total enqueued", Long.toString(queue.totalEnqueued()));
         table.row("total acknowledged", Long.toString(queue.totalAcknowledged()));
@@ -566,6 +631,7 @@ public final class AdminCli {
                 "depth", Json.number(queue.depth()),
                 "inFlight", Json.number(queue.inFlight()),
                 "held", Json.number(queue.held()),
+                "inDoubt", Json.number(queue.inDoubt()),
                 "totalEnqueued", Json.number(queue.totalEnqueued()),
                 "totalAcknowledged", Json.number(queue.totalAcknowledged()));
     }
@@ -640,6 +706,10 @@ public final class AdminCli {
                   info                     what the broker is and what it is holding
                   queues                   every queue you may browse, with depths
                   subscriptions            every topic subscription you may browse
+                  transactions             distributed transactions prepared here and
+                                           not yet resolved
+                  commit-prepared XID      commit one of them
+                  rollback-prepared XID    roll one of them back
                   queue NAME               one queue in detail
                   define NAME              create a queue
                   purge NAME               discard every message on a queue

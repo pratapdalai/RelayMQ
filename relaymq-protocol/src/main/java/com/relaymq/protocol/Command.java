@@ -2,6 +2,7 @@ package com.relaymq.protocol;
 
 import java.util.Arrays;
 import com.relaymq.api.PropertyValue;
+import com.relaymq.api.txn.Xid;
 
 import java.util.Map;
 import java.util.Objects;
@@ -41,6 +42,10 @@ public sealed interface Command {
     byte CODE_SUBSCRIBE = 0x18;
     byte CODE_UNSUBSCRIBE = 0x19;
     byte CODE_SUBSCRIPTION_STATS = 0x1A;
+    byte CODE_PREPARE_TRANSACTION = 0x1B;
+    byte CODE_COMMIT_PREPARED = 0x1C;
+    byte CODE_ROLLBACK_PREPARED = 0x1D;
+    byte CODE_PREPARED_TRANSACTIONS = 0x1E;
 
     /** Transaction id meaning "not part of a transaction", matching the log's convention. */
     long NO_TRANSACTION = 0L;
@@ -367,6 +372,69 @@ public sealed interface Command {
         @Override
         public byte code() {
             return CODE_COMMIT_TRANSACTION;
+        }
+    }
+
+    /**
+     * Promises that a transaction can be committed, under a transaction manager's branch name.
+     *
+     * <p>After the broker answers this, the transaction is in doubt there and only
+     * {@link CommitPrepared} or {@link RollbackPrepared} can end it -- not a disconnect, not a
+     * restart, not this session going away. A client that sends this and then vanishes has not
+     * cancelled anything.
+     *
+     * <p>The branch is sent as its three fields rather than as text. The identifier is written to
+     * the broker's log and read back by a transaction manager that may be a different process on a
+     * different machine, and a value that has to survive a text round-trip at every hop is a
+     * conversion that can go wrong at every hop.
+     */
+    record PrepareTransaction(long txnId, Xid xid) implements Command {
+
+        public PrepareTransaction {
+            Objects.requireNonNull(xid, "a prepare must name the branch it prepares");
+        }
+
+        @Override
+        public byte code() {
+            return CODE_PREPARE_TRANSACTION;
+        }
+    }
+
+    /** Commits a branch the broker has prepared, whether or not it has restarted since. */
+    record CommitPrepared(Xid xid) implements Command {
+
+        public CommitPrepared {
+            Objects.requireNonNull(xid, "a branch identifier is required");
+        }
+
+        @Override
+        public byte code() {
+            return CODE_COMMIT_PREPARED;
+        }
+    }
+
+    /** Rolls back a branch the broker has prepared, returning its messages for redelivery. */
+    record RollbackPrepared(Xid xid) implements Command {
+
+        public RollbackPrepared {
+            Objects.requireNonNull(xid, "a branch identifier is required");
+        }
+
+        @Override
+        public byte code() {
+            return CODE_ROLLBACK_PREPARED;
+        }
+    }
+
+    /**
+     * Asks which branches are in doubt on this broker: XA's {@code recover}.
+     *
+     * <p>What a transaction manager sends after its own crash, to find the work it left behind.
+     */
+    record PreparedTransactions() implements Command {
+        @Override
+        public byte code() {
+            return CODE_PREPARED_TRANSACTIONS;
         }
     }
 

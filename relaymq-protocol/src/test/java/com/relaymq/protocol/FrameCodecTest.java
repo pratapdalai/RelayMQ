@@ -3,6 +3,7 @@ package com.relaymq.protocol;
 import java.util.LinkedHashMap;
 
 import com.relaymq.api.PropertyType;
+import com.relaymq.api.txn.Xid;
 
 import com.relaymq.api.PropertyValue;
 
@@ -48,6 +49,19 @@ class FrameCodecTest {
         assertEquals(declaredLength, buffer.readableBytes(),
                 "the length prefix must match the bytes that follow it");
         return buffer;
+    }
+
+    /** A commit-prepared frame built by hand, so a malformed branch identifier can be sent. */
+    private static ByteBuf commitPreparedFrame(int formatId, int... lengthsAndBytes) {
+        ByteBuf frame = Unpooled.buffer();
+        frame.writeByte(Command.CODE_COMMIT_PREPARED);
+        frame.writeByte(0);
+        frame.writeInt(CORRELATION);
+        frame.writeInt(formatId);
+        for (int value : lengthsAndBytes) {
+            frame.writeInt(value);
+        }
+        return frame;
     }
 
     private static Command roundTrip(Command command) {
@@ -252,10 +266,103 @@ class FrameCodecTest {
     @DisplayName("statistics for several queues survive a round trip")
     void roundTripsStats() {
         Response.Stats original = new Response.Stats(List.of(
-                new Response.QueueDepth("ORDERS", true, 3, 1, 1, 10L, 7L),
-                new Response.QueueDepth("SCRATCH", false, 0, 0, 0, 0L, 0L)));
+                new Response.QueueDepth("ORDERS", true, 3, 4, 1, 2, 10L, 7L),
+                new Response.QueueDepth("SCRATCH", false, 0, 0, 0, 0, 0L, 0L)));
 
         assertEquals(original, roundTrip(original));
+    }
+
+    @Test
+    @DisplayName("the four queue counters are not interchangeable")
+    void theQueueCountersKeepTheirPlaces() {
+        // Written out one at a time, because four consecutive ints are exactly the shape of bug a
+        // round trip cannot see: swap any two of them in both the writer and the reader and the test
+        // above still passes.
+        Response.QueueDepth read = ((Response.Stats) roundTrip(new Response.Stats(List.of(
+                new Response.QueueDepth("ORDERS", true, 1, 2, 3, 4, 5L, 6L))))).queues().get(0);
+
+        assertEquals(1, read.depth());
+        assertEquals(2, read.inFlight());
+        assertEquals(3, read.held());
+        assertEquals(4, read.inDoubt());
+        assertEquals(5L, read.totalEnqueued());
+        assertEquals(6L, read.totalAcknowledged());
+    }
+
+    @Test
+    @DisplayName("a branch identifier survives the wire as the bytes it was given")
+    void roundTripsABranchIdentifier() {
+        Xid branch = new Xid(131077, "global-1".getBytes(StandardCharsets.UTF_8),
+                "branch-a".getBytes(StandardCharsets.UTF_8));
+
+        assertEquals(new Command.PrepareTransaction(7L, branch),
+                roundTrip(new Command.PrepareTransaction(7L, branch)));
+        assertEquals(new Command.CommitPrepared(branch), roundTrip(new Command.CommitPrepared(branch)));
+        assertEquals(new Command.RollbackPrepared(branch),
+                roundTrip(new Command.RollbackPrepared(branch)));
+        assertEquals(new Command.PreparedTransactions(),
+                roundTrip(new Command.PreparedTransactions()));
+
+        Command.PrepareTransaction read =
+                (Command.PrepareTransaction) roundTrip(new Command.PrepareTransaction(7L, branch));
+        assertEquals(7L, read.txnId());
+        assertEquals(131077, read.xid().formatId());
+        assertArrayEquals("global-1".getBytes(StandardCharsets.UTF_8),
+                read.xid().globalTransactionId());
+        assertArrayEquals("branch-a".getBytes(StandardCharsets.UTF_8), read.xid().branchQualifier());
+    }
+
+    @Test
+    @DisplayName("the branch identifiers XA allows at their extremes survive the wire")
+    void roundTripsTheAwkwardBranchIdentifiers() {
+        byte[] longest = new byte[Xid.MAX_ID_LENGTH];
+        for (int i = 0; i < longest.length; i++) {
+            longest[i] = (byte) i;
+        }
+        assertEquals(new Command.CommitPrepared(new Xid(Integer.MIN_VALUE, longest, longest)),
+                roundTrip(new Command.CommitPrepared(new Xid(Integer.MIN_VALUE, longest, longest))));
+
+        // No branch qualifier at all, which is ordinary and must not come back as a missing field.
+        Xid unqualified = new Xid(0, "g".getBytes(StandardCharsets.UTF_8), new byte[0]);
+        Command.CommitPrepared read =
+                (Command.CommitPrepared) roundTrip(new Command.CommitPrepared(unqualified));
+        assertEquals(unqualified, read.xid());
+        assertEquals(0, read.xid().branchQualifier().length);
+    }
+
+    @Test
+    @DisplayName("the list of branches in doubt survives a round trip, empty or not")
+    void roundTripsThePreparedTransactions() {
+        Xid one = new Xid(1, "g".getBytes(StandardCharsets.UTF_8),
+                "one".getBytes(StandardCharsets.UTF_8));
+        Xid two = new Xid(1, "g".getBytes(StandardCharsets.UTF_8),
+                "two".getBytes(StandardCharsets.UTF_8));
+
+        assertEquals(new Response.PreparedTransactions(List.of(one, two)),
+                roundTrip(new Response.PreparedTransactions(List.of(one, two))));
+        assertEquals(List.of(one, two),
+                ((Response.PreparedTransactions)
+                        roundTrip(new Response.PreparedTransactions(List.of(one, two)))).branches(),
+                "a transaction manager reads this list in order");
+        assertEquals(new Response.PreparedTransactions(List.of()),
+                roundTrip(new Response.PreparedTransactions(List.of())),
+                "nothing in doubt is the ordinary answer, not an error");
+    }
+
+    @Test
+    @DisplayName("a branch identifier the frame cannot hold is refused, not allocated for")
+    void refusesAnImpossibleBranchIdentifier() {
+        // A global identifier whose declared length is longer than anything that could follow it.
+        assertThrows(ProtocolException.class,
+                () -> FrameCodec.decodeCommand(commitPreparedFrame(1, Integer.MAX_VALUE)));
+    }
+
+    @Test
+    @DisplayName("a branch identifier with no global id is refused by the codec, not built")
+    void refusesAnEmptyGlobalIdentifierOffTheWire() {
+        ProtocolException refused = assertThrows(ProtocolException.class,
+                () -> FrameCodec.decodeCommand(commitPreparedFrame(1, 0, 0)));
+        assertTrue(refused.getMessage().contains("global transaction id"), refused.getMessage());
     }
 
     @Test

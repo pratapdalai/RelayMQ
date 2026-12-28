@@ -5,6 +5,7 @@ import com.relaymq.api.PropertyType;
 import com.relaymq.api.PropertyValue;
 
 import com.relaymq.core.Membership;
+import com.relaymq.api.txn.Xid;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -177,6 +178,97 @@ class RecordCodecTest {
         assertEquals(new LogRecord.TxnRollback(5L), roundTrip(new LogRecord.TxnRollback(5L)));
         assertEquals(new LogRecord.QueueDefine("Q", 5, 100, "DLQ", 30_000L),
                 roundTrip(new LogRecord.QueueDefine("Q", 5, 100, "DLQ", 30_000L)));
+    }
+
+    @Test
+    @DisplayName("a prepare carries the branch it prepared")
+    void roundTripsAPrepare() throws IOException {
+        Xid branch = new Xid(131077, "global-1".getBytes(StandardCharsets.UTF_8),
+                "branch-a".getBytes(StandardCharsets.UTF_8));
+
+        LogRecord.TxnPrepare decoded =
+                (LogRecord.TxnPrepare) roundTrip(new LogRecord.TxnPrepare(7L, branch));
+
+        assertEquals(7L, decoded.txnId());
+        assertEquals(branch, decoded.xid());
+        assertEquals(131077, decoded.xid().formatId());
+        assertArrayEquals("global-1".getBytes(StandardCharsets.UTF_8),
+                decoded.xid().globalTransactionId());
+        assertArrayEquals("branch-a".getBytes(StandardCharsets.UTF_8),
+                decoded.xid().branchQualifier());
+    }
+
+    @Test
+    @DisplayName("a prepare with the biggest identifiers XA allows still fits one record")
+    void roundTripsTheLongestPrepare() throws IOException {
+        byte[] global = new byte[Xid.MAX_ID_LENGTH];
+        byte[] qualifier = new byte[Xid.MAX_ID_LENGTH];
+        for (int i = 0; i < Xid.MAX_ID_LENGTH; i++) {
+            global[i] = (byte) i;
+            qualifier[i] = (byte) (255 - i);
+        }
+        Xid branch = new Xid(Integer.MIN_VALUE, global, qualifier);
+
+        LogRecord.TxnPrepare decoded =
+                (LogRecord.TxnPrepare) roundTrip(new LogRecord.TxnPrepare(Long.MAX_VALUE, branch));
+
+        assertEquals(Long.MAX_VALUE, decoded.txnId());
+        assertEquals(branch, decoded.xid());
+        assertArrayEquals(global, decoded.xid().globalTransactionId());
+        assertArrayEquals(qualifier, decoded.xid().branchQualifier());
+    }
+
+    @Test
+    @DisplayName("a prepare with no branch qualifier keeps the empty one")
+    void roundTripsAPrepareWithoutAQualifier() throws IOException {
+        Xid branch = new Xid(0, "g".getBytes(StandardCharsets.UTF_8), new byte[0]);
+
+        LogRecord.TxnPrepare decoded =
+                (LogRecord.TxnPrepare) roundTrip(new LogRecord.TxnPrepare(1L, branch));
+
+        assertEquals(branch, decoded.xid());
+        assertEquals(0, decoded.xid().branchQualifier().length);
+    }
+
+    @Test
+    @DisplayName("a prepare record cut short is corruption, not an empty identifier")
+    void refusesATruncatedPrepare() throws IOException {
+        byte[] encoded = RecordCodec.encode(new LogRecord.TxnPrepare(7L,
+                new Xid(1, "global-1".getBytes(StandardCharsets.UTF_8),
+                        "branch-a".getBytes(StandardCharsets.UTF_8))));
+
+        // Every cut, wherever it lands. A short read must be reported rather than silently producing
+        // a branch name that is a prefix of the one the log actually holds -- which would resolve
+        // somebody else's transaction.
+        for (int length = 1; length < encoded.length; length++) {
+            int cut = length;
+            assertThrows(IOException.class, () -> RecordCodec.decode(encoded, 0, cut),
+                    "accepted a prepare cut to " + cut + " bytes");
+        }
+
+        // A cut that leaves a length prefix intact but not the bytes it counts is named, because
+        // that is the case a reader could otherwise mistake for a shorter identifier. The fields
+        // run: type, transaction id, format id, then each identifier behind a two-byte length.
+        CorruptLogException insideTheGlobalId = assertThrows(CorruptLogException.class,
+                () -> RecordCodec.decode(encoded, 0, 1 + 8 + 4 + 2 + 3));
+        assertTrue(insideTheGlobalId.getMessage().contains("global transaction id"),
+                insideTheGlobalId.getMessage());
+
+        CorruptLogException insideTheQualifier = assertThrows(CorruptLogException.class,
+                () -> RecordCodec.decode(encoded, 0, 1 + 8 + 4 + 2 + 8 + 2 + 3));
+        assertTrue(insideTheQualifier.getMessage().contains("branch qualifier"),
+                insideTheQualifier.getMessage());
+    }
+
+    @Test
+    @DisplayName("a prepare must name a transaction and a branch")
+    void refusesAMeaninglessPrepare() {
+        Xid branch = new Xid(1, "g".getBytes(StandardCharsets.UTF_8),
+                "b".getBytes(StandardCharsets.UTF_8));
+
+        assertThrows(IllegalArgumentException.class, () -> new LogRecord.TxnPrepare(7L, null));
+        assertThrows(IllegalArgumentException.class,
+                () -> new LogRecord.TxnPrepare(LogRecord.AUTOCOMMIT, branch));
     }
 
     @Test

@@ -65,6 +65,24 @@ public final class MessageQueue {
     private final TreeSet<Message> ready = new TreeSet<>(DELIVERY_ORDER);
     private final Map<Long, Message> readyById = new HashMap<>();
     private final Map<Long, Lease> inFlight = new HashMap<>();
+
+    /**
+     * Messages a prepared transaction has acknowledged, held until its outcome is known.
+     *
+     * <p>Not a lease, and deliberately not expressed as one. Every lease in this queue has a
+     * deadline and something that fires when it passes -- a lapsed lease redelivers, a hold that
+     * runs out redelivers -- and both are exactly wrong here. This broker has told a transaction
+     * manager it can commit these acknowledgements, so nothing may hand the messages to another
+     * consumer, however long the answer takes. A reservation therefore has no deadline and nothing
+     * sweeps it; it ends only when the transaction is committed, in which case the message is gone,
+     * or rolled back, in which case it goes back on the queue.
+     *
+     * <p>The alternative considered was a suspended lease with a deadline far in the future, which
+     * is the same thing with a bug in it: the suspended-delivery sweeper would eventually reclaim a
+     * message this broker has promised away, and nothing would notice until a commit arrived for a
+     * message somebody else had already consumed.
+     */
+    private final Map<Long, Message> reserved = new HashMap<>();
     private final TreeSet<Lease> leasesByExpiry = new TreeSet<>(LEASE_ORDER);
 
     private long totalEnqueued;
@@ -257,7 +275,61 @@ public final class MessageQueue {
      */
     public Optional<Message> takeInFlight(long messageId) {
         Lease lease = unlease(messageId);
-        return lease == null ? Optional.empty() : Optional.of(lease.message());
+        if (lease != null) {
+            return Optional.of(lease.message());
+        }
+        return Optional.ofNullable(reserved.remove(messageId));
+    }
+
+    /**
+     * Takes a message out of circulation on behalf of a prepared transaction.
+     *
+     * <p>Called when a transaction that acknowledged this message is prepared, and again for each
+     * such acknowledgement when a prepared transaction is recovered from the log. The message is
+     * taken from wherever it currently is -- in flight under the lease of the consumer that
+     * acknowledged it, or back in the ready set if that lease lapsed while the transaction was open
+     * -- and held with no deadline.
+     *
+     * <p>Taking it from the ready set is the case that matters and the reason this exists. An
+     * acknowledgement inside an <em>open</em> transaction leaves its message in flight, so a lease
+     * that lapses can return it to the queue and a second consumer can be given it; the commit then
+     * discards it from wherever it ended up, and for a local transaction that is a tolerable race
+     * with a visible outcome. Once prepared it is not tolerable at all, because the broker has
+     * promised an outcome it can no longer take back.
+     *
+     * @return true if the message was found and reserved; false if it is no longer in this queue at
+     *         all, which means another consumer has already acknowledged it and the promise this
+     *         reservation exists to keep has already been broken elsewhere
+     */
+    public boolean reserve(long messageId) {
+        if (reserved.containsKey(messageId)) {
+            return true;
+        }
+        Lease lease = unlease(messageId);
+        if (lease != null) {
+            reserved.put(messageId, lease.message());
+            return true;
+        }
+        Message waiting = readyById.get(messageId);
+        if (waiting == null) {
+            return false;
+        }
+        ready.remove(waiting);
+        readyById.remove(messageId);
+        reserved.put(messageId, waiting);
+        return true;
+    }
+
+    /**
+     * Whether a prepared transaction is holding this message.
+     *
+     * <p>There is deliberately no method to give a reservation back. A commit of the transaction
+     * that made it uses {@link #discard(long)} and a rollback uses {@link #takeInFlight(long)},
+     * both of which already reach reservations -- and both of which do the rest of the bookkeeping
+     * the outcome implies. A third way in would be a fourth place to get that bookkeeping wrong.
+     */
+    public boolean isReserved(long messageId) {
+        return reserved.containsKey(messageId);
     }
 
     /**
@@ -389,7 +461,13 @@ public final class MessageQueue {
             ready.remove(readyMessage);
             return true;
         }
-        return unlease(messageId) != null;
+        if (unlease(messageId) != null) {
+            return true;
+        }
+        // Reservations last: a message held for a prepared transaction is still in this queue, and
+        // a commit arriving for it has to be able to remove it. Leaving it unreachable from here
+        // would make discard() report "no such message" for one the broker is holding on purpose.
+        return reserved.remove(messageId) != null;
     }
 
     /**
@@ -406,12 +484,22 @@ public final class MessageQueue {
      * @return the ids of the messages removed, for the caller to stop tracking
      */
     public List<Long> clear() {
-        List<Long> removed = new ArrayList<>(readyById.size() + inFlight.size());
+        List<Long> removed =
+                new ArrayList<>(readyById.size() + inFlight.size() + reserved.size());
         removed.addAll(readyById.keySet());
         removed.addAll(inFlight.keySet());
+        // Reserved messages go too. A purge is an operator saying the contents are unwanted, and
+        // they are contents. What it does not do is resolve the transaction holding them: that
+        // stays in doubt, and its commit will find nothing left to acknowledge -- which is the same
+        // answer a purge already gives the consumer holding a leased message. An operator purging a
+        // queue with messages in doubt is destroying somebody's half-finished work either way; the
+        // honest thing is to do what was asked and let the administration API show the in-doubt
+        // transaction that is now short of its messages.
+        removed.addAll(reserved.keySet());
         ready.clear();
         readyById.clear();
         inFlight.clear();
+        reserved.clear();
         leasesByExpiry.clear();
         suspended = 0;
         totalAcknowledged += removed.size();
@@ -452,19 +540,34 @@ public final class MessageQueue {
     }
 
     /** Whether a consumer currently holds this message under a lease. */
+    /**
+     * Whether this message is out of the ready set and not yet settled, reservations included.
+     *
+     * <p>A reservation counts because a reservation <em>is</em> an in-flight message -- one with no
+     * deadline and no consumer. Everything that asks this question is asking "may I still take this
+     * back", and for a reserved message the answer is yes: a prepared transaction that rolls back
+     * has to be able to return the messages it acknowledged, and a rollback that could not see them
+     * would drop them instead. What a reservation is not visible to is {@link #poll}, because it is
+     * not in the ready set, and the lease sweeper, because it is in no expiry order.
+     */
     public boolean isInFlight(long messageId) {
-        return inFlight.containsKey(messageId);
+        return inFlight.containsKey(messageId) || reserved.containsKey(messageId);
     }
 
     /** The in-flight message with this id, without taking it back from its consumer. */
     public Optional<Message> peekInFlight(long messageId) {
         Lease lease = inFlight.get(messageId);
-        return lease == null ? Optional.empty() : Optional.of(lease.message());
+        if (lease != null) {
+            return Optional.of(lease.message());
+        }
+        return Optional.ofNullable(reserved.get(messageId));
     }
 
-    /** Whether this queue holds the given message, ready or in flight. */
+    /** Whether this queue still holds the given message, wherever it currently sits. */
     public boolean contains(long messageId) {
-        return readyById.containsKey(messageId) || inFlight.containsKey(messageId);
+        return readyById.containsKey(messageId)
+                || inFlight.containsKey(messageId)
+                || reserved.containsKey(messageId);
     }
 
     /** Messages ready for delivery. This is the depth an operator watches. */
@@ -472,9 +575,21 @@ public final class MessageQueue {
         return ready.size();
     }
 
-    /** Messages handed out but not yet acknowledged. */
+    /**
+     * Messages handed out but not yet acknowledged, reservations included.
+     *
+     * <p>A reserved message counts here because that is what the figure means to the person reading
+     * it: work this queue has given out and not finished with. Leaving it out would make a queue
+     * holding a long-forgotten in-doubt transaction look empty and settled, which is the one thing
+     * it is not. {@link #reservedCount()} says how much of it is in doubt.
+     */
     public int inFlightCount() {
-        return inFlight.size();
+        return inFlight.size() + reserved.size();
+    }
+
+    /** Of the messages in flight, those a prepared transaction has acknowledged. */
+    public int reservedCount() {
+        return reserved.size();
     }
 
     public long totalEnqueued() {

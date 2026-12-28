@@ -314,7 +314,7 @@
             : count(queues.length);
 
         if (shown.length === 0) {
-            placeholder(body, 8, queues.length === 0
+            placeholder(body, 9, queues.length === 0
                 ? 'this broker has no queues'
                 : 'every queue on this broker backs a subscription');
             return;
@@ -329,6 +329,7 @@
         cell(row, count(queue.depth), 'n');
         cell(row, count(queue.inFlight), 'n');
         cell(row, count(queue.held), 'n');
+        cell(row, count(queue.inDoubt), 'n');
         cell(row, count(queue.totalEnqueued), 'n');
         cell(row, count(queue.totalAcknowledged), 'n');
         cell(row, queue.persistent ? 'persistent' : 'in memory');
@@ -402,6 +403,61 @@
                 }
             }));
         }
+        return row;
+    }
+
+    /**
+     * The branches prepared here and not resolved, and the two buttons that resolve one.
+     *
+     * <p>Hidden when there are none, and hidden when the broker refused the question -- which it
+     * does for a principal without rights over the whole broker, since the list names distributed
+     * transactions that are somebody else's business.
+     *
+     * <p>Shown above Replication rather than below the queues, because when this panel has anything
+     * in it, it is the most important thing on the page: every row is a message nobody will ever be
+     * offered until a human or a transaction manager decides something.
+     */
+    function renderTransactions(transactions) {
+        const section = el('transactionsSection');
+        const branches = transactions === null ? [] : (transactions.transactions || []);
+        section.hidden = branches.length === 0;
+        if (branches.length === 0) {
+            return;
+        }
+        el('transactionCount').textContent = count(branches.length);
+        el('transactions').tBodies[0].replaceChildren(...branches.map(branchRow));
+    }
+
+    function branchRow(branch) {
+        const row = document.createElement('tr');
+        // Never shortened. Two branches of one global transaction differ only in their qualifier,
+        // which is at the end, and an operator who resolved the wrong one because the console
+        // elided the difference would have no way of putting it back.
+        cell(row, branch.xid, 'mono');
+        // Not through count(). A format identifier is a name written as a number, not a quantity,
+        // and grouping its digits -- 131077 shown as 1,31,077 under some locales -- makes it look
+        // like something it is not and stops it matching the identifier beside it.
+        cell(row, String(branch.formatId), 'mono');
+        cell(row, branch.globalTransactionId, 'mono');
+
+        const actions = cell(row, '', 'actions');
+        if (!writesAllowed) {
+            return row;
+        }
+        actions.appendChild(action('Commit', 'Apply this transaction\u2019s work', true, () => {
+            if (window.confirm('Commit ' + branch.xid + '?\n\nIts messages are delivered and its '
+                    + 'acknowledgements take effect. Commit only if the transaction manager says '
+                    + 'this transaction committed.')) {
+                write('POST', 'transactions/' + encodeURIComponent(branch.xid) + '/commit');
+            }
+        }));
+        actions.appendChild(action('Roll back', 'Abandon this transaction\u2019s work', true, () => {
+            if (window.confirm('Roll back ' + branch.xid + '?\n\nIts messages go back for '
+                    + 'redelivery and its puts are discarded. Roll back only if the transaction '
+                    + 'manager says this transaction did not commit.')) {
+                write('POST', 'transactions/' + encodeURIComponent(branch.xid) + '/rollback');
+            }
+        }));
         return row;
     }
 
@@ -504,24 +560,30 @@
     /**
      * Asks the broker everything, once.
      *
-     * <p>The four requests go out together rather than one after another: they are independent, and
-     * a console that walks them in order shows a page assembled from four different moments.
+     * <p>The requests go out together rather than one after another: they are independent, and a
+     * console that walks them in order shows a page assembled from as many different moments.
      *
-     * <p>Replication is allowed to fail on its own without taking the refresh down with it, because
-     * a broker that is not replicating is not a broker with a problem.
+     * <p>Replication and the in-doubt list are each allowed to fail on their own without taking the
+     * refresh down with them. A broker that is not replicating is not a broker with a problem, and a
+     * principal who may browse queues but not administer the broker is not either.
      */
     async function refresh() {
         try {
-            const [index, broker, queues, subscriptions, replication] = await Promise.all([
+            const [index, broker, queues, subscriptions, replication, transactions]
+                    = await Promise.all([
                 request('GET', ''),
                 request('GET', 'broker'),
                 request('GET', 'queues'),
                 request('GET', 'subscriptions'),
-                request('GET', 'replication').catch(() => null)
+                request('GET', 'replication').catch(() => null),
+                // Refused for a principal without rights over the broker, which is not a fault and
+                // must not take the rest of the page down with it.
+                request('GET', 'transactions').catch(() => null)
             ]);
 
             writesAllowed = index.writesAllowed === true;
             renderReplication(replication);
+            renderTransactions(transactions);
             renderQueues(queues.queues || [], subscriptions.subscriptions || []);
             renderSubscriptions(subscriptions.subscriptions || []);
             renderBroker(broker);

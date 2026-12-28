@@ -168,6 +168,13 @@ public final class Launcher {
             System.out.println("discarded " + report.transactionsDiscarded()
                     + " transaction(s) that were open when the broker last stopped");
         }
+        if (report.transactionsInDoubt() > 0) {
+            // Printed because it is something an operator has to act on, not just a statistic. These
+            // transactions are holding messages and will go on holding them until a transaction
+            // manager resolves them or an administrator does.
+            System.out.println("recovered " + report.transactionsInDoubt()
+                    + " prepared transaction(s) still in doubt; they hold messages until resolved");
+        }
 
         RelayMqServer server = RelayMqServer.start(manager, serverConfig);
         CountDownLatch stopped = new CountDownLatch(1);

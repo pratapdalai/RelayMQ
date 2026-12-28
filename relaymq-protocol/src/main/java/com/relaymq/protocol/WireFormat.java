@@ -2,6 +2,7 @@ package com.relaymq.protocol;
 
 import com.relaymq.api.PropertyType;
 import com.relaymq.api.PropertyValue;
+import com.relaymq.api.txn.Xid;
 import io.netty.buffer.ByteBuf;
 
 import java.nio.charset.StandardCharsets;
@@ -57,6 +58,41 @@ public final class WireFormat {
         byte[] value = new byte[length];
         in.readBytes(value);
         return value;
+    }
+
+    /**
+     * Writes a transaction branch: its format identifier, then each of its two byte identifiers.
+     *
+     * <p>The fields rather than the text form, so that an identifier a transaction manager handed
+     * this client arrives at the broker as the same bytes it left as. See {@link Xid}.
+     */
+    public static void writeXid(ByteBuf out, Xid xid) {
+        out.writeInt(xid.formatId());
+        writeBytes(out, xid.globalTransactionId());
+        writeBytes(out, xid.branchQualifier());
+    }
+
+    /**
+     * Reads a transaction branch.
+     *
+     * <p>The length caps are {@link Xid#MAX_ID_LENGTH} rather than whatever is left in the buffer:
+     * XA fixes both identifiers at 64 bytes, so a frame claiming more is malformed and is better
+     * refused here than allocated for. {@link Xid}'s own rules are applied on top, which is what
+     * refuses an empty global identifier.
+     *
+     * @throws ProtocolException if the frame does not hold a usable branch identifier
+     */
+    public static Xid readXid(ByteBuf in, String field) {
+        require(in, Integer.BYTES, field + ".formatId");
+        int formatId = in.readInt();
+        byte[] global = readBytes(in, field + ".globalTransactionId", Xid.MAX_ID_LENGTH);
+        byte[] branch = readBytes(in, field + ".branchQualifier", Xid.MAX_ID_LENGTH);
+        try {
+            return new Xid(formatId, global, branch);
+        } catch (IllegalArgumentException e) {
+            throw new ProtocolException(field + " is not a usable branch identifier: "
+                    + e.getMessage());
+        }
     }
 
     /**
