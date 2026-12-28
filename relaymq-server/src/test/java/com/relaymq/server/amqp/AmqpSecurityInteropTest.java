@@ -63,6 +63,7 @@ class AmqpSecurityInteropTest {
 
     private QueueManager manager;
     private RelayMqServer server;
+    private SecurityConfig security;
 
     @BeforeEach
     void startBroker() throws Exception {
@@ -70,16 +71,19 @@ class AmqpSecurityInteropTest {
         Files.writeString(users, String.join("\n",
                 "producer:" + PasswordHash.hash("producer-password".toCharArray(), FAST) + ":producer",
                 "consumer:" + PasswordHash.hash("consumer-password".toCharArray(), FAST) + ":consumer",
+                "operator:" + PasswordHash.hash("operator-password".toCharArray(), FAST) + ":operator",
                 ""));
 
         AccessPolicy policy = AccessPolicy.of(List.of(
                 AccessPolicy.rule("producer", "ORDERS.*", Permission.PUT),
-                AccessPolicy.rule("consumer", "ORDERS.*", Permission.CONSUME)));
+                AccessPolicy.rule("consumer", "ORDERS.*", Permission.CONSUME),
+                AccessPolicy.rule("operator", com.relaymq.protocol.Protocol.BROKER_TARGET,
+                        Permission.ADMIN)));
 
         TestCertificates.Issued issued = TestCertificates.issue(tempDir);
         TlsConfig tls = TlsConfig.of(issued.serverCertificate(), issued.serverKey());
 
-        SecurityConfig security = new SecurityConfig(
+        security = new SecurityConfig(
                 PasswordFileAuthenticator.load(users), policy, tls, false);
 
         manager = QueueManager.open(tempDir.resolve("data"), WriteAheadLog.Config.durable(),
@@ -170,6 +174,35 @@ class AmqpSecurityInteropTest {
                     () -> session.createProducer(session.createQueue(PAYROLL)));
         }
         assertEquals(0, manager.queueStats(PAYROLL).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("a full broker refuses a client at open, and still lets an administrator in")
+    void theConnectionLimitKnowsAnAdministrator() throws Exception {
+        // The same broker, restarted with room for one client. Only this test wants the limit, and
+        // the others open as many connections as they like.
+        server.close();
+        server = RelayMqServer.start(manager,
+                ServerConfig.ephemeral().withSecurity(security).withMaxConnections(1));
+
+        try (Connection producer = factory("producer", "producer-password").createConnection()) {
+            producer.start();
+
+            // Refused at open, with the broker's sentence, and not as a security failure: these
+            // credentials are good and the client should be able to tell that from the answer.
+            JMSException refused = assertThrows(JMSException.class,
+                    () -> factory("consumer", "consumer-password").createConnection().start());
+            assertFalse(refused instanceof JMSSecurityException,
+                    "a full broker is not a wrong password: " + refused);
+            assertTrue(refused.getMessage().contains("1 client connection"), refused.getMessage());
+
+            // The rule the native listener is held to, reached through this one: whoever holds
+            // ADMIN over the broker is never the connection the limit turns away.
+            try (Connection operator = factory("operator", "operator-password").createConnection()) {
+                operator.start();
+                assertEquals(2, server.connections(), "let in, and counted");
+            }
+        }
     }
 
     @Test

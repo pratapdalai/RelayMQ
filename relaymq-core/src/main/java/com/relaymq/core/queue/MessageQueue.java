@@ -98,6 +98,17 @@ public final class MessageQueue {
      */
     private int suspended;
 
+    /**
+     * Messages accepted for this queue whose records are still being forced.
+     *
+     * <p>A durable put is logged, forced and only then enqueued, so for the length of a disk flush
+     * a message this queue has taken is in none of its collections. A depth limit that counted only
+     * the collections would let every producer waiting on the same flush through at once -- under
+     * group commit that is all of them. Three writers, all in the queue manager: a put counts one
+     * in when it is logged, and counts it out when it is enqueued or when its force failed.
+     */
+    private int arriving;
+
     /** How far the last poll had to scan; see {@link #lastScanLength()}. */
     private int lastScanLength;
 
@@ -585,6 +596,32 @@ public final class MessageQueue {
      */
     public int inFlightCount() {
         return inFlight.size() + reserved.size();
+    }
+
+    /** Counts in a message that has been accepted for this queue and is not yet on it. */
+    public void expectArrival() {
+        arriving++;
+    }
+
+    /** Counts that message out again: it has been enqueued, or it is not coming. */
+    public void arrivalSettled() {
+        if (arriving == 0) {
+            throw new IllegalStateException("queue " + config.name()
+                    + " is not expecting a message; an arrival was settled twice");
+        }
+        arriving--;
+    }
+
+    /**
+     * Everything this queue is answerable for: ready, in flight, in doubt, and on its way in.
+     *
+     * <p>This is what a depth limit is measured against, not {@link #depth()}. A message a consumer
+     * is holding has not left -- it comes back if the consumer fails -- so a limit that stopped
+     * counting it at delivery would let a queue with slow consumers grow without bound, which is
+     * the case a limit exists for.
+     */
+    public int occupancy() {
+        return ready.size() + inFlight.size() + reserved.size() + arriving;
     }
 
     /** Of the messages in flight, those a prepared transaction has acknowledged. */

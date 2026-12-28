@@ -25,6 +25,7 @@ import com.relaymq.amqp.transport.PerformativeCodec;
 import com.relaymq.amqp.transport.SaslPerformative;
 import com.relaymq.amqp.transport.Terminus;
 import com.relaymq.core.QueueManager;
+import com.relaymq.core.ResourceLimitException;
 import com.relaymq.core.wal.DeliveryKey;
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.topic.Subscription;
@@ -207,6 +208,11 @@ public final class AmqpConnection {
     private final Executor blocking;
 
     private Principal principal;
+
+    /** The broker-wide ceiling on connected clients, shared with the native listener. */
+    private com.relaymq.server.ConnectionLimit connections =
+            com.relaymq.server.ConnectionLimit.unlimited();
+    private boolean holdsConnectionSlot;
     private String containerId = "(unidentified)";
 
     /** Writes registered with the log and not yet answered; see {@link #writesInFlight()}. */
@@ -654,12 +660,46 @@ public final class AmqpConnection {
         LOG.fine(() -> "AMQP container '" + containerId + "' opened from " + remoteAddress
                 + " as " + (principal == null ? "(nobody)" : principal.name()));
 
+        // Decided before this broker's own open is sent and acted on after it. Before, so that a
+        // client which has seen the open is already counted: counting afterwards left a moment in
+        // which a connection was up and the count did not yet include it, so the figure read just
+        // after connecting could be one short. Nothing was over-admitted, but a count that lags is
+        // a count nobody can assert on. After, because AMQP has no way to refuse a
+        // connection except to open it and close it -- a close means nothing to a peer that has
+        // not seen an open. And all of it after SASL, so that who is asking is known: the same
+        // order, for the same reason, as the native handshake.
+        boolean neverLockedOut = principal != null
+                && com.relaymq.server.CommandHandler.isNeverLockedOut(security, principal);
+        holdsConnectionSlot = connections.admit(neverLockedOut);
+
         send(0, new Performative.Open(CONTAINER_ID, null, UInt.of(MAX_FRAME_SIZE),
                 UShort.of(255), UInt.of(IDLE_TIMEOUT_MILLIS), null, null,
                 null, null, Map.of(
                         Symbol.of("product"), "RelayMQ",
                         Symbol.of("version"), com.relaymq.server.BrokerVersion.VERSION)));
         out.flush();
+
+        if (!holdsConnectionSlot) {
+            Audit.refused(connectionId, remoteAddress,
+                    "connection limit of " + connections.max() + " reached");
+            closeWithError(AmqpError.of(AmqpError.RESOURCE_LIMIT_EXCEEDED, connections.refusal()));
+        }
+    }
+
+    /**
+     * Counts this connection against {@code limit} from its {@code open} until it ends.
+     * Configuration: call it before the first frame is handled.
+     */
+    public void limitConnections(com.relaymq.server.ConnectionLimit limit) {
+        this.connections = Objects.requireNonNull(limit, "limit");
+    }
+
+    /** Gives up this connection's place in the count, once, however the connection ended. */
+    private void releaseConnectionSlot() {
+        if (holdsConnectionSlot) {
+            holdsConnectionSlot = false;
+            connections.release();
+        }
     }
 
     private void onBegin(int channel, Performative.Begin begin) {
@@ -744,6 +784,9 @@ public final class AmqpConnection {
     }
 
     private void releaseEverything() {
+        // Here because every way a connection ends comes through here: a close from the peer, a
+        // close with an error from this side, and a socket that simply went.
+        releaseConnectionSlot();
         for (SessionState session : sessions.values()) {
             session.releaseEverything();
         }
@@ -1913,6 +1956,14 @@ public final class AmqpConnection {
                 return;
             } catch (IllegalArgumentException e) {
                 reject(deliveryId, presettled, AmqpError.of(AmqpError.NOT_FOUND, e.getMessage()));
+                return;
+            } catch (ResourceLimitException e) {
+                // A full queue, or a broker short of disk. Rejected on the delivery and not on the
+                // link: the sender did nothing wrong and the link is fine, so it keeps its link and
+                // its credit and can send the same message again once there is room. The condition
+                // is the one AMQP has for exactly this.
+                reject(deliveryId, presettled,
+                        AmqpError.of(AmqpError.RESOURCE_LIMIT_EXCEEDED, e.getMessage()));
                 return;
             } catch (IllegalStateException e) {
                 // Includes the ceiling on claimed deliveries, which is a resource limit and reads

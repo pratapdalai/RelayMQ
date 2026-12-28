@@ -29,6 +29,7 @@ import java.util.Locale;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -520,6 +521,60 @@ class PrometheusExporterTest {
         assertEquals("0", valueOf(scrape, "relaymq_log_force_seconds_count"));
         assertEquals("0", valueOf(scrape, "relaymq_log_force_seconds_sum"),
                 "a broker that has forced nothing reports nought, not an absent metric");
+    }
+
+    @Test
+    @DisplayName("a broker with no limits exports them as zero, and its refusals as nought")
+    void anUnlimitedBrokerExportsItsLimitsAsZero() throws IOException {
+        String scrape = exporter.render();
+
+        // Present and zero, not absent. An alert written against a series that is missing never
+        // fires, and never says that it cannot.
+        assertEquals("0", valueOf(scrape, "relaymq_max_queue_depth"));
+        assertEquals("0", valueOf(scrape, "relaymq_max_connections"));
+        assertEquals("0", valueOf(scrape, "relaymq_min_free_disk_bytes"));
+        assertEquals("0", valueOf(scrape, "relaymq_connections"));
+        assertEquals("0", valueOf(scrape, "relaymq_connections_refused_total"));
+        assertEquals("0", valueOf(scrape, "relaymq_puts_refused_total{reason=\"queue_full\"}"));
+        assertEquals("0", valueOf(scrape, "relaymq_puts_refused_total{reason=\"disk_low\"}"));
+    }
+
+    @Test
+    @DisplayName("the limits, the connections held and every refusal are exported as they stand")
+    void limitsAndRefusalsAreExported() throws IOException {
+        manager.defineQueue(QueueConfig.persistent(ORDERS));
+        manager.limitQueueDepth(1);
+        manager.put(ORDERS, bytes("fills it"));
+        assertThrows(com.relaymq.core.ResourceLimitException.class,
+                () -> manager.put(ORDERS, bytes("refused for depth")));
+
+        manager.defineQueue(QueueConfig.persistent("PAYMENTS"));
+        manager.requireFreeSpace(4_096, () -> 1_000);
+        for (int i = 0; i < 2; i++) {
+            assertThrows(com.relaymq.core.ResourceLimitException.class,
+                    () -> manager.put("PAYMENTS", bytes("refused for disk")));
+        }
+
+        com.relaymq.server.ConnectionLimit connections = new com.relaymq.server.ConnectionLimit(2);
+        connections.admit(false);
+        connections.admit(false);
+        connections.admit(true);
+        for (int i = 0; i < 4; i++) {
+            connections.admit(false);
+        }
+
+        String scrape = new PrometheusExporter(manager, replication, BrokerMetrics.standalone(),
+                connections).render();
+
+        // Every figure different from every other, so that two of them swapped would show.
+        assertEquals("1", valueOf(scrape, "relaymq_max_queue_depth"));
+        assertEquals("4096", valueOf(scrape, "relaymq_min_free_disk_bytes"));
+        assertEquals("2", valueOf(scrape, "relaymq_max_connections"));
+        assertEquals("3", valueOf(scrape, "relaymq_connections"),
+                "the connection let in past the limit is still a connection");
+        assertEquals("4", valueOf(scrape, "relaymq_connections_refused_total"));
+        assertEquals("1", valueOf(scrape, "relaymq_puts_refused_total{reason=\"queue_full\"}"));
+        assertEquals("2", valueOf(scrape, "relaymq_puts_refused_total{reason=\"disk_low\"}"));
     }
 
     @Test

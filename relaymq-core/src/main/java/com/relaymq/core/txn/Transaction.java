@@ -6,7 +6,9 @@ import com.relaymq.core.queue.Message;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * A unit of work whose puts and acknowledgements take effect together, or not at all.
@@ -52,6 +54,16 @@ public final class Transaction {
     private final long id;
     private final List<Message> pendingPuts = new ArrayList<>();
     private final List<PendingAck> pendingAcks = new ArrayList<>();
+
+    /**
+     * How many of {@link #pendingPuts} are for each queue.
+     *
+     * <p>Kept beside the list rather than counted from it, because the count is asked for on every
+     * put once a queue has a depth limit, and walking the list each time would make a transaction
+     * of a hundred thousand puts cost five thousand million comparisons. Written in one place,
+     * {@link #addPut}, and nothing is ever removed from the list, so the two cannot disagree.
+     */
+    private final Map<String, Integer> pendingPutsByQueue = new HashMap<>();
     private State state = State.OPEN;
     private boolean loggedWork;
 
@@ -103,6 +115,12 @@ public final class Transaction {
     public void addPut(Message message) {
         requireOpen();
         pendingPuts.add(message);
+        pendingPutsByQueue.merge(message.queue(), 1, Integer::sum);
+    }
+
+    /** How many messages this transaction is holding for one queue, to enqueue if it commits. */
+    public int pendingPutsTo(String queue) {
+        return pendingPutsByQueue.getOrDefault(queue, 0);
     }
 
     public void addAck(String queue, long messageId) {

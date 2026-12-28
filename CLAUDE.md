@@ -13,7 +13,7 @@ JDK 21 and Maven 3.9+. `mvn` and `java` are **not** on `PATH` in a tool shell he
 source the untracked, machine-specific helper first, in the same command:
 
 ```bash
-. ./env.sh && mvn test                 # all 1,340 tests, about 5 minutes; most of it is relaymq-server
+. ./env.sh && mvn test                 # all 1,419 tests, about 5 minutes; most of it is relaymq-server
 . ./env.sh && mvn -pl relaymq-core test    # one module that has no upstream changes to pick up
 
 # One class, or one method, in a module that depends on others. -am builds the upstream modules
@@ -109,6 +109,12 @@ What follows from that, and has to be preserved by any change to the write path:
   `BodyCache` is an accelerator and correctness never depends on it.
 - A torn final frame is truncated on recovery; corruption with valid records after it stops the
   broker.
+- **Limits are checked where a client's message is accepted and nowhere else** (`beginPut`,
+  `beginPublish`): queue depth, and free disk for a write that carries a body. An apply, replay, a
+  redelivery, a dead-lettering, a commit and a replicated record never consult them — each is a
+  message already accepted, and refusing it would lose it. A refusal is a `ResourceLimitException`,
+  which both listeners map to their own "come back later" (`QUEUE_FULL` / `STORAGE_LOW`,
+  `amqp:resource-limit-exceeded`) before the general `IllegalStateException` case.
 
 ### Threads: nothing in the broker waits by blocking
 

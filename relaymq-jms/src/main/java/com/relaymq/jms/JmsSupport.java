@@ -29,6 +29,7 @@ final class JmsSupport {
     static final String CODE_DURABILITY = "RelayMQ-DURABILITY";
     static final String CODE_UNSUPPORTED = "RelayMQ-UNSUPPORTED";
     static final String CODE_SECURITY = "RelayMQ-SECURITY";
+    static final String CODE_RESOURCE = "RelayMQ-RESOURCE";
     static final String CODE_INTERNAL = "RelayMQ-INTERNAL";
 
     private JmsSupport() {
@@ -41,6 +42,11 @@ final class JmsSupport {
             // tell "you may not" from "that did not work" without reading the message.
             case BrokerException broker when isSecurityRefusal(broker) ->
                     new jakarta.jms.JMSSecurityException(broker.getMessage(), CODE_SECURITY);
+            // A limit gets the type the specification has for "the provider is out of something".
+            // It is the one refusal an application can sensibly wait out, and frameworks that
+            // decide between retrying and giving up do it on the type.
+            case BrokerException broker when broker.isResourceLimit() ->
+                    new jakarta.jms.ResourceAllocationException(broker.getMessage(), CODE_RESOURCE);
             case BrokerException broker -> new JMSException(broker.getMessage(), CODE_BROKER_REFUSED);
             case ConnectionException ignored -> new JMSException(cause.getMessage(), CODE_CONNECTION_FAILED);
             case RequestTimeoutException ignored -> new JMSException(cause.getMessage(), CODE_TIMEOUT);

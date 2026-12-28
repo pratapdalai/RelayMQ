@@ -5,6 +5,7 @@ import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.protocol.Response;
 import com.relaymq.server.BrokerMetrics;
 import com.relaymq.server.BrokerVersion;
+import com.relaymq.server.ConnectionLimit;
 import com.relaymq.server.replication.ReplicationService;
 
 import java.io.IOException;
@@ -56,9 +57,17 @@ public final class PrometheusExporter {
     private final QueueManager manager;
     private final ReplicationService replication;
     private final BrokerMetrics broker;
+    private final ConnectionLimit connections;
 
+    /** An exporter for a broker with no limit on its connections, which is every test's. */
     public PrometheusExporter(QueueManager manager, ReplicationService replication,
                               BrokerMetrics broker) {
+        this(manager, replication, broker, ConnectionLimit.unlimited());
+    }
+
+    public PrometheusExporter(QueueManager manager, ReplicationService replication,
+                              BrokerMetrics broker, ConnectionLimit connections) {
+        this.connections = java.util.Objects.requireNonNull(connections, "connections");
         this.manager = java.util.Objects.requireNonNull(manager, "manager");
         this.replication = java.util.Objects.requireNonNull(replication, "replication");
         this.broker = java.util.Objects.requireNonNull(broker, "broker");
@@ -69,6 +78,7 @@ public final class PrometheusExporter {
         StringBuilder out = new StringBuilder(4_096);
         renderProcess(out);
         renderQueues(out);
+        renderLimits(out);
         renderLog(out);
         renderReplication(out);
         return out.toString();
@@ -155,6 +165,39 @@ public final class PrometheusExporter {
         counter(out, "publications_discarded_total",
                 "Publications that matched no subscription and were discarded.",
                 manager.publicationsDiscarded());
+    }
+
+    /**
+     * The limits, and how often each has turned something away.
+     *
+     * <p>The refusal counters are the point. A limit that is never reached is a line in a start-up
+     * banner; one that is being reached is a producer being told no, and the rate of these is how an
+     * operator finds out before the producer's owner does. The limits themselves go out beside them
+     * so that an alert can be written as a fraction of the limit rather than against a number copied
+     * from a command line, with zero meaning what it means on that command line: no limit.
+     *
+     * <p>There is deliberately no gauge for free disk. The broker samples it when a message arrives
+     * and not otherwise, so on a quiet broker the figure would be as old as the last put, and a
+     * stale gauge that looks live is worse than none. The machine's own exporter is the place to
+     * read it.
+     */
+    private void renderLimits(StringBuilder out) {
+        QueueManager.LimitStats limits = manager.limitStats();
+        gauge(out, "connections", "Clients connected on either listener.", connections.open());
+        gauge(out, "max_connections",
+                "The most clients this broker lets connect, or 0 for no limit.", connections.max());
+        counter(out, "connections_refused_total",
+                "Connections refused because the broker already had as many as it allows.",
+                connections.refused());
+        gauge(out, "max_queue_depth",
+                "The most messages one queue may hold, or 0 for no limit.", limits.maxQueueDepth());
+        gauge(out, "min_free_disk_bytes",
+                "Free space below which no new message is accepted, or 0 for no floor.",
+                limits.freeSpaceFloor());
+        family(out, "puts_refused_total", "counter",
+                "Messages refused because a limit had been reached, by which one.");
+        refusalSample(out, "queue_full", limits.refusedQueueFull());
+        refusalSample(out, "disk_low", limits.refusedLowSpace());
     }
 
     private void renderLog(StringBuilder out) throws IOException {
@@ -303,6 +346,11 @@ public final class PrometheusExporter {
 
     private void queueSample(StringBuilder out, String name, String queue, long value) {
         out.append(PREFIX).append(name).append("{queue=\"").append(escape(queue)).append("\"} ")
+                .append(value).append('\n');
+    }
+
+    private void refusalSample(StringBuilder out, String reason, long value) {
+        out.append(PREFIX).append("puts_refused_total{reason=\"").append(reason).append("\"} ")
                 .append(value).append('\n');
     }
 

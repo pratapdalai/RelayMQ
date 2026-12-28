@@ -45,4 +45,19 @@ public class BrokerException extends RelayMqException {
     public boolean isStorageFailure() {
         return errorCode == ErrorCode.STORAGE_FAILURE;
     }
+
+    /**
+     * Whether the broker refused because it had reached a limit its operator set: the queue was
+     * full, the disk was below its floor, or it already had as many connections as it allows.
+     *
+     * <p>Nothing was wrong with the request, and nothing took effect. The same request succeeds once
+     * a consumer has made room or somebody has disconnected, so this is worth retrying -- after a
+     * pause, since retrying at once is what a producer with a full queue in front of it does least
+     * usefully.
+     */
+    public boolean isResourceLimit() {
+        return errorCode == ErrorCode.QUEUE_FULL
+                || errorCode == ErrorCode.STORAGE_LOW
+                || errorCode == ErrorCode.TOO_MANY_CONNECTIONS;
+    }
 }

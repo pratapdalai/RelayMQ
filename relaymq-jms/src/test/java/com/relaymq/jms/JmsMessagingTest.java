@@ -306,6 +306,40 @@ class JmsMessagingTest extends JmsTestBase {
     }
 
     @Test
+    @DisplayName("a full queue is a ResourceAllocationException, and the session is still good")
+    void aFullQueueIsAResourceAllocationException() throws Exception {
+        definePersistent("bounded");
+        manager.limitQueueDepth(1);
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Queue bounded = session.createQueue("bounded");
+            MessageProducer producer = session.createProducer(bounded);
+            producer.send(session.createTextMessage("fills it"));
+
+            // The type the specification has for a provider that is out of something. A framework
+            // deciding whether to retry reads the type, and the bare JMSException every other
+            // refusal becomes says "do not".
+            jakarta.jms.ResourceAllocationException refusal = assertThrows(
+                    jakarta.jms.ResourceAllocationException.class,
+                    () -> producer.send(session.createTextMessage("one too many")));
+            assertEquals(JmsSupport.CODE_RESOURCE, refusal.getErrorCode());
+            assertTrue(refusal.getMessage().contains("is full"), refusal.getMessage());
+            com.relaymq.client.BrokerException cause = (com.relaymq.client.BrokerException)
+                    refusal.getLinkedException();
+            assertEquals(com.relaymq.protocol.ErrorCode.QUEUE_FULL, cause.errorCode());
+            assertTrue(cause.isResourceLimit(),
+                    "the native client's caller should be able to ask the same question");
+
+            // Nothing is broken: once a consumer has made room, the same producer sends again.
+            assertEquals("fills it",
+                    ((TextMessage) session.createConsumer(bounded).receive(5_000)).getText());
+            awaitTrue("the acknowledgement to free the place",
+                    () -> stats("bounded").depth() + stats("bounded").inFlight() == 0);
+            producer.send(session.createTextMessage("now there is room"));
+        }
+    }
+
+    @Test
     @DisplayName("a selector is accepted and filters what the consumer receives")
     void selectorsFilterDeliveries() throws Exception {
         definePersistent("orders");

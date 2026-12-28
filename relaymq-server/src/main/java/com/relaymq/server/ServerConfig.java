@@ -44,6 +44,9 @@ import java.time.Duration;
  *                           {@link #metricsPort()}
  * @param admin              whether to serve the administration API, and how much of it; see
  *                           {@link AdminConfig}
+ * @param maxConnections     the most clients that may be connected at once across the native and
+ *                           AMQP listeners, or {@link ConnectionLimit#UNLIMITED}; see
+ *                           {@link ConnectionLimit}
  */
 public record ServerConfig(
         String bindAddress,
@@ -59,7 +62,8 @@ public record ServerConfig(
         SecurityConfig security,
         ReplicationConfig replication,
         int metricsPort,
-        AdminConfig admin) {
+        AdminConfig admin,
+        int maxConnections) {
 
     public static final String LOOPBACK = "127.0.0.1";
     public static final String ALL_INTERFACES = "0.0.0.0";
@@ -117,6 +121,10 @@ public record ServerConfig(
 
     public ServerConfig {
         java.util.Objects.requireNonNull(admin, "admin");
+        if (maxConnections < 0) {
+            throw new IllegalArgumentException("the connection limit must not be negative, got "
+                    + maxConnections + "; " + ConnectionLimit.UNLIMITED + " means no limit");
+        }
         if (admin.isEnabled() && admin.transport() == AdminConfig.Transport.TLS
                 && (security == null || security.tls() == null)) {
             // Refused at startup, in the spirit of the check SecurityConfig makes: a broker that
@@ -211,7 +219,8 @@ public record ServerConfig(
                 Duration.ofSeconds(5), DEFAULT_PRUNE_PERIOD,
                 com.relaymq.protocol.Protocol.MAX_FRAME_BYTES,
                 Duration.ofSeconds(30), SecurityConfig.insecureDevelopment(),
-                ReplicationConfig.standalone(), METRICS_DISABLED, AdminConfig.disabled());
+                ReplicationConfig.standalone(), METRICS_DISABLED, AdminConfig.disabled(),
+                ConnectionLimit.UNLIMITED);
     }
 
     /** Loopback on an operating-system-chosen port, for tests. */
@@ -222,12 +231,13 @@ public record ServerConfig(
                 Duration.ofSeconds(1), Duration.ZERO,
                 com.relaymq.protocol.Protocol.MAX_FRAME_BYTES,
                 Duration.ofSeconds(30), SecurityConfig.insecureDevelopment(),
-                ReplicationConfig.standalone(), METRICS_DISABLED, AdminConfig.disabled());
+                ReplicationConfig.standalone(), METRICS_DISABLED, AdminConfig.disabled(),
+                ConnectionLimit.UNLIMITED);
     }
 
     public ServerConfig withPort(int port) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin, maxConnections);
     }
 
     /**
@@ -239,7 +249,7 @@ public record ServerConfig(
     public ServerConfig withAmqpPort(int amqpPort) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads,
                 brokerThreads, housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait,
-                security, replication, metricsPort, admin);
+                security, replication, metricsPort, admin, maxConnections);
     }
 
     /** Whether an AMQP 1.0 listener is configured at all. */
@@ -249,12 +259,12 @@ public record ServerConfig(
 
     public ServerConfig withSecurity(SecurityConfig security) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin, maxConnections);
     }
 
     public ServerConfig withBindAddress(String bindAddress) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin, maxConnections);
     }
 
     /**
@@ -264,12 +274,12 @@ public record ServerConfig(
      */
     public ServerConfig exposedOnAllInterfaces() {
         return new ServerConfig(ALL_INTERFACES, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin, maxConnections);
     }
 
     public ServerConfig withPrunePeriod(Duration prunePeriod) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin, maxConnections);
     }
 
     /**
@@ -281,7 +291,7 @@ public record ServerConfig(
      */
     public ServerConfig withBrokerThreads(int brokerThreads) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin, maxConnections);
     }
 
     /**
@@ -305,7 +315,7 @@ public record ServerConfig(
     public ServerConfig withMetricsPort(int metricsPort) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
                 housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication,
-                metricsPort, admin);
+                metricsPort, admin, maxConnections);
     }
 
     /** Whether a metrics listener is configured at all. */
@@ -325,7 +335,7 @@ public record ServerConfig(
     public ServerConfig withAdmin(AdminConfig admin) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
                 housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication,
-                metricsPort, admin);
+                metricsPort, admin, maxConnections);
     }
 
     /** Whether an administration endpoint is configured at all. */
@@ -335,7 +345,20 @@ public record ServerConfig(
 
     public ServerConfig withReplication(ReplicationConfig replication) {
         return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
-                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin);
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication, metricsPort, admin, maxConnections);
+    }
+
+    /**
+     * Limits how many clients may be connected at once, or lifts the limit with
+     * {@link ConnectionLimit#UNLIMITED}.
+     *
+     * <p>No limit unless one is asked for. Any number chosen here would be a guess about somebody
+     * else's deployment, and a guess that is too low is an outage on the day traffic grows.
+     */
+    public ServerConfig withMaxConnections(int maxConnections) {
+        return new ServerConfig(bindAddress, port, amqpPort, acceptorThreads, ioThreads, brokerThreads,
+                housekeepingPeriod, prunePeriod, maxFrameBytes, maxGetWait, security, replication,
+                metricsPort, admin, maxConnections);
     }
 
     public boolean isExposedBeyondLoopback() {

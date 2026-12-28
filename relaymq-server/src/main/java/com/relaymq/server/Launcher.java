@@ -76,6 +76,9 @@ public final class Launcher {
         Duration prunePeriod = ServerConfig.DEFAULT_PRUNE_PERIOD;
         int brokerThreads = ServerConfig.defaultBrokerThreads();
         long bodyCacheBytes = BodyCache.DEFAULT_MAX_BYTES;
+        int maxQueueDepth = QueueManager.UNLIMITED_QUEUE_DEPTH;
+        int maxConnections = ConnectionLimit.UNLIMITED;
+        long minFreeDiskBytes = DEFAULT_MIN_FREE_DISK_BYTES;
         String role = null;
         String brokerId = null;
         String leaderAddress = null;
@@ -117,6 +120,12 @@ public final class Launcher {
                         Integer.parseInt(requireValue(args, ++i, flag));
                 case "--body-cache" -> bodyCacheBytes =
                         parseBodyCacheBytes(requireValue(args, ++i, flag));
+                case "--max-queue-depth" -> maxQueueDepth =
+                        parseLimit(flag, requireValue(args, ++i, flag));
+                case "--max-connections" -> maxConnections =
+                        parseLimit(flag, requireValue(args, ++i, flag));
+                case "--min-free-disk" -> minFreeDiskBytes =
+                        parseMinFreeDisk(requireValue(args, ++i, flag));
                 case "--role" -> role = requireValue(args, ++i, flag);
                 case "--broker-id" -> brokerId = requireValue(args, ++i, flag);
                 case "--leader" -> leaderAddress = requireValue(args, ++i, flag);
@@ -152,7 +161,7 @@ public final class Launcher {
         ServerConfig serverConfig = new ServerConfig(bindAddress, port, amqpPort, 1, 0, brokerThreads,
                 Duration.ofSeconds(5), prunePeriod, Protocol.MAX_FRAME_BYTES,
                 Duration.ofSeconds(30), security, replication, metricsPort,
-                buildAdmin(adminPort, adminAccess, adminTransport, security));
+                buildAdmin(adminPort, adminAccess, adminTransport, security), maxConnections);
 
         if (syncPolicy != SyncPolicy.ALWAYS) {
             System.err.println("WARNING: --sync " + syncPolicy
@@ -175,6 +184,12 @@ public final class Launcher {
             System.out.println("recovered " + report.transactionsInDoubt()
                     + " prepared transaction(s) still in doubt; they hold messages until resolved");
         }
+
+        // Before the listener starts, so there is no moment at which a client is served by a broker
+        // that has not yet been told its limits.
+        manager.limitQueueDepth(maxQueueDepth);
+        manager.requireFreeSpace(minFreeDiskBytes);
+        System.out.println(describeLimits(maxQueueDepth, maxConnections, minFreeDiskBytes));
 
         RelayMqServer server = RelayMqServer.start(manager, serverConfig);
         CountDownLatch stopped = new CountDownLatch(1);
@@ -541,6 +556,80 @@ public final class Launcher {
         return megabytes * 1024 * 1024;
     }
 
+    /**
+     * How much disk an unattended broker keeps free: 512 MiB.
+     *
+     * <p>On by default, unlike the other two limits, because it is the one whose absence cannot be
+     * recovered from. A queue with no depth limit or a broker with no connection limit degrades; a
+     * broker that has filled its disk can no longer record an acknowledgement, so nothing can drain
+     * it and it stays full. Eight log segments is room for a prune to restate what it must and for
+     * consumers to acknowledge a great deal of work, and it is small beside any disk a broker
+     * should be given.
+     */
+    static final long DEFAULT_MIN_FREE_DISK_BYTES = 512L * 1024 * 1024;
+
+    /**
+     * Reads a count for {@code --max-queue-depth} or {@code --max-connections}, or {@code off}.
+     *
+     * <p>{@code off} is spelled out and zero is refused, for the reason {@code --prune-period} does
+     * the same: zero is the natural thing to type for "none allowed", which is the opposite of what
+     * it would mean here, and a broker that accepts no connections because of a typing mistake
+     * looks exactly like a broker that is down.
+     */
+    static int parseLimit(String flag, String value) {
+        if (value.equalsIgnoreCase("off")) {
+            return 0;
+        }
+        int limit;
+        try {
+            limit = Integer.parseInt(value.strip());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(flag + " takes a whole number or 'off', not '"
+                    + value + "'");
+        }
+        if (limit < 1) {
+            throw new IllegalArgumentException(flag + " must be at least 1; write 'off' for no "
+                    + "limit, so that it reads as a decision");
+        }
+        return limit;
+    }
+
+    /** Reads {@code --min-free-disk}: megabytes to keep free, or {@code off}. */
+    static long parseMinFreeDisk(String value) {
+        if (value.equalsIgnoreCase("off")) {
+            return 0;
+        }
+        long megabytes;
+        try {
+            megabytes = Long.parseLong(value.strip());
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                    "--min-free-disk takes a number of megabytes or 'off', not '" + value + "'");
+        }
+        if (megabytes < 1) {
+            throw new IllegalArgumentException("--min-free-disk must be at least 1 megabyte; write "
+                    + "'off' to let the broker fill its disk, so that it reads as a decision");
+        }
+        if (megabytes > Long.MAX_VALUE / (1024 * 1024)) {
+            throw new IllegalArgumentException(
+                    "--min-free-disk is in megabytes; " + megabytes + " is more than any disk holds");
+        }
+        return megabytes * 1024 * 1024;
+    }
+
+    /** The limits a broker is starting with, as the one line an operator reads at start-up. */
+    static String describeLimits(int maxQueueDepth, int maxConnections, long minFreeDiskBytes) {
+        return "limits: "
+                + (maxQueueDepth == 0 ? "no queue depth limit"
+                        : maxQueueDepth + " message(s) a queue")
+                + ", "
+                + (maxConnections == 0 ? "no connection limit"
+                        : maxConnections + " client connection(s)")
+                + ", "
+                + (minFreeDiskBytes == 0 ? "no free disk floor"
+                        : (minFreeDiskBytes / (1024 * 1024)) + " MiB of disk kept free");
+    }
+
     static Duration parsePrunePeriod(String value) {
         if (value.equalsIgnoreCase("off")) {
             return Duration.ZERO;
@@ -567,6 +656,9 @@ public final class Launcher {
                   --data DIR      data directory (default: ./relaymq-data)
                   --port N        TCP port, 0 for any free port (default: 7999)
                   --amqp-port N   TCP port for AMQP 1.0, 0 for any free port, or 'off'
+                                  (default: 5672, the port IANA assigns to AMQP). A
+                                  separate listener, because the two protocols have
+                                  different first bytes and guessing is not a handshake.
                   --metrics-port N  serve Prometheus metrics on this port, 'on' for 9099, or 'off'
                                   (default off; the endpoint is unauthenticated)
                   --admin-port N  serve the admin API and console on this port, 'on' for 9900,
@@ -580,9 +672,6 @@ public final class Launcher {
                                   default: TLS when --tls-cert is set, PLAINTEXT otherwise.
                                   A password sent to a PLAINTEXT endpoint is refused, since
                                   Basic re-sends it on every request.
-                                  (default: 5672, the port IANA assigns to AMQP). A
-                                  separate listener, because the two protocols have
-                                  different first bytes and guessing is not a handshake.
                   --bind ADDRESS  interface to bind (default: 127.0.0.1)
                   --sync POLICY   ALWAYS | INTERVAL | NEVER (default: ALWAYS)
                   --prune-period MINUTES             how often to discard log records
@@ -599,6 +688,22 @@ public final class Launcher {
                                   avoided. It is not a correctness setting: 0 is slower
                                   and just as safe.
                   --help          this message
+
+                Limits. What the broker refuses to take on, so that one producer
+                or one full disk cannot take the rest of it down.
+
+                  --min-free-disk MB        accept no new message while less than
+                                  this is free on the data directory's volume, or
+                                  'off' (default: 512). Acknowledgements are still
+                                  accepted below it, because consuming is what frees
+                                  the space.
+                  --max-queue-depth N       the most messages one queue may hold,
+                                  ready and in flight together, or 'off' (default:
+                                  off). A put to a full queue is refused with
+                                  QUEUE_FULL; nothing already held is ever dropped.
+                  --max-connections N       the most clients connected at once,
+                                  both listeners together, or 'off' (default: off).
+                                  An administrator and a replica are let in past it.
 
                 Security. --users and --policy go together; neither alone is a
                 configuration that does anything useful.

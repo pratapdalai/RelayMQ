@@ -127,6 +127,11 @@ final class TestClient implements AutoCloseable {
             return false;
         } catch (EOFException e) {
             return true;
+        } catch (java.net.SocketTimeoutException e) {
+            // Nothing arrived and nothing closed: the server is still holding the connection open.
+            // This used to fall into the case below and count as closed, which made every "the
+            // broker hangs up" assertion pass, ten seconds late, against a broker that did not.
+            return false;
         } catch (IOException e) {
             // A reset counts as closed: the server hung up, however abruptly.
             return true;

@@ -310,6 +310,19 @@ public final class QueueManager implements AutoCloseable {
 
     private int maxUnsettledDeliveries = DEFAULT_MAX_UNSETTLED_DELIVERIES;
 
+    /** No limit on how deep a queue may get, which is how a queue manager starts. */
+    public static final int UNLIMITED_QUEUE_DEPTH = 0;
+
+    /** The most messages one queue may hold, or {@link #UNLIMITED_QUEUE_DEPTH}. */
+    private int maxQueueDepth = UNLIMITED_QUEUE_DEPTH;
+
+    /** The reserve of disk below which nothing new is accepted, or null for none. */
+    private FreeSpaceFloor freeSpace;
+
+    /** Puts refused because their queue was full, and writes refused for want of disk. */
+    private long refusedQueueFull;
+    private long refusedLowSpace;
+
     /** Keys claimed inside a transaction, which join {@link #unsettled} only if it commits. */
     private final Map<Long, Map<DeliveryKey, Unsettled>> unsettledInTransaction = new HashMap<>();
 
@@ -1357,6 +1370,15 @@ public final class QueueManager implements AutoCloseable {
                 }
             }
 
+            // After the resend check, not before it. A sender asking again about a delivery this
+            // broker already holds is owed the id it was given, however full the queue has become
+            // since: that message is already counted, and refusing the question would leave the
+            // sender unable to tell a stored message from a lost one.
+            refuseIfQueueFull(queue, options.txnId());
+            if (queue.config().persistent()) {
+                refuseIfShortOfSpace(body.length);
+            }
+
             long now = clock.millis();
             long expiry = options.timeToLive().isZero() || options.timeToLive().isNegative()
                     ? Message.NEVER_EXPIRES
@@ -1427,6 +1449,9 @@ public final class QueueManager implements AutoCloseable {
             bodies.offer(message.id(), message.bodyNoCopy());
             message = message.at(written).withoutBody();
             logged = queue;
+            // Counted against the queue's depth from here, although it is on none of the queue's
+            // collections until its record is forced; see MessageQueue#occupancy.
+            queue.expectArrival();
             logWritesInFlight++;
         }
         return new PendingPut(message.id(), sequence, message, logged, queueName,
@@ -1444,6 +1469,10 @@ public final class QueueManager implements AutoCloseable {
     private void completePut(PendingPut pending) {
         synchronized (lock) {
             try {
+                // Whichever branch runs. On the queue object the record was written for, which is
+                // the one that counted it in -- if that queue has since been deleted the count goes
+                // with it, and a queue redefined under the same name never saw it.
+                pending.logged().arrivalSettled();
                 if (queues.get(pending.queueName()) == pending.logged()) {
                     pending.logged().enqueue(pending.message());
                     if (pending.deliveryKey() != null) {
@@ -1482,9 +1511,74 @@ public final class QueueManager implements AutoCloseable {
      */
     private void abortPut(PendingPut pending) {
         synchronized (lock) {
-            unpin(pending.messageId());
-            finishLogWrite();
+            try {
+                // The queue stops holding room for a message that is not coming. Without this a
+                // disk that failed a hundred forces would leave the queue a hundred short of its
+                // limit for as long as the broker ran.
+                pending.logged().arrivalSettled();
+                unpin(pending.messageId());
+            } finally {
+                finishLogWrite();
+            }
         }
+    }
+
+    /**
+     * Refuses a put to a queue that is holding as much as a queue may.
+     *
+     * <p>Measured against {@link MessageQueue#occupancy()}, which counts what consumers are holding
+     * and what is still being forced as well as what is ready, plus what this transaction has
+     * already put there and not committed -- so one transaction cannot walk a queue past its limit
+     * a message at a time. What it does not count is what <em>other</em> open transactions are
+     * holding for the same queue: they are invisible to each other until they commit, and a commit
+     * is never refused, so two transactions that between them overfill a queue both succeed. A
+     * commit that failed for a reason the client could not have known when it put the messages
+     * would be the worse outcome.
+     *
+     * <p>Nothing that moves a message the broker already holds comes through here. A redelivery, a
+     * dead-lettering and a rollback all put a message on a queue without asking, because refusing
+     * one would be losing a message to protect a number.
+     */
+    private void refuseIfQueueFull(MessageQueue queue, long txnId) {
+        if (maxQueueDepth == UNLIMITED_QUEUE_DEPTH) {
+            return;
+        }
+        int holding = queue.occupancy();
+        if (txnId != LogRecord.AUTOCOMMIT) {
+            holding += transactions.require(txnId).pendingPutsTo(queue.name());
+        }
+        if (holding >= maxQueueDepth) {
+            refusedQueueFull++;
+            throw new ResourceLimitException(ResourceLimitException.Limit.QUEUE_DEPTH,
+                    "queue " + queue.name() + " is full: it holds " + holding + " message(s) and "
+                            + "this broker allows " + maxQueueDepth + " on a queue. A consumer has "
+                            + "to take some before it accepts more");
+        }
+    }
+
+    /**
+     * Refuses a write the disk is too full to take, and otherwise counts it as taken.
+     *
+     * <p>Called only for a write that will put a body in the log. A message for a non-persistent
+     * queue costs no disk, and refusing it for want of some would be refusing it for nothing.
+     */
+    private void refuseIfShortOfSpace(long bodyBytes) {
+        if (freeSpace == null) {
+            return;
+        }
+        long free = freeSpace.refuses(bodyBytes, clock.millis());
+        if (free != FreeSpaceFloor.UNKNOWN) {
+            refusedLowSpace++;
+            throw new ResourceLimitException(ResourceLimitException.Limit.FREE_SPACE,
+                    "this broker is short of disk: about " + mebibytes(free) + " MiB is free under "
+                            + dataDirectory + " and it accepts no new message below "
+                            + mebibytes(freeSpace.floorBytes()) + " MiB. Acknowledgements are still "
+                            + "accepted, so consuming is what frees it");
+        }
+    }
+
+    private static long mebibytes(long bytes) {
+        return bytes / (1024 * 1024);
     }
 
     /**
@@ -1951,6 +2045,19 @@ public final class QueueManager implements AutoCloseable {
                     matched.add(entry.subscription());
                 }
             }
+            // Only the disk is asked about, never a subscription's depth. A publication goes to
+            // every subscription or to none, so a depth limit here could only mean one of two bad
+            // things: one subscriber that has stopped reading silences the topic for all the
+            // others, or it is skipped and quietly stops being a durable subscription. The disk is
+            // what an undrained subscription actually spends, and the disk is what is guarded.
+            // Before anything is counted or numbered, so a refused publication leaves no trace.
+            for (Subscription subscription : matched) {
+                if (queues.get(subscription.queueName()).config().persistent()) {
+                    refuseIfShortOfSpace(body.length);
+                    break;
+                }
+            }
+
             publications++;
             if (matched.isEmpty()) {
                 publicationsDiscarded++;
@@ -2529,6 +2636,90 @@ public final class QueueManager implements AutoCloseable {
         }
         synchronized (lock) {
             maxUnsettledDeliveries = max;
+        }
+    }
+
+    /**
+     * Sets the most messages any one queue may hold, or {@link #UNLIMITED_QUEUE_DEPTH} for no limit.
+     * Configuration: call it before serving clients.
+     *
+     * <p>A queue with no limit is bounded by the disk if it is persistent and by the heap if it is
+     * not, and a producer that outruns its consumers finds that bound on behalf of every other
+     * queue in the broker. With a limit, the producer that is ahead is the one that is told so.
+     *
+     * <p>One number for every queue, and not recorded in the log: it is how this broker is being
+     * run, not something a queue was defined with, so it can be raised by restarting with another
+     * number and a replica is free to be run with a different one. A queue already deeper than a
+     * newly set limit keeps everything it has and takes nothing more until it has drained below
+     * it. Replay and replication never consult it -- a record in the log was accepted once and is
+     * not asked again.
+     */
+    public void limitQueueDepth(int max) {
+        if (max < 0) {
+            throw new IllegalArgumentException("the queue depth limit must not be negative, got "
+                    + max + "; " + UNLIMITED_QUEUE_DEPTH + " means no limit");
+        }
+        synchronized (lock) {
+            maxQueueDepth = max;
+        }
+    }
+
+    /**
+     * Stops this broker taking on new messages while less than {@code floorBytes} is free on the
+     * volume holding its data directory. Zero removes the floor. Configuration: call it before
+     * serving clients.
+     *
+     * <p>Only puts and publications that would write a body are refused. Acknowledgements,
+     * commits, rollbacks and everything else that finishes work already held go on being accepted,
+     * because those are what free space; see {@link FreeSpaceFloor} for why that needs a reserve.
+     */
+    public void requireFreeSpace(long floorBytes) {
+        requireFreeSpace(floorBytes, () -> {
+            try {
+                return Files.getFileStore(dataDirectory).getUsableSpace();
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            }
+        });
+    }
+
+    /**
+     * As {@link #requireFreeSpace(long)}, asking {@code usableBytes} how much is free.
+     *
+     * <p>For a store whose free space is not the file system's to report, and for tests, which
+     * cannot fill a disk and should not try.
+     */
+    public void requireFreeSpace(long floorBytes, java.util.function.LongSupplier usableBytes) {
+        if (floorBytes < 0) {
+            throw new IllegalArgumentException("the free space floor must not be negative, got "
+                    + floorBytes + "; zero means no floor");
+        }
+        synchronized (lock) {
+            freeSpace = floorBytes == 0 ? null : new FreeSpaceFloor(floorBytes, usableBytes);
+        }
+    }
+
+    /**
+     * The limits this broker is run with, and how often each has turned a message away.
+     *
+     * @param maxQueueDepth    the most messages one queue may hold, or
+     *                         {@link #UNLIMITED_QUEUE_DEPTH}
+     * @param freeSpaceFloor   bytes that must stay free for new messages to be accepted, or zero
+     * @param freeSpaceSeen    what the store last reported free, or -1 if there is no floor, it has
+     *                         not been asked yet, or it could not say
+     * @param refusedQueueFull puts refused because their queue was full
+     * @param refusedLowSpace  puts and publications refused because the disk was below the floor
+     */
+    public record LimitStats(int maxQueueDepth, long freeSpaceFloor, long freeSpaceSeen,
+                             long refusedQueueFull, long refusedLowSpace) {
+    }
+
+    public LimitStats limitStats() {
+        synchronized (lock) {
+            return new LimitStats(maxQueueDepth,
+                    freeSpace == null ? 0 : freeSpace.floorBytes(),
+                    freeSpace == null ? FreeSpaceFloor.UNKNOWN : freeSpace.lastSeenBytes(),
+                    refusedQueueFull, refusedLowSpace);
         }
     }
 

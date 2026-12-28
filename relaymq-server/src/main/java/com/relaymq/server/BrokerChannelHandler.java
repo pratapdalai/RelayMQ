@@ -75,7 +75,8 @@ public final class BrokerChannelHandler extends SimpleChannelInboundHandler<Fram
     private static void closeIfRefused(ChannelHandlerContext ctx, Response response) {
         if (response instanceof Response.Error error
                 && (error.errorCode() == ErrorCode.AUTHENTICATION_FAILED
-                        || error.errorCode() == ErrorCode.TLS_REQUIRED)) {
+                        || error.errorCode() == ErrorCode.TLS_REQUIRED
+                        || error.errorCode() == ErrorCode.TOO_MANY_CONNECTIONS)) {
             ctx.close();
         }
     }

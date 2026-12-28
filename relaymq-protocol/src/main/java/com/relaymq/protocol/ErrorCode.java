@@ -121,7 +121,40 @@ public enum ErrorCode {
      * usually a subscriber that unsubscribed and then carried on, or two subscribers that chose the
      * same name.
      */
-    SUBSCRIPTION_ERROR(18);
+    SUBSCRIPTION_ERROR(18),
+
+    /**
+     * The queue is holding as many messages as this broker allows on one queue.
+     *
+     * <p>Not a failure and not permanent: nothing is wrong with the message, the queue or the
+     * broker, and the same put will be accepted once a consumer has taken something. Its own code
+     * because that is a different instruction from every other refusal of a put -- wait and send it
+     * again, rather than fix it or give up -- and a client can only follow it if it can tell.
+     *
+     * <p>These three were added without a new protocol version, deliberately. No payload changed
+     * shape, and a client that predates them reads the code as {@link #INTERNAL_ERROR} with the
+     * broker's sentence attached: less exact than it could be, and wrong about nothing.
+     */
+    QUEUE_FULL(19),
+
+    /**
+     * The broker's disk is too close to full for it to take on a new message.
+     *
+     * <p>Distinct from {@link #STORAGE_FAILURE}, which means a write was tried and the disk did not
+     * take it. Here nothing was tried: the broker is keeping the space it has for acknowledgements,
+     * because those are what shrink it. Every producer on the broker is being told the same, so
+     * this is one to raise with whoever runs it rather than to work around.
+     */
+    STORAGE_LOW(20),
+
+    /**
+     * The broker has as many clients connected as it is configured to accept.
+     *
+     * <p>Answered to the handshake and then the connection is closed, like the other refused
+     * handshakes, so a client can tell being turned away from a network fault and does not retry
+     * the second as though it were the first.
+     */
+    TOO_MANY_CONNECTIONS(21);
 
     private final int wireValue;
 

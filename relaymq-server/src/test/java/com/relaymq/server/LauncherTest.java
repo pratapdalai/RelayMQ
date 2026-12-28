@@ -145,6 +145,95 @@ class LauncherTest {
                 AdminConfig.Transport.TLS, SecurityConfig.insecureDevelopment()).isEnabled());
     }
 
+    @Test
+    @DisplayName("--max-queue-depth and --max-connections take a count, or 'off'")
+    void aLimitIsACountOrOff() {
+        assertEquals(100_000, Launcher.parseLimit("--max-queue-depth", "100000"));
+        assertEquals(1, Launcher.parseLimit("--max-connections", "1"),
+                "one is a legal limit, if an unusual one");
+        assertEquals(0, Launcher.parseLimit("--max-connections", "off"));
+        assertEquals(0, Launcher.parseLimit("--max-queue-depth", "OFF"));
+        assertEquals(ConnectionLimit.UNLIMITED, Launcher.parseLimit("--max-connections", "off"),
+                "'off' must be the value the broker reads as no limit");
+        assertEquals(com.relaymq.core.QueueManager.UNLIMITED_QUEUE_DEPTH,
+                Launcher.parseLimit("--max-queue-depth", "off"));
+    }
+
+    @Test
+    @DisplayName("a limit of zero is refused rather than read as 'none allowed' or 'no limit'")
+    void aZeroLimitIsRefused() {
+        // Zero is what somebody types to mean either, and the two are opposites. A broker that
+        // accepted no connections because of it would look exactly like a broker that was down.
+        IllegalArgumentException zero = assertThrows(IllegalArgumentException.class,
+                () -> Launcher.parseLimit("--max-connections", "0"));
+        assertTrue(zero.getMessage().contains("--max-connections"), zero.getMessage());
+        assertTrue(zero.getMessage().contains("'off'"),
+                "the message must say how to ask for no limit: " + zero.getMessage());
+
+        assertThrows(IllegalArgumentException.class,
+                () -> Launcher.parseLimit("--max-queue-depth", "-5"));
+        IllegalArgumentException words = assertThrows(IllegalArgumentException.class,
+                () -> Launcher.parseLimit("--max-queue-depth", "10k"));
+        assertTrue(words.getMessage().contains("--max-queue-depth")
+                        && words.getMessage().contains("10k"),
+                "the message must name the flag and quote what was typed: " + words.getMessage());
+    }
+
+    @Test
+    @DisplayName("--min-free-disk is megabytes, 'off' removes the floor, and the default keeps one")
+    void minFreeDiskIsMegabytes() {
+        assertEquals(2_048L * 1024 * 1024, Launcher.parseMinFreeDisk("2048"));
+        assertEquals(5_000_000L * 1024 * 1024, Launcher.parseMinFreeDisk("5000000"),
+                "a floor of terabytes must not overflow an int on the way in");
+        assertEquals(0L, Launcher.parseMinFreeDisk("off"));
+        // On unless switched off. Every other limit protects one broker from one client; this one
+        // protects the data directory from the broker, and a log that cannot be appended to cannot
+        // record the acknowledgement that would have let it be pruned.
+        assertEquals(512L * 1024 * 1024, Launcher.DEFAULT_MIN_FREE_DISK_BYTES);
+
+        assertThrows(IllegalArgumentException.class, () -> Launcher.parseMinFreeDisk("0"));
+        assertThrows(IllegalArgumentException.class, () -> Launcher.parseMinFreeDisk("-1"));
+        IllegalArgumentException words = assertThrows(IllegalArgumentException.class,
+                () -> Launcher.parseMinFreeDisk("2GB"));
+        assertTrue(words.getMessage().contains("2GB") && words.getMessage().contains("megabytes"),
+                words.getMessage());
+        assertThrows(IllegalArgumentException.class,
+                () -> Launcher.parseMinFreeDisk(String.valueOf(Long.MAX_VALUE)),
+                "a figure that overflows when multiplied must be refused, not wrapped to a negative");
+    }
+
+    @Test
+    @DisplayName("the start-up line says what each limit is, and says so when there is none")
+    void theLimitsAreDescribedAtStartUp() {
+        String all = Launcher.describeLimits(50_000, 200, 512L * 1024 * 1024);
+        assertTrue(all.contains("50000 message(s) a queue"), all);
+        assertTrue(all.contains("200 client connection(s)"), all);
+        assertTrue(all.contains("512 MiB of disk kept free"), all);
+
+        // An absent limit is stated rather than left out. Somebody reading a log to find out why a
+        // disk filled should not have to infer a setting from a missing phrase.
+        String none = Launcher.describeLimits(0, 0, 0);
+        assertTrue(none.contains("no queue depth limit"), none);
+        assertTrue(none.contains("no connection limit"), none);
+        assertTrue(none.contains("no free disk floor"), none);
+    }
+
+    @Test
+    @DisplayName("a broker accepts any number of connections unless told otherwise")
+    void connectionsAreUnlimitedByDefault() {
+        assertEquals(ConnectionLimit.UNLIMITED, ServerConfig.localhost().maxConnections());
+        assertEquals(ConnectionLimit.UNLIMITED, ServerConfig.ephemeral().maxConnections());
+
+        ServerConfig limited = ServerConfig.ephemeral().withMaxConnections(40);
+        assertEquals(40, limited.maxConnections());
+        // The other with-ers rebuild the record, and one that forgot this component would silently
+        // switch the limit off for whoever configured it first.
+        assertEquals(40, limited.withMetricsPort(0).withSecurity(
+                SecurityConfig.insecureDevelopment()).maxConnections());
+        assertThrows(IllegalArgumentException.class,
+                () -> ServerConfig.ephemeral().withMaxConnections(-1));
+    }
+
     /**
      * A TLS configuration whose files exist and are never read.
      *

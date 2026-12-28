@@ -8,6 +8,7 @@ import com.relaymq.api.topic.TopicFilter;
 import com.relaymq.core.NotLeaderException;
 import com.relaymq.core.Membership;
 import com.relaymq.core.QueueManager;
+import com.relaymq.core.ResourceLimitException;
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.core.topic.Subscription;
@@ -59,13 +60,20 @@ public final class CommandHandler {
     private final SecurityConfig security;
     private final BrokerMetrics metrics;
     private final ReplicationService replication;
+    private final ConnectionLimit connections;
 
     public CommandHandler(QueueManager manager, SecurityConfig security, BrokerMetrics metrics,
-                          ReplicationService replication) {
+                          ReplicationService replication, ConnectionLimit connections) {
         this.manager = manager;
         this.security = java.util.Objects.requireNonNull(security, "security");
         this.metrics = java.util.Objects.requireNonNull(metrics, "metrics");
         this.replication = java.util.Objects.requireNonNull(replication, "replication");
+        this.connections = java.util.Objects.requireNonNull(connections, "connections");
+    }
+
+    public CommandHandler(QueueManager manager, SecurityConfig security, BrokerMetrics metrics,
+                          ReplicationService replication) {
+        this(manager, security, metrics, replication, ConnectionLimit.unlimited());
     }
 
     public CommandHandler(QueueManager manager, SecurityConfig security, BrokerMetrics metrics) {
@@ -235,6 +243,17 @@ public final class CommandHandler {
             // The queue manager uses this for an unknown queue and for an unknown transaction.
             return new Response.Error(classify(e), String.valueOf(e.getMessage()));
         }
+        if (failure instanceof ResourceLimitException e) {
+            // Before IllegalStateException, which it extends, and for NotLeaderException's reason:
+            // the general answer would be INVALID_ARGUMENT, which tells a producer its request was
+            // wrong. Nothing was wrong with it. The right response to a full queue is to send the
+            // same message again later, and a client can only do that if it is told which this is.
+            ErrorCode code = switch (e.limit()) {
+                case QUEUE_DEPTH -> ErrorCode.QUEUE_FULL;
+                case FREE_SPACE -> ErrorCode.STORAGE_LOW;
+            };
+            return new Response.Error(code, e.getMessage());
+        }
         if (failure instanceof IllegalStateException e) {
             String message = String.valueOf(e.getMessage());
             // The queue manager reports both "that name is taken" and "not while a transaction is
@@ -304,12 +323,44 @@ public final class CommandHandler {
             return new Response.Error(ErrorCode.AUTHENTICATION_FAILED, e.clientMessage());
         }
 
+        // After authentication, because who is asking decides the answer: an administrator and a
+        // replica are let in past the limit, and nobody is either until their credentials have
+        // checked out. A client that fails authentication is therefore never told how full the
+        // broker is, and never takes a place.
+        if (!connections.admit(isNeverLockedOut(security, principal))) {
+            Audit.refused(session.sessionId(), session.remoteAddress(),
+                    "connection limit of " + connections.max() + " reached");
+            return new Response.Error(ErrorCode.TOO_MANY_CONNECTIONS, connections.refusal());
+        }
+        session.holdConnectionSlot();
+
         session.markConnected(connect.clientId(), principal);
         Audit.authenticated(session.sessionId(), session.remoteAddress(), principal,
                 session.isEncrypted());
         LOG.info(() -> "session " + session.sessionId() + " connected as " + session.clientId()
                 + " (principal " + principal.name() + ")");
         return new Response.Connected(Protocol.VERSION, session.sessionId());
+    }
+
+    /**
+     * Whether a caller is one the connection limit must not turn away.
+     *
+     * <p>An administrator, because a broker full of clients is exactly when somebody needs to
+     * connect and look; and a replica, because refusing one stops the leader being able to
+     * acknowledge writes at all, which is a much worse failure than one connection too many.
+     *
+     * <p>Only where the policy can tell them apart. Under an unrestricted policy every caller is
+     * allowed everything, so every caller would qualify and the limit would limit nobody; there the
+     * limit applies to all alike. Shared with the AMQP listener, so that the two ports agree on who
+     * is let in.
+     */
+    public static boolean isNeverLockedOut(SecurityConfig security, Principal principal) {
+        if (security.policy().isUnrestricted()) {
+            return false;
+        }
+        return security.policy().isAllowed(principal, Permission.ADMIN, Protocol.BROKER_TARGET)
+                || security.policy().isAllowed(principal, Permission.REPLICATE,
+                        Protocol.BROKER_TARGET);
     }
 
     /**
@@ -1389,6 +1440,9 @@ public final class CommandHandler {
      * invisible for the length of a visibility timeout.
      */
     public void onDisconnect(Session session) {
+        if (session.giveUpConnectionSlot()) {
+            connections.release();
+        }
         for (long txnId : session.openTransactions()) {
             try {
                 manager.rollback(txnId);

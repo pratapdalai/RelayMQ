@@ -67,6 +67,9 @@ public final class Session {
     private final String remoteAddress;
 
     private boolean connected;
+
+    /** Whether this session was counted against the connection limit and has yet to be counted out. */
+    private boolean holdsConnectionSlot;
     private String clientId = "(unidentified)";
     private Principal principal;
 
@@ -113,6 +116,28 @@ public final class Session {
             this.connected = true;
             this.clientId = clientId == null || clientId.isBlank() ? "(unnamed)" : clientId;
             this.principal = principal;
+        }
+    }
+
+    /** Records that this session has been counted against the broker's connection limit. */
+    public void holdConnectionSlot() {
+        synchronized (lock) {
+            holdsConnectionSlot = true;
+        }
+    }
+
+    /**
+     * Gives up this session's place in the connection count, once.
+     *
+     * <p>Returns whether there was one to give up, so the caller decrements the count exactly as
+     * many times as it was incremented: a session made for a single administration request never
+     * held a place, and a disconnect reported twice must not free two.
+     */
+    public boolean giveUpConnectionSlot() {
+        synchronized (lock) {
+            boolean held = holdsConnectionSlot;
+            holdsConnectionSlot = false;
+            return held;
         }
     }
 

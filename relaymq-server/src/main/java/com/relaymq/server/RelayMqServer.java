@@ -126,6 +126,7 @@ public final class RelayMqServer implements AutoCloseable {
     private AdminEndpoint admin;
 
     private final BrokerMetrics brokerMetrics;
+    private final ConnectionLimit connections;
 
     private final long startedAtMillis = System.currentTimeMillis();
 
@@ -152,7 +153,11 @@ public final class RelayMqServer implements AutoCloseable {
                 return dispatcher == null ? 0 : dispatcher.parkedRequests();
             }
         };
-        this.commands = new CommandHandler(manager, config.security(), brokerMetrics, replication);
+        // One count for both listeners: what it protects is the process, which does not care which
+        // port a socket came in on.
+        this.connections = new ConnectionLimit(config.maxConnections());
+        this.commands = new CommandHandler(manager, config.security(), brokerMetrics, replication,
+                connections);
         this.acceptors = new MultiThreadIoEventLoopGroup(
                 config.acceptorThreads(), NioIoHandler.newFactory());
         this.ioThreads = new MultiThreadIoEventLoopGroup(
@@ -210,7 +215,8 @@ public final class RelayMqServer implements AutoCloseable {
             // asked for.
             if (config.isMetricsEnabled()) {
                 server.metrics = MetricsEndpoint.start(config.bindAddress(), config.metricsPort(),
-                        new PrometheusExporter(manager, server.replication, server.brokerMetrics));
+                        new PrometheusExporter(manager, server.replication, server.brokerMetrics,
+                                server.connections));
             }
             // Last of all, and for the same reason: the admin API answers questions about a broker,
             // so it should not be answering them before that broker has finished starting. It is
@@ -327,7 +333,7 @@ public final class RelayMqServer implements AutoCloseable {
                                                 // design allows to block. A connection's applies go
                                                 // to its own AMQP thread, so a call that waits for
                                                 // them must be made from anywhere but there.
-                                                brokerThreads));
+                                                brokerThreads, connections));
                     }
                 });
 
@@ -521,6 +527,17 @@ public final class RelayMqServer implements AutoCloseable {
     /** How many consumer requests are currently parked waiting for a message. */
     public int parkedRequests() {
         return dispatcher.parkedRequests();
+    }
+
+    /**
+     * How many clients are connected, on both listeners together.
+     *
+     * <p>Connected in the sense the connection limit counts: a session that has said who it is, not
+     * a socket that has been accepted. A place is given back when the broker notices the
+     * disconnection, which is shortly after the client's close returns and not during it.
+     */
+    public int connections() {
+        return connections.open();
     }
 
     /** How many replicas are currently parked on a fetch. */

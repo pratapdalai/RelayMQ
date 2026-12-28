@@ -2,7 +2,7 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 33** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 34** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
 administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
@@ -34,6 +34,11 @@ with no privileges of its own, so that a purge from a browser is the same purge 
 refused by the same policy and written to the same audit log. It takes part in **distributed
 transactions**: a branch it has answered "prepared" for stays held through a dropped connection, a
 restart and a promotion alike, until a transaction manager or an operator says which way it went.
+It has **limits**: a queue that will hold only so many messages, a floor of free disk below which it
+takes no new ones while still accepting the acknowledgements that free it, and a ceiling on
+connected clients that an administrator and a replica are let in past — each a refusal a client can
+tell from a fault and wait out, rather than a broker that is found to have had no limit by reaching
+one.
 It is not wire-compatible with IBM MQ and does not try to be.
 
 ## What it guarantees today
@@ -530,9 +535,9 @@ two. `Protocol.VERSION` carries the full history.
 
 | Command | Answer |
 |---|---|
-| `Connect(version, clientId, credentials)` | `Connected`, or `Error(UNSUPPORTED_VERSION / AUTHENTICATION_FAILED / TLS_REQUIRED)` |
+| `Connect(version, clientId, credentials)` | `Connected`, or `Error(UNSUPPORTED_VERSION / AUTHENTICATION_FAILED / TLS_REQUIRED / TOO_MANY_CONNECTIONS)` |
 | `DefineQueue` | `Ok`, or `Error(QUEUE_EXISTS)` |
-| `Put` | `PutAccepted(messageId)` |
+| `Put` | `PutAccepted(messageId)`, or `Error(QUEUE_FULL / STORAGE_LOW)` when a [limit](#limits) has been reached |
 | `Get(queue, waitMillis)` | `Delivered`, or `NoMessage` once the wait runs out |
 | `Ack` / `Nack` / `Release` | `Ok`, or `Error(LEASE_LAPSED)` |
 | `BeginTransaction` | `TransactionBegun(txnId)` |
@@ -697,6 +702,14 @@ top of those for JMS. Nothing is shaded, so the client can be taken without the 
                   Not a correctness setting: a persistent body is read
                   back from the log, and 0 is slower and just as safe
 
+  --min-free-disk MB        accept no new message while less than this is
+                  free on the data directory's volume, or 'off'
+                  (default: 512)
+  --max-queue-depth N       the most messages one queue may hold, ready
+                  and in flight together, or 'off' (default: off)
+  --max-connections N       the most clients connected at once, both
+                  listeners together, or 'off' (default: off)
+
   --broker-id ID  this broker's name, as replicas are counted by
   --peer ID@HOST:PORT       a member of the cluster, repeated once per
                   member including this one; the brokers then elect
@@ -812,6 +825,12 @@ A security refusal arrives as a `BrokerException` carrying `AUTHENTICATION_FAILE
 or `TLS_REQUIRED`. A reconnection re-authenticates: the credentials are sent again and checked again,
 rather than the old session being resumed on trust, which is why `ClientConfig` keeps them for the
 life of the client rather than for one handshake.
+
+A [limit](#limits) arrives as a `BrokerException` too, carrying `QUEUE_FULL`, `STORAGE_LOW` or
+`TOO_MANY_CONNECTIONS`, and `isResourceLimit()` asks about all three at once. It is the one refusal
+where sending the same request again later is the right thing to do — nothing was wrong with it —
+so it is the one worth a predicate. A client with a reconnection policy that is refused for
+`TOO_MANY_CONNECTIONS` backs off and tries again like any other failed attempt.
 
 ## Using JMS
 
@@ -2375,6 +2394,146 @@ thing, and the consumer holding one gets the same answer it already gets for a l
 on the queue about to vanish. Waiting for it to finish is a far better answer than inventing a rule
 for what a commit against a deleted queue should mean. The refusal says so, and says to try again.
 
+### Limits
+
+A broker with no limits has them anyway: the disk, the heap and the operating system's supply of
+file descriptors. The difference is who finds out and how. Reaching one of those takes the whole
+broker with it, every queue and every client, and the client that caused it is told the same thing
+as all the others, which is nothing. A configured limit is reached by the client responsible, who
+gets a refusal that says so.
+
+```bash
+relaymq --data ./relaymq-data --max-queue-depth 100000 --max-connections 500 --min-free-disk 2048
+```
+
+| Flag | Default | Refuses | With |
+|---|---|---|---|
+| `--min-free-disk MB` | 512 | a put or publication that would write a body while less than this is free | `STORAGE_LOW` |
+| `--max-queue-depth N` | off | a put to a queue already holding this many | `QUEUE_FULL` |
+| `--max-connections N` | off | a client connecting when this many already are | `TOO_MANY_CONNECTIONS` |
+
+`off` is spelled out and `0` is refused, for the reason `--prune-period` does the same: zero is what
+somebody types for "none allowed" and for "no limit", and a broker that accepts no connections
+because of it looks exactly like a broker that is down. The line a broker prints at start-up states
+all three, including the ones that are off.
+
+#### A refusal is an answer, on every protocol
+
+Each limit has an error code of its own, because the right response to all three is the same and
+is not the response to anything else: send the same request again later. A producer told
+`INVALID_ARGUMENT` would be right to give up; one told `STORAGE_FAILURE` would be right to worry
+about its last message. Neither is true here. Nothing was wrong with the request and nothing took
+effect.
+
+| Client | A full queue or a low disk | Too many connections |
+|---|---|---|
+| Native | `BrokerException`, `isResourceLimit()` | the same, from `connect` |
+| JMS provider | `jakarta.jms.ResourceAllocationException` | the same |
+| AMQP 1.0 | the delivery is `rejected` with `amqp:resource-limit-exceeded` | the connection is closed with it, after `open` |
+
+The connection a put was refused on stays up, and over AMQP so does the link, with its credit: the
+sender did nothing wrong. A broker that dropped a producer for meeting a limit would turn
+back-pressure into a reconnection storm. A client refused at the handshake *is* hung up on, since a
+socket left open would be the very thing the limit exists to bound.
+
+The three codes were added without a new protocol version. No payload changed shape, and an older
+client reads a code it does not know as `INTERNAL_ERROR`, which is a refusal and is what it would
+have been told before.
+
+#### Queue depth
+
+What is counted is everything the queue is answerable for, not what happens to be ready: messages
+ready, messages delivered and not yet settled, messages a prepared transaction is holding, and
+messages whose records are still being forced. The last matters more than it looks. Under group
+commit every producer waiting on the same flush has a message in exactly that state, on none of the
+queue's collections, and a limit that looked only at those would admit all of them at once.
+
+A transaction's own uncommitted puts count against it, so one transaction cannot walk a queue past
+the limit a message at a time, and the refusal comes at the put, where a producer can still do
+something about it. **A commit is never refused.** A commit that fails for want of room is a unit of
+work the application has no way to make smaller.
+
+Nothing the broker does on its own behalf is refused either: a redelivery, a dead-lettering, a
+rollback returning a message, replay, and a record arriving by replication all pass. Each is a
+message the broker already accepted, and the alternative to keeping it is losing it. For the same
+reason a queue already deeper than a newly set limit keeps everything it has and takes nothing more
+until it has drained.
+
+A **publication is not refused for depth**. It is one record for every subscription it matches, and
+refusing it because one of them is full would let the slowest reader of a topic decide what the
+others receive. A subscription nobody drains is therefore bounded by the disk floor and by nothing
+else; see [Known limits](#known-limits).
+
+The limit is one number for every queue, and it is not in the log. It is how this broker is being
+run rather than something a queue was defined with, so it changes by restarting with another number,
+and a replica may be run with a different one.
+
+#### Free disk
+
+On by default, unlike the other two, because it protects the one thing the broker cannot recover
+from by itself. A log that cannot be appended to cannot record an acknowledgement, and an
+acknowledgement is what lets the log be pruned: a broker that fills its disk completely has no way
+left to empty it.
+
+So the floor refuses only what adds a body — a put, or a publication with at least one durable
+subscription to receive it — and goes on accepting everything that finishes work already held.
+Acknowledgements, commits, rollbacks and the pruning that follows them are small records, and the
+space kept back is what they are written into. A non-persistent queue is not concerned: it writes
+nothing, so refusing it would protect nothing.
+
+Asking the file system how much is free is a system call, and a put is too hot a path for one each.
+The broker asks once a second and, in between, subtracts what it has accepted since from what it was
+last told. That errs towards refusing a little early, never late. If the store cannot be read at all
+the floor fails open with one warning in the log: a broker that stopped taking messages because a
+monitoring call failed would be an outage caused by its own safety check.
+
+The floor is a size, not a fraction, and is measured on the volume holding the data directory.
+Anything else that writes to that volume spends the same reserve.
+
+#### Connections
+
+Counted when a client says who it is — a native session that has answered `Connect`, an AMQP
+connection that has sent `open` — and counted once across both listeners, because what the limit
+protects is the process and it does not care which port a socket came in on. The administration API
+is another port, holds no connection open, and is not counted, so the console still works on a
+broker that is turning clients away.
+
+**An administrator and a replica are let in past it**: any caller with `ADMIN` or `REPLICATE` on
+[`$broker`](#broker-wide-permissions). A limit that can lock out the person who would raise it, or
+the replica that makes the broker's writes safe, is one nobody dares set low enough to be useful.
+They are still counted, so `relaymq_connections` is how many connections there are; they are simply
+never the one refused. Rights over some queues are not enough — an application team is routinely
+given `ADMIN` on queues of its own, and that must not be a way round the limit.
+
+The check comes after authentication, which decides two things. A caller with a wrong password is
+told the password is wrong and never learns how busy the broker is; and nobody holds a place without
+credentials.
+
+Without `--policy` every caller is allowed everything, so every caller would qualify as an
+administrator and the limit would admit all of them. There it applies to everybody alike —
+**replicas included**, so a cluster run without a policy should not be given a connection limit its
+replicas could meet.
+
+#### What an operator sees
+
+| Family | Type | What it answers |
+|--------|------|-----------------|
+| `relaymq_puts_refused_total{reason}` | counter | messages refused, `queue_full` or `disk_low` |
+| `relaymq_connections_refused_total` | counter | clients turned away at the handshake |
+| `relaymq_connections` | gauge | clients connected now, both listeners together |
+| `relaymq_max_connections`, `relaymq_max_queue_depth`, `relaymq_min_free_disk_bytes` | gauge | the limits in force; `0` where there is none |
+
+The counters are the point. A limit never reached is a line in a start-up banner; one being reached
+is a producer being told no, and `rate(relaymq_puts_refused_total[5m])` is how its operator finds
+out before its owner does. The limits go out beside them so that an alert can be written as a
+fraction — `relaymq_queue_depth / relaymq_max_queue_depth` — rather than against a number copied from
+a command line.
+
+There is no gauge for free disk, deliberately. The broker looks when a message arrives and not
+otherwise, so on a quiet broker the figure would be as old as the last put, and a stale gauge that
+looks live is worse than none. The machine's own exporter is the place to read it. Each refused
+connection is also written to the [audit log](#the-audit-log).
+
 ### Metrics
 
 ```bash
@@ -2428,6 +2587,9 @@ make a counter survive a restart, because a counter that survived one would hide
 | `relaymq_publication_copies_total` | counter | copies those publications produced; divided by the line above it is the average fan-out, and a figure that climbs is a subscription set growing |
 | `relaymq_publications_discarded_total` | counter | publications no subscription matched, and which therefore wrote nothing; a rate near the publication rate means somebody is publishing into a topic nobody reads |
 | `relaymq_selector_scanned_messages_total` | counter | ready messages a selector was evaluated against; far above the delivery count means consumers want what the queues have not got |
+| `relaymq_puts_refused_total{reason}` | counter | messages refused because a [limit](#limits) was reached, `queue_full` or `disk_low`; a rate here is a producer being told no |
+| `relaymq_connections`, `relaymq_connections_refused_total` | gauge, counter | clients connected on both listeners, and clients turned away at the limit |
+| `relaymq_max_queue_depth`, `relaymq_max_connections`, `relaymq_min_free_disk_bytes` | gauge | the limits in force, `0` where there is none |
 | `relaymq_log_segments`, `relaymq_log_bytes` | gauge | what pruning is bounding |
 | `relaymq_log_next_sequence`, `relaymq_log_oldest_sequence` | gauge | the ends of the log; the oldest is above zero once pruned |
 | `relaymq_log_live_messages` | gauge | put records recovery would still have to read |
@@ -3498,7 +3660,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,340 tests
+mvn test        # 1,419 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -3534,7 +3696,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,340 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,419 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -3875,6 +4037,28 @@ transactions, the shutdown, the step-down, and the end of recovery where an open
 buffered records are thrown away. Six paths that all meant "nobody is waiting for this, let it go",
 and every one of them had to learn the exception.
 
+Milestone 34 is the first that adds no capability at all. It is three refusals — a full queue, a
+disk below its floor, one connection too many — and it exists because the audit that asked what
+stood between this and something a customer could run found that every bound in the broker was one
+the operating system would enforce. The design question in each case was not where to put the check
+but what must never meet it: a commit, an acknowledgement, a redelivery, a replica's fetch, an
+administrator's login. A limit that can refuse the thing that would relieve it is a way of making an
+overload permanent, and most of the code and nearly all of the tests are about those exemptions
+rather than about the refusals.
+
+Thirty-four mutations, and three of them are worth more than the thirty-one that were simply caught.
+One survived: nothing checked that a message held by a *prepared* transaction still occupies its
+place, which is the case where a place can be held for as long as a transaction manager stays down.
+One was caught by the wrong test: the broker was changed to leave a refused client's socket open,
+and the test asserting that it hangs up went on passing, ten seconds late, because the shared test
+client read a timeout as a closed connection — and had been doing so for every assertion of that
+kind in the suite, the authentication tests among them. And one did not fail but hung the suite
+for ten minutes: the off-by-one in the depth comparison let a second put past a gate the test was
+holding shut, the assertion failed with that put's apply stranded, and a broker with a record
+written and unapplied cannot close. The test now judges after the gate is open. The same run showed
+the AMQP listener counting a connection a moment after telling its client the connection was open,
+so that a count read at once could be one short; it now counts first.
+
 ### Known limits
 
 - One lock serialises every operation except the `fsync`, which happens with it released; see
@@ -4211,6 +4395,35 @@ Security, specifically:
   Defining takes more arguments than the other routes — a depth limit, a dead-letter queue, a lease
   duration — and how they should arrive is not settled; `501` says so rather than inventing an
   encoding that would then be the interface. Use the CLI.
+- **The queue depth limit is one number for the whole broker.** There is no per-queue limit, so a
+  broker carrying one queue that should hold ten messages and one that should hold ten million has to
+  be given the larger. A per-queue limit belongs in the queue's definition, which makes it a log
+  record and a wire field, and that is a format change worth making once, with whatever else a queue
+  definition turns out to need.
+- **The depth limit counts messages, not bytes.** A queue allowed a thousand messages may hold a
+  thousand of sixteen megabytes each. On a persistent queue the disk floor is what catches that; on a
+  non-persistent one nothing does, and the heap is the limit it finds.
+- **Transactions can together take a queue past its limit.** A put inside a transaction is checked
+  against what the queue holds and what that transaction has already put, not against what other open
+  transactions intend, and a commit is never refused. Several transactions filling the same queue at
+  once can therefore each be within the limit and jointly over it, by at most what they had open.
+  The limit bounds growth; it is not an exact capacity.
+- **A subscription nobody drains is bounded only by the disk floor.** A publication is not refused
+  for depth — see [Queue depth](#queue-depth) for why — so an abandoned durable subscription grows
+  until the broker stops accepting new messages from everybody. `relaymq_queue_depth` on a
+  `RelayMQ.SUB.*` queue is the thing to alert on, and `unsubscribe` is the remedy.
+- **The disk floor is a reserve, not an account.** Between its once-a-second readings the broker
+  subtracts the bodies it has accepted and nothing else — not a record's headers or properties, and
+  not anything another process writes to the same volume. It refuses close to the floor rather than
+  exactly at it, which is why the floor should be generous. A replica applies what its leader sends
+  without consulting its own floor, so a follower on a smaller disk than its leader can still fill it.
+- **The connection limit counts clients, not sockets.** A connection is counted when it says who it
+  is. One that connects and says nothing holds a file descriptor and no place, so the limit bounds
+  careless applications and is not a defence against somebody opening sockets on purpose; that
+  belongs to a firewall or a proxy in front of the broker.
+- **The limits are not in `relaymq-admin info`.** They are printed when the broker starts and
+  exported as metrics. Putting them in `BrokerInfo` changes a payload's shape and so the protocol
+  version, which was not worth spending on three numbers an operator set themselves.
 - **Not independently reviewed.** There is no formal threat model and no third-party assessment. The
   reasoning behind each decision is written down above and in the code so that it can be argued with,
   which is not the same as it having been checked.

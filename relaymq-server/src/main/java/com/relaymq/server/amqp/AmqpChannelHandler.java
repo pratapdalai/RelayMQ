@@ -56,6 +56,7 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
     private final boolean encrypted;
     private final AmqpLinkRegistry suspendedLinks;
     private final Executor blocking;
+    private final com.relaymq.server.ConnectionLimit connections;
 
     private AmqpConnection connection;
     private QueueManager.ActivityListener activityListener;
@@ -76,6 +77,19 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
     public AmqpChannelHandler(QueueManager manager, SecurityConfig security,
                               AmqpFrameDecoder decoder, boolean encrypted,
                               AmqpLinkRegistry suspendedLinks, Executor blocking) {
+        this(manager, security, decoder, encrypted, suspendedLinks, blocking,
+                com.relaymq.server.ConnectionLimit.unlimited());
+    }
+
+    /**
+     * @param connections the broker-wide count of connected clients, shared with the native
+     *                    listener so that one ceiling covers both ports
+     */
+    public AmqpChannelHandler(QueueManager manager, SecurityConfig security,
+                              AmqpFrameDecoder decoder, boolean encrypted,
+                              AmqpLinkRegistry suspendedLinks, Executor blocking,
+                              com.relaymq.server.ConnectionLimit connections) {
+        this.connections = Objects.requireNonNull(connections, "connections");
         this.manager = manager;
         this.security = security;
         this.decoder = decoder;
@@ -91,6 +105,7 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
         connection = new AmqpConnection(manager, security, new NettyOutput(ctx, decoder), encrypted,
                 String.valueOf(ctx.channel().remoteAddress()), suspendedLinks, ctx.executor(),
                 blocking);
+        connection.limitConnections(connections);
 
         activityListener = queue -> {
             // On the putting thread, with the queue manager's lock held. Hand it over and return.
