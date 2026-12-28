@@ -1,0 +1,177 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+RelayMQ is a durable, transactional message broker in Java 21: a write-ahead-logged core, a native
+binary protocol and an AMQP 1.0 listener over Netty, a Java client, a Jakarta Messaging 3.1
+provider, single-leader replication with consensus-based failover, and an HTTP admin API and
+console. Nothing is released, so formats may still change — deliberately, with a version bump.
+
+## Toolchain and commands
+
+JDK 21 and Maven 3.9+. `mvn` and `java` are **not** on `PATH` in a tool shell here. In Git Bash,
+source the untracked, machine-specific helper first, in the same command:
+
+```bash
+. ./env.sh && mvn test                 # all 1,340 tests, about 5 minutes; most of it is relaymq-server
+. ./env.sh && mvn -pl relaymq-core test    # one module that has no upstream changes to pick up
+
+# One class, or one method, in a module that depends on others. -am builds the upstream modules
+# from source; without it they come from ~/.m2 and may be stale.
+mvn -pl relaymq-server -am test -Dtest=SessionTest -Dsurefire.failIfNoSpecifiedTests=false
+mvn -pl relaymq-server -am test -Dtest='SessionTest#methodName' -Dsurefire.failIfNoSpecifiedTests=false
+```
+
+- Several classes are separated by **commas**: `-Dtest=A,B`. A `+` matches nothing, and with
+  `failIfNoSpecifiedTests=false` that is a green build which ran no tests.
+- An exit status of 0 does not mean tests ran. Look for `Tests run:` in the output, and use
+  `clean test` when a result has to be trusted (`-o test` on its own can print "Nothing to compile"
+  and run the previous build).
+- `-Dtest` applies to every module `-am` pulls in, so a matching class upstream runs too.
+- There is no linter, formatter or CI configuration.
+
+### Running things
+
+The modules build plain jars; nothing is shaded. Build a classpath once, then run a `main` class.
+The separator is `;` on Windows and `:` elsewhere.
+
+```bash
+mvn -q install -DskipTests       # sibling modules on the classpath below come from ~/.m2
+mvn -q -pl relaymq-server dependency:build-classpath -Dmdep.outputFile=cp.txt   # cp*.txt is ignored
+java -cp "relaymq-server/target/classes;$(cat cp.txt)" com.relaymq.server.Launcher \
+     --data ./relaymq-data --port 7999 --amqp-port off
+```
+
+- `com.relaymq.server.Launcher` — the broker. `--help` lists every flag. It refuses to bind beyond
+  loopback without `--users` and `--policy`.
+- `com.relaymq.client.admin.AdminCli` — the administration CLI (`relaymq-client`).
+- `com.relaymq.server.security.PasswordTool` — writes a user-file line.
+- Benchmarks are `main` classes in the *test* trees (`...server.bench.Throughput`,
+  `...server.bench.AmqpThroughput`, `...client.bench.WireThroughput`), so `mvn test` compiles them
+  and never runs them.
+
+## The README is the design record
+
+`README.md` is over 4,000 lines: the reasoning behind every subsystem, each bug found and what
+finding it changed, and the measurements. Do not read it whole. `grep -n '^#' README.md` and read
+the section for the area being changed, before changing it — much of the code is the way it is
+because of a failure written up there.
+
+Every milestone commit updates it: the section for the feature, the test count (under *Building* and
+again under *Tests*), the milestone number in the introduction, the protocol version where that moved, and
+*Roadmap* / *Known limits*. Its *Design* diagram and "six modules" predate `relaymq-api`.
+
+## Architecture
+
+Seven Maven modules. Dependencies run one way:
+
+```
+relaymq-api        value types every layer shares: PropertyValue, the selector parser and
+                   evaluator, topic filters, Xid, a small JSON writer. No dependencies.
+relaymq-core       api.        WriteAheadLog, MessageQueue, TransactionManager, QueueManager,
+                               and the consensus state that has to be durable. No network.
+relaymq-protocol   api, netty-buffer.   Native wire format: Command / Response / FrameCodec.
+relaymq-amqp       netty-buffer only.   AMQP 1.0 types, framing, performatives, message sections.
+relaymq-server     core, protocol, amqp.   Listeners, sessions, security, replication, admin, metrics.
+relaymq-client     api, protocol.       RelayMqClient, ClientTransaction, AdminCli.
+relaymq-jms        api, client.         Jakarta Messaging mapped onto the client.
+```
+
+The two protocol modules are codecs and nothing else; neither knows the broker exists. The only
+runtime dependencies in the whole build are Netty and the Jakarta JMS API.
+
+### The core, and the invariant everything rests on
+
+`QueueManager` (`relaymq-core`) is the entire durable state machine, behind **one lock**.
+**Everything durable is written and forced before it is visible**: memory is never ahead of disk.
+A durable write is three steps:
+
+1. **Log** the record, holding the lock.
+2. **Force** it, holding nothing. One `fsync` covers every record written meanwhile (group commit).
+3. **Apply** it to the queue, holding the lock again.
+
+What follows from that, and has to be preserved by any change to the write path:
+
+- **An apply does exactly what replay does for the same record.** Recovery is a pure function of
+  the log; live state and recovered state must agree. A new `LogRecord` needs both halves.
+- **Records apply out of log order.** That is safe for messages because delivery order is
+  `(priority, enqueueTime, id)`. Operations that clear state wholesale — purge, delete, close —
+  first wait for every logged record to be applied.
+- **Leases are not logged.** A message in flight at a crash returns to the ready set.
+- **A persistent body lives in the log, not the heap.** A queue entry carries a `Location`;
+  `BodyCache` is an accelerator and correctness never depends on it.
+- A torn final frame is truncated on recovery; corruption with valid records after it stops the
+  broker.
+
+### Threads: nothing in the broker waits by blocking
+
+`RelayMqServer` runs acceptors, I/O threads, a broker pool, a separate AMQP pool, and two apply
+threads. Each connection is pinned to one broker (or AMQP) thread for its lifetime, so a request
+that blocks stalls every other connection on that thread.
+
+- Every wait is a registered continuation: a long-polling `Get`, a replica's parked fetch, and the
+  force behind a put, ack, nack, commit or rollback. `CommandDispatcher` owns that asynchrony so
+  that `CommandHandler` stays a plain command-in, response-out function, testable without a socket.
+- Applies run on their own pool, never the broker pool: purge, delete and close block a broker
+  thread waiting for applies, so an apply queued behind one would deadlock. An AMQP connection runs
+  its applies inline, which is only safe because the AMQP pool is separate.
+- These bugs show up as hangs with no stack trace, and `@Timeout` cannot break them, because the
+  log's waits swallow interrupts on purpose. `AppliesAreNotStarvedTest` and
+  `ReplicationIntegrationTest` (a leader with a single broker thread) are the regressions.
+
+### One gate
+
+Both listeners, the HTTP admin API and the replication link reach the queue manager through the
+same `Authenticator` + `AccessPolicy` check, and native commands, admin routes and the console all
+go through `CommandHandler`. An admin route builds the same `Command` the wire protocol would and
+hands it over; it does not call `QueueManager`. A new administrative action is a `Command`, never a
+second path — a path that bypassed the dispatcher has already been a security bug here.
+
+Policy is allow-only, with no deny rules and no ordering. Broker-wide rights are granted against
+the reserved target `$broker`. Authorization is checked before a queue is looked up, and refusals
+are worded so they cannot be used to probe for queues, transactions or other consumers' leases.
+
+### Things built on top of queues
+
+- **A topic subscription is a queue** (`RelayMQ.SUB.*`), so it inherits every queue guarantee. A
+  publication is one log record whatever its fan-out, and selectors are applied at fan-out.
+- **Selectors** are parsed and evaluated in `relaymq-api`, by the broker, against typed properties.
+- **AMQP** (`server.amqp.AmqpConnection`) maps sessions, links, credit, outcomes and coordinator
+  transactions onto the same core operations; `AmqpMessageMapping` projects messages both ways.
+- **Replication** ships the log itself: a follower fetches records and its log is byte-identical to
+  the leader's. `ConsensusNode` (server) elects by epoch over durable `ConsensusState` (core);
+  membership changes by joint consensus; a replica behind a pruned log is reseeded.
+- **Two-phase commit**: a prepared transaction survives disconnects, restarts and promotions, and
+  only a commit or rollback naming its `Xid` ends it.
+
+### Formats are contracts
+
+- `Protocol.VERSION` is bumped whenever any payload changes shape, not only when a command is
+  added. Its javadoc carries the history; add to it.
+- `RecordCodec` discriminators and `PropertyType` codes are the on-disk format and are never
+  renumbered. `LogSegment.FORMAT_VERSION` and the segment magic gate old data directories.
+- `Command`, `Response`, `LogRecord` and `PropertyValue` are sealed interfaces of records, so adding
+  a case surfaces every switch that has to handle it.
+
+## Tests
+
+- Every suite above `relaymq-core` runs a **real broker on a real socket** in a `@TempDir`, not a
+  stub (`BrokerTestBase`, `JmsTestBase`, the server tests' `TestClient`). The server's test-jar
+  shares `TestCertificates` with the client and JMS modules; certificates are generated per run and
+  none is committed.
+- Time is injected (`MutableClock`, `TestClock`); drive expiry with the clock rather than sleeping.
+- Interoperability is tested against Apache Qpid JMS, a client this project did not write.
+- The whole suite runs in **one JVM**, and the cluster tests measure wall-clock election timeouts.
+  A fixture that starts a broker per test can make `ClusterElectionTest` or `ClusterMembershipTest`
+  fail without touching them. Share a broker between tests that only read, and treat a timeout in
+  an untouched cluster test as a load problem to investigate, not as known flakiness.
+- Each milestone is mutation-tested, with a loop that is not kept in the repository: change one line, `clean test` the suites that
+  should care, confirm `Tests run:` appears, restore the line. A test that reaches the right answer
+  without reaching the changed line is the usual gap.
+
+## Commits
+
+The subject says what the broker now does, or stops doing, for whoever uses it — "Stop a follower
+believing in a leader it cannot reach" — not which classes changed. The body is prose: the
+reasoning, what was tried and failed, what testing turned up, and the test and mutation counts for
+a milestone. Lines wrap at about 72 characters.
