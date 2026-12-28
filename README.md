@@ -3674,6 +3674,26 @@ than trusted to whoever checked the tree out.
 the toolchain already. `env.sh` does the same for a shell started before that was configured; it is
 machine-specific and untracked.
 
+### Continuous integration
+
+Every push to `master` and every pull request is built by `.github/workflows/ci.yml`, on Linux and
+on Windows: `mvn clean verify`, and then `.github/scripts/smoke-test.sh` against both archives.
+
+The second step is not a repeat of the first. The tests run the broker's classes; the smoke test
+unpacks the archive a customer is handed and starts it with its own scripts, puts three messages,
+kills the process without warning, and expects the two nobody acknowledged to be there, in order,
+when it comes back. A start script that cannot find its jars, a script that is not executable, a
+line ending that is wrong for the platform, and a packaged broker that does not know its own version
+are all invisible to `mvn test`, and each one has happened here. It runs anywhere `bash` does:
+
+```bash
+.github/scripts/smoke-test.sh relaymq-dist/target/relaymq-*.tar.gz
+```
+
+Two platforms because the project is written on one and mostly run on the other. There is no retry
+and no quarantine list: a suite that fails on a loaded runner is a
+[load problem to be understood](#a-new-suites-fixtures-can-break-a-suite-it-never-touches).
+
 ### Benchmarks
 
 Three, all `main` classes in test trees so that `mvn test` compiles them and does not run them. They

@@ -28,7 +28,10 @@ mvn -pl relaymq-server -am test -Dtest='SessionTest#methodName' -Dsurefire.failI
   `clean test` when a result has to be trusted (`-o test` on its own can print "Nothing to compile"
   and run the previous build).
 - `-Dtest` applies to every module `-am` pulls in, so a matching class upstream runs too.
-- There is no linter, formatter or CI configuration.
+- There is no linter or formatter. CI is `.github/workflows/ci.yml`: `mvn clean verify` on Linux and
+  Windows, then `.github/scripts/smoke-test.sh <archive>`, which unpacks a built distribution and
+  runs it through a hard kill and a restart. Run that script locally after touching `relaymq-dist`,
+  the launcher or the CLI; `mvn test` cannot see a broken start script.
 
 ### Running things
 
