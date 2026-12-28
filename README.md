@@ -3694,6 +3694,41 @@ Two platforms because the project is written on one and mostly run on the other.
 and no quarantine list: a suite that fails on a loaded runner is a
 [load problem to be understood](#a-new-suites-fixtures-can-break-a-suite-it-never-touches).
 
+#### What the first runs on Linux found
+
+Nothing in the broker, and three things in the build, which is the argument for having run it.
+
+The packaged broker started and recovered on Linux at the first attempt. The smoke test did not
+pass on Windows: the runners' `bash` has no `unzip`, and the script had only ever been run on a
+machine that has one. It falls back to the JDK's `jar` now.
+
+Then the release commit — nine version numbers and nothing else — failed on Linux after the same
+tests had passed there three times. The build was run eight times side by side to find out why, and
+two of the eight failed, in two different suites:
+
+- **Four tests assumed a slow disk.** Each wrote a few hundred records from one thread and required
+  fewer forces than records, as evidence of group commit. Where a force takes a millisecond that
+  holds easily. Where it returns faster than one pass of the loop, every record finds the committer
+  idle and gets a force to itself — 200 for 200, with nothing wrong. `HeldCommitter` now parks the
+  committer inside its own callback after the first force, so the rest are waiting together because
+  they were made to, and the assertion is exact on any disk: two forces. One of the four had been
+  asserting nothing at all; it read the count after the first force and required it to be under
+  five hundred.
+- **`aPreVoteIsRefusedWhileALeaderIsAlive` gave a follower two seconds to find its leader.** A
+  broker that has just lost an election can legitimately take two election timeouts to start
+  following the winner, and on a loaded runner that came to 2.9 seconds. The test now waits ten
+  election timeouts, which still fails for a broker that never finds its leader.
+
+Neither was visible on the machine the suite was written on, and neither could be read from the
+failed run: a job's log needs a sign-in. So a failed build now puts each failing test, Maven's own
+errors when no test failed, or the class that was started and never finished, on the run's summary
+page (`.github/scripts/report-failures.sh`).
+
+The multi-threaded group-commit tests — `GroupCommitTest`, `PutConcurrencyTest`,
+`ConsumeConcurrencyTest` and the AMQP continuation suite — still assert "fewer forces than writes"
+with real threads against a real disk. Sixteen producers make that far safer than one, and none of
+them has failed, but it is the same assumption and a fast enough disk would break it.
+
 ### Releasing
 
 A release is a tag. Pushing `v0.1.0` runs `.github/workflows/release.yml`, which builds that commit,
@@ -3713,8 +3748,8 @@ git push origin master v0.2.0
 mvn versions:set -DnewVersion=0.3.0-SNAPSHOT -DgenerateBackupPoms=false    # and commit that too
 ```
 
-`master` always carries a `-SNAPSHOT` version except at the one commit a tag points to, so a broker
-built from a development tree can never report itself as a release.
+`master` carries a `-SNAPSHOT` version except while a release is being cut, so a broker built from a
+development tree does not report itself as a release.
 
 Until 1.0.0 a minor version may change the log format or the wire protocol, and the changelog entry
 says when one does. Both are versioned — `LogSegment.FORMAT_VERSION`, `Protocol.VERSION` — so what a

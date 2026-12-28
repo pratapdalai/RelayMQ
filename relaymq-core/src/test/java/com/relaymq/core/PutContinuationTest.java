@@ -153,23 +153,29 @@ class PutContinuationTest {
         try (QueueManager manager = open()) {
             manager.defineQueue(QueueConfig.persistent(ORDERS));
             Gate gate = new Gate();
+            HeldCommitter committer = new HeldCommitter(gate);
             int messages = 1_000;
             long forcesBefore = manager.forceCount();
             List<CompletableFuture<Long>> accepted = new ArrayList<>(messages);
+            // The first put goes alone and the committer is held on it, so the backlog behind it is
+            // a backlog on any disk. Left to chance, a disk faster than this loop gives every put a
+            // force of its own and there is nothing wrong with that -- or with the broker.
             for (int i = 0; i < messages; i++) {
                 accepted.add(manager.putAsync(ORDERS, bytes("m" + i),
-                        QueueManager.PutOptions.defaults(), gate));
+                        QueueManager.PutOptions.defaults(), committer));
+                if (i == 0) {
+                    committer.awaitHeld();
+                }
             }
+            committer.release();
             gate.runExactly(messages);
             for (CompletableFuture<Long> future : accepted) {
                 future.get(5, TimeUnit.SECONDS);
             }
 
-            long forces = manager.forceCount() - forcesBefore;
-            assertTrue(forces > 0, "something must have reached the disk");
-            assertTrue(forces < messages,
-                    "a thousand puts that cost a thousand forces would be no group commit at all, "
-                            + "but this run used " + forces);
+            assertEquals(2, manager.forceCount() - forcesBefore,
+                    "one force for the put that went alone and one for the " + (messages - 1)
+                            + " waiting behind it; a force each would be no group commit at all");
         }
     }
 

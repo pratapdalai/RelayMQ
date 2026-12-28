@@ -206,21 +206,28 @@ class NackContinuationTest {
                 ids.add(inFlight(manager, "work-" + i));
             }
             Gate gate = new Gate();
+            HeldCommitter committer = new HeldCommitter(gate);
             long forcesBefore = manager.forceCount();
 
+            // The committer is held on the first, so the other four hundred and ninety-nine are
+            // waiting together on any disk. This used to read the count as soon as one apply had
+            // arrived and require it to be under five hundred, which it always was: by then one
+            // force had happened, and the assertion could not have failed if every return that
+            // followed had taken a force of its own.
             List<CompletableFuture<Void>> waits = new ArrayList<>();
             for (long id : ids) {
-                waits.add(manager.negativeAcknowledgeAsync(ORDERS, id, gate).durable());
+                waits.add(manager.negativeAcknowledgeAsync(ORDERS, id, committer).durable());
+                if (waits.size() == 1) {
+                    committer.awaitHeld();
+                }
             }
+            committer.release();
 
             // One thread issued five hundred returns and is still here. Blocking would have cost it
             // five hundred forces, one at a time.
-            gate.awaitQueued(1);
-            long forces = manager.forceCount() - forcesBefore;
-            assertTrue(forces < 500,
-                    "five hundred returns must not cost five hundred forces; this run used " + forces);
-
             gate.runExactly(500);
+            assertEquals(2, manager.forceCount() - forcesBefore,
+                    "one force for the return that went alone and one for the 499 behind it");
             CompletableFuture.allOf(waits.toArray(new CompletableFuture[0])).get(10, TimeUnit.SECONDS);
             assertEquals(500, manager.queueStats(ORDERS).orElseThrow().depth(),
                     "and every one of them is back on the queue");

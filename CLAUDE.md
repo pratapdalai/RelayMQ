@@ -66,7 +66,7 @@ tar -xzf relaymq-dist/target/relaymq-*.tar.gz -C <somewhere outside the repo>
 A release is a pushed tag `vX.Y.Z`; `.github/workflows/release.yml` builds, tests, smoke-tests and
 publishes it, and refuses if the tag and the poms disagree, the version is a snapshot, or
 `CHANGELOG.md` has no section for it. The procedure is in the README under *Releasing*. `master`
-carries a `-SNAPSHOT` version except at the tagged commit; set versions with
+carries a `-SNAPSHOT` version except while a release is being cut; set versions with
 `mvn versions:set -DnewVersion=... -DgenerateBackupPoms=false`, never by editing one pom. Anything a
 user of the broker would notice goes under `[Unreleased]` in `CHANGELOG.md` in the same commit.
 
@@ -186,6 +186,10 @@ are worded so they cannot be used to probe for queues, transactions or other con
   shares `TestCertificates` with the client and JMS modules; certificates are generated per run and
   none is committed.
 - Time is injected (`MutableClock`, `TestClock`); drive expiry with the clock rather than sleeping.
+- A test must not depend on how fast the disk is. To assert that writes share a force, park the
+  committer with `HeldCommitter` (core tests) and expect exactly two forces; "fewer forces than
+  writes" from one thread fails on a machine whose fsync is faster than the loop, which CI's Linux
+  runners are.
 - Interoperability is tested against Apache Qpid JMS, a client this project did not write.
 - The whole suite runs in **one JVM**, and the cluster tests measure wall-clock election timeouts.
   A fixture that starts a broker per test can make `ClusterElectionTest` or `ClusterMembershipTest`

@@ -225,14 +225,20 @@ class AckContinuationTest {
                 ids.add(inFlight(manager, "m" + i));
             }
             Gate gate = new Gate();
+            HeldCommitter committer = new HeldCommitter(gate);
             long forcesBefore = manager.forceCount();
 
             // One thread, five hundred acknowledgements, none of them holding it. A consumer that
-            // acknowledged by blocking would have needed five hundred threads to get this far.
+            // acknowledged by blocking would have needed five hundred threads to get this far. The
+            // committer is held on the first, so the rest wait together whatever the disk is like.
             List<QueueManager.Acknowledgement> acks = new ArrayList<>(messages);
             for (long id : ids) {
-                acks.add(manager.acknowledgeAsync(ORDERS, id, LogRecord.AUTOCOMMIT, gate));
+                acks.add(manager.acknowledgeAsync(ORDERS, id, LogRecord.AUTOCOMMIT, committer));
+                if (acks.size() == 1) {
+                    committer.awaitHeld();
+                }
             }
+            committer.release();
 
             gate.runExactly(messages);
             for (QueueManager.Acknowledgement ack : acks) {
@@ -242,10 +248,9 @@ class AckContinuationTest {
             assertEquals(0, manager.queueStats(ORDERS).orElseThrow().inFlight());
             assertEquals(messages, manager.queueStats(ORDERS).orElseThrow().totalAcknowledged());
 
-            long forces = manager.forceCount() - forcesBefore;
-            assertTrue(forces < messages,
-                    "acknowledgements waiting together must share forces, not take one each; "
-                            + "this run used " + forces + " for " + messages);
+            assertEquals(2, manager.forceCount() - forcesBefore,
+                    "one force for the acknowledgement that went alone and one for the "
+                            + (messages - 1) + " that waited together");
         }
     }
 

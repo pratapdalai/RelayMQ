@@ -238,17 +238,25 @@ class CommitContinuationTest {
         try (QueueManager manager = open()) {
             manager.defineQueue(QueueConfig.persistent(ORDERS));
             Gate gate = new Gate();
+            HeldCommitter committer = new HeldCommitter(gate);
             int transactions = 200;
             List<CompletableFuture<Void>> committed = new ArrayList<>(transactions);
             long forcesBefore = manager.forceCount();
 
             // One thread, two hundred transactions committing at once. Blocking would have needed
-            // two hundred threads, which is the limit this milestone exists to remove.
+            // two hundred threads, which is the limit this milestone exists to remove. The first
+            // goes alone and the committer is held on it, so that the other hundred and
+            // ninety-nine are waiting together because they were made to and not because this
+            // machine's disk happened to be slower than this loop.
             for (int i = 0; i < transactions; i++) {
                 long txn = manager.beginTransaction();
                 manager.put(ORDERS, bytes("m" + i), inTransaction(txn));
-                committed.add(manager.commitAsync(txn, gate));
+                committed.add(manager.commitAsync(txn, committer));
+                if (i == 0) {
+                    committer.awaitHeld();
+                }
             }
+            committer.release();
 
             gate.runExactly(transactions);
             for (CompletableFuture<Void> future : committed) {
@@ -256,10 +264,9 @@ class CommitContinuationTest {
             }
             assertEquals(transactions, manager.queueStats(ORDERS).orElseThrow().depth());
 
-            long forces = manager.forceCount() - forcesBefore;
-            assertTrue(forces < transactions,
-                    "commits waiting together must share forces, not take one each; this run used "
-                            + forces + " for " + transactions);
+            assertEquals(2, manager.forceCount() - forcesBefore,
+                    "one force for the commit that went alone and one for the "
+                            + (transactions - 1) + " that waited together");
         }
     }
 

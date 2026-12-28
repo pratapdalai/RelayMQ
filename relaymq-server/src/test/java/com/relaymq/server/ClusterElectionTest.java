@@ -563,9 +563,21 @@ class ClusterElectionTest {
         // a voter that was genuinely out of touch is the right answer to a different question, and
         // is asked again rather than failed -- which is the whole flake in this suite's history,
         // since the voter was out of touch for exactly as long as it took to lose four fetches.
+        //
+        // Asked until a deadline, not a number of times. It used to be twenty attempts, which is
+        // about two seconds, and the first Linux machine this ran on showed what that is too short
+        // for. The voter there had heard from no leader for 2,899ms with a leader alive and the
+        // third broker caught up. That run's log could not be read, so what follows is the code's
+        // account and not a recording: a broker that has just lost an election may sit out a
+        // randomised pause of up to one election timeout, find its contact clock lapsed when it
+        // wakes, ask for a pre-vote it is refused, and only then connect to the winner. That is
+        // two election timeouts and two authenticated connections, and nothing wrong. The deadline
+        // is what tells that apart from a voter that never finds its leader at all, which twenty
+        // attempts could not: a broker that is merely slow passes, and one that is stuck still fails.
         String lastReason = "";
         boolean refused = false;
-        for (int attempt = 0; attempt < 20 && !refused; attempt++) {
+        long deadline = System.nanoTime() + ELECTION_TIMEOUT.toNanos() * 10;
+        while (!refused && System.nanoTime() < deadline) {
             try (TestClient client = connect(voter, "replica", new String(SECRET))) {
                 QueueManager.LogPosition position = voter.manager().logPosition();
                 long before = voter.manager().epoch();
@@ -590,7 +602,7 @@ class ClusterElectionTest {
             }
             Thread.sleep(50);
         }
-        assertTrue(refused, "the voter never answered while it was in contact with a leader,"
+        assertTrue(refused, "the voter was never in contact with a leader in ten election timeouts,"
                 + " which means this cluster never settled; last answer was: " + lastReason
                 + "; " + states());
 
