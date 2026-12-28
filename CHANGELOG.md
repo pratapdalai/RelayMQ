@@ -12,6 +12,12 @@ a broker that will not open a data directory it cannot read, a handshake answere
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.1.1] - 2026-12-28
+
+One fix, found by the build that followed 0.1.0. Nothing else in the broker changed.
+
 ### Fixed
 
 - **An AMQP client refused with an error is now told why, every time.** The broker closed the socket
@@ -21,6 +27,12 @@ a broker that will not open a data directory it cannot read, a handshake answere
   `amqp:resource-limit-exceeded`. The broker now keeps reading until the client's own `close`
   arrives, or the client hangs up, or five seconds pass. The refusal itself was never in doubt, and
   no message was affected.
+
+### Compatibility
+
+- A drop-in replacement for 0.1.0: the same wire protocol version (**12**) and log segment format
+  (**1**). A 0.1.0 data directory opens unchanged, and 0.1.0 clients and brokers work with 0.1.1
+  ones, replicas included.
 
 ## [0.1.0] - 2026-12-28
 

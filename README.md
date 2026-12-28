@@ -3793,8 +3793,18 @@ left nothing else to read; the behaviour it led to is what AMQP asks for either 
 tested directly.
 
 That one is in 0.1.0 as released. It loses no message and admits nobody it should not: a refused
-client is still refused, and sometimes, on Windows, is not told why. It is fixed in the next
-release and listed in the changelog.
+client is still refused, and sometimes, on Windows, is not told why. It is fixed in 0.1.1,
+which was cut for it.
+
+Before 0.1.1 was tagged, `master` was built four times on each platform at once. Seven passed. The
+eighth, on Linux, failed `aMinorityCannotElect` with the message "broker-3 never caught up with the
+leader" above a state dump in which broker-3 was the leader and all three logs were level. The
+cluster was healthy and the test was wrong: a second election had moved the lead after the test
+first looked, which [this suite learned to allow for](#what-the-flaky-election-suite-turned-out-to-be) everywhere
+but in the one wait that insisted the broker it was waiting for could not be leading. Three tests
+now wait for one leader with every log level with its own, and take the leader from that answer
+instead of from memory. The same eight builds were run again with that changed, and `master`'s own
+two beside them: ten passed out of ten, and 0.1.1 is what they built with its version number changed.
 
 The multi-threaded group-commit tests — `GroupCommitTest`, `PutConcurrencyTest`,
 `ConsumeConcurrencyTest` and the AMQP continuation suite — still assert "fewer forces than writes"
