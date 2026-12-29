@@ -1,5 +1,6 @@
 package com.relaymq.server.replication;
 
+import com.relaymq.core.BrokenLog;
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.ReplicationRole;
 import com.relaymq.core.LaterLogFormat;
@@ -27,6 +28,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -175,6 +177,41 @@ class FollowerTest {
         }
         assertTrue(leader.received(Command.FetchRecords.class).stream()
                 .allMatch(fetch -> fetch.epoch() == held), "each fetch says what would change its mind");
+    }
+
+    @Test
+    @DisplayName("a follower whose disk refused a batch does not say that it holds it, nor stand")
+    void aFollowerThatCannotWriteFallsSilent() throws Exception {
+        List<byte[]> records;
+        long epoch;
+        try (QueueManager other = QueueManager.open(tempDir.resolve("leader"))) {
+            epoch = other.beginEpoch("leader");
+            other.defineQueue(QueueConfig.persistent(ORDERS));
+            records = other.readReplicationRecords(0, 10, 1 << 20);
+        }
+        AtomicBoolean send = new AtomicBoolean();
+        QueueManager follower = emptyFollower();
+        long start = follower.nextSequence();
+        follow(follower, command -> switch (command) {
+            case Command.Connect c -> CONNECTED;
+            case Command.FetchRecords f when send.get() && f.fromSequence() == start ->
+                    new Response.Records(epoch, start, start + records.size(), records);
+            case Command.FetchRecords f -> nothingNew(f, epoch);
+            default -> new Response.Vote(epoch, true, "leader", "", 1);
+        });
+        await("the follower", () -> !leader.received(Command.FetchRecords.class).isEmpty());
+        BrokenLog.under(follower);
+        send.set(true);
+        await("the batch to be refused", follower::logHasFailed);
+        assertEquals(start + records.size(), follower.nextSequence(),
+                "it was logged before it was refused, which is why this can go wrong");
+
+        // Many retries, and more than long enough to stand for election.
+        Thread.sleep(1_500);
+        assertTrue(leader.received(Command.FetchRecords.class).stream()
+                        .allMatch(fetch -> fetch.fromSequence() == start),
+                "asking for the next record is saying that it has this one");
+        assertEquals(List.of(), leader.received(Command.RequestVote.class));
     }
 
     @Test

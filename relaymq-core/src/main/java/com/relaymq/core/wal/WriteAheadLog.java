@@ -244,6 +244,14 @@ public final class WriteAheadLog implements AutoCloseable {
     void watchFetches(FetchWatcher watcher) {
         this.fetchWatcher = watcher;
     }
+
+    private LogSegment.Disk recoveryDisk = LogSegment.Disk.REAL;
+
+    /** Puts {@code disk} between {@link #recover} and the segments it opens. For tests. */
+    void recoverThrough(LogSegment.Disk disk) {
+        this.recoveryDisk = disk;
+    }
+
     private boolean recovered;
 
     private WriteAheadLog(Path directory, Config config, int formatVersion,
@@ -385,11 +393,11 @@ public final class WriteAheadLog implements AutoCloseable {
         // are the last ones, so without this pass the refusal would come after every older segment
         // had already been replayed.
         for (Path path : segments) {
-            LogSegment.createOrOpen(path, sequenceOf(path), formatVersion).close();
+            LogSegment.createOrOpen(path, sequenceOf(path), formatVersion, recoveryDisk).close();
         }
 
         if (segments.isEmpty()) {
-            active = LogSegment.createOrOpen(segmentPath(0), 0, formatVersion);
+            active = LogSegment.createOrOpen(segmentPath(0), 0, formatVersion, recoveryDisk);
             nextSequence = 0;
             indexNewSegment(0);
         } else {
@@ -397,17 +405,31 @@ public final class WriteAheadLog implements AutoCloseable {
             for (int i = 0; i < segments.size(); i++) {
                 Path path = segments.get(i);
                 long base = sequenceOf(path);
-                LogSegment segment = LogSegment.createOrOpen(path, base, formatVersion);
+                LogSegment segment =
+                        LogSegment.createOrOpen(path, base, formatVersion, recoveryDisk);
+                boolean last = i == segments.size() - 1;
                 RecordIndex index = indexNewSegment(base);
-                long count = segment.replay((location, record) -> {
-                    index.note(location.sequence(), location.offset());
-                    visitor.accept(location, record);
-                });
+                long count;
+                try {
+                    count = segment.replay((location, record) -> {
+                        index.note(location.sequence(), location.offset());
+                        visitor.accept(location, record);
+                    });
+                    if (last && count > 0) {
+                        // The end of it may be records the operating system has and the disk does
+                        // not, left by a process that was killed or by a force that failed. They
+                        // are about to be called durable, and built on.
+                        segment.rewriteAndForce();
+                    }
+                } catch (IOException | RuntimeException | Error e) {
+                    segment.closeDiscardingBuffer();
+                    if (segment.wasRefused()) {
+                        throw failed(e);
+                    }
+                    throw e;
+                }
                 records += count;
-                if (i == segments.size() - 1) {
-                    // A killed process leaves records the operating system has and the disk may not.
-                    // They are about to be called durable, and acted on.
-                    segment.force();
+                if (last) {
                     active = segment;
                     nextSequence = base + count;
                 } else {
@@ -1015,9 +1037,11 @@ public final class WriteAheadLog implements AutoCloseable {
             // The record may still be in the active segment's buffer, which a reader on another
             // channel cannot see. Flushed rather than forced: this is a read for the broker's own
             // use on the same machine, and the page cache serves it. Durability is sync's business.
-            // Not once a write has failed: what was safe before that is in the file and can still
-            // be read, and what is in the buffer has no place left to go.
-            if (!hasFailed() && location.segmentBase() == active.baseSequence()) {
+            // Not for a record that has been forced, which is in the file: another thread may be
+            // writing out a large batch, and waiting for it here would have every append wait too.
+            // And not once a write has failed: what was safe before that can still be read, and
+            // what is in the buffer has no place left to go.
+            if (forcedBefore <= location.sequence() && !hasFailed() && location.segmentBase() == active.baseSequence()) {
                 flushActive();
             }
             path = segmentPath(location.segmentBase());
@@ -1239,7 +1263,7 @@ public final class WriteAheadLog implements AutoCloseable {
                 // the log backwards, and a forced mark above it would claim records that no longer exist.
                 forcedBefore = nextSequence;
             }
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException | Error e) {
             throw failed(e);
         }
 
@@ -1311,7 +1335,7 @@ public final class WriteAheadLog implements AutoCloseable {
                 // left above the new base it would claim records that were just deleted.
                 forcedBefore = baseSequence;
             }
-        } catch (IOException e) {
+        } catch (IOException | RuntimeException | Error e) {
             throw failed(e);
         }
 
@@ -1536,6 +1560,10 @@ public final class WriteAheadLog implements AutoCloseable {
             awaitNoForce();
             try {
                 active.force();
+                // Now, and not once the next segment is there. If it cannot be made, what has just
+                // been forced must not be cut off as the log closes: the next one's file may be
+                // left behind, and its name says that these records come before it.
+                forcedBefore = nextSequence;
                 // An empty segment is only ever left behind for its format: one that is merely full
                 // holds records, and roll() declines an empty one. The segment that would follow it
                 // begins at the same sequence, so it is the same file, and its header is replaced.
@@ -1550,8 +1578,6 @@ public final class WriteAheadLog implements AutoCloseable {
             } catch (IOException | RuntimeException | Error e) {
                 throw failed(e);
             }
-            // Forced immediately above, so everything written so far is on stable storage.
-            forcedBefore = nextSequence;
         }
     }
 
@@ -1640,26 +1666,30 @@ public final class WriteAheadLog implements AutoCloseable {
     }
 
     /**
-     * Cuts a segment whose force failed back to what an earlier one had covered.
+     * Closes the segment of a log that has failed, cut back to what an earlier force had covered.
      *
-     * <p>What a failed force leaves is worse than nothing. An operating system may keep the records
-     * where they can be read and forget that they have yet to be written, so a restart would find
-     * them, call them durable, and add to them; and the next power cut would take them away from
-     * under everything acknowledged since. Nobody was told that they were safe, so they go.
+     * <p>Nobody was told that what goes was safe. Left there it could stop the next start: a force
+     * that fails may have put down the end of a batch and not the middle, and a bad record with good
+     * ones behind it is taken for damage, which is for a person to look into.
      *
      * <p>Only where a force is what confirms a record. Under the other policies these may have been
-     * acknowledged, on the understanding that a power cut can lose them.
+     * acknowledged, on the understanding that a power cut can lose them. And only if it can be done:
+     * {@link #recover} does not count on it, since a broker that is killed never gets here.
      */
-    private void discardUnconfirmed(LogSegment failed) {
-        if (config.syncPolicy() != SyncPolicy.ALWAYS || !Files.exists(failed.path())) {
+    private void closeFailed() throws IOException {
+        LogSegment segment = active;
+        active = null;
+        // Nothing in the buffer was ever confirmed, and its place in the file is beyond a gap.
+        segment.closeDiscardingBuffer();
+        if (config.syncPolicy() != SyncPolicy.ALWAYS || !Files.exists(segment.path())) {
             return;
         }
-        try (LogSegment segment =
-                     LogSegment.createOrOpen(failed.path(), failed.baseSequence(), formatVersion)) {
-            segment.truncateFromSequence(forcedBefore);
+        try (LogSegment again = LogSegment.createOrOpen(
+                segment.path(), segment.baseSequence(), formatVersion)) {
+            again.truncateFromSequence(forcedBefore);
         } catch (IOException | RuntimeException e) {
-            LOG.log(Level.WARNING, "could not cut " + failed.path() + " back to the last record known"
-                    + " to be on the disk", e);
+            LOG.log(Level.WARNING, "could not cut " + segment.path() + " back to the last record"
+                    + " known to be on the disk", e);
         }
     }
 
@@ -1715,16 +1745,18 @@ public final class WriteAheadLog implements AutoCloseable {
         synchronized (forceLock) {
             awaitForceInFlight();
             if (active != null && hasFailed()) {
-                // Nothing in the buffer was ever confirmed, and its place in the file is beyond
-                // a gap.
-                active.closeDiscardingBuffer();
-                discardUnconfirmed(active);
-                active = null;
+                closeFailed();
             } else if (active != null) {
                 // Always force on a clean shutdown, whatever the policy: an orderly stop should
                 // never be the reason a message goes missing.
-                active.force();
-                active.close();
+                try {
+                    active.force();
+                    active.close();
+                } catch (IOException | RuntimeException | Error e) {
+                    IOException cause = failed(e);
+                    closeFailed();
+                    throw cause;
+                }
                 active = null;
                 forcedBefore = nextSequence;
             }

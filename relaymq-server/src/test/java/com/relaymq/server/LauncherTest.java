@@ -50,6 +50,15 @@ class LauncherTest {
     }
 
     @Test
+    @DisplayName("a start the disk refused is worth another try, and one the data refused is not")
+    void aRefusedStartHasAStatus() {
+        assertEquals(Launcher.LOG_FAILED, Launcher.statusOf(
+                new com.relaymq.core.wal.LogWriteFailedException(new java.io.IOException("no space"))));
+        assertEquals(2, Launcher.statusOf(new com.relaymq.core.wal.CorruptLogException("damaged")));
+        assertEquals(2, Launcher.statusOf(new IllegalArgumentException("--port takes a number")));
+    }
+
+    @Test
     @DisplayName("--body-cache is read as megabytes")
     void bodyCacheIsMegabytes() {
         assertEquals(64L * 1024 * 1024, Launcher.parseBodyCacheBytes("64"));

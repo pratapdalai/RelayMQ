@@ -394,6 +394,16 @@ final class ConsensusNode implements AutoCloseable {
     private void run() {
         while (running) {
             try {
+                if (state != State.LEADER && manager.logHasFailed()) {
+                    // Asking for the next record says this broker holds the one before it, and the
+                    // leader acknowledges writes on the strength of that. The last batch may be the
+                    // very one that did not reach this disk. Nor can it lead, with nothing to
+                    // write to.
+                    lastError = "a write to this broker's log failed; it takes no part in "
+                            + "replication until it is restarted";
+                    sleepQuietly(config.retryDelay().toMillis());
+                    continue;
+                }
                 switch (state) {
                     case FOLLOWER -> follow();
                     case CANDIDATE -> standForElection();

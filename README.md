@@ -287,11 +287,19 @@ one as a success. Trying again is the one response that is certain to look as if
 
 Stopping is not quite enough by itself, for the same reason. The records of a failed `fsync` can
 still be read, so a restart would find them, call them safe, and add to them, and a power cut could
-then take them out from under everything acknowledged since. So a log that has failed is cut back, as
-it closes, to the last record a force had covered. (Only under `--sync always`; under the other two
-those records may have been acknowledged on the understanding that a power cut can lose them.) And
-recovery now forces what it has read before calling it durable: a killed process leaves records the
-operating system has and the disk may not.
+then take them out from under everything acknowledged since. Forcing them first is no answer, since to
+a system that has given up on those pages there is nothing left to force. So recovery writes the last
+segment out again over itself, the same bytes in the same places, and forces that, before it calls
+anything in it durable. It is one segment, 64 MiB as a rule, once per start. The same step covers a
+process that was killed with records the operating system had and the disk did not. What it writes has
+to be what recovery read, and is checked: such a page is shown from memory, memory can be taken back,
+and then a second reading finds the disk's older bytes.
+
+And a log that has failed is cut back, as it closes, to the last record a force had covered (only
+under `--sync always`; under the other two those records may have been acknowledged on the
+understanding that a power cut can lose them). Nobody was told that they were safe, and left there
+they could stop the next start. A force that fails may have put down the end of a batch and not the
+middle, and a bad record with good ones behind it is taken for damage.
 
 So the broker stops. `bin/relaymq` says what failed and exits with status 3, which lets whatever
 supervises it start it again, and starting it is the repair: recovery cuts off a write nobody was told
@@ -308,8 +316,17 @@ cost anything and has been there since the log had a buffer. The other was that 
 `IOException` counted as a failure, and running out of memory half way through a write leaves the
 same gap.
 
-What is not covered: a broker that is killed outright after a failed `fsync`, before it has closed its
-log, does not get to cut it back.
+A follower is stopped by it too. Asking a leader for the next record says that this broker holds the
+one before, and the leader acknowledges writes on the strength of that, so a follower whose disk
+refused a batch asks for nothing more. Nor does it stand for election.
+
+Either half was tried alone, and neither is enough. Cutting back does nothing for a broker that was
+killed before it could. Writing again cannot help a log that recovery has refused to read. What is not
+covered is both at once: a broker killed outright after a failed `fsync` that lost the middle of a
+batch and kept the end. That start is refused as damaged, with nothing confirmed missing.
+
+The status of a refused start is 2, and a person has to put it right, but not when what refused it was
+the disk failing a write as the log was recovered. That is 3 again, since the next start may work.
 
 ### Recovery
 
@@ -4113,7 +4130,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,608 tests
+mvn test        # 1,624 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4337,7 +4354,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,608 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,624 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -4449,7 +4466,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `LogFormatVersionTest` | two releases over one directory, by opening it as a build that writes format 1 and as one that writes format 2: an older log read in place and its segment left byte for byte as it was, the newer build's first record in a new segment stamped with its own version, an older build refusing the result with a message that names the format and never says "corrupt", the refusal coming before any segment is replayed so that not even a torn tail is trimmed, a newer build that writes nothing leaving the log readable by the older one, an empty older segment having its header replaced — and keeping the sequence it is numbered from — because the next segment would share its name, and a log truncated back into an older segment still not appending to it |
 | `ReleasedFormatTest` | what released brokers wrote, read by this build: twenty-two records covering every record type and every property type, and a consensus file holding a vote, an epoch floor and a joint membership, all encoded by the jars in the published 0.1.0 archive. Also the converse — that a build which calls its format 1 writes exactly those bytes — and that every format this build claims to read has a fixture written in it |
 | `DurabilityWaitTest` | being told a record is on the disk without waiting for it, and the one comparison that makes it a lie. A force covers what was appended before it began, so releasing the waiter *at* the forced mark rather than below it reports a record that is still in a buffer -- invisible afterwards and unreachable by a crash test, so six threads append while every callback checks the invariant for itself. Plus: an already-forced record settling on the caller's thread with no hand-off, a registered waiter forced for by the committer with no second producer to ride along with, a closed log answering its waiters instead of dropping them, the non-forcing policies registering nothing, and a replica's read not calling a record durable that another thread is still writing, checked against the size of the file |
-| `FailedWriteTest`, `LogFailureTest` | a disk that refuses one thing and then works, which is the disk that loses messages: a broker that carried on after it acknowledged ten and kept five. A write refused outright, one that got half way, a force that failed, and each of them under a producer already waiting behind it, a roll, a truncation, a background flush and a policy that never forces. Each time the log takes nothing more, writes out nothing it still held, and a restart finds all that was confirmed and nothing past it. Also the write that is under way on one thread while another forces, running out of memory in the middle of one, and an orderly stop during a background flush, which is not a failure |
+| `FailedWriteTest`, `LogFailureTest` | a disk that refuses one thing and then works, which is the disk that loses messages: a broker that carried on after it acknowledged ten and kept five. A write refused outright, one that got half way, a force that failed, and each of them under a producer already waiting behind it, a roll, a truncation, a background flush and a policy that never forces. Each time the log takes nothing more, writes out nothing it still held, and a restart finds all that was confirmed and nothing past it. Also the write that is under way on one thread while another forces, running out of memory in the middle of one, and an orderly stop during a background flush, which is not a failure; and that what a restart finds is written again, all of it, before it is forced |
 | `PutContinuationTest` | the put that gives its thread back, with the apply driven by hand so the window between "the producer has gone" and "the message is on the queue" can be looked at: the thread returned before the message is deliverable, nothing visible before it is durable, two thousand puts in flight from one thread, a thousand puts costing far fewer than a thousand forces, a delete made to wait for a put it must not overtake, `close` waiting for an unapplied put, a refused apply undone rather than left pinned, and -- the promise itself -- every put answered before a kill still there after it |
 | `AckContinuationTest` | the acknowledgement that gives its thread back, which runs the opposite way round from the put: a message must not leave memory *before* its record is down. The apply is driven by hand so the window can be inspected — the thread returned while the message is still held, the answer known before the disk, a lapsed lease refused on the caller's thread for no force at all, a transactional acknowledgement settled at once because its commit owns its durability, an unknown queue thrown rather than failed through the future, five hundred in flight from one thread sharing their forces, a delete made to wait and `close` made to wait, a refused apply undone — and the promise itself, an acknowledgement forced but never applied still honoured after a kill |
 | `CommitContinuationTest` | the sharpest line in the broker, crossed by a different thread: a transaction's puts and acknowledgements all take effect at the instant its commit record is durable, and never half of them. Before the apply runs the transaction looks entirely uncommitted on every queue it touched; after it, all of it is there. Plus a commit forced but unapplied replaying in full after a kill, an uncommitted one leaving nothing, a transaction with nothing logged committing on the calling thread with no force, an unknown transaction thrown rather than failed through the future, two hundred commits in flight, and `close` waiting for one that has not applied |
@@ -4494,7 +4511,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `ConnectionCodecTest` | the version changing between two frames of one read, only the first handshake settling it, answers written in the version agreed byte for byte, and an answer too large to send replaced by one that says so. Also what one connection may have waiting before a login and after it, nothing kept behind a frame that was refused, and a connection that says nothing closed |
 | `LogFormatInterlockTest` | a leader of a later log format, which is this build with another number, and replicas that cannot read it: sent nothing, counted for nothing, keeping what they have, warned about once, and catching up once upgraded. And replication between versions 12 and 13 in both directions |
 | `LargeMessageTest` | the largest message accepted delivered and replicated, one byte more refused, a follower behind by twenty mebibytes catching up without an answer that could not be sent, and the core's two limits held to the protocol's |
-| `FollowerTest` | a real follower whose peer is a script, for what no broker of this tree will do: lead an epoch that is over, be in one nobody voted for, ask for a vote in the middle of a pre-vote, answer nothing, or something unreadable, or in a version not offered, or as 0.1.x does. A vote decided on the log as it is once the epoch has moved, a vote for a broker that is then gone, a promotion that takes no epoch it was told is taken, and a whole epoch discarded in one step when the leader says so |
+| `FollowerTest` | a real follower whose peer is a script, for what no broker of this tree will do: lead an epoch that is over, be in one nobody voted for, ask for a vote in the middle of a pre-vote, answer nothing, or something unreadable, or in a version not offered, or as 0.1.x does. A vote decided on the log as it is once the epoch has moved, a vote for a broker that is then gone, a promotion that takes no epoch it was told is taken, a whole epoch discarded in one step when the leader says so, and silence once its own disk has refused a write |
 | `LostLeadershipTest` | a write waiting for its replicas when its broker is told of a later epoch, or stands down for want of followers: refused then, and not acknowledged by whatever leadership comes after. And one waiting while a broker comes back with a longer log than its leader's, which must not count |
 | `ServerIntegrationTest` | real sockets: ordering per connection, malformed frames, what a disconnect releases |
 | `LongPollTest` | parked requests: delivery on arrival, timeout, disconnect, two consumers on one queue, no leaked waiters |

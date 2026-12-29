@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -16,6 +17,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -132,8 +134,191 @@ class FailedWriteTest {
             assertFalse(log.isDurable(unknown));
             assertRefusesEverything(log);
         }
-        assertEquals(List.of(0L, 1L), afterARestart(), "a record whose force failed can be read for "
-                + "now, and may not be there after a power cut that keeps what is written after it");
+        assertEquals(List.of(0L, 1L), afterARestart(), "nobody was told that the third was safe, and"
+                + " it may be there in part");
+    }
+
+    @Test
+    @DisplayName("what a restart finds is written again before it is called durable")
+    void whatIsFoundIsWrittenAgain() throws Exception {
+        Path segment;
+        try (WriteAheadLog log = durableLog()) {
+            write(log, 0, 3);
+            segment = log.segmentFiles().get(0);
+        }
+        byte[] before = Files.readAllBytes(segment);
+        FileTime longAgo = FileTime.fromMillis(1_000_000_000_000L);
+        Files.setLastModifiedTime(segment, longAgo);
+        assertEquals(List.of(0L, 1L, 2L), afterARestart());
+        assertTrue(Files.getLastModifiedTime(segment).compareTo(longAgo) > 0,
+                "a force of pages the system has given up on does nothing and succeeds");
+        assertArrayEquals(before, Files.readAllBytes(segment));
+    }
+
+    @Test
+    @DisplayName("all of it, and before the force")
+    void allOfItIsWrittenAgain() throws Exception {
+        Path path = directory.resolve("one.seg");
+        try (LogSegment segment = LogSegment.createOrOpen(path, 0)) {
+            for (int i = 0; i < 5; i++) {
+                segment.append(RecordCodec.encode(new LogRecord.Put(LogRecord.AUTOCOMMIT, i, "ORDERS",
+                        (byte) 4, 0, 0, 0, Map.of(), new byte[700_000], null, 0)));
+            }
+            segment.force();
+            segment.replay((location, record) -> { });
+            long[] writtenTo = new long[1];
+            List<Long> forcedAt = new ArrayList<>();
+            segment.writeThrough(new LogSegment.Disk() {
+                @Override
+                public void write(java.nio.channels.FileChannel channel, java.nio.ByteBuffer frames,
+                                  long offset) throws IOException {
+                    assertEquals(writtenTo[0], offset);
+                    writtenTo[0] += frames.remaining();
+                    LogSegment.Disk.super.write(channel, frames, offset);
+                }
+
+                @Override
+                public void force(java.nio.channels.FileChannel channel) {
+                    forcedAt.add(writtenTo[0]);
+                }
+            });
+            byte[] before = Files.readAllBytes(path);
+            segment.rewriteAndForce();
+            assertEquals(List.of(segment.sizeBytes()), forcedAt);
+            assertArrayEquals(before, Files.readAllBytes(path));
+        }
+    }
+
+    @Test
+    @DisplayName("a restart the disk refuses says so, lets the file go, and has lost nothing")
+    void aRestartTheDiskRefuses() throws Exception {
+        try (WriteAheadLog log = durableLog()) {
+            write(log, 0, 3);
+        }
+        WriteAheadLog log = WriteAheadLog.open(directory, WriteAheadLog.Config.durable());
+        FailingDisk disk = FailingDisk.refusingAWriteInRecovery(log);
+        assertThrows(IOException.class, () -> log.recover((location, record) -> { }));
+        assertTrue(log.hasFailed());
+        assertFalse(disk.fileIsOpen());
+        log.close();
+        assertEquals(List.of(0L, 1L, 2L), afterARestart());
+    }
+
+    @Test
+    @DisplayName("and so does one refused as it cuts off a record that was half written")
+    void aRestartThatCannotCutTheTailOff() throws Exception {
+        Path segment;
+        try (WriteAheadLog log = durableLog()) {
+            write(log, 0, 3);
+            segment = log.segmentFiles().get(0);
+        }
+        Files.write(segment, new byte[] {0, 0, 0}, java.nio.file.StandardOpenOption.APPEND);
+        try (WriteAheadLog log = WriteAheadLog.open(directory, WriteAheadLog.Config.durable())) {
+            FailingDisk.refusingAForceInRecovery(log);
+            assertThrows(IOException.class, () -> log.recover((location, record) -> { }));
+            assertTrue(log.hasFailed());
+        }
+        assertEquals(List.of(0L, 1L, 2L), afterARestart());
+    }
+
+    @Test
+    @DisplayName("and one refused as it forces what it wrote again")
+    void aRestartThatCannotForce() throws Exception {
+        try (WriteAheadLog log = durableLog()) {
+            write(log, 0, 3);
+        }
+        try (WriteAheadLog log = WriteAheadLog.open(directory, WriteAheadLog.Config.durable())) {
+            FailingDisk.refusingAForceInRecovery(log);
+            assertThrows(IOException.class, () -> log.recover((location, record) -> { }));
+            assertTrue(log.hasFailed());
+        }
+        assertEquals(List.of(0L, 1L, 2L), afterARestart());
+    }
+
+    @Test
+    @DisplayName("a log the disk will not let begin says that it was the disk, and leaves nothing")
+    void aFirstStartTheDiskRefuses() throws Exception {
+        try (WriteAheadLog log = WriteAheadLog.open(directory, WriteAheadLog.Config.durable())) {
+            FailingDisk.refusingAWriteInRecovery(log);
+            assertThrows(LogWriteFailedException.class,
+                    () -> log.recover((location, record) -> { }));
+            assertEquals(List.of(), log.segmentFiles());
+        }
+        assertEquals(List.of(), afterARestart());
+    }
+
+    @Test
+    @DisplayName("damage is not a failed write")
+    void damageIsNotAFailedWrite() throws Exception {
+        Path segment;
+        try (WriteAheadLog log = durableLog()) {
+            write(log, 0, 3);
+            segment = log.segmentFiles().get(0);
+        }
+        byte[] bytes = Files.readAllBytes(segment);
+        bytes[bytes.length / 2] ^= 1;
+        Files.write(segment, bytes);
+        try (WriteAheadLog log = WriteAheadLog.open(directory, WriteAheadLog.Config.durable())) {
+            assertThrows(CorruptLogException.class, () -> log.recover((location, record) -> { }));
+            assertFalse(log.hasFailed());
+        }
+    }
+
+    @Test
+    @DisplayName("a page the system lets go of between the two readings is noticed")
+    void whatIsWrittenAgainIsWhatWasReplayed() throws Exception {
+        try (WriteAheadLog log = open(SyncPolicy.ALWAYS, 1 << 22)) {
+            for (int i = 0; i < 3; i++) {
+                log.append(new LogRecord.Put(LogRecord.AUTOCOMMIT, i, "ORDERS", (byte) 4, 0, 0, 0,
+                        Map.of(), new byte[700_000], null, 0));
+            }
+        }
+        try (WriteAheadLog log = WriteAheadLog.open(directory, WriteAheadLog.Config.durable())) {
+            log.recoverThrough(new LogSegment.Disk() {
+                @Override
+                public void write(java.nio.channels.FileChannel channel, java.nio.ByteBuffer frames,
+                                  long offset) throws IOException {
+                    LogSegment.Disk.super.write(channel, frames, offset);
+                    if (offset == 0) {
+                        // Further on, where it has yet to be read the second time.
+                        LogSegment.Disk.super.write(channel, java.nio.ByteBuffer.wrap(new byte[] {7}),
+                                1_500_000);
+                    }
+                }
+            });
+            assertThrows(IOException.class, () -> log.recover((location, record) -> { }));
+            assertTrue(log.hasFailed());
+        }
+    }
+
+    @Test
+    @DisplayName("a force that first fails as the log closes is reported, and the file let go")
+    void failingToClose() throws Exception {
+        WriteAheadLog log = durableLog();
+        write(log, 0, 2);
+        FailingDisk disk = FailingDisk.refusingAForce(log);
+        log.append(record(2));
+        assertThrows(IOException.class, log::close);
+        assertTrue(log.hasFailed());
+        assertFalse(disk.fileIsOpen());
+        log.close();
+        assertEquals(List.of(0L, 1L), afterARestart());
+    }
+
+    @Test
+    @DisplayName("a delivery of a record that is on the disk does not wait for a batch being written")
+    void aDeliveryDoesNotWaitForABatch() throws Exception {
+        try (WriteAheadLog log = durableLog()) {
+            WriteAheadLog.Location old = log.appendLocating(record(0));
+            log.sync();
+            FailingDisk disk = FailingDisk.holdingAWriteItWillRefuse(log);
+            log.append(record(1));
+            CompletableFuture<Void> batch = inBackground(log::sync);
+            disk.awaitReached();
+            inBackground(() -> log.readEncodedAt(old)).get(20, TimeUnit.SECONDS);
+            disk.release();
+            assertThrows(ExecutionException.class, () -> batch.get(20, TimeUnit.SECONDS));
+        }
     }
 
     @Test
@@ -151,12 +336,12 @@ class FailedWriteTest {
     @DisplayName("bytes another thread is still writing are not confirmed by a force that finds none")
     void aForceWaitsForAWriteUnderWay() throws Exception {
         try (WriteAheadLog log = durableLog()) {
-            WriteAheadLog.Location old = log.appendLocating(record(0));
-            log.sync();
+            write(log, 0, 1);
             FailingDisk disk = FailingDisk.holdingAWriteItWillRefuse(log);
-            long lost = log.append(record(1));
-            // A consumer fetching an older body, which empties the buffer on its way to the file.
-            CompletableFuture<Void> consumer = inBackground(() -> log.readEncodedAt(old));
+            WriteAheadLog.Location unforced = log.appendLocating(record(1));
+            long lost = unforced.sequence();
+            // Which writes the buffer out holding nothing a force waits for.
+            CompletableFuture<Void> consumer = inBackground(() -> log.readEncodedAt(unforced));
             disk.awaitReached();
             CompletableFuture<Void> producer = inBackground(() -> log.syncThrough(lost));
             Thread.sleep(100);
@@ -315,6 +500,21 @@ class FailedWriteTest {
             assertRefusesEverything(log);
         }
         assertEquals(List.of(0L, 1L), afterARestart());
+    }
+
+    @Test
+    @DisplayName("what a roll had forced is kept when the segment after it cannot be made")
+    void aRollThatFailsHalfWay() throws Exception {
+        Path inTheWay = directory.resolve(String.format("log-%020d.seg", 3));
+        try (WriteAheadLog log = durableLog()) {
+            write(log, 0, 2);
+            log.append(record(2));
+            Files.createDirectory(inTheWay);
+            assertThrows(IOException.class, log::roll);
+            assertRefusesEverything(log);
+        }
+        Files.delete(inTheWay);
+        assertEquals(List.of(0L, 1L, 2L), afterARestart());
     }
 
     @Test

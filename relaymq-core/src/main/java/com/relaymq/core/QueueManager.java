@@ -18,6 +18,7 @@ import com.relaymq.core.wal.CorruptLogException;
 import com.relaymq.core.wal.DeliveryKey;
 import com.relaymq.core.wal.LogRecord;
 import com.relaymq.core.wal.LogSegment;
+import com.relaymq.core.wal.LogWriteFailedException;
 import com.relaymq.core.wal.RecordCodec;
 import com.relaymq.core.wal.UnsupportedLogFormatException;
 import com.relaymq.core.wal.WriteAheadLog;
@@ -551,14 +552,28 @@ public final class QueueManager implements AutoCloseable {
                              ReplicationRole role, long bodyCacheBytes, int logFormat)
             throws IOException {
         Files.createDirectories(dataDirectory);
-        WriteAheadLog log = WriteAheadLog.open(dataDirectory.resolve("wal"), walConfig, logFormat);
+        return open(dataDirectory,
+                WriteAheadLog.open(dataDirectory.resolve("wal"), walConfig, logFormat),
+                clock, role, bodyCacheBytes);
+    }
+
+    /** Recovers from {@code log}, which nobody has read yet. Apart so that a test can prepare it. */
+    static QueueManager open(Path dataDirectory, WriteAheadLog log, Clock clock,
+                             ReplicationRole role, long bodyCacheBytes) throws IOException {
         QueueManager manager = new QueueManager(dataDirectory, log, clock, bodyCacheBytes);
         manager.role = role;
         try {
             manager.consensus = ConsensusState.open(dataDirectory);
             manager.recover();
         } catch (IOException | RuntimeException e) {
-            log.close();
+            try {
+                log.close();
+            } catch (IOException closing) {
+                e.addSuppressed(closing);
+            }
+            if (log.hasFailed()) {
+                throw new LogWriteFailedException(e);
+            }
             throw e;
         }
         return manager;
@@ -4154,6 +4169,11 @@ public final class QueueManager implements AutoCloseable {
         log.onFailure(listener);
     }
 
+    /** Whether a write to the log has failed, so that this broker can do nothing until restarted. */
+    public boolean logHasFailed() {
+        return log.hasFailed();
+    }
+
     /** The log beneath this. Visible for tests. */
     WriteAheadLog log() {
         return log;
@@ -4913,13 +4933,18 @@ public final class QueueManager implements AutoCloseable {
             // them would fail puts whose records are already on the disk, so that recovery would
             // deliver messages this broker had told their producers it could not accept.
             awaitAppliedLog();
-            if (!log.hasFailed()) {
-                // A log that takes no more writes cannot be told of a rollback, and does not have
-                // to be: recovery discards what never committed.
-                rollbackOpenTransactions();
+            try {
+                if (!log.hasFailed()) {
+                    // A log that takes no more writes cannot be told of a rollback, and does not
+                    // have to be: recovery discards what never committed.
+                    rollbackOpenTransactions();
+                }
+            } finally {
+                // Whatever became of that. A log left open keeps its file from being moved, and
+                // its threads from ending.
+                closed = true;
+                log.close();
             }
-            closed = true;
-            log.close();
         }
     }
 

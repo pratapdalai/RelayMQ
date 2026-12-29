@@ -674,10 +674,13 @@ class ClusterElectionTest {
         // Two of them lead now, in different epochs, and neither can see the other. What must not
         // happen is that it stays so, or that the cluster settles on the epoch that was left behind.
         long deadline = System.currentTimeMillis() + 30_000;
-        while (System.currentTimeMillis() < deadline && !(currentLeader() != null
-                && currentLeader().manager().epoch() >= promoted)) {
+        // Asked once a pass. One of the two is about to stand down, and may between two questions.
+        Broker leading = currentLeader();
+        while (System.currentTimeMillis() < deadline
+                && (leading == null || leading.manager().epoch() < promoted)) {
             assertAtMostOneLeaderPerEpoch();
             Thread.sleep(25);
+            leading = currentLeader();
         }
         putThroughLeader("after");
         Broker settled = awaitEveryoneCaughtUp();

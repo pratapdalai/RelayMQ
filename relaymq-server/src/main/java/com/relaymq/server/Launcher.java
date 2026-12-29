@@ -2,6 +2,7 @@ package com.relaymq.server;
 
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.queue.BodyCache;
+import com.relaymq.core.wal.LogWriteFailedException;
 import com.relaymq.core.wal.SyncPolicy;
 import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.protocol.Protocol;
@@ -75,8 +76,13 @@ public final class Launcher {
             run(args);
         } catch (IllegalArgumentException | java.io.IOException e) {
             System.err.println("relaymq: " + e.getMessage());
-            System.exit(2);
+            System.exit(statusOf(e));
         }
+    }
+
+    /** A start that is refused is for a person to put right. One the disk failed may work next time. */
+    static int statusOf(Exception refusal) {
+        return refusal instanceof LogWriteFailedException ? LOG_FAILED : 2;
     }
 
     private static void run(String[] args) throws Exception {
@@ -216,7 +222,20 @@ public final class Launcher {
         manager.requireFreeSpace(minFreeDiskBytes);
         System.out.println(describeLimits(maxQueueDepth, maxConnections, minFreeDiskBytes));
 
-        RelayMqServer server = RelayMqServer.start(manager, serverConfig);
+        RelayMqServer server;
+        try {
+            server = RelayMqServer.start(manager, serverConfig);
+        } catch (Exception e) {
+            try {
+                manager.close();
+            } catch (Exception closing) {
+                e.addSuppressed(closing);
+            }
+            if (manager.logHasFailed()) {
+                throw new LogWriteFailedException(e);
+            }
+            throw e;
+        }
         CountDownLatch stopped = new CountDownLatch(1);
 
         // Stop in the right order on Ctrl-C: the listener first, so no new work arrives, then the

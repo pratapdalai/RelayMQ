@@ -156,8 +156,11 @@ public final class LogSegment implements AutoCloseable {
      */
     private volatile Throwable refused;
 
+    /** Over every frame {@link #replay} accepted, so that the same bytes can be known again. */
+    private CRC32C replayed = new CRC32C();
+
     /** How bytes reach the disk. Replaced only by a test, to have the disk refuse some. */
-    private volatile Disk disk = Disk.REAL;
+    private volatile Disk disk;
 
     /** The two things this class asks of a disk that a disk may fail at. */
     interface Disk {
@@ -183,7 +186,8 @@ public final class LogSegment implements AutoCloseable {
     private final Object pendingLock = new Object();
 
     private LogSegment(Path path, FileChannel channel, long baseSequence, int formatVersion,
-                       long writePosition) {
+                       long writePosition, Disk disk) {
+        this.disk = disk;
         this.path = path;
         this.channel = channel;
         this.baseSequence = baseSequence;
@@ -217,25 +221,35 @@ public final class LogSegment implements AutoCloseable {
      */
     static LogSegment createOrOpen(Path path, long baseSequence, int writeVersion)
             throws IOException {
+        return createOrOpen(path, baseSequence, writeVersion, Disk.REAL);
+    }
+
+    /**
+     * The same, with {@code disk} between the segment and the disk from its header onwards.
+     *
+     * @throws LogWriteFailedException if the header of a new segment could not be written
+     */
+    static LogSegment createOrOpen(Path path, long baseSequence, int writeVersion, Disk disk)
+            throws IOException {
         boolean existed = Files.exists(path) && Files.size(path) > 0;
         FileChannel channel = FileChannel.open(path,
                 StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
         try {
             if (!existed) {
                 try {
-                    writeFully(channel, header(writeVersion, baseSequence), 0);
-                    channel.force(true);
+                    disk.write(channel, header(writeVersion, baseSequence), 0);
+                    disk.force(channel);
                 } catch (IOException e) {
                     // Part of a header is a file no build will open, and the broker would not start.
                     channel.close();
                     Files.deleteIfExists(path);
-                    throw e;
+                    throw new LogWriteFailedException(e);
                 }
-                return new LogSegment(path, channel, baseSequence, writeVersion, HEADER_BYTES);
+                return new LogSegment(path, channel, baseSequence, writeVersion, HEADER_BYTES, disk);
             }
             Header header = verifyHeader(path, channel, writeVersion);
             return new LogSegment(path, channel, header.baseSequence(), header.formatVersion(),
-                    HEADER_BYTES);
+                    HEADER_BYTES, disk);
         } catch (IOException | RuntimeException e) {
             // A segment that is refused must not be left open: on Windows an open handle stops the
             // file being moved or deleted, and a refused data directory is exactly the one somebody
@@ -330,6 +344,7 @@ public final class LogSegment implements AutoCloseable {
         long position = HEADER_BYTES;
         long records = 0;
         ByteBuffer prefix = ByteBuffer.allocate(FRAME_PREFIX_BYTES);
+        replayed = new CRC32C();
 
         while (position < fileSize) {
             long remaining = fileSize - position;
@@ -373,6 +388,8 @@ public final class LogSegment implements AutoCloseable {
                     new WriteAheadLog.Location(
                             baseSequence + records, baseSequence, frameOffset, payloadLength),
                     RecordCodec.decode(bytes, 0, payloadLength));
+            replayed.update(prefix.rewind());
+            replayed.update(bytes, 0, payloadLength);
             records++;
             position += FRAME_PREFIX_BYTES + payloadLength;
         }
@@ -627,9 +644,14 @@ public final class LogSegment implements AutoCloseable {
             // either way it must not be written out after the file has been cut back.
             pendingLength = 0;
         }
-        if (channel.size() > position) {
-            channel.truncate(position);
-            channel.force(true);
+        try {
+            if (channel.size() > position) {
+                channel.truncate(position);
+                disk.force(channel);
+            }
+        } catch (IOException | RuntimeException | Error e) {
+            refusedBy(e);
+            throw e;
         }
         synchronized (pendingLock) {
             writePosition = position;
@@ -720,12 +742,63 @@ public final class LogSegment implements AutoCloseable {
         try {
             disk.force(channel);
         } catch (IOException | RuntimeException | Error e) {
-            synchronized (drainLock) {
-                refused = e;
-            }
+            refusedBy(e);
             throw e;
         }
     }
+
+    private void refusedBy(Throwable thrown) {
+        synchronized (drainLock) {
+            refused = thrown;
+        }
+    }
+
+    /** Whether the disk has refused this segment something, as opposed to its holding something bad. */
+    boolean wasRefused() {
+        return refused != null;
+    }
+
+    /**
+     * Writes a segment that has just been replayed out again as it stands, and forces it.
+     *
+     * <p>For records read back at a start that nobody can say were ever forced. Forcing alone is not
+     * enough for those. A system that has failed to write a page may go on showing it to whoever
+     * reads and yet no longer count it as waiting to be written, and then a force has nothing to do
+     * and reports success. Written again, it has.
+     *
+     * <p>Over itself, with the same bytes, so there is no moment at which a power cut would find
+     * anything else there. That they <em>are</em> the same is checked: a page like that is shown
+     * from memory, and memory can be taken back at any time, so what is read here may be the older
+     * bytes of the disk and not what was replayed. Then this fails, and the next start replays what
+     * is really there.
+     */
+    void rewriteAndForce() throws IOException {
+        try {
+            rewrite();
+        } catch (IOException | RuntimeException | Error e) {
+            refusedBy(e);
+            throw e;
+        }
+        force();
+    }
+
+    private void rewrite() throws IOException {
+        long end = sizeBytes();
+        CRC32C written = new CRC32C();
+        ByteBuffer piece = ByteBuffer.allocate(REWRITE_BYTES);
+        for (long at = 0; at < end; at += piece.limit()) {
+            piece.clear().limit((int) Math.min(REWRITE_BYTES, end - at));
+            readFully(channel, piece, at);
+            piece.flip();
+            disk.write(channel, piece.duplicate(), at);
+            written.update(at == 0 ? piece.position(HEADER_BYTES) : piece);
+        }
+        if (written.getValue() != replayed.getValue()) {
+            throw new IOException(path + " no longer holds what was read from it a moment ago");
+        }
+    }
+
+    private static final int REWRITE_BYTES = 1 << 20;
 
     public long sizeBytes() {
         synchronized (pendingLock) {

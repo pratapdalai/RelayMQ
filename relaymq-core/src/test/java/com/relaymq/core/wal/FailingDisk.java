@@ -29,6 +29,7 @@ public final class FailingDisk implements LogSegment.Disk {
     private final CountDownLatch reached = new CountDownLatch(1);
     private final CountDownLatch released;
     private boolean failed;
+    private volatile FileChannel file;
 
     /** @param refusal what is thrown, or null to hold the disk up and then let it succeed */
     private FailingDisk(boolean failsWrite, int keptBytes, boolean held, Throwable refusal) {
@@ -69,6 +70,25 @@ public final class FailingDisk implements LogSegment.Disk {
                 new OutOfMemoryError("Cannot reserve bytes of direct buffer memory")));
     }
 
+    /** Refuses the first thing recovery writes, when {@code log} comes to it. */
+    public static FailingDisk refusingAWriteInRecovery(WriteAheadLog log) {
+        FailingDisk disk = new FailingDisk(true, 0, false, new IOException(REASON));
+        log.recoverThrough(disk);
+        return disk;
+    }
+
+    /** Refuses the first force recovery asks for. */
+    public static FailingDisk refusingAForceInRecovery(WriteAheadLog log) {
+        FailingDisk disk = new FailingDisk(false, 0, false, new IOException(REASON));
+        log.recoverThrough(disk);
+        return disk;
+    }
+
+    /** Whether the file this was last asked to write to or force is still open. */
+    public boolean fileIsOpen() {
+        return file.isOpen();
+    }
+
     private static FailingDisk into(WriteAheadLog log, FailingDisk disk) {
         log.activeSegment().writeThrough(disk);
         return disk;
@@ -85,6 +105,7 @@ public final class FailingDisk implements LogSegment.Disk {
 
     @Override
     public void write(FileChannel channel, ByteBuffer frames, long offset) throws IOException {
+        file = channel;
         if (failsWrite && failNow()) {
             ByteBuffer kept = frames.duplicate();
             kept.limit(kept.position() + Math.min(keptBytes, kept.remaining()));
@@ -96,6 +117,7 @@ public final class FailingDisk implements LogSegment.Disk {
 
     @Override
     public void force(FileChannel channel) throws IOException {
+        file = channel;
         if (!failsWrite && failNow()) {
             holdAndRefuse();
         }

@@ -14,7 +14,7 @@ JDK 21 and Maven 3.9+. `mvn` and `java` are **not** on `PATH` in a tool shell he
 source the untracked, machine-specific helper first, in the same command:
 
 ```bash
-. ./env.sh && mvn test                 # all 1,608 tests, about 6 minutes; most of it is relaymq-server
+. ./env.sh && mvn test                 # all 1,624 tests, about 6 minutes; most of it is relaymq-server
 . ./env.sh && mvn -pl relaymq-core test    # one module that has no upstream changes to pick up
 
 # One class, or one method, in a module that depends on others. -am builds the upstream modules
@@ -129,6 +129,8 @@ What follows from that, and has to be preserved by any change to the write path:
 - **The first write or force that fails is the log's last** (`WriteAheadLog.failure`). It has left a
   gap that recovery cuts the log at, so anything written after it would be acknowledged and lost.
   The launcher then exits with status 3. A new path to the disk goes through `failed(e)` too.
+  What a failed `fsync` leaves can be read and yet be lost at a power cut, so the log is cut back to
+  `forcedBefore` as it closes, and recovery writes the last segment again before calling it durable.
 - **Limits are checked where a client's message is accepted and nowhere else** (`beginPut`,
   `beginPublish`): queue depth, and free disk for a write that carries a body. An apply, replay, a
   redelivery, a dead-lettering, a commit and a replicated record never consult them — each is a

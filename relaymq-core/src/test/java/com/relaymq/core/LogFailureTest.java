@@ -1,7 +1,9 @@
 package com.relaymq.core;
 
 import com.relaymq.core.queue.QueueConfig;
+import com.relaymq.core.wal.CorruptLogException;
 import com.relaymq.core.wal.FailingDisk;
+import com.relaymq.core.wal.LogWriteFailedException;
 import com.relaymq.core.wal.WriteAheadLog;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -10,6 +12,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.util.ArrayList;
@@ -18,6 +21,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The disk refusing one write, seen from a producer: what was acknowledged is there after a restart.
@@ -72,6 +76,54 @@ class LogFailureTest {
         assertEquals(List.of("m0", "m1", "m2", "m3", "m4"), acknowledged);
         assertEquals(acknowledged, afterARestart());
         assertEquals(1, told.size());
+    }
+
+    @Test
+    @DisplayName("a disk that first fails as the broker stops does not leave the log open")
+    void theLastWriteFails() throws Exception {
+        QueueManager manager = open();
+        manager.defineQueue(QueueConfig.persistent("ORDERS"));
+        manager.put("ORDERS", body("kept"));
+        long txn = manager.beginTransaction();
+        manager.put("ORDERS", body("never committed"),
+                QueueManager.PutOptions.defaults().inTransaction(txn));
+        FailingDisk disk = FailingDisk.refusingAForce(manager.log());
+        assertThrows(IOException.class, manager::close);
+        assertTrue(manager.logHasFailed());
+        assertFalse(disk.fileIsOpen());
+        assertEquals(List.of("kept"), afterARestart());
+    }
+
+    @Test
+    @DisplayName("a start the data refuses is not put down to the disk")
+    void aStartTheDataRefuses() throws Exception {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(QueueConfig.persistent("ORDERS"));
+            manager.put("ORDERS", new byte[4_000]);
+            manager.put("ORDERS", body("behind it"));
+        }
+        Path segment;
+        try (var files = Files.walk(directory)) {
+            segment = files.filter(file -> file.toString().endsWith(".seg")).findFirst().orElseThrow();
+        }
+        byte[] bytes = Files.readAllBytes(segment);
+        bytes[2_000] ^= 1;
+        Files.write(segment, bytes);
+        assertThrows(CorruptLogException.class, this::open);
+    }
+
+    @Test
+    @DisplayName("a start the disk refuses is put down to the disk")
+    void aStartTheDiskRefuses() throws Exception {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(QueueConfig.persistent("ORDERS"));
+            manager.put("ORDERS", body("kept"));
+        }
+        WriteAheadLog log = WriteAheadLog.open(directory.resolve("wal"), WriteAheadLog.Config.durable());
+        FailingDisk.refusingAWriteInRecovery(log);
+        assertThrows(LogWriteFailedException.class, () -> QueueManager.open(directory, log,
+                Clock.systemUTC(), ReplicationRole.LEADER, 0));
+        assertEquals(List.of("kept"), afterARestart());
     }
 
     @Test

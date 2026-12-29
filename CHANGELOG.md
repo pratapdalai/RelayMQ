@@ -38,8 +38,10 @@ broker that reads one release's bytes as another's.
   went on writing beyond the place the failed write had left empty, and recovery cut the log off
   there. A message could also be acknowledged while its record was still being written by another
   thread, and be lost if the power went or the write failed in that moment. Both are in 0.1.0, 0.1.1
-  and 0.2.0. If one of those has reported a failed write or force and
-  is still running, have its messages consumed before restarting it.
+  and 0.2.0. If one of those has reported a failed write or force and is still running, have its
+  messages consumed before restarting it.
+- A replica whose disk refused a write no longer goes on asking its leader for more, which counted as
+  having stored what it had been sent.
 - Stopping a broker started with `--sync interval` while it was flushing could leave the last messages
   unforced.
 
