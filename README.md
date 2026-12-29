@@ -1524,6 +1524,12 @@ The AMQP listener reaches the same queues through the same `Authenticator` and t
 hole — the new listener reaches the same data and nobody checks that it reaches it through the same
 gate — so every rule in [Security](#security) has an AMQP test of its own.
 
+- **Nothing before the login, and one login.** A frame that arrives before the AMQP header has been
+  accepted ends the connection with `amqp:not-allowed` and a line in the audit log. In 0.1.0 and
+  0.1.1 it was acted on: a peer that left the login out was given a session and a place in the
+  connection count, and could tell from the answers which queues exist, although not read or write
+  one. And a peer that wrote two hundred logins at once had two hundred passwords checked, where it
+  now has one.
 - **SASL**, with `PLAIN` and `ANONYMOUS`. `PLAIN` is **not offered** unless the connection is
   encrypted or an operator passed `--insecure-allow-plaintext-passwords`: the mechanism list is the
   only thing a client consults before putting a password on the wire.
@@ -3860,7 +3866,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,452 tests
+mvn test        # 1,456 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4077,7 +4083,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,452 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,456 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -4195,6 +4201,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `SweepBatchingTest` | the housekeeping tick, where the assertions are force counts because there is nothing else to measure: expiries and lapsed leases on one queue sharing a force, ten queues sharing a force, a sweep that found nothing forcing nothing, the sweep `get` does costing one force rather than two, a non-persistent queue writing nothing at all, a sweep whose returns dead-letter still batching, and the two that are not about batching -- the abandonment counts down before the messages come back, so a kill in the window cannot lose them, and an expired message's pin released with it, without which a queue of short-lived messages grows a log it can never prune while reporting a depth of zero |
 | `SuspendedLinkSweepTest` | one line of scheduling, and the reason the broker's clock was threaded through the link registry: that the housekeeping tick really does give up the holds that have run out. It asserts the registry's record going away rather than the messages coming back, because the messages come back either way -- a held delivery's lease carries the same deadline, so the core's own sweep returns them in the same tick. The record is the part only this clears, and leaving it means a link reattaching later is told it can resume a delivery somebody else now has |
 | `AbandonBatchingTest` | the other end of the same path: everything a departing consumer was holding, handed back together. Fifty deliveries for one force and fifty across ten queues for one force, because one client consumes from whatever queues it likes; the abandonment counts on the disk before the messages are visible again, so a kill cannot hand back work with the attempt uncounted; an abandonment counted as an abandonment and not a backout, however many arrive at once; a non-persistent queue writing nothing; an empty batch asking the log for nothing and -- the one deliberate hole in this class's deny-by-default manners -- not being refused by a follower either, because a client disconnecting from a replica holds nothing and must not raise on its way out. Then the two that make it a batch rather than a loop: a delivery whose queue was deleted, and a lease that lapsed first, each skipped rather than costing the other forty-nine |
+| `AmqpLoginTest` | a peer that skips the login, repeats it, or writes two hundred of them at once: one password checked, no session, no place in the connection count, and nothing learned about which queues exist |
 | `AmqpContinuationTest` | the AMQP writes that give their thread back, which no client can observe: a connection driven frame by frame with its continuations held in a queue, so the window between "the transfer was taken" and "the disposition was written" can be looked at. A transfer accepted only once it is durable, and two hundred of them at the disk at once behind a held committer and then covered by exactly one force; a refused transfer rejected on the spot with no wait at all; a discharge accepted only once the commit record is down; a disposition confirmed only once the acknowledgement is, and a ten-delivery range answered with one frame and forced once rather than ten times; a release and a transactional settlement answered inline because neither forces anything of its own; a sender giving up its delivery tag *inside* the window and not being left holding a claim; accepted transfers surviving a kill; a disconnect in the window neither undoing the write nor writing to a connection that has gone — and, checked after every test, that every frame was written by the connection's own thread |
 | `AppliesAreNotStarvedTest` | the deadlock that sat in this broker for two milestones: a purge, a delete and a close each wait for every record to be applied, by blocking the thread they are on, so an apply scheduled onto that same pool waits for the thread that waits for it. Each test pipelines the wholesale operation immediately behind a write, on a broker with **one** broker thread — behind a put, a delete behind a put, behind an acknowledgement, behind a commit, a shutdown behind fifty puts, and a purge behind two hundred AMQP transfers, which is the one that says the two listeners must not share a pool. They are written to fail by hanging, because a wait that swallows interrupts cannot be broken by `@Timeout` |
 | `ConsumeConcurrencyTest` | the consuming half of `PutConcurrencyTest`, over a socket against a broker with **one** broker thread: five hundred pipelined acknowledgements, five hundred rejections and two hundred commits, each batch sent while the committer is held, so that a ping behind it has to be answered before any of it and the whole of it is then one force, exactly — work answered from behind a batch, and the two windows that decide where a session's bookkeeping happens: a `Release` pipelined behind an acknowledgement refused rather than allowed to undo it, and a `Put` pipelined behind a commit refused rather than allowed to join it |

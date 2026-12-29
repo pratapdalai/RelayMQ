@@ -27,6 +27,15 @@ broker that reads one release's bytes as another's.
   records go into new segments beside it. The procedure, for one broker and for a cluster, is
   under [Upgrading](README.md#upgrading) in the README.
 
+### Security
+
+- **An AMQP peer that left the login out was given a session.** It could not read or write a queue,
+  but it took a place in the connection count and could tell from the answers which queues exist.
+  Anything before the login is complete now ends the connection.
+- **One AMQP connection could try many passwords.** A client that wrote its logins without waiting
+  for answers had every one of them checked, although the connection was closed after the first
+  refusal. The first refusal is now the last thing that connection gets.
+
 ### Changed
 
 - **A data directory written by a newer release is refused as that, not as corruption.** An older

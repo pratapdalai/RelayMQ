@@ -505,6 +505,18 @@ public final class AmqpConnection {
 
     /** Handles one SASL frame. */
     public void onSaslPerformative(SaslPerformative performative) {
+        if (closed) {
+            // Already on its way when this broker hung up. Hanging up does not reach it: a peer
+            // that writes two hundred logins at once has them all read before the first is
+            // answered, and each one acted on here is another password checked for a peer that has
+            // been turned away.
+            return;
+        }
+        if (saslComplete) {
+            closeWithError(AmqpError.of(AmqpError.NOT_ALLOWED,
+                    "SASL has already been negotiated on this connection"));
+            return;
+        }
         if (!saslOffered) {
             closeWithError(AmqpError.of(AmqpError.NOT_ALLOWED,
                     "a SASL frame arrived before the SASL protocol header"));
@@ -624,6 +636,16 @@ public final class AmqpConnection {
                 awaitingPeerClose = false;
                 out.closeWhenFlushed();
             }
+            return;
+        }
+        if (!headerExchanged) {
+            // The AMQP header is accepted only once the peer is known to be somebody, so a frame
+            // that comes before it comes from nobody. Without this, a peer that skipped the login
+            // was given a session and a place in the connection count, and could tell from the
+            // answers which queues exist.
+            Audit.refused(connectionId, remoteAddress, "AMQP frame before the login was complete");
+            closeWithError(AmqpError.of(AmqpError.NOT_ALLOWED,
+                    "an AMQP frame arrived before the AMQP protocol header"));
             return;
         }
         try {
