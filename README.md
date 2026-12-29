@@ -4027,7 +4027,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,566 tests
+mvn test        # 1,567 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4251,7 +4251,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,566 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,567 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -4406,7 +4406,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `ConnectionCodecTest` | the version changing between two frames of one read, only the first handshake settling it, answers written in the version agreed byte for byte, and an answer too large to send replaced by one that says so. Also what one connection may have waiting before a login and after it, nothing kept behind a frame that was refused, and a connection that says nothing closed |
 | `LogFormatInterlockTest` | a leader of a later log format, which is this build with another number, and replicas that cannot read it: sent nothing, counted for nothing, keeping what they have, warned about once, and catching up once upgraded. And replication between versions 12 and 13 in both directions |
 | `LargeMessageTest` | the largest message accepted delivered and replicated, one byte more refused, a follower behind by twenty mebibytes catching up without an answer that could not be sent, and the core's two limits held to the protocol's |
-| `FollowerTest` | a real follower whose peer is a script, for what no broker of this tree will do: lead an epoch that is over, be in one nobody voted for, ask for a vote in the middle of a pre-vote, answer nothing, or something unreadable, or in a version not offered, or as 0.1.x does. A vote decided on the log as it is once the epoch has moved, a vote for a broker that is then gone, and a promotion that takes no epoch it was told is taken |
+| `FollowerTest` | a real follower whose peer is a script, for what no broker of this tree will do: lead an epoch that is over, be in one nobody voted for, ask for a vote in the middle of a pre-vote, answer nothing, or something unreadable, or in a version not offered, or as 0.1.x does. A vote decided on the log as it is once the epoch has moved, a vote for a broker that is then gone, a promotion that takes no epoch it was told is taken, and a whole epoch discarded in one step when the leader says so |
 | `LostLeadershipTest` | a write waiting for its replicas when its broker is told of a later epoch, or stands down for want of followers: refused then, and not acknowledged by whatever leadership comes after. And one waiting while a broker comes back with a longer log than its leader's, which must not count |
 | `ServerIntegrationTest` | real sockets: ordering per connection, malformed frames, what a disconnect releases |
 | `LongPollTest` | parked requests: delivery on arrival, timeout, disconnect, two consumers on one queue, no leaked waiters |
@@ -4720,13 +4720,15 @@ more than was wrong. None of them had been seen to happen. What became of them i
 [Epochs](#epochs) and [Wire protocol](#wire-protocol), and what is left is under
 [Known limits](#known-limits).
 
-Thirty-nine mutations, and all of them are caught, one only at the second try. It put the client
+Seventy-three mutations, and all of them are caught, three only at the second try. One put the client
 back to abandoning a broker that left in the moment of reconnecting, and a test that did exactly
 that a hundred times passed every time, because the moment is a few microseconds long and it never
 landed in it. The step was taken out into a method of its own and is now handed a connection that
 has already closed. Another gap was in the test that holds version 12 to what 0.1.x reads: the
 frames it compared were the ones that had not changed, so a version 13 field written to a version 12
-peer went past it.
+peer went past it. Two more were in the tests of what the reviews found: a voter that elected the same
+broker again so quickly that its second leadership tidied up after the first, and a follower that,
+told to discard an epoch, could have discarded it a record at a time and arrived at the same place.
 
 ### Known limits
 
@@ -5124,6 +5126,16 @@ Security, specifically:
 - **Not independently reviewed.** There is no formal threat model and no third-party assessment. The
   reasoning behind each decision is written down above and in the code so that it can be argued with,
   which is not the same as it having been checked.
+- **A message over the limits that 0.1.x accepted is still in the way after an upgrade.** The limits are
+  applied where a message arrives, and one already stored is served as it was. A native or JMS consumer
+  that is sent one loses its connection, and is sent it again until it is dead-lettered, a hundred
+  times by default; and a replica that has yet to copy one longer than a frame waits at it until it
+  is gone. An AMQP consumer can read it. Only an AMQP sender could store a body that large, and
+  properties beside a body of nearly 16 MiB are the other way to have one.
+- **A Java client's request retried from inside the failure of another may be refused at once.** When a
+  connection drops, what was waiting is failed a moment before the reconnecting starts, and a call
+  made in that moment is told that nobody is trying. The client does reconnect, and a call made
+  after that waits for it.
 - A JMS queue must be defined before it can be used; the JMS API cannot create one.
 - A JMS consumer sees a message redelivered if it holds it past the queue's visibility timeout. The
   provider cannot extend a lease, because the protocol has no command to extend one.

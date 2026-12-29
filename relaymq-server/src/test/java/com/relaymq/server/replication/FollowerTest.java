@@ -70,12 +70,18 @@ class FollowerTest {
     // ----------------------------------------------------------------------------------------
 
     private void follow(QueueManager follower, Function<Command, Object> script) throws IOException {
+        follow(follower, Duration.ofMillis(400), script);
+    }
+
+    /** A broker nobody fetches from leads for twice this long, once it is elected. */
+    private void follow(QueueManager follower, Duration electionTimeout,
+                        Function<Command, Object> script) throws IOException {
         manager = follower;
         leader = new ScriptedBroker(leaderPort, script);
         ReplicationConfig config = ReplicationConfig.cluster("follower", List.of(
                         new ReplicationConfig.Peer("leader", "127.0.0.1", leaderPort),
                         new ReplicationConfig.Peer("follower", "127.0.0.1", TestPorts.next())))
-                .withElectionTimeout(Duration.ofMillis(400))
+                .withElectionTimeout(electionTimeout)
                 .withFetchWait(Duration.ofMillis(20))
                 .withRetryDelay(Duration.ofMillis(20));
         replication = new ReplicationService(config, manager, VersionRange.SPOKEN);
@@ -169,6 +175,43 @@ class FollowerTest {
         }
         assertTrue(leader.received(Command.FetchRecords.class).stream()
                 .allMatch(fetch -> fetch.epoch() == held), "each fetch says what would change its mind");
+    }
+
+    @Test
+    @DisplayName("told to discard an epoch, a follower discards the whole of it and nothing before")
+    void discardsTheEpochItIsToldTo() throws Exception {
+        Path directory = tempDir.resolve("follower");
+        long shared;
+        try (QueueManager before = QueueManager.open(directory, WriteAheadLog.Config.durable(),
+                Clock.systemUTC(), ReplicationRole.FOLLOWER)) {
+            before.promote("leader");
+            before.defineQueue(QueueConfig.persistent(ORDERS));
+            before.put(ORDERS, "on both".getBytes(StandardCharsets.UTF_8));
+            shared = before.nextSequence();
+            before.demote("");
+            before.promote("follower");
+            for (int i = 0; i < 5; i++) {
+                before.put(ORDERS, "seen by nobody".getBytes(StandardCharsets.UTF_8));
+            }
+        }
+        QueueManager follower = emptyFollower();
+        long epoch = follower.epoch() + 1;
+        long end = follower.nextSequence();
+        follow(follower, command -> switch (command) {
+            case Command.Connect c -> CONNECTED;
+            case Command.FetchRecords f when f.fromSequence() > shared ->
+                    new Response.LogMismatch(epoch, f.fromSequence() - 1, shared + 50, true);
+            case Command.FetchRecords f -> nothingNew(f, epoch);
+            default -> new Response.Vote(epoch, false, "leader", "leading", 1);
+        });
+
+        await("a second fetch", () -> leader.received(Command.FetchRecords.class).size() >= 2);
+        List<Command.FetchRecords> fetches = leader.received(Command.FetchRecords.class);
+        assertEquals(end, fetches.get(0).fromSequence());
+        assertEquals("follower", fetches.get(0).lastLeader(), "who led it, in case two brokers did");
+        assertEquals(shared, fetches.get(1).fromSequence(), "in one step and not a record at a time");
+        assertEquals("leader", fetches.get(1).lastLeader());
+        assertEquals(1, follower.queueStats(ORDERS).orElseThrow().depth());
     }
 
     @Test
@@ -305,7 +348,7 @@ class FollowerTest {
             before.promote("leader");
             before.defineQueue(QueueConfig.persistent(ORDERS));
         }
-        follow(emptyFollower(), command -> switch (command) {
+        follow(emptyFollower(), Duration.ofSeconds(3), command -> switch (command) {
             case Command.Connect c -> CONNECTED;
             case Command.FetchRecords f -> new Response.Error(ErrorCode.NOT_LEADER, "no leader");
             case Command.RequestVote v -> new Response.Vote(0, true, "leader", "", 1);

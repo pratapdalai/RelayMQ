@@ -22,6 +22,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -66,13 +67,17 @@ class LostLeadershipTest {
         ReplicationConfig config = ReplicationConfig.cluster("leader", List.of(
                         new ReplicationConfig.Peer("leader", "127.0.0.1", port),
                         new ReplicationConfig.Peer("voter", "127.0.0.1", voterPort)))
-                .withElectionTimeout(Duration.ofMillis(500))
+                // Twice this is how long the broker leads with nobody in contact, and so how long the
+                // test has to get its first fetch in.
+                .withElectionTimeout(Duration.ofMillis(superseded ? 5_000 : 1_500))
                 .withFetchWait(Duration.ofMillis(50))
                 .withRetryDelay(Duration.ofMillis(20))
                 .withLeaseTimeout(lease);
+        AtomicBoolean elected = new AtomicBoolean();
         try (ScriptedBroker voter = new ScriptedBroker(voterPort, command -> switch (command) {
                  case Command.Connect c -> new Response.Connected(Protocol.VERSION, "scripted");
-                 case Command.RequestVote v -> new Response.Vote(0, true, "voter", "", 1);
+                 // Once. A broker elected again starts afresh, and would end the wait by that.
+                 case Command.RequestVote v -> new Response.Vote(0, !elected.get(), "voter", "", 1);
                  default -> new Response.Error(ErrorCode.NOT_LEADER, "no leader");
              });
              QueueManager manager = QueueManager.open(tempDir, WriteAheadLog.Config.durable(),
@@ -81,6 +86,7 @@ class LostLeadershipTest {
                      .withPort(port).withSecurity(TestBrokers.lettingAnybodyReplicate())
                      .withReplication(config))) {
             await("the broker to lead", () -> manager.role() == ReplicationRole.LEADER);
+            elected.set(true);
             manager.defineQueue(QueueConfig.persistent(ORDERS));
             long epoch = manager.epoch();
 
