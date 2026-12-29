@@ -1232,6 +1232,7 @@ public final class CommandHandler {
             return new Response.Error(ErrorCode.LOG_FORMAT_UNSUPPORTED, refusal);
         }
 
+        long leading = manager.epoch();
         long oldest = manager.oldestSequence();
         if (c.fromSequence() < oldest) {
             // The records this replica wants have been pruned. Serving it what is left would file
@@ -1282,10 +1283,20 @@ public final class CommandHandler {
         // the room left for that is not endless.
         List<byte[]> records = manager.readReplicationRecords(c.fromSequence(),
                 Math.min(c.maxRecords(), Protocol.MAX_FETCH_RECORDS), Protocol.MAX_BODY_BYTES);
+        // Read holding nothing, so this broker may have been voted out since the two logs were found
+        // to agree, and have cut its own back and gone on with somebody else's records. Those would
+        // follow on from what this replica holds only by accident. A log is cut back by followers
+        // alone, and a broker that leads again does so in a later epoch, so if it still leads in the
+        // same one then nothing moved. If not it is sent nothing, and asks again from the top.
+        if (!manager.leadsEpoch(leading)) {
+            requireLeadership("serve a replica");
+            records = List.of();
+        }
         // Answers with what there is, which may be nothing. Holding a caught-up replica's request
         // open until the log grows is the dispatcher's job, for the same reason a waiting Get is: it
-        // must not be done by blocking the thread this is running on.
-        return new Response.Records(manager.epoch(), c.fromSequence(), manager.nextSequence(),
+        // must not be done by blocking the thread this is running on. Under the epoch they were read
+        // in: a later one, learned of since, would have a replica take them as its new leader's.
+        return new Response.Records(leading, c.fromSequence(), manager.nextSequence(),
                 records);
     }
 

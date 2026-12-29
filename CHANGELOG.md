@@ -20,7 +20,28 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
-Nothing yet.
+### Changed
+
+- **The broker stops when a write to its log fails.** `bin/relaymq` says what failed and exits with
+  status 3. Restart it, or run it under something that does. A program that embeds the broker is
+  told through `QueueManager.onLogFailure`; its log refuses every write until it is opened again.
+
+### Fixed
+
+- **A replica catching up brought the leader almost to a stop.** Each request it made was answered by
+  reading through a segment from the start, with every producer and consumer waiting. On a segment
+  of many small messages that took the leader from thousands of messages a second to six. The leader
+  now goes almost straight to the record and holds nobody up while it reads.
+- A replica that asked a leader for a record damaged on the leader's disk was told there was nothing
+  new, for ever. It is now told of an error, and the leader logs it.
+- **Messages acknowledged after a failed write to the log were lost at the next restart.** The broker
+  went on writing beyond the place the failed write had left empty, and recovery cut the log off
+  there. A message could also be acknowledged while its record was still being written by another
+  thread, and be lost if the power went or the write failed in that moment. Both are in 0.1.0, 0.1.1
+  and 0.2.0. If one of those has reported a failed write or force and
+  is still running, have its messages consumed before restarting it.
+- Stopping a broker started with `--sync interval` while it was flushing could leave the last messages
+  unforced.
 
 ## [0.2.0] - 2026-12-29
 

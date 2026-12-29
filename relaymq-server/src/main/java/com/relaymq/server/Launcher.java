@@ -36,7 +36,31 @@ import java.util.concurrent.CountDownLatch;
  */
 public final class Launcher {
 
+    /** What the process exits with when a write to the log has failed; a refused start is 2. */
+    static final int LOG_FAILED = 3;
+
     private Launcher() {
+    }
+
+    /**
+     * Stops the process when the log can no longer be written to.
+     *
+     * <p>Because there is nothing left for it to do. It cannot accept a message, acknowledge one or
+     * return one, and it can no longer settle what it has already handed out; a restart cuts away
+     * the write that failed and can do all of that again, if the disk can. In a cluster it matters
+     * more: a leader that stayed up refusing every write would go on answering its followers, and
+     * none of them would stand in its place.
+     *
+     * <p>On a thread of its own, since the news arrives on one that may hold the broker's locks and
+     * the shutdown needs them.
+     */
+    static void stopWhenTheLogFails(QueueManager manager, java.util.function.IntConsumer exit) {
+        manager.onLogFailure(cause -> {
+            System.err.println("relaymq: a write to the log failed (" + cause.getMessage() + ")."
+                    + " Stopping, because nothing can be accepted or acknowledged until the broker"
+                    + " is restarted. Everything confirmed before this is on the disk.");
+            new Thread(() -> exit.accept(LOG_FAILED), "relaymq-log-failed").start();
+        });
     }
 
     /**
@@ -170,6 +194,7 @@ public final class Launcher {
 
         QueueManager manager = QueueManager.open(dataDirectory, walConfig, Clock.systemUTC(),
                 replication.role(), bodyCacheBytes);
+        stopWhenTheLogFails(manager, System::exit);
         QueueManager.RecoveryReport report = manager.recoveryReport();
         System.out.println("recovered " + report.messagesRecovered() + " message(s) across "
                 + report.queuesRecovered() + " queue(s) from " + report.recordsReplayed() + " log record(s)");

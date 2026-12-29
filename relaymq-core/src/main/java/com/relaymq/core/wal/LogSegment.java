@@ -141,6 +141,44 @@ public final class LogSegment implements AutoCloseable {
     private byte[] pending = new byte[0];
     private int pendingLength;
 
+    /**
+     * Held from taking the buffer until what was in it is written, so that a flush that finds the
+     * buffer empty knows the file has everything appended before it. Without that a force could find
+     * nothing to write, force a file that did not have the records yet, and have them confirmed.
+     * Taken before {@link #pendingLock}, and never waited for by an append.
+     */
+    private final Object drainLock = new Object();
+
+    /**
+     * What the disk first refused this segment, or null. Nothing is written after it: the frames
+     * that were refused have a place in the file and are not in it. Written holding
+     * {@link #drainLock}, so whoever finds the buffer empty because of that failure finds this too.
+     */
+    private volatile Throwable refused;
+
+    /** How bytes reach the disk. Replaced only by a test, to have the disk refuse some. */
+    private volatile Disk disk = Disk.REAL;
+
+    /** The two things this class asks of a disk that a disk may fail at. */
+    interface Disk {
+
+        Disk REAL = new Disk() {
+        };
+
+        default void write(FileChannel channel, ByteBuffer frames, long offset) throws IOException {
+            writeFully(channel, frames, offset);
+        }
+
+        default void force(FileChannel channel) throws IOException {
+            channel.force(true);
+        }
+    }
+
+    /** Puts {@code replacement} between this segment and the disk. For tests. */
+    void writeThrough(Disk replacement) {
+        this.disk = replacement;
+    }
+
     /** Guards {@link #pending}, {@link #pendingLength} and {@link #writePosition}. Never held across I/O. */
     private final Object pendingLock = new Object();
 
@@ -184,8 +222,15 @@ public final class LogSegment implements AutoCloseable {
                 StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE);
         try {
             if (!existed) {
-                writeFully(channel, header(writeVersion, baseSequence), 0);
-                channel.force(true);
+                try {
+                    writeFully(channel, header(writeVersion, baseSequence), 0);
+                    channel.force(true);
+                } catch (IOException e) {
+                    // Part of a header is a file no build will open, and the broker would not start.
+                    channel.close();
+                    Files.deleteIfExists(path);
+                    throw e;
+                }
                 return new LogSegment(path, channel, baseSequence, writeVersion, HEADER_BYTES);
             }
             Header header = verifyHeader(path, channel, writeVersion);
@@ -348,75 +393,117 @@ public final class LogSegment implements AutoCloseable {
      * the leader's bytes, so that a checksum computed on either side means the same thing.
      *
      * <p>Opens its own read-only channel rather than using a live {@link LogSegment}, because the
-     * segments a follower needs are usually closed. Reading the active segment this way is safe:
-     * the file is never preallocated, so its size is exactly what has been written, and appended
-     * bytes are visible through any channel on the same machine whether or not they are forced yet.
+     * segments a follower needs are usually closed, and the caller holds nothing that would stop
+     * this one being closed. Appended bytes are visible through any channel on the same machine.
      *
-     * <p>Stops at a frame that does not verify. During replication that means the writer is partway
-     * through an append, not that the file is damaged, so the records before it are returned and
-     * the rest are left for the next read.
+     * <p>The file is read {@link #READ_WINDOW_BYTES} at a time and the frames found in memory. One
+     * read a frame prefix is what made counting past small records slow: each is a call into the
+     * operating system for eight bytes.
      *
-     * @param fromSequence the first sequence wanted; earlier records in the segment are skipped
+     * @param start        a record in this segment at or before the first one wanted
+     * @param fromSequence the first sequence wanted
+     * @param endSequence  the sequence to stop before. Every record below it is wholly in the file
      * @param maxRecords   stop after this many
      * @param maxBytes     stop before the record that would take the collected payloads past this
      * @param atLeastOne   return the first record whatever its size, so that a large one cannot
      *                     stall replication for ever
      * @return the encoded records, in order, starting at {@code fromSequence}
+     * @throws CorruptLogException if a frame does not verify and there is nothing before it to
+     *                             return. The caller has said it is there, so this is damage; and
+     *                             an answer of no records would be taken for the end of the log
      */
-    public static List<byte[]> readEncodedFrom(Path path, long baseSequence, long fromSequence,
-                                               int maxRecords, int maxBytes, boolean atLeastOne)
-            throws IOException {
+    static List<byte[]> readEncodedFrom(Path path, RecordIndex.Position start, long fromSequence,
+                                        long endSequence, int maxRecords, int maxBytes,
+                                        boolean atLeastOne) throws IOException {
         List<byte[]> records = new ArrayList<>();
-        if (maxRecords <= 0) {
-            return records;
-        }
         try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
             long fileSize = channel.size();
-            long position = HEADER_BYTES;
-            long sequence = baseSequence;
+            Window window = new Window(channel, fileSize);
+            long position = start.offset();
             long bytes = 0;
-            ByteBuffer prefix = ByteBuffer.allocate(FRAME_PREFIX_BYTES);
-
-            while (position < fileSize) {
-                long remaining = fileSize - position;
-                if (remaining < FRAME_PREFIX_BYTES) {
-                    break;
+            for (long sequence = start.sequence();
+                    sequence < endSequence && records.size() < maxRecords; sequence++) {
+                String damage = null;
+                int payloadLength = 0;
+                int expectedCrc = 0;
+                if (fileSize - position < FRAME_PREFIX_BYTES) {
+                    damage = "the file ends";
+                } else {
+                    ByteBuffer prefix = window.at(position, FRAME_PREFIX_BYTES);
+                    payloadLength = prefix.getInt();
+                    expectedCrc = prefix.getInt();
+                    if (payloadLength <= 0
+                            || payloadLength > fileSize - position - FRAME_PREFIX_BYTES) {
+                        damage = "there is an implausible frame length, " + payloadLength + ",";
+                    }
                 }
-                prefix.clear();
-                readFully(channel, prefix, position);
-                prefix.flip();
-                int payloadLength = prefix.getInt();
-                int expectedCrc = prefix.getInt();
-                if (payloadLength <= 0 || payloadLength > remaining - FRAME_PREFIX_BYTES) {
-                    break;
-                }
-
-                if (sequence >= fromSequence) {
+                if (damage == null && sequence >= fromSequence) {
                     // Before it is read, not after it is added. The caller's limit is what fits in
                     // one answer, and an answer one record too long is not sent late or in part: it
                     // is not sent, and asking again gets the same one.
                     if (bytes + payloadLength > maxBytes && !(atLeastOne && records.isEmpty())) {
                         break;
                     }
-                    ByteBuffer payload = ByteBuffer.allocate(payloadLength);
-                    readFully(channel, payload, position + FRAME_PREFIX_BYTES);
-                    byte[] encoded = payload.array();
+                    byte[] encoded = new byte[payloadLength];
+                    window.copy(position + FRAME_PREFIX_BYTES, encoded);
                     CRC32C crc = new CRC32C();
                     crc.update(encoded, 0, payloadLength);
-                    if ((int) crc.getValue() != expectedCrc) {
-                        break;
-                    }
-                    records.add(encoded);
-                    bytes += payloadLength;
-                    if (records.size() >= maxRecords) {
-                        break;
+                    if ((int) crc.getValue() == expectedCrc) {
+                        records.add(encoded);
+                        bytes += payloadLength;
+                    } else {
+                        damage = "there is a checksum mismatch";
                     }
                 }
-                sequence++;
+                if (damage != null) {
+                    if (records.isEmpty()) {
+                        throw new CorruptLogException(path + ": " + damage + " at offset " + position
+                                + ", where record " + sequence + " was written; the file has been"
+                                + " damaged since");
+                    }
+                    break;
+                }
                 position += FRAME_PREFIX_BYTES + payloadLength;
             }
         }
         return records;
+    }
+
+    /** How much of a segment is read at a time when frames are being looked for. */
+    private static final int READ_WINDOW_BYTES = RecordIndex.SPACING;
+
+    /** A piece of the file in memory, moved along as it is read. */
+    private static final class Window {
+
+        private final FileChannel channel;
+        private final long fileSize;
+        private final ByteBuffer held = ByteBuffer.allocate(READ_WINDOW_BYTES).limit(0);
+        private long heldFrom;
+
+        Window(FileChannel channel, long fileSize) {
+            this.channel = channel;
+            this.fileSize = fileSize;
+        }
+
+        /** The held bytes, positioned at {@code offset}, with at least {@code length} to read. */
+        ByteBuffer at(long offset, int length) throws IOException {
+            if (offset < heldFrom || offset + length > heldFrom + held.limit()) {
+                held.clear().limit((int) Math.min(READ_WINDOW_BYTES, fileSize - offset));
+                readFully(channel, held, offset);
+                held.flip();
+                heldFrom = offset;
+            }
+            return held.position((int) (offset - heldFrom));
+        }
+
+        /** Fills {@code into} from {@code offset}, by way of the window only if it would fit there. */
+        void copy(long offset, byte[] into) throws IOException {
+            if (into.length <= READ_WINDOW_BYTES) {
+                at(offset, into.length).get(into);
+            } else {
+                readFully(channel, ByteBuffer.wrap(into), offset);
+            }
+        }
     }
 
     /**
@@ -580,10 +667,28 @@ public final class LogSegment implements AutoCloseable {
      * Hands every buffered frame to the operating system. Not durable until {@link #force()}.
      *
      * <p>One write for the whole batch, which is the point: the cost of a write is dominated by the
-     * call, not by the bytes. Callers serialise this against itself — {@link WriteAheadLog} does so
-     * with its force lock — because two concurrent drains would write the same region twice.
+     * call, not by the bytes. On return everything appended before the call is with the operating
+     * system, whichever thread took it there.
+     *
+     * <p>If the write fails the frames are gone: the buffer has been given up and the next append's
+     * offset is past them. So this segment takes no more, now or later; {@link WriteAheadLog} sees
+     * to the same for the whole log.
      */
     public void flush() throws IOException {
+        synchronized (drainLock) {
+            if (refused != null) {
+                throw new IOException("an earlier write to " + path + " failed", refused);
+            }
+            try {
+                drain();
+            } catch (IOException | RuntimeException | Error e) {
+                refused = e;
+                throw e;
+            }
+        }
+    }
+
+    private void drain() throws IOException {
         byte[] bytes;
         int length;
         long offset;
@@ -599,7 +704,7 @@ public final class LogSegment implements AutoCloseable {
         }
         // Outside the buffer lock on purpose: a producer appending the next record must not wait on
         // the disk, which is the whole reason this class buffers at all.
-        writeFully(channel, ByteBuffer.wrap(bytes, 0, length), offset);
+        disk.write(channel, ByteBuffer.wrap(bytes, 0, length), offset);
     }
 
     /** Whether anything is appended but not yet handed to the operating system. */
@@ -612,7 +717,14 @@ public final class LogSegment implements AutoCloseable {
     /** Forces this segment's data and metadata to stable storage, buffered frames included. */
     public void force() throws IOException {
         flush();
-        channel.force(true);
+        try {
+            disk.force(channel);
+        } catch (IOException | RuntimeException | Error e) {
+            synchronized (drainLock) {
+                refused = e;
+            }
+            throw e;
+        }
     }
 
     public long sizeBytes() {

@@ -4143,6 +4143,23 @@ public final class QueueManager implements AutoCloseable {
     }
 
     /**
+     * Registers a listener told when a write to the log has failed.
+     *
+     * <p>From then on this broker can accept nothing, acknowledge nothing and settle nothing until
+     * it is restarted: the log refuses every write rather than put one where recovery would not
+     * find it. The listener may be called holding any lock here, so it must do no more than hand
+     * the news to another thread. Told at once if it has already happened.
+     */
+    public void onLogFailure(java.util.function.Consumer<IOException> listener) {
+        log.onFailure(listener);
+    }
+
+    /** The log beneath this. Visible for tests. */
+    WriteAheadLog log() {
+        return log;
+    }
+
+    /**
      * The epoch the record at {@code sequence} was written in.
      *
      * <p>{@code 0} means this broker cannot say: the position is before its log begins, or the
@@ -4444,8 +4461,10 @@ public final class QueueManager implements AutoCloseable {
             throws IOException {
         synchronized (lock) {
             requireOpen();
-            return log.readEncodedFrom(fromSequence, maxRecords, maxBytes);
         }
+        // Outside the lock, because this is the disk: a replica that is catching up asks for sixteen
+        // megabytes at a time without a pause, and every producer and consumer needs the lock.
+        return log.readEncodedFrom(fromSequence, maxRecords, maxBytes);
     }
 
     /**
@@ -4894,7 +4913,11 @@ public final class QueueManager implements AutoCloseable {
             // them would fail puts whose records are already on the disk, so that recovery would
             // deliver messages this broker had told their producers it could not accept.
             awaitAppliedLog();
-            rollbackOpenTransactions();
+            if (!log.hasFailed()) {
+                // A log that takes no more writes cannot be told of a rollback, and does not have
+                // to be: recovery discards what never committed.
+                rollbackOpenTransactions();
+            }
             closed = true;
             log.close();
         }

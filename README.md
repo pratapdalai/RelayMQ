@@ -270,6 +270,47 @@ These are different failures and are treated differently.
 They are told apart by position: a frame that fails with no bytes after it was interrupted, while
 one with further valid records behind it was damaged after being written.
 
+### A write the disk refuses
+
+The first write or force that fails is the last thing this log does. Everything after it is refused
+until the broker is restarted: a put, an acknowledgement, a commit, a roll to the next segment, a
+force of what is already in the buffer. Reading still works, and what had been confirmed is safe.
+
+It has to be that blunt because of what a failed write leaves behind. An append takes its place in the
+segment before the bytes are written, so when the write fails the place is there and the bytes are
+not. Through 0.2.0 the producer was told, and the broker carried on: the next record went in after the
+gap, was forced, and was acknowledged. At the next start recovery met the gap, took it for the write a
+crash had interrupted, and cut the log off there, exactly as [above](#torn-tails-versus-corruption).
+Five messages, one refused, five more: ten acknowledged and five found. A failed `fsync` is worse for
+being quieter, because an operating system may discard the pages it could not write and report the next
+one as a success. Trying again is the one response that is certain to look as if it had worked.
+
+Stopping is not quite enough by itself, for the same reason. The records of a failed `fsync` can
+still be read, so a restart would find them, call them safe, and add to them, and a power cut could
+then take them out from under everything acknowledged since. So a log that has failed is cut back, as
+it closes, to the last record a force had covered. (Only under `--sync always`; under the other two
+those records may have been acknowledged on the understanding that a power cut can lose them.) And
+recovery now forces what it has read before calling it durable: a killed process leaves records the
+operating system has and the disk may not.
+
+So the broker stops. `bin/relaymq` says what failed and exits with status 3, which lets whatever
+supervises it start it again, and starting it is the repair: recovery cuts off a write nobody was told
+had succeeded. In a cluster it also lets the others elect. A leader that stayed up refusing every write
+would have gone on answering its followers, and none of them would have stood in its place. A program
+that embeds the broker is told through `QueueManager.onLogFailure` and decides for itself.
+
+A review of the first version of this found two ways round it. A consumer fetching an old message's
+body empties the log's buffer on its way to the file, on its own thread, and a force that came along
+just then found nothing to write, forced a file that did not have the newest records yet, and
+confirmed them. If the consumer's write went on to fail they were gone. Emptying the buffer and
+writing it out are now one step to everybody else. That race needs a power cut or a failing disk to
+cost anything and has been there since the log had a buffer. The other was that only an
+`IOException` counted as a failure, and running out of memory half way through a write leaves the
+same gap.
+
+What is not covered: a broker that is killed outright after a failed `fsync`, before it has closed its
+log, does not get to cut it back.
+
 ### Recovery
 
 Replay is a pure function of the log. Records carrying a transaction id are buffered until their
@@ -320,7 +361,7 @@ Three properties make that safe:
   message the broker still owes somebody — that pin existed for claimed deliveries before this
   milestone needed it.
 - **The segment is named in the locator, not looked up.** Mapping a sequence to a segment means
-  listing the directory, which is fine once per replica fetch and indefensible once per delivery.
+  looking through the log's segments, and doing it under the lock every append takes.
 - **The cache is never load-bearing.** `BodyCache` is a bounded access-ordered map in front of the
   log, holding 64 MiB by default — `--body-cache MB` sets it, and `--body-cache 0` switches it off —
   and refusing any body larger than an eighth of whatever that budget is. Run it at zero and the
@@ -442,8 +483,8 @@ Five things make that work:
   waiting: it found the buffer empty, forced a file that did not have the records yet, and moved the
   mark past them. A producer asking just then was told its message was safe. It takes a power cut in
   that moment to lose the message, which is why nobody would ever have found it by losing one. A
-  fetch now waits for the force in flight like everybody else, and forces nothing if there is
-  nothing to force.
+  fetch now forces by the same route as everybody else, and forces nothing if there is nothing to
+  force.
 - **Already-durable means no hand-off at all.** Under load one force covers many records, so by the
   time a producer asks, its record is usually already down. That case applies inline on the calling
   thread and never touches the committer — which is also why the policies that do not force on the
@@ -811,6 +852,10 @@ top of those for JMS. Nothing is shaded, so the client can be taken without the 
   --replica-password-stdin  its password, read from standard input
   --leader-trust FILE       the CA that issued the leader's certificate
 ```
+
+It exits with status 2 when it will not start, and says why, and with status 3 when a write to its log
+has failed and it has to be [started again](#a-write-the-disk-refuses). Run it under something that
+restarts it.
 
 Every default is the one that cannot lose a message or expose a queue by accident. Binding beyond
 loopback is **refused** unless `--users` and `--policy` are given; see [Security](#security) for the
@@ -3299,6 +3344,47 @@ A caught-up fetch is **parked** rather than answered empty, so a replica costs o
 instead of a poll, and a write reaches it as soon as it is logged. Parking is a registration, not a
 blocked thread — see [Threading](#threading) for why that distinction cost a bug.
 
+#### Finding the record it asked for
+
+A sequence number says how many records come before one and not how many bytes, and the file has no
+table of contents. Through 0.2.0 the leader counted frames from the start of the segment, one read of
+eight bytes each, and did it holding the log and the lock over every queue. That was written down here
+as slow, 13 ms with two thousand records in the segment and 114 ms with twenty thousand. What had not
+been measured was who else was waiting: with one replica catching up in a segment of a hundred and
+fifty thousand small messages, eight producers that managed 3,600 puts a second between them managed
+**six**.
+
+The leader now remembers where a record begins every 64 KiB, and counts from the nearest. It learns
+the places as it appends and as it recovers, both of which know them already, and keeps them in memory
+only: sixteen bytes for each, 256 KiB for a gigabyte of log, no second file to disagree with the first
+and no change to the format. The read is of 64 KiB at a time and not eight bytes. And it is made
+holding nothing, neither the lock nor the log, and so is the force that has to come before it.
+
+| | 0.2.0 | now |
+|---|---|---|
+| Fetching the newest of 2,000 records | 9.6 ms | 0.5 ms |
+| Of 20,000 | 86 ms | 0.9 ms |
+| Of 150,000 | 451 ms | 0.3 ms |
+| Eight producers, nobody catching up | 3,626 puts/s | 3,842 puts/s |
+| Eight producers and a replica catching up | 6 puts/s | 4,049 puts/s |
+| That replica | 2,368 records/s | 655,104 records/s |
+
+One run on one Windows laptop, through the queue manager with no network, so the last row is what the
+leader can hand over and not what a follower can store. It is the first two columns that compare.
+
+Two things have to be right for this to be safe, and both would fail silently, because a replica
+numbers what it is sent by counting:
+
+- **The place has to be exactly right.** A frame read from one record along is intact and decodes.
+  So a place is noted only by whoever has just numbered that record, and a segment that is cut short
+  has its places learned again from the file. `ReplicaReadTest` reads from every position there is
+  after every kind of change to the log.
+- **The log may change while it is being read.** An append only adds to it, and a pruned segment is
+  simply missing. A truncation is the dangerous one: a broker that has just lost an election cuts its
+  own log back and writes the new leader's records where the old ones were. Truncations are counted
+  before they touch anything, and a read that finds the count has moved returns nothing. The answer
+  goes out only if the broker still leads in the epoch it led in when the two logs were compared.
+
 Every answer carries `leaderNextSequence`, where the leader's own log ends. Divergence is therefore
 noticed on the **normal path** rather than on an error path: a replica whose log is longer than its
 leader's holds records that exist nowhere else — it followed a leader that was superseded, or was
@@ -4027,7 +4113,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,567 tests
+mvn test        # 1,608 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4251,7 +4337,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,567 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,608 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -4358,10 +4444,12 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `HeldDeliveryTest` | the core half of waiting for a consumer: a held delivery offered to nobody else and not reclaimed while its hold runs, resumed as the very same message with a fresh lease, still acknowledgeable, refused for anything not in flight, and — the case that carries the design — a hold that runs out taking the ordinary lapsed-lease path, backout count and dead-letter queue included, plus a restart proving it was never durable |
 | `ClaimedDeliveryTest` | the producer's half of exactly-once: a resend answered rather than stored, a different tag being a different message, a tag reusable once settled, a claim outliving the message it was made for and pinning its log record until it is given up, a bounded index that refuses rather than forgets, a transaction's claims committing and rolling back with it, and — the one that carries the feature — all of it surviving `stopAbruptly()` |
 | `LogSegmentTest` | framing, torn-tail truncation, zero-filled tails, mid-segment corruption, foreign files, and reading one record back by its offset: the right record returned, an offset that names something else refused rather than decoded, an offset past the end refused |
+| `ReplicaReadTest` | what a replica is sent, compared with what was written, from every position in the log and after everything that can move a record or forget one: growth, a roll, a restart, a truncation anywhere, a prune, a reset. Then the same read with the log being truncated and rewritten under it, or pruned; that it holds up no producer, that it returns nothing the disk does not have, and that a damaged record is an error and not the end of the log |
 | `MessageSizeLimitTest` | the most a message may come to: the limit and one byte past it, for a body, for properties, for the name an AMQP sender gives a delivery and for the subscriptions a publication is written down for; and what a replica is handed, which has to stop short of the limit and, across segments of a few records each and from every position, never leave one out |
 | `LogFormatVersionTest` | two releases over one directory, by opening it as a build that writes format 1 and as one that writes format 2: an older log read in place and its segment left byte for byte as it was, the newer build's first record in a new segment stamped with its own version, an older build refusing the result with a message that names the format and never says "corrupt", the refusal coming before any segment is replayed so that not even a torn tail is trimmed, a newer build that writes nothing leaving the log readable by the older one, an empty older segment having its header replaced — and keeping the sequence it is numbered from — because the next segment would share its name, and a log truncated back into an older segment still not appending to it |
 | `ReleasedFormatTest` | what released brokers wrote, read by this build: twenty-two records covering every record type and every property type, and a consensus file holding a vote, an epoch floor and a joint membership, all encoded by the jars in the published 0.1.0 archive. Also the converse — that a build which calls its format 1 writes exactly those bytes — and that every format this build claims to read has a fixture written in it |
 | `DurabilityWaitTest` | being told a record is on the disk without waiting for it, and the one comparison that makes it a lie. A force covers what was appended before it began, so releasing the waiter *at* the forced mark rather than below it reports a record that is still in a buffer -- invisible afterwards and unreachable by a crash test, so six threads append while every callback checks the invariant for itself. Plus: an already-forced record settling on the caller's thread with no hand-off, a registered waiter forced for by the committer with no second producer to ride along with, a closed log answering its waiters instead of dropping them, the non-forcing policies registering nothing, and a replica's read not calling a record durable that another thread is still writing, checked against the size of the file |
+| `FailedWriteTest`, `LogFailureTest` | a disk that refuses one thing and then works, which is the disk that loses messages: a broker that carried on after it acknowledged ten and kept five. A write refused outright, one that got half way, a force that failed, and each of them under a producer already waiting behind it, a roll, a truncation, a background flush and a policy that never forces. Each time the log takes nothing more, writes out nothing it still held, and a restart finds all that was confirmed and nothing past it. Also the write that is under way on one thread while another forces, running out of memory in the middle of one, and an orderly stop during a background flush, which is not a failure |
 | `PutContinuationTest` | the put that gives its thread back, with the apply driven by hand so the window between "the producer has gone" and "the message is on the queue" can be looked at: the thread returned before the message is deliverable, nothing visible before it is durable, two thousand puts in flight from one thread, a thousand puts costing far fewer than a thousand forces, a delete made to wait for a put it must not overtake, `close` waiting for an unapplied put, a refused apply undone rather than left pinned, and -- the promise itself -- every put answered before a kill still there after it |
 | `AckContinuationTest` | the acknowledgement that gives its thread back, which runs the opposite way round from the put: a message must not leave memory *before* its record is down. The apply is driven by hand so the window can be inspected — the thread returned while the message is still held, the answer known before the disk, a lapsed lease refused on the caller's thread for no force at all, a transactional acknowledgement settled at once because its commit owns its durability, an unknown queue thrown rather than failed through the future, five hundred in flight from one thread sharing their forces, a delete made to wait and `close` made to wait, a refused apply undone — and the promise itself, an acknowledgement forced but never applied still honoured after a kill |
 | `CommitContinuationTest` | the sharpest line in the broker, crossed by a different thread: a transaction's puts and acknowledgements all take effect at the instant its commit record is durable, and never half of them. Before the apply runs the transaction looks entirely uncommitted on every queue it touched; after it, all of it is there. Plus a commit forced but unapplied replaying in full after a kill, an uncommitted one leaving nothing, a transaction with nothing logged committing on the calling thread with no force, an unknown transaction thrown rather than failed through the future, two hundred commits in flight, and `close` waiting for one that has not applied |
@@ -4399,7 +4487,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `JmsTopicTest` | the JMS mapping, which is where subscriptions get complicated: publish and subscribe, fan-out to two subscribers, nothing kept for a subscriber that arrives later, the destination being the topic rather than the backing queue, durable accumulation across two connections, a non-durable subscription ending with its consumer, the client-id requirement and client-id scoping, a second consumer on an unshared subscription refused, a shared durable subscription splitting its messages, `createDurableSubscriber` and `createDurableConsumer` reaching the same subscription, `unsubscribe` refused with a consumer attached, `noLocal` refused, a subscriber name containing `|` refused, the pre-2.0 topic interfaces, a transactional publish invisible until commit and a rolled-back one reaching nobody, an unshared and a shared durable subscription of the same name staying two subscriptions because the kind is part of the composed name — and the bug that was found by writing it: an asynchronous `MessageListener` created with a selector being handed every message, because the listener's poll loop was the one get path that did not pass the selector |
 | `JmsPropertyTypeTest` | the specification's property conversion table, with no broker: an `int` that reads as an `int`, a `long`, a `float`, a `double` and a `String` but not as a `short` or a `boolean`, a `long` that cannot be read as an `int`, and a string that still parses into any numeric type it fits — the direction that kept working |
 | `CommandHandlerTest` | one command at a time, with no Netty in the way -- including what each way of returning a message costs it (a nack a backout, a release neither count) and who may say it: every settlement refused from a session that was handed the message by nobody, refused again once the lease has lapsed, and refused identically whether the message is held elsewhere or never existed |
-| `LauncherTest` | the two command-line flags that take a number with a unit attached, because a flag read wrongly misconfigures a broker in production rather than failing in a build: megabytes read as megabytes and not overflowing, `--body-cache 0` accepted — the setting that proves the cache is not load-bearing — where `--prune-period 0` is refused in favour of spelling `off`, and every refusal quoting back what was typed |
+| `LauncherTest` | the two command-line flags that take a number with a unit attached, because a flag read wrongly misconfigures a broker in production rather than failing in a build: megabytes read as megabytes and not overflowing, `--body-cache 0` accepted — the setting that proves the cache is not load-bearing — where `--prune-period 0` is refused in favour of spelling `off`, and every refusal quoting back what was typed. And that a broker whose log has failed stops, from a thread that holds none of the locks the shutdown needs |
 | `PutConcurrencyTest` | the same thing over a socket against a broker with **one** broker thread: five hundred pipelined puts all at the disk at once -- sent while the committer is held, with a ping behind them that must be answered first and exactly one force for the lot afterwards, because a blocking put on one thread could have one at the disk at a time and neither the clock nor a ratio of forces is a fair witness on a fast disk -- a ping and a queue-stats answered from behind two hundred puts, eight connections sharing the one thread, refusals still refused, and every acknowledged put still on the disk after a kill |
 | `SessionTest` | what one connection remembers it is holding, tested directly because the broker-wide message id counter means no sequence of commands can present a session with the same id on two queues — plus eight threads using one session at once, and a transaction resolved on one thread while another works, which is the pair that fails every run against the unlocked version this class used to be |
 | `HandshakeTest` | what a connection settles first: the newest version in common for eight pairs of ranges, a refusal that names both, two hundred guesses in one write tried once, nothing behind a refusal carried out, the reason still readable by a client that goes on sending, a refused client that stays hung up on after five seconds in the clear and over TLS, what it had leased given back at once and not then, and a client that reads no answers not read from, and owed every one of them when it does |
@@ -5011,19 +5099,6 @@ Availability, specifically:
   stopped by a flag and a monitor and joined, never by `interrupt()` or `shutdownNow()`. Any new
   background thread has to follow the same rule; it cost three failures in five stress runs to find
   the first time.
-- **A write the disk refuses puts everything after it at risk until a restart.** The producer whose
-  record it was is told, but the record's place in the segment is left empty and the broker goes on
-  writing beyond it. Recovery reads the gap as an interrupted write and cuts the log there, so what
-  was acknowledged after the failure is gone at the next start: five messages before a refused write
-  and five after it, and five found. A broker that has logged a failed write or force should be
-  restarted at once. The fix is for the log to refuse everything after the first failure. The
-  free-space floor is what makes the likeliest cause, a full disk, unlikely.
-- **Each fetch walks its segment from the start.** A sequence number does not say where in the file
-  a record is, so the leader reads frame headers from the segment's first until it reaches the one
-  asked for, holding the log while it does. On the machine this was written on, fetching the one
-  newest record costs 13 ms with two thousand records in the segment and 114 ms with twenty
-  thousand. A large segment of small messages is where it shows, as a follower that catches up
-  slowly and a leader that writes slowly meanwhile. An index of where records begin is the fix.
 - **A follower does not prune**, so its disk use is bounded only by its leader's, and a leader does
   not fold its replicas' positions into the prune horizon. A replica that is down therefore gets
   pruned past, and repairs itself by reseeding when it returns.

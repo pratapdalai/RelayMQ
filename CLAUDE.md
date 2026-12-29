@@ -14,7 +14,7 @@ JDK 21 and Maven 3.9+. `mvn` and `java` are **not** on `PATH` in a tool shell he
 source the untracked, machine-specific helper first, in the same command:
 
 ```bash
-. ./env.sh && mvn test                 # all 1,567 tests, about 6 minutes; most of it is relaymq-server
+. ./env.sh && mvn test                 # all 1,608 tests, about 6 minutes; most of it is relaymq-server
 . ./env.sh && mvn -pl relaymq-core test    # one module that has no upstream changes to pick up
 
 # One class, or one method, in a module that depends on others. -am builds the upstream modules
@@ -126,6 +126,9 @@ What follows from that, and has to be preserved by any change to the write path:
   `BodyCache` is an accelerator and correctness never depends on it.
 - A torn final frame is truncated on recovery; corruption with valid records after it stops the
   broker.
+- **The first write or force that fails is the log's last** (`WriteAheadLog.failure`). It has left a
+  gap that recovery cuts the log at, so anything written after it would be acknowledged and lost.
+  The launcher then exits with status 3. A new path to the disk goes through `failed(e)` too.
 - **Limits are checked where a client's message is accepted and nowhere else** (`beginPut`,
   `beginPublish`): queue depth, and free disk for a write that carries a body. An apply, replay, a
   redelivery, a dead-lettering, a commit and a replicated record never consult them — each is a
@@ -172,8 +175,11 @@ are worded so they cannot be used to probe for queues, transactions or other con
   peer's `close` (`Output.closeOncePeerHasClosed`, five seconds), because closing over unread
   frames is a reset that can cost the client the reason.
 - **Replication** ships the log itself: a follower fetches records and its log is byte-identical to
-  the leader's. `ConsensusNode` (server) elects by epoch over durable `ConsensusState` (core);
-  membership changes by joint consensus; a replica behind a pruned log is reseeded.
+  the leader's. A fetch reads and forces holding no lock, so it checks afterwards that the log was not
+  cut back (`WriteAheadLog.truncations`) and that the broker still leads the same epoch. It starts
+  from `RecordIndex`, which has to be exactly right: a replica numbers records by counting.
+  `ConsensusNode` (server) elects by epoch over durable `ConsensusState` (core); membership changes by
+  joint consensus; a replica behind a pruned log is reseeded.
 - **Two-phase commit**: a prepared transaction survives disconnects, restarts and promotions, and
   only a commit or rollback naming its `Xid` ends it.
 

@@ -660,7 +660,7 @@ public final class ReplicationService implements AutoCloseable {
             // so the cluster it is leaving already agrees that it has left.
             LOG.warning(() -> "standing down: " + config.brokerId() + " is no longer a member of "
                     + destination);
-            manager.demote("");
+            uninterrupted(() -> manager.demote(""));
             ConsensusNode loop = node;
             if (loop != null) {
                 loop.steppedDown();
@@ -707,7 +707,7 @@ public final class ReplicationService implements AutoCloseable {
                 if (!destination.isVoter(config.brokerId())) {
                     LOG.warning(() -> "standing down: " + config.brokerId()
                             + " is not a member of " + destination);
-                    manager.demote("");
+                    uninterrupted(() -> manager.demote(""));
                     ConsensusNode loop = node;
                     if (loop != null) {
                         loop.steppedDown();
@@ -723,8 +723,36 @@ public final class ReplicationService implements AutoCloseable {
         });
     }
 
-    private long appendMembership(Membership next, String which) throws IOException {
-        long sequence = manager.changeMembership(next);
+    /** A step of a membership change that writes to the log. */
+    @FunctionalInterface
+    private interface Step {
+        void run() throws IOException;
+    }
+
+    /** Held while a membership change is writing, and by {@link #close} to interrupt its waits. */
+    private final Object changeWriting = new Object();
+
+    /**
+     * Writes to the log on the one thread here that is stopped by an interrupt.
+     *
+     * <p>An interrupt that reaches a thread in the middle of a write closes the log's file for good,
+     * and one that arrived before it does the same at the first byte. So {@link #close} waits for a
+     * write to finish, and a change that has been interrupted writes nothing more.
+     */
+    private void uninterrupted(Step step) throws IOException, InterruptedException {
+        synchronized (changeWriting) {
+            if (Thread.interrupted()) {
+                throw new InterruptedException("stopped before writing to the log");
+            }
+            step.run();
+        }
+    }
+
+    private long appendMembership(Membership next, String which)
+            throws IOException, InterruptedException {
+        long[] written = new long[1];
+        uninterrupted(() -> written[0] = manager.changeMembership(next));
+        long sequence = written[0];
         registry.useMembership(next, config.brokerId());
         LOG.info(() -> "wrote the " + which + " " + next + " at record " + sequence);
         return sequence;
@@ -885,7 +913,9 @@ public final class ReplicationService implements AutoCloseable {
         }
         ExecutorService transitions = this.transitions;
         if (transitions != null) {
-            transitions.shutdownNow();
+            synchronized (changeWriting) {
+                transitions.shutdownNow();
+            }
         }
     }
 }

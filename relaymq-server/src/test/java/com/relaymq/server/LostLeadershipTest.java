@@ -3,6 +3,7 @@ package com.relaymq.server;
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.ReplicationRole;
 import com.relaymq.core.queue.QueueConfig;
+import com.relaymq.core.wal.FetchPause;
 import com.relaymq.core.wal.LogSegment;
 import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.protocol.Command;
@@ -26,6 +27,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -151,6 +153,64 @@ class LostLeadershipTest {
                 fetchTheEnd(replica, manager);
                 assertInstanceOf(Response.PutAccepted.class, app.receive().response());
             }
+        }
+    }
+
+    @Test
+    @DisplayName("records read in a leadership that ended meanwhile are not sent to a replica")
+    void aFetchDoesNotOutliveItsLeadership() throws Exception {
+        try (QueueManager manager = QueueManager.open(tempDir);
+             RelayMqServer server = RelayMqServer.start(manager, ServerConfig.ephemeral()
+                     .withSecurity(TestBrokers.lettingAnybodyReplicate())
+                     .withReplication(ReplicationConfig.leader("leader")));
+             TestClient replica = TestClient.openAndConnect("127.0.0.1", server.port(), "one")) {
+            manager.defineQueue(QueueConfig.persistent(ORDERS));
+            Command.FetchRecords fetch = new Command.FetchRecords("one", 0, 0, 10, 0,
+                    LogSegment.FORMAT_VERSION, 0, "");
+            assertFalse(assertInstanceOf(Response.Records.class, replica.send(fetch))
+                    .records().isEmpty());
+
+            FetchPause.before(manager, () -> uncheck(() -> manager.beginEpoch("leader")));
+            assertTrue(assertInstanceOf(Response.Records.class, replica.send(fetch))
+                    .records().isEmpty(), "elected again, and so perhaps deposed in between");
+            assertFalse(assertInstanceOf(Response.Records.class, replica.send(fetch))
+                    .records().isEmpty(), "and the next fetch is an ordinary one");
+
+            FetchPause.before(manager, () -> uncheck(() -> manager.demote("other")));
+            assertEquals(ErrorCode.NOT_LEADER,
+                    assertInstanceOf(Response.Error.class, replica.send(fetch)).errorCode());
+        }
+    }
+
+    @Test
+    @DisplayName("a client is served while a replica's records are being read")
+    void aClientDoesNotWaitForAFetch() throws Exception {
+        try (QueueManager manager = QueueManager.open(tempDir)) {
+            manager.defineQueue(QueueConfig.persistent(ORDERS));
+            manager.put(ORDERS, new byte[8]);
+            AtomicBoolean served = new AtomicBoolean();
+            FetchPause.before(manager, () -> uncheck(() -> {
+                Thread client = new Thread(() -> uncheck(() -> {
+                    manager.put(ORDERS, new byte[8]);
+                    served.set(manager.get(ORDERS).isPresent());
+                }));
+                client.start();
+                client.join(20_000);
+            }));
+            assertFalse(manager.readReplicationRecords(0, 10, 1 << 20).isEmpty());
+            assertTrue(served.get(), "the client was still waiting when the fetch had finished");
+        }
+    }
+
+    private interface Step {
+        void run() throws Exception;
+    }
+
+    private static void uncheck(Step step) {
+        try {
+            step.run();
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
         }
     }
 

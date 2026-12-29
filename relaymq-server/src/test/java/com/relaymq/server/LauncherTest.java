@@ -24,6 +24,32 @@ class LauncherTest {
     java.nio.file.Path tempDir;
 
     @Test
+    @DisplayName("a broker whose log has failed stops, and says so with its exit status")
+    void aBrokerThatCannotWriteStops() throws Exception {
+        try (var manager = com.relaymq.core.QueueManager.open(tempDir,
+                com.relaymq.core.wal.WriteAheadLog.Config.durable(), java.time.Clock.systemUTC())) {
+            var exited = new java.util.concurrent.CompletableFuture<Integer>();
+            Launcher.stopWhenTheLogFails(manager, status -> {
+                // What the shutdown hook does, and it needs every lock the failed write held.
+                try {
+                    manager.close();
+                    exited.complete(status);
+                } catch (java.io.IOException e) {
+                    exited.completeExceptionally(e);
+                }
+            });
+            manager.defineQueue(com.relaymq.core.queue.QueueConfig.persistent("ORDERS"));
+            manager.put("ORDERS", new byte[8]);
+            assertFalse(exited.isDone(), "nothing has failed yet");
+
+            com.relaymq.core.BrokenLog.under(manager);
+            assertThrows(java.io.IOException.class, () -> manager.put("ORDERS", new byte[8]));
+            assertEquals(Launcher.LOG_FAILED,
+                    exited.get(20, java.util.concurrent.TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
     @DisplayName("--body-cache is read as megabytes")
     void bodyCacheIsMegabytes() {
         assertEquals(64L * 1024 * 1024, Launcher.parseBodyCacheBytes("64"));
