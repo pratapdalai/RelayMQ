@@ -206,9 +206,11 @@ are worded so they cannot be used to probe for queues, transactions or other con
   none is committed.
 - Time is injected (`MutableClock`, `TestClock`); drive expiry with the clock rather than sleeping.
 - A test must not depend on how fast the disk is. To assert that writes share a force, park the
-  committer with `HeldCommitter` (core tests) and expect exactly two forces; "fewer forces than
-  writes" from one thread fails on a machine whose fsync is faster than the loop, which CI's Linux
-  runners are.
+  committer and expect an exact count: `HeldCommitter` in the core tests wraps the test's executor
+  (two forces), the one in the server test-jar makes a holding write of its own (one force), and
+  `PipelineAtTheDisk` does it for commands pipelined down a socket. "Fewer forces than writes" from
+  one thread fails on a machine whose fsync is faster than the loop, which CI's Linux runners are.
+  Neither holds a blocking `QueueManager.put`, which forces on its caller's thread.
 - A test that must know a broker's port before starting it (a cluster, a restart on the same port)
   takes it from `TestPorts.next()` (server test-jar). Never bind port 0, read the number and bind
   it again later: the system hands that number to the next AMQP listener or outbound connection,

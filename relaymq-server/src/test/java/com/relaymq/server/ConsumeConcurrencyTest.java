@@ -161,18 +161,12 @@ class ConsumeConcurrencyTest {
             for (long id : ids) {
                 commands.add(new Command.Ack(ORDERS, id, Command.NO_TRANSACTION));
             }
-            long forcesBefore = manager.forceCount();
 
-            Map<Integer, Response> answers = exchange(client, commands);
-
-            // The milestone, measured rather than timed. An acknowledgement that held this one
-            // broker thread across its force could have exactly one at the disk at a time, so five
-            // hundred would cost about five hundred forces.
-            long forces = manager.forceCount() - forcesBefore;
-            assertTrue(forces < messages / 4,
-                    "five hundred pipelined acknowledgements on one broker thread should share "
-                            + "their forces, but this run used " + forces + " of them -- which is "
-                            + "what it would cost if each were holding the thread while it waited");
+            // The milestone, counted rather than timed. An acknowledgement that held this one
+            // broker thread across its force could have exactly one at the disk at a time. With
+            // the committer held all five hundred have to be there together, and one force then
+            // covers them; see PipelineAtTheDisk for why this is no longer a ratio.
+            Map<Integer, Response> answers = PipelineAtTheDisk.exchange(manager, client, commands);
 
             for (Response response : answers.values()) {
                 assertInstanceOf(Response.Ok.class, response, String.valueOf(response));
@@ -192,14 +186,8 @@ class ConsumeConcurrencyTest {
             for (long id : ids) {
                 commands.add(new Command.Nack(ORDERS, id));
             }
-            long forcesBefore = manager.forceCount();
 
-            Map<Integer, Response> answers = exchange(client, commands);
-
-            long forces = manager.forceCount() - forcesBefore;
-            assertTrue(forces < messages / 4,
-                    "five hundred pipelined rejections on one broker thread should share their "
-                            + "forces, but this run used " + forces + " of them");
+            Map<Integer, Response> answers = PipelineAtTheDisk.exchange(manager, client, commands);
 
             for (Response response : answers.values()) {
                 assertInstanceOf(Response.Ok.class, response, String.valueOf(response));
@@ -282,14 +270,8 @@ class ConsumeConcurrencyTest {
             for (long txn : transactions) {
                 commands.add(new Command.CommitTransaction(txn));
             }
-            long forcesBefore = manager.forceCount();
 
-            Map<Integer, Response> answers = exchange(client, commands);
-
-            long forces = manager.forceCount() - forcesBefore;
-            assertTrue(forces < count / 4,
-                    "two hundred pipelined commits on one broker thread should share their forces, "
-                            + "but this run used " + forces);
+            Map<Integer, Response> answers = PipelineAtTheDisk.exchange(manager, client, commands);
 
             for (Response response : answers.values()) {
                 assertInstanceOf(Response.Ok.class, response, String.valueOf(response));

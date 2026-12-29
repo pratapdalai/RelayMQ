@@ -114,19 +114,14 @@ class PutConcurrencyTest {
             for (int i = 0; i < messages; i++) {
                 commands.add(put("m" + i));
             }
-            long forcesBefore = manager.forceCount();
 
-            Map<Integer, Response> answers = exchange(client, commands);
-
-            // The milestone, measured rather than timed. A put that held this one broker thread
-            // across its force could have exactly one write at the disk at a time, so five hundred
-            // puts would cost about five hundred forces. Holding no thread, they pile up behind
-            // whichever force is running and go out together.
-            long forces = manager.forceCount() - forcesBefore;
-            assertTrue(forces < messages / 4,
-                    "five hundred pipelined puts on one broker thread should share their forces, "
-                            + "but this run used " + forces + " of them -- which is what it would "
-                            + "cost if each put were holding the thread while it waited");
+            // The milestone, counted rather than timed. A put that held this one broker thread
+            // across its force could have exactly one write at the disk at a time. So the disk is
+            // taken away, all five hundred are sent, and the thread has to reach the command behind
+            // them with none answered; then the disk is given back and one force covers the lot.
+            // It used to be "fewer than a quarter as many forces as puts", which a disk quicker
+            // than this client fails with nothing wrong.
+            Map<Integer, Response> answers = PipelineAtTheDisk.exchange(manager, client, commands);
 
             Set<Long> ids = new HashSet<>();
             for (Response response : answers.values()) {

@@ -16,6 +16,7 @@ import com.relaymq.amqp.transport.Performative;
 import com.relaymq.amqp.transport.PerformativeCodec;
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.queue.QueueConfig;
+import com.relaymq.server.HeldCommitter;
 import com.relaymq.server.security.SecurityConfig;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
@@ -326,31 +327,40 @@ class AmqpContinuationTest {
 
     @Test
     @DisplayName("one link can have far more transfers at the disk than a thread could wait for")
-    void manyTransfersAreAtTheDiskAtOnce() {
+    void manyTransfersAreAtTheDiskAtOnce() throws Exception {
         attachProducer();
         driver.clear();
-        long forcesBefore = manager.forceCount();
         int messages = 200;
+        long forcesBefore;
 
-        for (int i = 0; i < messages; i++) {
-            transferPending(PRODUCER_HANDLE, null, message("order-" + i));
+        // The committer is held for the sending, so that "at the disk together" is arranged and not
+        // left to how long this machine's fsync takes. This test used to send into a free disk and
+        // require fewer than fifty forces; a disk quick enough to finish between two transfers gave
+        // it fifty-four, with nothing wrong.
+        try (HeldCommitter committer = HeldCommitter.hold(manager)) {
+            forcesBefore = manager.forceCount();
+            for (int i = 0; i < messages; i++) {
+                transferPending(PRODUCER_HANDLE, null, message("order-" + i));
+            }
+
+            // The reason the milestone exists, stated as a number. A blocking put held this
+            // connection's one thread for each force in turn, so two hundred transfers meant two
+            // hundred waits one after another; here they are all at the disk together, and the
+            // thread that sent them is back here asking.
+            assertEquals(messages, connection.writesInFlight());
+            assertTrue(driver.all(Performative.Disposition.class).isEmpty());
+            assertEquals(forcesBefore, manager.forceCount(), "and the disk has not been asked yet");
+
+            committer.release();
+            connectionThread.settle(connection);
         }
-
-        // The reason the milestone exists, stated as a number. A blocking put held this connection's
-        // one thread for each force in turn, so two hundred transfers meant two hundred waits one
-        // after another; here they are all at the disk together.
-        assertEquals(messages, connection.writesInFlight());
-        assertTrue(driver.all(Performative.Disposition.class).isEmpty());
-
-        connectionThread.settle(connection);
 
         assertEquals(messages, driver.all(Performative.Disposition.class).size(),
                 "every transfer is answered, once");
         assertEquals(messages, manager.queueStats(ORDERS).orElseThrow().depth());
-        long forces = manager.forceCount() - forcesBefore;
-        assertTrue(forces < messages / 4,
-                "transfers waiting together must share their forces, not take one each; this run "
-                        + "used " + forces + " for " + messages);
+        assertEquals(1, manager.forceCount() - forcesBefore,
+                messages + " transfers that were all waiting when the disk came free are one force, "
+                        + "not one each");
     }
 
     @Test
@@ -518,27 +528,32 @@ class AmqpContinuationTest {
         long first = sent.get(0).deliveryId().longValue();
         long last = sent.get(messages - 1).deliveryId().longValue();
         driver.clear();
-        long forcesBefore = manager.forceCount();
+        long forcesBefore;
 
-        pending(new Performative.Disposition(Boolean.TRUE, UInt.of(first), UInt.of(last),
-                Boolean.FALSE, DeliveryState.ACCEPTED, null));
+        // Held, so that the ten records are written before any of them is forced on every machine
+        // and not only on one whose disk is slower than the loop that writes them.
+        try (HeldCommitter committer = HeldCommitter.hold(manager)) {
+            forcesBefore = manager.forceCount();
+            pending(new Performative.Disposition(Boolean.TRUE, UInt.of(first), UInt.of(last),
+                    Boolean.FALSE, DeliveryState.ACCEPTED, null));
 
-        // One frame answers the range, so one continuation waits for it -- not ten.
-        assertEquals(1, connection.writesInFlight(),
-                "a range is one thing to answer, however many deliveries it names");
-        assertTrue(driver.all(Performative.Disposition.class).isEmpty());
-        assertEquals(messages, manager.queueStats(ORDERS).orElseThrow().inFlight(),
-                "not one of them may leave memory before the records are down");
+            // One frame answers the range, so one continuation waits for it -- not ten.
+            assertEquals(1, connection.writesInFlight(),
+                    "a range is one thing to answer, however many deliveries it names");
+            assertTrue(driver.all(Performative.Disposition.class).isEmpty());
+            assertEquals(messages, manager.queueStats(ORDERS).orElseThrow().inFlight(),
+                    "not one of them may leave memory before the records are down");
 
-        connectionThread.settle(connection);
+            committer.release();
+            connectionThread.settle(connection);
+        }
 
         assertEquals(1, driver.all(Performative.Disposition.class).size(),
                 "and the range is answered with a single frame");
         assertEquals(0, manager.queueStats(ORDERS).orElseThrow().inFlight());
         assertEquals(messages, manager.queueStats(ORDERS).orElseThrow().totalAcknowledged());
-        long forces = manager.forceCount() - forcesBefore;
-        assertTrue(forces < messages,
-                "the acknowledgements in one range must share forces; this run used " + forces);
+        assertEquals(1, manager.forceCount() - forcesBefore,
+                "the " + messages + " acknowledgements in one range are one force between them");
     }
 
     @Test
