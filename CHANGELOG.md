@@ -20,6 +20,16 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.2.0] - 2026-12-29
+
+Upgrading. This release opens what 0.1.x left behind and works beside it while the rest catches up,
+so a cluster can be moved to it one broker at a time with its clients connected. Making that true
+meant reading a good deal of code again, and it also fixes what that found: several ways to exhaust a
+broker or guess at its passwords without an account, and several rare ways for a cluster to lose a
+write it had acknowledged.
+
 ### Added
 
 - **Upgrading in place.** A release now opens the data directory an earlier release left, back to
@@ -126,6 +136,13 @@ would not give an account to.
 - From here on a release that changes the log format reads the older one in place. Going **back**
   across such a release means restoring a copy of the data directory taken before it; an older
   release refuses a directory a newer format has been written into.
+
+### Known limits
+
+- **After a write to the log fails, restart the broker at once.** If the disk refuses a write, the
+  producer is told, but the broker carries on, and what it acknowledges from then on is lost at its
+  next restart. The free-space floor makes a full disk, the likeliest cause, unlikely. 0.1.0 and
+  0.1.1 do the same.
 
 ## [0.1.1] - 2026-12-28
 

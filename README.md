@@ -5011,6 +5011,13 @@ Availability, specifically:
   stopped by a flag and a monitor and joined, never by `interrupt()` or `shutdownNow()`. Any new
   background thread has to follow the same rule; it cost three failures in five stress runs to find
   the first time.
+- **A write the disk refuses puts everything after it at risk until a restart.** The producer whose
+  record it was is told, but the record's place in the segment is left empty and the broker goes on
+  writing beyond it. Recovery reads the gap as an interrupted write and cuts the log there, so what
+  was acknowledged after the failure is gone at the next start: five messages before a refused write
+  and five after it, and five found. A broker that has logged a failed write or force should be
+  restarted at once. The fix is for the log to refuse everything after the first failure. The
+  free-space floor is what makes the likeliest cause, a full disk, unlikely.
 - **Each fetch walks its segment from the start.** A sequence number does not say where in the file
   a record is, so the leader reads frame headers from the segment's first until it reaches the one
   asked for, holding the log while it does. On the machine this was written on, fetching the one
