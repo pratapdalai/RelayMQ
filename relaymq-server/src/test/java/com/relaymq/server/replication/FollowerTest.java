@@ -138,7 +138,7 @@ class FollowerTest {
         // Every answer a leader gives, in turn, and the heartbeat most of all: a follower that took
         // no records and went on counting this as hearing from its leader would follow nobody.
         List<Response> answers = List.of(
-                new Response.LogMismatch(held - 1, 0, end + 5),
+                new Response.LogMismatch(held - 1, 0, end + 5, false),
                 new Response.Reseed(held - 1, end + 10, 1, end + 20),
                 new Response.Records(held - 1, end, end, List.of()),
                 new Response.Records(held - 1, end, end + 1, List.of(new byte[] {1})));
@@ -261,6 +261,94 @@ class FollowerTest {
             assertEquals(List.of(), log.with("elected leader"), log.toString());
             assertEquals(List.of(), log.with("SEVERE"), log.toString());
         }
+    }
+
+    @Test
+    @DisplayName("a vote for a broker that is then gone does not stop a follower asking the others")
+    void aVoteForABrokerThatIsGoneIsNotWaitedOn() throws Exception {
+        manager = emptyFollower();
+        leader = new ScriptedBroker(leaderPort, command -> switch (command) {
+            case Command.Connect c -> CONNECTED;
+            case Command.FetchRecords f -> nothingNew(f, manager.epoch());
+            case Command.RequestVote v -> new Response.Vote(0, false, "leader", "no", 1);
+            default -> ScriptedBroker.SILENCE;
+        });
+        // An election timeout long enough for a refused connection to be noticed several times over,
+        // which on Windows takes two seconds.
+        replication = new ReplicationService(ReplicationConfig.cluster("follower", List.of(
+                        new ReplicationConfig.Peer("leader", "127.0.0.1", leaderPort),
+                        new ReplicationConfig.Peer("gone", "127.0.0.1", TestPorts.next()),
+                        new ReplicationConfig.Peer("follower", "127.0.0.1", TestPorts.next())))
+                .withElectionTimeout(Duration.ofSeconds(10))
+                .withFetchWait(Duration.ofMillis(20))
+                .withRetryDelay(Duration.ofMillis(20)), manager, VersionRange.SPOKEN);
+        replication.start();
+        await("the follower to follow", () -> leader.received(Command.FetchRecords.class).size() > 2);
+
+        // A vote is contact with the candidate, so this is who the follower now believes in.
+        long epoch = manager.epoch() + 1;
+        assertTrue(replication.vote(new Command.RequestVote("gone", epoch, 1_000, 1_000, false))
+                .granted());
+        await("the follower to ask the broker that is there", () -> leader.received.stream()
+                .anyMatch(command -> command instanceof Command.RequestVote
+                        || command instanceof Command.FetchRecords fetch && fetch.epoch() == epoch));
+        assertEquals(List.of(), leader.received(Command.RequestVote.class),
+                "and not to stand against it, having asked nobody but the one that is gone");
+    }
+
+    @Test
+    @DisplayName("a vote is decided on what a broker holds once its leader can send it no more")
+    void aVoteIsDecidedOnTheLogAsItIsThen() throws Exception {
+        Path directory = tempDir.resolve("follower");
+        try (QueueManager before = QueueManager.open(directory, WriteAheadLog.Config.durable(),
+                Clock.systemUTC(), ReplicationRole.FOLLOWER)) {
+            before.promote("leader");
+            before.defineQueue(QueueConfig.persistent(ORDERS));
+        }
+        follow(emptyFollower(), command -> switch (command) {
+            case Command.Connect c -> CONNECTED;
+            case Command.FetchRecords f -> new Response.Error(ErrorCode.NOT_LEADER, "no leader");
+            case Command.RequestVote v -> new Response.Vote(0, true, "leader", "", 1);
+            default -> ScriptedBroker.SILENCE;
+        });
+        await("the broker to lead", () -> manager.role() == ReplicationRole.LEADER);
+        long held = manager.epoch();
+        long end = manager.nextSequence();
+
+        assertTrue(!replication.vote(new Command.RequestVote("leader", held + 4, end - 1, held, false))
+                .granted());
+        assertEquals(held, manager.epoch(), "a candidate that could not win unseats nobody");
+
+        // The candidate has all there is. By the time the epoch has moved there is one more record,
+        // put here by hand where a follower's own thread would have been finishing a batch.
+        List<byte[]> last = manager.readReplicationRecords(end - 1, 1, 1 << 20);
+        replication.awaitReplication(end + 1_000, () -> { }, () -> {
+            try {
+                manager.applyReplicated(manager.epoch(), end, last);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        });
+        Response.Vote refused = replication.vote(
+                new Command.RequestVote("leader", held + 4, end, held, false));
+        assertEquals(end + 1, manager.nextSequence(), "the premise");
+        assertTrue(!refused.granted(), "it would discard the record it does not have");
+        assertEquals("", manager.votedFor(), "and the vote is still there to give");
+    }
+
+    @Test
+    @DisplayName("a promotion by hand takes an epoch after the latest this broker has heard of")
+    void aPromotionDoesNotTakeAnEpochThatIsTaken() throws Exception {
+        long taken = 40;
+        follow(emptyFollower(), command -> switch (command) {
+            case Command.Connect c -> CONNECTED;
+            case Command.FetchRecords f -> new Response.Error(ErrorCode.NOT_LEADER, "no leader");
+            case Command.RequestVote v -> new Response.Vote(taken, false, "leader", "past it", 1);
+            default -> ScriptedBroker.SILENCE;
+        });
+        await("a second attempt", () -> leader.received(Command.RequestVote.class).size() >= 2);
+
+        assertTrue(replication.promote(true).epoch() > taken);
     }
 
     /** Asks the follower, as the other broker would, to vote for that broker in {@code epoch}. */

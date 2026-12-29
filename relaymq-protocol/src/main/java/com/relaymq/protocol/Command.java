@@ -550,14 +550,19 @@ public sealed interface Command {
      * @param epoch        the epoch the replica is in, which may be later than that of any record it
      *                     holds, or 0 from one that does not say. It will take nothing from a leader
      *                     of an earlier one, so a leader told of a later one has been superseded
+     * @param lastLeader   who led {@code lastEpoch}, or empty from a replica that does not say or
+     *                     cannot. An epoch taken by hand is taken without asking anybody, so two
+     *                     brokers can have led one of the same number, and the number alone would
+     *                     then call two different logs the same
      */
     record FetchRecords(String replicaId, long fromSequence, long lastEpoch, int maxRecords,
-                        long waitMillis, int logFormat, long epoch) implements Command {
+                        long waitMillis, int logFormat, long epoch, String lastLeader)
+            implements Command {
 
         /** The same request, to be answered at once. */
         public FetchRecords withoutWaiting() {
             return new FetchRecords(replicaId, fromSequence, lastEpoch, maxRecords, 0L, logFormat,
-                    epoch);
+                    epoch, lastLeader);
         }
 
         public FetchRecords {

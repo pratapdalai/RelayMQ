@@ -316,9 +316,12 @@ public final class ReplicationService implements AutoCloseable {
         return registry.isReplicated(sequence);
     }
 
-    /** Registers {@code onReplicated} to run when that write reaches its replicas. */
-    public void awaitReplication(long sequence, Runnable onReplicated) {
-        registry.awaitReplication(sequence, onReplicated);
+    /**
+     * Registers {@code onReplicated} to run when that write reaches its replicas, or
+     * {@code onAbandoned} if this broker stops leading first.
+     */
+    public void awaitReplication(long sequence, Runnable onReplicated, Runnable onAbandoned) {
+        registry.awaitReplication(sequence, onReplicated, onAbandoned);
     }
 
     /** Stops waiting on a write, because it timed out or was answered another way. */
@@ -739,12 +742,18 @@ public final class ReplicationService implements AutoCloseable {
         long through = sequence + 1;
         CountDownLatch committed = new CountDownLatch(1);
         Runnable release = committed::countDown;
-        registry.awaitReplication(through, release);
+        // Abandoned is not committed, and there is nothing more to wait for.
+        AtomicBoolean abandoned = new AtomicBoolean();
+        registry.awaitReplication(through, release, () -> {
+            abandoned.set(true);
+            committed.countDown();
+        });
         try {
             if (registry.isReplicated(through)) {
                 return true;
             }
-            return committed.await(commitTimeoutMillis(), TimeUnit.MILLISECONDS);
+            return committed.await(commitTimeoutMillis(), TimeUnit.MILLISECONDS)
+                    && !abandoned.get();
         } finally {
             registry.cancelWait(release);
         }

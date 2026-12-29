@@ -1249,7 +1249,12 @@ public final class CommandHandler {
         // The agreement check, before a single record is shipped. Two logs of the same length written
         // under different leaderships are different logs, so the replica states the epoch it holds
         // below the position it wants and nothing moves until that matches.
-        long resumeFrom = manager.reconcile(c.fromSequence(), c.lastEpoch());
+        //
+        // A replica that says which epoch it is in is one that also understands being told to discard
+        // the whole of one; 0.1.x does neither.
+        QueueManager.Agreement agreement = manager.reconcile(c.fromSequence(), c.lastEpoch(),
+                c.lastLeader(), c.epoch() > 0);
+        long resumeFrom = agreement.resumeFrom();
         if (resumeFrom < 0) {
             // This leader cannot say what epoch that position holds, so it cannot tell agreement
             // from divergence there -- the records that said were pruned, and the floor it wrote
@@ -1261,9 +1266,14 @@ public final class CommandHandler {
         }
         if (resumeFrom != c.fromSequence()) {
             // Its position is not counted towards any write: a replica that disagrees with this log
-            // does not hold what this log holds, whatever its sequence number says.
-            replication.registry().resetPosition(c.replicaId(), Math.max(0, resumeFrom));
-            return new Response.LogMismatch(manager.epoch(), resumeFrom, manager.nextSequence());
+            // does not hold what this log holds, whatever its sequence number says. Nor is it known
+            // to hold everything below the position it is sent back to: that is only where to ask
+            // about next, and for a replica that held more than this log it is the very end of it,
+            // where every write now waiting would have counted as replicated. What it holds it says
+            // with the first fetch the two agree on.
+            replication.registry().resetPosition(c.replicaId(), oldest);
+            return new Response.LogMismatch(manager.epoch(), resumeFrom, manager.nextSequence(),
+                    agreement.discardEpoch());
         }
 
         replication.recordFetch(c.replicaId(), c.fromSequence());

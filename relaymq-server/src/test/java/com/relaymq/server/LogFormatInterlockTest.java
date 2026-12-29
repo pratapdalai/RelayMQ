@@ -124,7 +124,7 @@ class LogFormatInterlockTest {
                 for (long wait : new long[] {0, 5_000}) {
                     Response.Error error = assertInstanceOf(Response.Error.class,
                             replica.send(new Command.FetchRecords("old", from, 7, 10, wait,
-                                    LaterLogFormat.FORMAT - 1, 0)), "from " + from + " wait " + wait);
+                                    LaterLogFormat.FORMAT - 1, 0, "")), "from " + from + " wait " + wait);
                     assertEquals(ErrorCode.LOG_FORMAT_UNSUPPORTED, error.errorCode());
                     assertEquals("this leader writes log format 2 and replica 'old' reads up to 1; it "
                             + "has been sent nothing and has discarded nothing. Upgrade it and it "
@@ -140,9 +140,9 @@ class LogFormatInterlockTest {
                     "a replica that is being refused is not in contact");
 
             assertInstanceOf(Response.Records.class, replica.send(new Command.FetchRecords(
-                    "old", 0, 0, 10, 0, LaterLogFormat.FORMAT, 0)), "the same replica, upgraded");
+                    "old", 0, 0, 10, 0, LaterLogFormat.FORMAT, 0, "")), "the same replica, upgraded");
             assertInstanceOf(Response.Records.class, replica.send(new Command.FetchRecords(
-                    "newer", 0, 0, 10, 0, LaterLogFormat.FORMAT + 1, 0)));
+                    "newer", 0, 0, 10, 0, LaterLogFormat.FORMAT + 1, 0, "")));
         }
     }
 
@@ -156,7 +156,7 @@ class LogFormatInterlockTest {
 
             // Whatever is put here, version 12 has nowhere to write it.
             assertEquals(ErrorCode.LOG_FORMAT_UNSUPPORTED, assertInstanceOf(Response.Error.class,
-                    replica.send(new Command.FetchRecords("old", 0, 0, 10, 0, 99, 0))).errorCode());
+                    replica.send(new Command.FetchRecords("old", 0, 0, 10, 0, 99, 0, ""))).errorCode());
         }
     }
 
@@ -172,7 +172,35 @@ class LogFormatInterlockTest {
         try (TestClient replica = TestClient.open("127.0.0.1", leader.port())) {
             replica.send(Command.Connect.anonymous(12, "replica:old"));
             assertInstanceOf(Response.Records.class,
-                    replica.send(new Command.FetchRecords("old", 0, 0, 10, 0, 99, 0)));
+                    replica.send(new Command.FetchRecords("old", 0, 0, 10, 0, 99, 0, "")));
+        }
+    }
+
+    @Test
+    @DisplayName("only a replica that can be told to discard an epoch is told to")
+    void aReplicaIsToldWhatItCanUnderstand() throws Exception {
+        leaderManager = QueueManager.open(tempDir.resolve("leader"));
+        leader = RelayMqServer.start(leaderManager, replicating()
+                .withReplication(ReplicationConfig.leader("leader")));
+        leaderManager.defineQueue(QueueConfig.persistent(ORDERS));
+        long end = leaderManager.nextSequence();
+        long epoch = leaderManager.epoch();
+        try (TestClient newer = TestClient.open("127.0.0.1", leader.port());
+             TestClient older = TestClient.open("127.0.0.1", leader.port())) {
+            newer.send(Command.Connect.anonymous(13, "replica:new"));
+            older.send(Command.Connect.anonymous(12, "replica:old"));
+
+            // An epoch this leader never heard of, over records it shares.
+            Command.FetchRecords fetch = new Command.FetchRecords("replica", end, epoch + 6, 10, 0,
+                    LogSegment.FORMAT_VERSION, epoch + 6, "somebody");
+            assertEquals(new Response.LogMismatch(epoch, end - 1, end, true), newer.send(fetch));
+            assertEquals(new Response.LogMismatch(epoch, 0, end, false), older.send(fetch),
+                    "it would read a position and nothing more, and find itself disagreeing again");
+
+            assertEquals(new Response.LogMismatch(epoch, 0, end, true), newer.send(
+                    new Command.FetchRecords("replica", end, epoch, 10, 0,
+                            LogSegment.FORMAT_VERSION, epoch, "somebody")),
+                    "the same epoch, led by somebody else");
         }
     }
 

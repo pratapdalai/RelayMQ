@@ -7,6 +7,7 @@ import com.relaymq.amqp.transport.Performative;
 import com.relaymq.amqp.transport.PerformativeCodec;
 import com.relaymq.amqp.transport.SaslPerformative;
 import com.relaymq.core.QueueManager;
+import com.relaymq.server.InboundBacklog;
 import com.relaymq.server.security.SecurityConfig;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
@@ -72,6 +73,7 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
     private AmqpConnection connection;
     private QueueManager.ActivityListener activityListener;
     private ScheduledFuture<?> heartbeat;
+    private boolean loggedIn;
 
     public AmqpChannelHandler(QueueManager manager, SecurityConfig security,
                               AmqpFrameDecoder decoder, boolean encrypted, Executor blocking) {
@@ -129,6 +131,7 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
             }
         };
         manager.addActivityListener(activityListener);
+        InboundBacklog.closeUnless(connection::isLoggedIn, ctx);
         ctx.fireChannelActive();
     }
 
@@ -139,10 +142,16 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
                 case AmqpFrameDecoder.ProtocolHeader header ->
                         connection.onProtocolHeader(header.bytes());
                 case AmqpFrameDecoder.Frame frame -> {
+                    int bytes = frame.body().readableBytes();
                     try {
                         onFrame(ctx, frame);
+                        if (!loggedIn && connection.isOpened()) {
+                            loggedIn = true;
+                            decoder.backlog().loggedIn(ctx.channel());
+                        }
                     } finally {
                         frame.body().release();
+                        decoder.backlog().handled(ctx.channel(), bytes);
                     }
                 }
                 default -> ctx.fireChannelRead(message);

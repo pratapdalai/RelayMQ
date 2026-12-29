@@ -1,12 +1,18 @@
 package com.relaymq.server.amqp;
 
+import com.relaymq.amqp.codec.Binary;
+import com.relaymq.amqp.codec.Symbol;
+import com.relaymq.amqp.codec.UByte;
 import com.relaymq.amqp.codec.UInt;
 import com.relaymq.amqp.codec.UShort;
 import com.relaymq.amqp.transport.AmqpError;
 import com.relaymq.amqp.transport.AmqpFraming;
 import com.relaymq.amqp.transport.Performative;
 import com.relaymq.amqp.transport.PerformativeCodec;
+import com.relaymq.amqp.transport.SaslPerformative;
+import com.relaymq.amqp.transport.Terminus;
 import com.relaymq.core.QueueManager;
+import com.relaymq.server.InboundBacklog;
 import com.relaymq.server.RelayMqServer;
 import com.relaymq.server.ServerConfig;
 import com.relaymq.server.security.SecurityConfig;
@@ -14,6 +20,8 @@ import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.buffer.Unpooled;
 import io.netty.buffer.UnpooledByteBufAllocator;
+import io.netty.channel.embedded.EmbeddedChannel;
+import io.netty.handler.codec.DecoderException;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
@@ -28,12 +36,14 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -92,7 +102,7 @@ class AmqpCloseTest {
     // ----------------------------------------------------------------------------------------
 
     /** Records which kind of close the connection asked for. */
-    private static final class Driver implements AmqpConnection.Output {
+    private static class Driver implements AmqpConnection.Output {
 
         private final List<Performative> written = new ArrayList<>();
         private boolean closed;
@@ -299,6 +309,172 @@ class AmqpCloseTest {
             client.send(new Performative.Close(null));
             client.awaitEndOfStream(Duration.ofSeconds(20));
         }
+    }
+
+    @Test
+    @DisplayName("a client whose frame is too large is told so, however much of it follows")
+    void aFrameThatIsTooLargeIsExplained() throws Exception {
+        try (RawClient client = new RawClient()) {
+            client.send(open());
+            assertInstanceOf(Performative.Open.class, client.read());
+
+            // The size alone is enough to refuse. Its body goes on arriving, a piece at a time, each
+            // of which would be read as the same frame again if the stream had not been given up.
+            byte[] piece = new byte[4_096];
+            java.util.Arrays.fill(piece, (byte) 0x7F);
+            for (int i = 0; i < 20; i++) {
+                client.out.write(piece);
+                client.out.flush();
+                Thread.sleep(10);
+            }
+            Performative.Close close = assertInstanceOf(Performative.Close.class, client.read());
+            assertEquals(AmqpError.DECODE_ERROR, close.error().condition());
+            assertTrue(close.error().description().contains("exceeds the negotiated maximum"),
+                    close.error().description());
+            client.awaitEndOfStream(Duration.ofSeconds(20));
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // What is kept, and for whom
+    // ----------------------------------------------------------------------------------------
+
+    @Test
+    @DisplayName("after a framing error nothing that arrives is kept, or complained of again")
+    void nothingIsKeptAfterAFramingError() {
+        EmbeddedChannel channel = new EmbeddedChannel(new AmqpFrameDecoder(1_000));
+        channel.writeInbound(Unpooled.copiedBuffer(AmqpFraming.AMQP_PROTOCOL_HEADER));
+        ByteBuf tooLarge = Unpooled.buffer().writeInt(1_001).writeZero(500);
+        assertThrows(DecoderException.class, () -> channel.writeInbound(tooLarge));
+        assertEquals(0, tooLarge.refCnt());
+
+        ByteBuf more = Unpooled.buffer().writeZero(500);
+        channel.writeInbound(more);
+        assertEquals(0, more.refCnt());
+        channel.finishAndReleaseAll();
+    }
+
+    @Test
+    @DisplayName("reading stops while a peer has more waiting than anybody may before a login")
+    void whatIsWaitingIsBounded() {
+        AmqpFrameDecoder decoder = new AmqpFrameDecoder(AmqpConnection.MAX_FRAME_SIZE);
+        EmbeddedChannel channel = new EmbeddedChannel(decoder);
+        channel.writeInbound(Unpooled.copiedBuffer(AmqpFraming.AMQP_PROTOCOL_HEADER));
+        channel.readInbound();
+        int frames = 0;
+        while (channel.config().isAutoRead() && frames < 100_000) {
+            // A heartbeat, which is the least there can be in a frame.
+            channel.writeInbound(Unpooled.buffer().writeInt(8).writeInt(0x02000000));
+            frames++;
+        }
+        assertTrue(frames > 100 && frames < 5_000, "stopped after " + frames);
+
+        List<Integer> sizes = new ArrayList<>();
+        for (AmqpFrameDecoder.Frame frame; (frame = channel.readInbound()) != null; ) {
+            sizes.add(frame.body().readableBytes());
+            frame.body().release();
+        }
+        for (int size : sizes) {
+            decoder.backlog().handled(channel, size);
+        }
+        channel.runPendingTasks();
+        assertTrue(channel.config().isAutoRead(), "and starts again when they have been dealt with");
+        channel.finishAndReleaseAll();
+    }
+
+    @Test
+    @DisplayName("a peer that has not opened a connection in time is closed, and one that has is not")
+    void aSilentPeerIsClosed() {
+        EmbeddedChannel silent = pipeline();
+        silent.writeInbound(Unpooled.copiedBuffer(AmqpFraming.AMQP_PROTOCOL_HEADER));
+        silent.advanceTimeBy(InboundBacklog.LOGIN_DEADLINE_SECONDS - 1, TimeUnit.SECONDS);
+        silent.runScheduledPendingTasks();
+        assertTrue(silent.isOpen());
+        silent.advanceTimeBy(2, TimeUnit.SECONDS);
+        silent.runScheduledPendingTasks();
+        assertFalse(silent.isOpen());
+        silent.finishAndReleaseAll();
+
+        EmbeddedChannel polite = pipeline();
+        polite.writeInbound(Unpooled.copiedBuffer(AmqpFraming.AMQP_PROTOCOL_HEADER));
+        ByteBuf frame = Unpooled.buffer();
+        int size = AmqpFraming.beginFrame(frame, AmqpFraming.TYPE_AMQP, 0);
+        PerformativeCodec.write(frame, open());
+        AmqpFraming.endFrame(frame, size);
+        polite.writeInbound(frame);
+        // Eight bytes each, and more of them than may ever be waiting: these have been dealt with.
+        ByteBuf heartbeats = Unpooled.buffer();
+        for (int i = 0; i < 80_000; i++) {
+            heartbeats.writeInt(8).writeInt(0x02000000);
+        }
+        polite.writeInbound(heartbeats);
+        polite.runPendingTasks();
+        assertTrue(polite.config().isAutoRead());
+        polite.advanceTimeBy(InboundBacklog.LOGIN_DEADLINE_SECONDS + 1, TimeUnit.SECONDS);
+        polite.runScheduledPendingTasks();
+        assertTrue(polite.isOpen());
+        polite.finishAndReleaseAll();
+    }
+
+    @Test
+    @DisplayName("a peer that has logged in may take its time over opening")
+    void aPeerThatHasLoggedInIsNotHurried() {
+        // As Qpid's JMS client does: a connection is logged in when it is created, and opened when it
+        // is first started or given a session.
+        EmbeddedChannel channel = pipeline();
+        channel.writeInbound(Unpooled.copiedBuffer(AmqpFraming.SASL_PROTOCOL_HEADER));
+        ByteBuf frame = Unpooled.buffer();
+        int size = AmqpFraming.beginFrame(frame, AmqpFraming.TYPE_SASL, 0);
+        SaslPerformative.write(frame, new SaslPerformative.Init(Symbol.of("ANONYMOUS"), null, null));
+        AmqpFraming.endFrame(frame, size);
+        channel.writeInbound(frame);
+        channel.advanceTimeBy(InboundBacklog.LOGIN_DEADLINE_SECONDS * 20, TimeUnit.SECONDS);
+        channel.runScheduledPendingTasks();
+        assertTrue(channel.isOpen());
+        channel.finishAndReleaseAll();
+    }
+
+    private static EmbeddedChannel pipeline() {
+        AmqpFrameDecoder decoder = new AmqpFrameDecoder(AmqpConnection.MAX_FRAME_SIZE);
+        return new EmbeddedChannel(decoder, new AmqpChannelHandler(manager,
+                SecurityConfig.insecureDevelopment(), decoder, false, Runnable::run));
+    }
+
+    @Test
+    @DisplayName("a message its sender gave up on partway leaves nothing behind")
+    void anAbandonedMessageIsLetGo() throws Exception {
+        manager.defineQueue(com.relaymq.core.queue.QueueConfig.persistent("ABANDONED"));
+        UnpooledByteBufAllocator counted = new UnpooledByteBufAllocator(false);
+        Driver driver = new Driver() {
+            @Override
+            public ByteBufAllocator alloc() {
+                return counted;
+            }
+        };
+        AmqpConnection connection = connectionOn(driver);
+        perform(connection, open());
+        perform(connection, begin());
+        perform(connection, new Performative.Attach("sender", UInt.of(1), Boolean.FALSE,
+                UByte.of(0), UByte.of(0), Terminus.of(true, null), Terminus.of(false, "ABANDONED"),
+                null, null, UInt.ZERO, null, null, null, null));
+        long held = counted.metric().usedHeapMemory() + counted.metric().usedDirectMemory();
+
+        for (int i = 0; i < 3; i++) {
+            ByteBuf payload = Unpooled.buffer().writeZero(1_000);
+            connection.onPerformative(0, transfer(i, true, false), payload);
+            payload.release();
+            assertTrue(counted.metric().usedHeapMemory() + counted.metric().usedDirectMemory() > held,
+                    "the first half is kept until the second comes");
+            perform(connection, transfer(i, false, true));
+            assertEquals(held, counted.metric().usedHeapMemory()
+                    + counted.metric().usedDirectMemory());
+        }
+        assertEquals(0, manager.queueStats("ABANDONED").orElseThrow().depth());
+    }
+
+    private static Performative.Transfer transfer(int delivery, boolean more, boolean aborted) {
+        return new Performative.Transfer(UInt.of(1), UInt.of(delivery), Binary.of((byte) delivery),
+                UInt.ZERO, null, more, null, null, null, aborted, null);
     }
 
     @Test

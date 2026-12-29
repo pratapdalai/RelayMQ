@@ -173,13 +173,14 @@ final class ReplicationLink implements AutoCloseable {
      * ships nothing until it agrees, which is what stops a replica splicing a superseded leadership's
      * records onto the end of a log that has moved on. {@code logFormat} is the newest format this
      * replica can read, which stops the leader sending it records it would misread. {@code epoch} is
-     * the one this replica is in, which tells a leader that has been superseded that it has.
+     * the one this replica is in, which tells a leader that has been superseded that it has, and
+     * {@code lastLeader} who led {@code lastEpoch}, in case two brokers did.
      */
     Response fetch(long fromSequence, long lastEpoch, int maxRecords, long waitMillis, int logFormat,
-                   long epoch) throws IOException {
+                   long epoch, String lastLeader) throws IOException {
         return exchange(new Command.FetchRecords(
                 config.brokerId(), fromSequence, lastEpoch, maxRecords, waitMillis, logFormat,
-                epoch));
+                epoch, lastLeader));
     }
 
     /** Asks this peer for its vote. */

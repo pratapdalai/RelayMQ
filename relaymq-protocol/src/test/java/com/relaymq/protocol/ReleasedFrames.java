@@ -124,7 +124,7 @@ public final class ReleasedFrames {
         commands.add(new Command.ReplicationStatus());
         commands.add(new Command.Promote(true));
         commands.add(new Command.Promote(false));
-        commands.add(new Command.FetchRecords("broker-b", 4_096L, 12L, 256, 1_000L, 3, 13L));
+        commands.add(new Command.FetchRecords("broker-b", 4_096L, 12L, 256, 1_000L, 3, 13L, ""));
         commands.add(new Command.RequestVote("broker-b", 13L, 4_097L, 12L, true));
         commands.add(new Command.RequestVote("broker-b", 13L, 4_097L, 12L, false));
         commands.add(new Command.ChangeMembership(true, "broker-d", "10.0.0.4", 7004));
@@ -169,7 +169,7 @@ public final class ReleasedFrames {
                 0, 0L, List.of()));
         responses.add(new Response.Vote(13L, true, "broker-c", "", 4));
         responses.add(new Response.Vote(13L, false, "broker-c", "already voted for 'broker-a'", 5));
-        responses.add(new Response.LogMismatch(12L, 4_000L, 4_099L));
+        responses.add(new Response.LogMismatch(12L, 4_000L, 4_099L, false));
         responses.add(new Response.Membership(true, "added broker-d",
                 List.of("broker-a@10.0.0.1:7001", "broker-d@10.0.0.4:7004"), List.of()));
         responses.add(new Response.Membership(false, "that broker is already a member",

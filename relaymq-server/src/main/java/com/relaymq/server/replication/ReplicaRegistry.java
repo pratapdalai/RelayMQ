@@ -84,8 +84,12 @@ public final class ReplicaRegistry {
     /** Guards {@link #waiters}. */
     private final Object progress = new Object();
 
-    /** Writes waiting to be replicated: what to run, and the sequence it is waiting for. */
-    private final Map<Runnable, Long> waiters = new java.util.LinkedHashMap<>();
+    /** Writes waiting to be replicated, by what to run when they are. */
+    private final Map<Runnable, Waiter> waiters = new java.util.LinkedHashMap<>();
+
+    /** The sequence a write is waiting for, and what to run if this broker stops leading first. */
+    private record Waiter(long sequence, Runnable onAbandoned) {
+    }
 
     public ReplicaRegistry(int minimumReplicas, long leaseTimeoutMillis) {
         if (minimumReplicas < 0) {
@@ -175,9 +179,29 @@ public final class ReplicaRegistry {
      * write look replicated on the strength of records somebody else shipped.
      */
     public void forgetAll() {
-        replicas.clear();
+        leadershipLost();
         refusals.forgetAll();
-        releaseSatisfiedWaiters();
+    }
+
+    /**
+     * Gives up on every write still waiting, because this broker no longer leads the epoch it was
+     * written in.
+     *
+     * <p>A waiter knows a sequence number and nothing else. The record under that number may be
+     * discarded for a successor's and the number used again, and a replica that then reaches it holds
+     * something else entirely; and this broker may be leading again when it does. So no wait outlives
+     * the leadership it began in, and neither does a position learned during it.
+     */
+    public void leadershipLost() {
+        List<Waiter> abandoned;
+        synchronized (progress) {
+            replicas.clear();
+            abandoned = List.copyOf(waiters.values());
+            waiters.clear();
+        }
+        for (Waiter waiter : abandoned) {
+            waiter.onAbandoned().run();
+        }
     }
 
     /** Forgets a replica, so a decommissioned one stops counting towards a quorum. */
@@ -285,11 +309,12 @@ public final class ReplicaRegistry {
      * the registration rather than missed by it.
      *
      * <p>The callback runs on whichever thread advanced a replica's position, which is a thread
-     * serving that replica's fetch. It must not block.
+     * serving that replica's fetch. It must not block, and neither must {@code onAbandoned}, which
+     * runs instead of it on the thread that ends this broker's leadership.
      */
-    public void awaitReplication(long sequence, Runnable onReplicated) {
+    public void awaitReplication(long sequence, Runnable onReplicated, Runnable onAbandoned) {
         synchronized (progress) {
-            waiters.put(onReplicated, sequence);
+            waiters.put(onReplicated, new Waiter(sequence, onAbandoned));
         }
     }
 
@@ -317,7 +342,7 @@ public final class ReplicaRegistry {
             var iterator = waiters.entrySet().iterator();
             while (iterator.hasNext()) {
                 var waiter = iterator.next();
-                if (isReplicated(waiter.getValue())) {
+                if (isReplicated(waiter.getValue().sequence())) {
                     if (ready == null) {
                         ready = new ArrayList<>();
                     }

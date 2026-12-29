@@ -243,7 +243,7 @@ class ReseedTest {
             // The agreement check the leader makes before shipping anything: the follower states the
             // epoch of its last record and the leader either recognises the position or does not.
             long at = follower.nextSequence();
-            assertEquals(at, leader.reconcile(at, follower.lastEpoch()),
+            assertEquals(at, leader.reconcile(at, follower.lastEpoch(), "", true).resumeFrom(),
                     "a reseeded follower is a follower the leader can go on serving");
         }
     }
@@ -410,7 +410,7 @@ class ReseedTest {
         try (QueueManager leader = prunedLeader(200)) {
             long base = leader.oldestSequence();
 
-            assertEquals(base, leader.reconcile(base, 0),
+            assertEquals(base, leader.reconcile(base, 0, "", true).resumeFrom(),
                     "a replica holding nothing below the base agrees with a leader holding nothing "
                             + "below the base: there is nothing there for them to disagree about");
         }
@@ -425,7 +425,7 @@ class ReseedTest {
             // A real epoch in the claim means the replica can date what it holds below the base, so
             // it holds something there -- a prefix this leader cannot check and therefore must not
             // accept. The vacuous-agreement rule applies only to a replica claiming nothing.
-            assertEquals(-1, leader.reconcile(base, 1),
+            assertEquals(-1, leader.reconcile(base, 1, "", true).resumeFrom(),
                     "a prefix neither side can check has to be discarded, not assumed");
         }
     }
@@ -435,7 +435,7 @@ class ReseedTest {
     void aPositionBelowTheBaseIsStillRefused() throws IOException {
         try (QueueManager leader = prunedLeader(200)) {
             long base = leader.oldestSequence();
-            assertEquals(-1, leader.reconcile(base - 1, 0),
+            assertEquals(-1, leader.reconcile(base - 1, 0, "", true).resumeFrom(),
                     "the vacuous rule covers the base itself and nothing below it");
         }
     }

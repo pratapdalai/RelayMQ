@@ -74,7 +74,8 @@ class VersionedFramesTest {
         }
         for (Response response : ReleasedFrames.responses()) {
             assertEquals(response instanceof Response.Vote
-                            || response instanceof Response.BrokerInfo,
+                            || response instanceof Response.BrokerInfo
+                            || response instanceof Response.LogMismatch,
                     !hex(ReleasedFrames.encoded(response, 12))
                             .equals(hex(ReleasedFrames.encoded(response, 13))), response.toString());
         }
@@ -83,10 +84,10 @@ class VersionedFramesTest {
     @Test
     @DisplayName("a fetch states the log format the replica reads and its epoch, and a vote the format")
     void theLogFormatIsStated() {
-        Command.FetchRecords fetch = new Command.FetchRecords("b", 2L, 3L, 4, 5L, 6, 7L);
-        assertEquals("00000033" + "11" + "00" + "01020304" + "00000001" + "62" + "0000000000000002"
+        Command.FetchRecords fetch = new Command.FetchRecords("b", 2L, 3L, 4, 5L, 6, 7L, "a");
+        assertEquals("00000038" + "11" + "00" + "01020304" + "00000001" + "62" + "0000000000000002"
                         + "0000000000000003" + "00000004" + "0000000000000005" + "00000006"
-                        + "0000000000000007",
+                        + "0000000000000007" + "00000001" + "61",
                 hex(ReleasedFrames.encoded(fetch, 13)));
         assertEquals(fetch, decoded(ReleasedFrames.encoded(fetch, 13), 13));
 
@@ -98,12 +99,21 @@ class VersionedFramesTest {
     }
 
     @Test
+    @DisplayName("a disagreement says whether a whole epoch goes, except to a peer that cannot be told")
+    void aWholeEpochCanBeDiscarded() {
+        Response.LogMismatch mismatch = new Response.LogMismatch(2L, 3L, 4L, true);
+        assertEquals(mismatch, decodedAnswer(ReleasedFrames.encoded(mismatch, 13), 13));
+        assertEquals(new Response.LogMismatch(2L, 3L, 4L, false),
+                decodedAnswer(ReleasedFrames.encoded(mismatch, 12), 12));
+    }
+
+    @Test
     @DisplayName("a peer too old to state a log format reads format 1")
     void anOldPeerReadsFormatOne() {
         // The literal, not the constant: this is a fact about releases that are already out.
         byte[] fetch = ReleasedFrames.encoded(
-                new Command.FetchRecords("b", 2L, 3L, 4, 5L, 6, 7L), 12);
-        assertEquals(new Command.FetchRecords("b", 2L, 3L, 4, 5L, 1, 0L), decoded(fetch, 12));
+                new Command.FetchRecords("b", 2L, 3L, 4, 5L, 6, 7L, "a"), 12);
+        assertEquals(new Command.FetchRecords("b", 2L, 3L, 4, 5L, 1, 0L, ""), decoded(fetch, 12));
         byte[] vote = ReleasedFrames.encoded(new Response.Vote(2L, true, "b", "c", 6), 12);
         assertEquals(new Response.Vote(2L, true, "b", "c", 1), decodedAnswer(vote, 12));
     }
@@ -197,7 +207,7 @@ class VersionedFramesTest {
     @DisplayName("a log format that does not exist is refused")
     void refusesALogFormatBelowOne() {
         byte[] fetch = ReleasedFrames.encoded(
-                new Command.FetchRecords("b", 2L, 3L, 4, 5L, 0, 0L), 13);
+                new Command.FetchRecords("b", 2L, 3L, 4, 5L, 0, 0L, ""), 13);
         assertThrows(ProtocolException.class, () -> decoded(fetch, 13));
         byte[] vote = ReleasedFrames.encoded(new Response.Vote(2L, true, "b", "c", -1), 13);
         assertThrows(ProtocolException.class, () -> decodedAnswer(vote, 13));

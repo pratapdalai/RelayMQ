@@ -537,9 +537,13 @@ public sealed interface Response {
      * @param epoch              the leader's epoch
      * @param resumeFromSequence where the replica should truncate to and resume from
      * @param leaderNextSequence where the leader's own log ends
+     * @param discardEpoch       the leader has no part of the epoch the replica's last record is in,
+     *                           so the replica discards the whole of it, however far below
+     *                           {@code resumeFromSequence} it began. Only the replica knows where
+     *                           that is. False to one that would not understand it
      */
-    record LogMismatch(long epoch, long resumeFromSequence, long leaderNextSequence)
-            implements Response {
+    record LogMismatch(long epoch, long resumeFromSequence, long leaderNextSequence,
+                       boolean discardEpoch) implements Response {
         @Override
         public byte code() {
             return CODE_LOG_MISMATCH;

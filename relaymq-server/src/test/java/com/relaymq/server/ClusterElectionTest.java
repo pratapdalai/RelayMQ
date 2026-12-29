@@ -640,7 +640,7 @@ class ClusterElectionTest {
         try (TestClient client = connect(leader, "replica", new String(SECRET))) {
             QueueManager.LogPosition end = leader.manager().logPosition();
             Response answer = client.send(new Command.FetchRecords(replica.id(), end.nextSequence(),
-                    end.lastEpoch(), 10, 0, leader.manager().logFormat(), later));
+                    end.lastEpoch(), 10, 0, leader.manager().logFormat(), later, ""));
             assertEquals(ErrorCode.NOT_LEADER,
                     assertInstanceOf(Response.Error.class, answer).errorCode());
         }
@@ -811,10 +811,9 @@ class ClusterElectionTest {
         // believing that a broker which is no longer there is the one serving it -- the state a
         // follower lands in for real when its leader dies during an election it was helping decide.
         //
-        // It also leaves the voter an epoch ahead of the live leader, which is an artefact of the
-        // injection and not of the fault. That is why nothing is written below: the voter would
-        // refuse a batch stamped with the earlier epoch, which is correct and is a different test.
-        // An idle leader answers a caught-up replica with no records at all, and those it takes.
+        // It also leaves the voter an epoch ahead of the live leader, which stands down when it hears
+        // of it. Which of the two leads after that is for them to settle; that one does, and that the
+        // other is following it, is the point.
         long before = voter.manager().epoch();
         try (TestClient client = connect(voter, "replica", new String(SECRET))) {
             QueueManager.LogPosition position = voter.manager().logPosition();
@@ -836,37 +835,34 @@ class ClusterElectionTest {
         // asks nobody who could tell it the truth, and the leader it stopped answering is left with
         // no replica in contact at all -- so it loses the majority it needs and stands down, and one
         // follower looking the wrong way has cost a healthy cluster its leadership.
-        awaitReplicaBackInContact(serving, voter);
-
-        try (TestClient client = connect(serving, "operator", "operator-password")) {
-            Response response = client.send(new Command.ReplicationStatus());
-            Response.Replication state = assertInstanceOf(Response.Replication.class, response);
-            assertEquals("leader", state.role(), "nothing here should have unseated the leader");
-            assertTrue(state.acceptingWrites(),
-                    "a leader with a replica in contact can still acknowledge a write; " + states());
-        }
+        awaitOneFollowingTheOther(serving, voter);
     }
 
     /**
-     * Waits until {@code leader} has heard from {@code replica} recently, as the leader reports it.
+     * Waits until one of two brokers leads, has heard from the other recently, and is taking writes,
+     * as the one leading reports it.
      *
      * <p>Asked of the leader rather than the replica on purpose. What a stranded follower has lost is
      * not a belief -- it still has one, which is the trouble -- but its place in the majority, and
      * only the broker counting that majority can say whether it is back.
      */
-    private void awaitReplicaBackInContact(Broker leader, Broker replica) throws Exception {
+    private void awaitOneFollowingTheOther(Broker one, Broker two) throws Exception {
         long deadline = System.currentTimeMillis() + 15_000;
         String last = "nothing at all";
         while (System.currentTimeMillis() < deadline) {
+            Broker leader = two.manager().role() == ReplicationRole.LEADER ? two : one;
+            Broker replica = leader == one ? two : one;
             try (TestClient client = connect(leader, "operator", "operator-password")) {
                 Response response = client.send(new Command.ReplicationStatus());
                 if (response instanceof Response.Replication state) {
-                    last = state.role() + " with replicas " + state.replicas();
+                    last = leader.id() + " as " + state.role() + " with replicas "
+                            + state.replicas();
                     Optional<Response.ReplicaPosition> seen = state.replicas().stream()
                             .filter(position -> position.replicaId().equals(replica.id()))
                             .findFirst();
                     if ("leader".equals(state.role()) && seen.isPresent()
-                            && seen.get().millisSinceContact() < 1_000) {
+                            && seen.get().millisSinceContact() < 1_000
+                            && state.acceptingWrites()) {
                         return;
                     }
                 }
@@ -875,7 +871,7 @@ class ClusterElectionTest {
             }
             Thread.sleep(50);
         }
-        throw new AssertionError(leader.id() + " never heard from " + replica.id() + " again; it saw "
+        throw new AssertionError(one.id() + " and " + two.id() + " never got together again; last seen "
                 + last + "; " + states());
     }
 

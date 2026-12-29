@@ -101,8 +101,8 @@ class FrameCodecTest {
         assertEquals(new Command.BrokerInfo(), roundTrip(new Command.BrokerInfo()));
         assertEquals(new Command.PruneLog(), roundTrip(new Command.PruneLog()));
         assertEquals(new Command.ReloadSecurity(), roundTrip(new Command.ReloadSecurity()));
-        assertEquals(new Command.FetchRecords("replica-2", 4096L, 3L, 64, 5000L, 2, 9L),
-                roundTrip(new Command.FetchRecords("replica-2", 4096L, 3L, 64, 5000L, 2, 9L)));
+        assertEquals(new Command.FetchRecords("replica-2", 4096L, 3L, 64, 5000L, 2, 9L, ""),
+                roundTrip(new Command.FetchRecords("replica-2", 4096L, 3L, 64, 5000L, 2, 9L, "")));
         assertEquals(new Command.Promote(true), roundTrip(new Command.Promote(true)));
         assertEquals(new Command.ReplicationStatus(), roundTrip(new Command.ReplicationStatus()));
         assertEquals(new Command.RequestVote("broker-b", 7L, 4096L, 6L, false),
@@ -204,7 +204,7 @@ class FrameCodecTest {
     @DisplayName("a fetch asking for absurdly many records is clamped, not obeyed")
     void fetchCountsAreClamped() {
         Command.FetchRecords greedy =
-                new Command.FetchRecords("replica", 0L, 0L, Integer.MAX_VALUE, 0L, 1, 0L);
+                new Command.FetchRecords("replica", 0L, 0L, Integer.MAX_VALUE, 0L, 1, 0L, "");
 
         Command.FetchRecords decoded = (Command.FetchRecords) roundTrip(greedy);
 

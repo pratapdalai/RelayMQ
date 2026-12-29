@@ -411,6 +411,21 @@ public final class AmqpConnection {
         return closed;
     }
 
+    /** Whether the peer has got as far as its {@code open}, which it cannot without logging in. */
+    boolean isOpened() {
+        return opened;
+    }
+
+    /**
+     * Whether the peer has said who it is.
+     *
+     * <p>Not the same as having opened. Qpid's JMS client logs in when a connection is created and
+     * sends its {@code open} when it is first used, which may be any time later.
+     */
+    boolean isLoggedIn() {
+        return saslComplete || opened;
+    }
+
     // ----------------------------------------------------------------------------------------
     // Protocol header
     // ----------------------------------------------------------------------------------------
@@ -1886,7 +1901,10 @@ public final class AmqpConnection {
                 // The sender gave up partway. The partial message is dropped and the credit given
                 // back; nothing is stored, and no disposition is owed for a delivery that was
                 // withdrawn.
-                link.partial = null;
+                if (link.partial != null) {
+                    link.partial.release();
+                    link.partial = null;
+                }
                 link.partialDeliveryId = -1;
                 link.partialState = null;
                 link.partialTag = null;

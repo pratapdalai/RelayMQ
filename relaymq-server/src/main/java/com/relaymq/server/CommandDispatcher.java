@@ -2,6 +2,7 @@ package com.relaymq.server;
 
 import com.relaymq.core.QueueManager;
 import com.relaymq.protocol.Command;
+import com.relaymq.protocol.ErrorCode;
 import com.relaymq.protocol.Response;
 import com.relaymq.server.replication.ReplicationService;
 
@@ -10,6 +11,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /**
  * Routes a command either to an immediate answer or to a parked one.
@@ -76,10 +78,11 @@ final class CommandDispatcher implements AutoCloseable {
         // without holding this thread across that force; the wait for replicas, where there is one,
         // is chained on to the answer rather than wrapped around it.
         if (command instanceof Command.Put put) {
-            return whenReplicated(commands.putAsync(session, put, applies), put);
+            return whenReplicated(put, () -> commands.putAsync(session, put, applies));
         }
         if (command instanceof Command.Publish publish) {
-            return whenReplicated(commands.publishAsync(session, publish, applies), publish);
+            return whenReplicated(publish,
+                    () -> commands.publishAsync(session, publish, applies));
         }
         if (command instanceof Command.Ack ack) {
             return commands.acknowledgeAsync(session, ack, applies);
@@ -88,7 +91,7 @@ final class CommandDispatcher implements AutoCloseable {
             return commands.negativeAcknowledgeAsync(session, nack, applies);
         }
         if (command instanceof Command.CommitTransaction commit) {
-            return whenReplicated(commands.commitAsync(session, commit, applies), commit);
+            return whenReplicated(commit, () -> commands.commitAsync(session, commit, applies));
         }
         // Not a disk force but a pair of them, each followed by a wait for a majority. It answers
         // when the cluster has actually changed, which is the only answer worth giving an operator,
@@ -107,13 +110,17 @@ final class CommandDispatcher implements AutoCloseable {
      * <p>Chained on to a continuation rather than wrapped around a blocking write, which is why the
      * sequence is read when the answer arrives: by then the record is on this broker's disk, so the
      * log's next sequence is at or past it and waiting through it waits for at least this write.
+     *
+     * <p>The epoch is read before the write is made. Whatever number its record has means that record
+     * only while this broker goes on leading the epoch it was written in.
      */
-    private CompletableFuture<Response> whenReplicated(CompletableFuture<Response> written,
-                                                       Command command) {
-        if (replication.writeConcernApplies() && needsReplicas(command)) {
-            return written.thenCompose(response -> awaitReplicas(response, manager.nextSequence()));
+    private CompletableFuture<Response> whenReplicated(Command command,
+                                                       Supplier<CompletableFuture<Response>> write) {
+        if (!replication.writeConcernApplies() || !needsReplicas(command)) {
+            return write.get();
         }
-        return written;
+        long epoch = manager.epoch();
+        return write.get().thenCompose(response -> awaitReplicas(response, epoch));
     }
 
     /**
@@ -140,22 +147,33 @@ final class CommandDispatcher implements AutoCloseable {
      * is caught rather than missed. The write itself is already on this broker's disk by then; a
      * timeout here means the client was not told it happened, not that it did not happen, and the
      * client is right to retry.
+     *
+     * <p>Whether this broker still leads is asked last. If it does, then the log has not been cut
+     * back since the write, no other leader's records are in it, and the positions that were just
+     * counted were reported to this leadership. If it stops leading later, the registry says so.
      */
-    private CompletableFuture<Response> awaitReplicas(Response response, long sequence) {
+    private CompletableFuture<Response> awaitReplicas(Response response, long epoch) {
         if (response instanceof Response.Error) {
             return CompletableFuture.completedFuture(response);
         }
 
+        long sequence = manager.nextSequence();
         CompletableFuture<Response> answer = new CompletableFuture<>();
         Runnable replicated = () -> answer.complete(response);
-        replication.awaitReplication(sequence, replicated);
-        if (replication.isReplicated(sequence)) {
+        replication.awaitReplication(sequence, replicated,
+                () -> answer.complete(leadershipEnded(epoch)));
+        boolean alreadyThere = replication.isReplicated(sequence);
+        if (!manager.leadsEpoch(epoch)) {
+            replication.cancelReplicationWait(replicated);
+            return CompletableFuture.completedFuture(leadershipEnded(epoch));
+        }
+        if (alreadyThere) {
             replication.cancelReplicationWait(replicated);
             return CompletableFuture.completedFuture(response);
         }
         ScheduledFuture<?> timeout = timeouts.schedule(
                 () -> answer.complete(new Response.Error(
-                        com.relaymq.protocol.ErrorCode.NOT_REPLICATED,
+                        ErrorCode.NOT_REPLICATED,
                         "the write is on this broker's disk but did not reach the replicas it needs "
                                 + "in time, so it has not been acknowledged; retry it")),
                 replication.writeConcernTimeoutMillis(), TimeUnit.MILLISECONDS);
@@ -164,6 +182,13 @@ final class CommandDispatcher implements AutoCloseable {
             replication.cancelReplicationWait(replicated);
         });
         return answer;
+    }
+
+    private static Response leadershipEnded(long epoch) {
+        return new Response.Error(ErrorCode.NOT_REPLICATED,
+                "this broker stopped leading epoch " + epoch + " before enough replicas had the "
+                        + "write, so it has not been acknowledged and may have been discarded; "
+                        + "retry it");
     }
 
     /**

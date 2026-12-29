@@ -366,6 +366,188 @@ class ReplicationTest {
         }
     }
 
+    /** What a follower does with a leader's answers until the leader has nothing against its log. */
+    private static void agree(QueueManager leader, QueueManager follower) throws IOException {
+        for (int asked = 0; asked < 50; asked++) {
+            long from = follower.nextSequence();
+            QueueManager.Agreement agreement = leader.reconcile(from, follower.lastEpoch(),
+                    follower.lastLeader(), true);
+            if (agreement.resumeFrom() == from) {
+                return;
+            }
+            follower.repairDivergence(leader.epoch(), agreement.resumeFrom(),
+                    agreement.discardEpoch());
+        }
+        throw new AssertionError("still disagreeing after fifty questions");
+    }
+
+    /** How many records two logs have in common, counted from the beginning and byte by byte. */
+    private static int shared(QueueManager one, QueueManager other) throws IOException {
+        List<byte[]> left = one.readReplicationRecords(0, 100_000, 1 << 24);
+        List<byte[]> right = other.readReplicationRecords(0, 100_000, 1 << 24);
+        int count = 0;
+        while (count < left.size() && count < right.size()
+                && java.util.Arrays.equals(left.get(count), right.get(count))) {
+            count++;
+        }
+        return count;
+    }
+
+    @Test
+    @DisplayName("a replica that led an epoch nobody else saw keeps everything from before it")
+    void onlyTheEpochNobodySawIsDiscarded() throws IOException {
+        try (QueueManager one = openLeader(); QueueManager two = openFollower()) {
+            one.beginEpoch("one");
+            one.defineQueue(QueueConfig.persistent(ORDERS));
+            for (int i = 0; i < 10; i++) {
+                one.put(ORDERS, bytes("acknowledged by both " + i));
+            }
+            replicate(one, two);
+            long acknowledged = two.nextSequence();
+            for (int i = 0; i < 5; i++) {
+                one.put(ORDERS, bytes("not yet replicated " + i));
+            }
+
+            // The second takes over, and dies before anybody has heard more of it than its vote.
+            two.promote("two");
+            two.put(ORDERS, bytes("seen by nobody"));
+            two.demote("");
+            // The first leads again, in the epoch after.
+            one.demote("");
+            one.promote("one", two.epoch());
+
+            QueueManager.Agreement agreement = one.reconcile(two.nextSequence(), two.lastEpoch(),
+                    two.lastLeader(), true);
+            assertTrue(agreement.discardEpoch());
+            assertEquals(0, one.reconcile(two.nextSequence(), two.lastEpoch(), "", false).resumeFrom(),
+                    "one that cannot be told goes back to where the epoch in force there began");
+
+            agree(one, two);
+            assertEquals(acknowledged, two.nextSequence(),
+                    "until it had fetched them again only one broker would have held these");
+            replicate(one, two);
+            assertEquals(one.nextSequence(), two.nextSequence());
+        }
+    }
+
+    @Test
+    @DisplayName("two leaderships that took the same epoch are not mistaken for one")
+    void twoLeadersOfOneEpochAreToldApart() throws IOException {
+        try (QueueManager old = openLeader(); QueueManager promoted = openFollower()) {
+            old.beginEpoch("old");
+            old.defineQueue(QueueConfig.persistent(ORDERS));
+            old.put(ORDERS, bytes("on both"));
+            replicate(old, promoted);
+            long both = promoted.nextSequence();
+            old.put(ORDERS, bytes("only on the old one"));
+
+            // Promoted by hand while the old one was down; and the old one started as a leader once
+            // more before anybody told it.
+            promoted.promote("promoted");
+            for (int i = 0; i < 5; i++) {
+                promoted.put(ORDERS, bytes("acknowledged since " + i));
+            }
+            old.beginEpoch("old");
+            assertEquals(promoted.epoch(), old.epoch(), "the premise");
+
+            old.demote("");
+            assertTrue(old.nextSequence() < promoted.nextSequence());
+            agree(promoted, old);
+            assertEquals(both, old.nextSequence());
+            replicate(promoted, old);
+            assertEquals(promoted.nextSequence(), shared(promoted, old));
+            assertEquals(drain(promoted, ORDERS).size(), 6);
+        }
+    }
+
+    @Test
+    @DisplayName("a replica that holds more than its leader is cut back to where the leader ends")
+    void aReplicaAheadOfItsLeaderIsCutBack() throws IOException {
+        try (QueueManager leader = openLeader(); QueueManager follower = openFollower()) {
+            leader.beginEpoch("leader-1");
+            leader.defineQueue(QueueConfig.persistent(ORDERS));
+            leader.put(ORDERS, bytes("one"));
+            long end = leader.nextSequence();
+
+            assertEquals(new QueueManager.Agreement(end, false),
+                    leader.reconcile(end + 3, leader.epoch(), "leader-1", true),
+                    "the same epoch and the same leader, and records that leader does not have");
+            assertEquals(new QueueManager.Agreement(end, false),
+                    leader.reconcile(end, leader.epoch(), "leader-1", true));
+        }
+    }
+
+    @Test
+    @DisplayName("whatever two brokers have been through, a replica keeps exactly what they share")
+    void aReplicaKeepsExactlyWhatIsShared() throws IOException {
+        for (int seed = 0; seed < 6; seed++) {
+            java.util.Random random = new java.util.Random(seed);
+            java.nio.file.Path here = followerDirectory.resolve("history-" + seed);
+            QueueManager[] brokers = new QueueManager[2];
+            for (int i = 0; i < 2; i++) {
+                brokers[i] = QueueManager.open(here.resolve("broker-" + i),
+                        new WriteAheadLog.Config(SyncPolicy.NEVER, 2_048, 0), clock,
+                        ReplicationRole.FOLLOWER);
+            }
+            try {
+                for (int round = 0; round < 25; round++) {
+                    int leads = random.nextInt(2);
+                    QueueManager leader = brokers[leads];
+                    QueueManager other = brokers[1 - leads];
+                    other.demote("");
+                    leader.demote("");
+                    // Usually as an election does it. Now and then as an operator might: without
+                    // knowing that the epoch is taken.
+                    leader.promote("broker-" + leads, random.nextInt(4) == 0 ? 0 : other.epoch());
+                    if (leader.queueStats(ORDERS).isEmpty()) {
+                        leader.defineQueue(QueueConfig.persistent(ORDERS));
+                    }
+                    for (int i = random.nextInt(4); i > 0; i--) {
+                        leader.put(ORDERS, bytes("seed " + seed + " round " + round + " put " + i));
+                    }
+                    if (leader.epoch() < other.epoch() || random.nextInt(3) == 0) {
+                        continue;
+                    }
+                    int shared = shared(leader, other);
+                    agree(leader, other);
+                    assertEquals(shared, other.nextSequence(), "seed " + seed + ", round " + round);
+                    if (other.nextSequence() < leader.nextSequence()) {
+                        other.applyReplicated(leader.epoch(), other.nextSequence(),
+                                leader.readReplicationRecords(other.nextSequence(),
+                                        1 + random.nextInt(6), 1 << 20));
+                    }
+                }
+            } finally {
+                brokers[0].close();
+                brokers[1].close();
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("records pruned while a replica was being answered are not replaced by later ones")
+    void aPrunedPositionIsAnsweredWithNothing() throws IOException {
+        WriteAheadLog.Config small = new WriteAheadLog.Config(SyncPolicy.ALWAYS, 512, 0);
+        try (QueueManager broker = QueueManager.open(leaderDirectory, small, clock,
+                ReplicationRole.LEADER)) {
+            broker.beginEpoch("leader-1");
+            broker.defineQueue(QueueConfig.persistent(ORDERS));
+            for (int i = 0; i < 100; i++) {
+                broker.put(ORDERS, bytes("message-" + i));
+                broker.acknowledge(ORDERS, broker.get(ORDERS).orElseThrow().id());
+            }
+            assertTrue(broker.pruneLog().segmentsRemoved() > 0, "the test needs a real prune");
+            long oldest = broker.oldestSequence();
+
+            assertEquals(List.of(), broker.readReplicationRecords(oldest - 1, 64, 1 << 20),
+                    "a replica files what it is sent under the number it asked for");
+            assertEquals("leader-1", broker.lastLeader());
+            assertTrue(broker.reconcile(oldest + 1, broker.epoch(), "leader-2", true).discardEpoch(),
+                    "who led is still known of the oldest record there is");
+            assertFalse(broker.readReplicationRecords(oldest, 64, 1 << 20).isEmpty());
+        }
+    }
+
     @Test
     @DisplayName("a repaired replica can be caught up again afterwards")
     void aRepairedReplicaResumes() throws IOException {

@@ -376,6 +376,9 @@ class ClusterReseedTest {
                 .filter(broker -> !broker.id().equals(leader.id()))
                 .findFirst().orElseThrow();
         String casualtyId = casualty.id();
+        // Read here and not from the broker that comes back, which may have been reseeded before a
+        // test could ask it.
+        long reached = casualty.manager().nextSequence();
         kill(casualty);
 
         long base = fillAndPrune(leader, 400);
@@ -383,9 +386,9 @@ class ClusterReseedTest {
 
         // Back it comes, asking for a record that exists nowhere any more.
         Broker restarted = startFounder(casualtyId);
-        assertTrue(restarted.manager().nextSequence() < base,
-                "the test only means something if the replica is below the leader's base: it is at "
-                        + restarted.manager().nextSequence() + " and the leader starts at " + base);
+        assertTrue(reached < base,
+                "the test only means something if the replica is below the leader's base: it was at "
+                        + reached + " and the leader starts at " + base);
 
         awaitCaughtUpWith(leader, restarted);
 

@@ -30,7 +30,8 @@ import java.util.logging.Logger;
  * <p>This handler runs on a broker executor rather than on an event loop; see {@link RelayMqServer}.
  * What it calls may block on disk, which is why it is not on an event loop.
  */
-public final class BrokerChannelHandler extends SimpleChannelInboundHandler<FrameCodec.CommandEnvelope> {
+public final class BrokerChannelHandler
+        extends SimpleChannelInboundHandler<CommandFrameDecoder.Inbound> {
 
     private static final Logger LOG = Logger.getLogger(BrokerChannelHandler.class.getName());
 
@@ -60,19 +61,31 @@ public final class BrokerChannelHandler extends SimpleChannelInboundHandler<Fram
      */
     private boolean hangingUp;
 
-    public BrokerChannelHandler(CommandDispatcher dispatcher, boolean encrypted,
-                                String remoteAddress) {
+    private boolean sessionEnded;
+
+    private final CommandFrameDecoder decoder;
+
+    BrokerChannelHandler(CommandDispatcher dispatcher, CommandFrameDecoder decoder,
+                         boolean encrypted, String remoteAddress) {
         this.dispatcher = dispatcher;
+        this.decoder = decoder;
         // Encryption is read off the pipeline, never from anything the client sends: a client that
         // could assert it was encrypted could ask the broker to accept its password in the clear.
         this.session = new Session(encrypted, remoteAddress);
     }
 
     @Override
-    protected void channelRead0(ChannelHandlerContext ctx, FrameCodec.CommandEnvelope envelope) {
-        if (hangingUp) {
-            return;
+    protected void channelRead0(ChannelHandlerContext ctx, CommandFrameDecoder.Inbound inbound) {
+        try {
+            if (!hangingUp) {
+                act(ctx, inbound.envelope());
+            }
+        } finally {
+            decoder.backlog().handled(ctx.channel(), inbound.bytes());
         }
+    }
+
+    private void act(ChannelHandlerContext ctx, FrameCodec.CommandEnvelope envelope) {
         boolean handshake = envelope.command() instanceof Command.Connect;
         // Most commands are answered before this returns. A waiting Get is not, so the answer is
         // written from whichever thread completes it; Netty moves that onto the event loop itself.
@@ -92,6 +105,9 @@ public final class BrokerChannelHandler extends SimpleChannelInboundHandler<Fram
                             && !session.isConnected();
                     FrameCodec.ResponseEnvelope answer =
                             new FrameCodec.ResponseEnvelope(envelope.correlationId(), toSend);
+                    if (handshake && toSend instanceof Response.Connected) {
+                        decoder.backlog().loggedIn(ctx.channel());
+                    }
                     if (refused) {
                         answerAndHangUp(ctx, answer);
                     } else if (ctx.channel().isActive()) {
@@ -112,9 +128,15 @@ public final class BrokerChannelHandler extends SimpleChannelInboundHandler<Fram
      *
      * <p>Shortly is counted from here and not from when the answer has gone, because the answer to a
      * client that reads nothing may never go.
+     *
+     * <p>What the session held is given back now. Only the socket is being kept, for the client's
+     * sake; a message that arrived for a {@code Get} it left waiting would be handed to a client that
+     * can no longer be answered, and be invisible to every other until the socket went.
      */
     private void answerAndHangUp(ChannelHandlerContext ctx, FrameCodec.ResponseEnvelope last) {
         hangingUp = true;
+        decoder.discardTheRest();
+        endSession();
         if (!ctx.channel().isActive()) {
             ctx.close();
             return;
@@ -140,8 +162,15 @@ public final class BrokerChannelHandler extends SimpleChannelInboundHandler<Fram
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) {
-        dispatcher.onDisconnect(session);
+        endSession();
         ctx.fireChannelInactive();
+    }
+
+    private void endSession() {
+        if (!sessionEnded) {
+            sessionEnded = true;
+            dispatcher.onDisconnect(session);
+        }
     }
 
     @Override

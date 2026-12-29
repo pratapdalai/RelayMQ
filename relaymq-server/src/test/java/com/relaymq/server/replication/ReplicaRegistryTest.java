@@ -141,7 +141,7 @@ class ReplicaRegistryTest {
 
         boolean[] released = {false};
         Runnable onReplicated = () -> released[0] = true;
-        registry.awaitReplication(10, onReplicated);
+        registry.awaitReplication(10, onReplicated, () -> { });
         assertFalse(released[0]);
 
         registry.useMembership(Membership.of(List.of(
@@ -150,6 +150,28 @@ class ReplicaRegistryTest {
                 "a write left waiting for a majority the cluster no longer has is a write that "
                         + "never answers");
         assertTrue(registry.isReplicated(10));
+    }
+
+    @Test
+    @DisplayName("no write goes on waiting once the leadership it was made in is over")
+    void aLostLeadershipAbandonsItsWrites() {
+        ReplicaRegistry registry = new ReplicaRegistry(1, LEASE_MILLIS);
+        registry.recordFetch("replica-a", 5);
+        List<String> heard = new java.util.ArrayList<>();
+        registry.awaitReplication(10, () -> heard.add("replicated"), () -> heard.add("abandoned"));
+
+        registry.leadershipLost();
+        assertEquals(List.of("abandoned"), heard);
+        assertEquals(0, registry.waitingWrites());
+        assertEquals(-1, registry.positionOf("replica-a"), "and what it had counted is not counted");
+
+        // The same number again, under a later leadership, for a record that is something else.
+        registry.recordFetch("replica-a", 11);
+        assertEquals(List.of("abandoned"), heard, "told once, and not told it had succeeded");
+
+        registry.awaitReplication(20, () -> heard.add("replicated"), () -> heard.add("abandoned"));
+        registry.forgetAll();
+        assertEquals(List.of("abandoned", "abandoned"), heard, "a new leadership starts with none");
     }
 
     @Test

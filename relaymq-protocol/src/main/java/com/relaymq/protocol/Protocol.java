@@ -119,7 +119,9 @@ public final class Protocol {
      * adds what a cluster upgraded one broker at a time has to know: a replica says, in each fetch
      * and each vote, the newest log format it can read, and a broker reports the versions it speaks
      * and the log format it writes. A fetch also says which epoch the replica is in, so that a leader
-     * which has been superseded hears of it from the replica that will no longer follow it.
+     * which has been superseded hears of it from the replica that will no longer follow it; and who
+     * led the epoch of its last record, so that two leaderships of the same number are told apart. A
+     * leader that disagrees can say that the replica's whole last epoch has to go.
      */
     public static final int VERSION = 13;
 

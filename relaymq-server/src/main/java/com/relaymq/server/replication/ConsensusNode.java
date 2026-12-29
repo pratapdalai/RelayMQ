@@ -144,13 +144,13 @@ final class ConsensusNode implements AutoCloseable {
     private final VersionRange versions;
 
     /**
-     * The latest epoch a peer has turned down a pre-vote from. Touched only by this node's thread.
+     * The latest epoch a peer has turned down a pre-vote from. Written only by this node's thread.
      *
      * <p>Remembered and not written down. A broker that moved itself to that epoch would refuse the
      * records of a leader in an earlier one, and there may well be such a leader: whoever answered
      * may have been in that epoch alone. Knowing of it is enough to contest the one after.
      */
-    private long latestEpochHeardOf;
+    private volatile long latestEpochHeardOf;
 
     /** Round-robin starting point when no leader is believed in, so peers are not all tried first. */
     private int nextPeerToTry;
@@ -227,7 +227,9 @@ final class ConsensusNode implements AutoCloseable {
     long promote() throws IOException {
         long epoch;
         synchronized (electionLock) {
-            epoch = manager.promote(config.brokerId());
+            // After whatever epoch it has heard of, as an election would be: two leaders of one epoch
+            // write logs that its number cannot tell apart.
+            epoch = manager.promote(config.brokerId(), latestEpochHeardOf);
             registry.forgetAll();
             noteContact(config.brokerId());
             state = State.LEADER;
@@ -272,6 +274,7 @@ final class ConsensusNode implements AutoCloseable {
      * It is also no longer entitled to stand, which {@link #standingIsPossible} now says for itself.
      */
     void steppedDown() {
+        registry.leadershipLost();
         state = State.FOLLOWER;
         believedLeader = "";
         noteContact(config.brokerId());
@@ -298,16 +301,11 @@ final class ConsensusNode implements AutoCloseable {
                         + myEpoch);
             }
 
-            QueueManager.LogPosition mine = manager.logPosition();
-            QueueManager.LogPosition theirs =
-                    new QueueManager.LogPosition(request.lastSequence(), request.lastEpoch());
-            if (!theirs.isAtLeastAsUpToDateAs(mine)) {
-                // The rule the whole guarantee rests on. A candidate behind this broker would, if it
-                // won, discard records this broker holds — records a client may have been told were
-                // safe.
-                return refuse(myEpoch, "its log ends at " + request.lastSequence() + " in epoch "
-                        + request.lastEpoch() + ", behind this broker's " + mine.nextSequence()
-                        + " in epoch " + mine.lastEpoch());
+            // Before the epoch moves, so that a candidate which could not win does not unseat a
+            // leader by asking.
+            Response.Vote behind = refuseIfBehind(request, myEpoch);
+            if (behind != null) {
+                return behind;
             }
 
             if (request.preVote()) {
@@ -341,6 +339,15 @@ final class ConsensusNode implements AutoCloseable {
                     + request.candidateId());
             myEpoch = manager.epoch();
 
+            // And after it has moved. This broker's own thread may have been in the middle of taking
+            // a batch from the leader of the epoch before, and that batch may be acknowledged on the
+            // strength of it: a candidate that had everything a moment ago may not have it now. From
+            // here on nothing more is taken from that leader, so this is what it votes on.
+            behind = refuseIfBehind(request, myEpoch);
+            if (behind != null) {
+                return behind;
+            }
+
             String already = manager.votedFor();
             if (!already.isEmpty() && !already.equals(request.candidateId())) {
                 return refuse(myEpoch, "already voted for '" + already + "' in epoch " + myEpoch);
@@ -352,6 +359,22 @@ final class ConsensusNode implements AutoCloseable {
             noteContact(request.candidateId());
             return grant(manager.epoch(), request.candidateId());
         }
+    }
+
+    /**
+     * The rule the whole guarantee rests on. A candidate behind this broker would, if it won, discard
+     * records this broker holds — records a client may have been told were safe.
+     */
+    private Response.Vote refuseIfBehind(Command.RequestVote request, long myEpoch) {
+        QueueManager.LogPosition mine = manager.logPosition();
+        QueueManager.LogPosition theirs =
+                new QueueManager.LogPosition(request.lastSequence(), request.lastEpoch());
+        if (theirs.isAtLeastAsUpToDateAs(mine)) {
+            return null;
+        }
+        return refuse(myEpoch, "its log ends at " + request.lastSequence() + " in epoch "
+                + request.lastEpoch() + ", behind this broker's " + mine.nextSequence()
+                + " in epoch " + mine.lastEpoch());
     }
 
     private Response.Vote grant(long epoch, String candidate) {
@@ -454,7 +477,7 @@ final class ConsensusNode implements AutoCloseable {
             try {
                 response = link.fetch(position.nextSequence(), position.lastEpoch(),
                         batchRecords, config.fetchWait().toMillis(), manager.logFormat(),
-                        manager.epoch());
+                        manager.epoch(), manager.lastLeader());
             } catch (SocketTimeoutException e) {
                 IOException unanswered = new IOException(
                         "no answer to a fetch of up to " + batchRecords + " record(s)", e);
@@ -651,10 +674,11 @@ final class ConsensusNode implements AutoCloseable {
             return false;
         }
         LOG.warning(() -> "the leader disagrees with this log below " + wasAt
-                + "; discarding back to " + mismatch.resumeFromSequence());
+                + "; discarding back to " + mismatch.resumeFromSequence()
+                + (mismatch.discardEpoch() ? ", and the whole of its last epoch" : ""));
         try {
             long removed = manager.repairDivergence(mismatch.epoch(),
-                    mismatch.resumeFromSequence());
+                    mismatch.resumeFromSequence(), mismatch.discardEpoch());
             LOG.warning(() -> "discarded " + removed + " record(s) that no leader had");
             return true;
         } catch (DivergedBeyondRepairException e) {
@@ -993,6 +1017,7 @@ final class ConsensusNode implements AutoCloseable {
             } catch (IOException | IllegalStateException e) {
                 LOG.log(Level.SEVERE, "could not stand down cleanly", e);
             }
+            registry.leadershipLost();
             believedLeader = "";
             state = State.FOLLOWER;
             noteContact(config.brokerId());
@@ -1055,6 +1080,7 @@ final class ConsensusNode implements AutoCloseable {
         if (state == State.LEADER && manager.role() == ReplicationRole.LEADER) {
             LOG.warning(() -> "standing down from epoch " + manager.epoch() + ": " + why);
             manager.demote("");
+            registry.leadershipLost();
         }
         state = State.FOLLOWER;
         closeLink();

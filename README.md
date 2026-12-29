@@ -551,7 +551,9 @@ is bumped whenever a payload changes shape, not only when a command is added, be
 reads a new field as an old one reports numbers that are wrong rather than missing — which is worse
 than failing at the handshake. Version 13 has a replica say which log format it can read and which
 epoch it is in, has a vote say the same of the format, and tells an operator the oldest version a
-broker speaks; version 12 added two-phase commit. `Protocol.VERSION` carries the full history.
+broker speaks. It also has a replica say who led the last epoch it holds, and a leader say when the
+whole of that epoch has to go. Version 12 added two-phase commit. `Protocol.VERSION` carries the
+full history.
 
 | Command | Answer |
 |---|---|
@@ -571,7 +573,7 @@ broker speaks; version 12 added two-phase commit. `Protocol.VERSION` carries the
 | `BrokerInfo` | `BrokerInfo` |
 | `PruneLog` | `Pruned(horizon, segmentsRemoved, bytesReclaimed, …)` |
 | `ReloadSecurity` | `Ok`, or `Error(INVALID_ARGUMENT)` naming the file and line |
-| `FetchRecords(replicaId, fromSequence, lastEpoch, …, logFormat, epoch)` | `Records(epoch, fromSequence, leaderNextSequence, records)`, `LogMismatch(epoch, resumeFromSequence, leaderNextSequence)`, `Reseed(epoch, baseSequence, …)`, or `Error(NOT_LEADER / LOG_FORMAT_UNSUPPORTED)` |
+| `FetchRecords(replicaId, fromSequence, lastEpoch, …, logFormat, epoch, lastLeader)` | `Records(epoch, fromSequence, leaderNextSequence, records)`, `LogMismatch(epoch, resumeFromSequence, leaderNextSequence, discardEpoch)`, `Reseed(epoch, baseSequence, …)`, or `Error(NOT_LEADER / LOG_FORMAT_UNSUPPORTED)` |
 | `RequestVote(candidateId, epoch, lastSequence, lastEpoch, preVote)` | `Vote(epoch, granted, voterId, reason, logFormat)` |
 | `Promote(force)` | `Promoted(epoch, nextSequence)`, or `Error(INVALID_ARGUMENT)` saying why not: how far behind it is, or that its cluster elects |
 | `ReplicationStatus` | `Replication(role, state, epoch, lastEpoch, leaderId, votedFor, clusterSize, …, replicas)` |
@@ -588,7 +590,9 @@ Rules worth stating:
   cost a TCP connection and a TLS handshake. Closing was not enough to make that true. A client may
   write its next frame without waiting, and until 0.2.0 the broker acted on what had already
   arrived: two hundred handshakes in one write were two hundred passwords tried, and the right one
-  among them was let in. Now the first refusal is the last thing done for that connection.
+  among them was let in. Now the first refusal is the last thing done for that connection. Its
+  session ends there and then as well, and not when its socket goes: a message that arrived for a
+  `Get` it had left waiting would otherwise be leased to a client that can no longer be answered.
 - **The version is agreed in the handshake, and settled before the next frame.** See
   [Agreeing a version](#agreeing-a-version).
 - **An answer that cannot be sent is replaced by one that says so.** Under the same correlation id,
@@ -602,6 +606,14 @@ Rules worth stating:
 - **A client that does not read its answers is not read from.** Every request has an answer, and one
   that cannot be sent waits in the broker's memory. Until 0.2.0 a client could go on sending without
   reading, before it had even logged in, until there was no memory left.
+- **What a client has sent and the broker has not got round to is bounded.** Frames are cut up on one
+  thread and acted on by another, which may be checking somebody's password. At most 64 KiB may wait
+  for a client that has not logged in, whose frames may be no larger than that either, and 4 MiB for
+  one that has; past it the broker stops reading, and the client's socket holds the rest. A client
+  that is being hung up on has everything it goes on sending read and thrown away. A connection that
+  has not logged in after thirty seconds is closed. All of this holds on both listeners. An AMQP
+  client that has logged in may take as long as it likes over its `open`: Qpid's JMS client sends one
+  when a connection is first used, and not when it is made.
 - **Every queue operation is authorized before the queue is looked up.** `NOT_AUTHORIZED` is
   returned without checking whether the queue exists, so the difference between it and
   `UNKNOWN_QUEUE` cannot be used as a directory of the broker's queues.
@@ -629,7 +641,8 @@ Rules worth stating:
   what makes the consistency check a check: two logs of the same length can hold different records
   once more than one broker can win a leadership, so length alone cannot establish agreement. A
   leader that disagrees answers `LogMismatch` with the sequence to resume from, rather than shipping
-  records that would be filed under the wrong history.
+  records that would be filed under the wrong history. See [Epochs](#epochs) for how much it
+  discards.
 - **Every length is bounds-checked.** Each one is a number a client chose; a declared length longer
   than the frame is refused before anything is allocated for it.
 - **From version 13, a payload with bytes left over is refused.** Version 12 ignored them. They are
@@ -3397,6 +3410,29 @@ it, and refuses records from a lower one. That is what fences a superseded leade
 heard from epoch 3, nothing epoch 2 says is applied, so a leader that comes back from a partition
 cannot write into a log that has moved on.
 
+**What a replica discards is what its leader never had, and nothing else.** Records the two share may
+have been acknowledged on the strength of both, and until a replica has fetched them again only the
+leader holds them. Two logs that disagree at a position do so in one of three ways:
+
+- *The leader's epoch there is the later.* The replica has none of it, and goes back to where it
+  began.
+- *The replica's is.* The leader has none of that one, and only the replica knows where it began, so
+  it is told to discard its last epoch and to work out the rest. Until 0.2.0 it was sent back to where
+  the leader's epoch at that position began, which could be the beginning of the log.
+- *They are the same number, and two brokers led it.* An election cannot do that. A promotion by hand
+  can, and so can two brokers started as fixed leaders, because each takes the epoch after its own
+  without asking anybody. The logs then looked alike and were spliced together. Now a fetch says who
+  led the replica's last epoch as well as its number, and a forced promotion takes an epoch after the
+  latest the broker has been told of.
+
+A replica that holds more than its leader is cut back to where the leader ends. No replica that
+disagrees is counted as holding anything until it has asked again and the two agree: the position it
+is sent back to is only where to ask about next, and for one that held more than its leader that is
+the very end of the log, where every waiting write would have been acknowledged. `ReplicationTest`
+puts two brokers through leaderships in any order, some of them by hand, and requires after each
+exchange that the replica kept every record the two had in common and none besides. A 0.1.x replica
+or leader exchanges neither the name nor the instruction, and is treated as it always was.
+
 ### Write concern
 
 `--minimum-replicas N` makes the leader hold a `put` or `commit` until *N* replicas hold the record.
@@ -3416,6 +3452,13 @@ it. The second is the real guarantee. A refusal there does **not** mean nothing 
 is on the leader's disk, and the client was simply not told it was. The client is right to retry, and
 at-least-once has always allowed for that. The alternative — telling a client its message is safe
 when it sits on one disk that is about to be failed away from — is worse.
+
+**A write does not go on waiting past the leadership it was made in.** All that is waited for is a
+number, the end of the log when the write was made, and a successor's records may take that number on
+this broker too. A write still waiting when its broker stopped leading could be acknowledged because
+a replica had reached the same place in a different log, if the broker led again within the ten
+seconds. It is now answered `NOT_REPLICATED` as the leadership ends, which is also ten seconds
+sooner than the client would have heard.
 
 Acknowledgements are **not** held for replicas. An ack that does not reach a replica means the
 message comes back after a failover, which at-least-once already allows for, and making every ack
@@ -3449,7 +3492,9 @@ candidate that collects a majority leads. Three rules carry the whole guarantee:
   longer log can be the *wrong* log, holding records an abandoned leadership wrote and nobody
   acknowledged. This is the rule that makes the result safe — a majority must grant the vote, every
   acknowledged write is on a majority, so the two sets intersect in at least one broker, and that
-  broker will not vote for a candidate missing the write.
+  broker will not vote for a candidate missing the write. The logs are compared twice: before the
+  voter moves to the new epoch, so that a candidate that could not win unseats nobody by asking, and
+  after, because a batch from the leader of the old epoch may have been arriving while it was asked.
 - **A majority is a majority of the configured membership**, not of the brokers currently reachable.
   Counting the reachable ones would let a partition of two in a cluster of five elect a leader.
 
@@ -3982,7 +4027,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,540 tests
+mvn test        # 1,566 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4206,7 +4251,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,540 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,566 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -4341,7 +4386,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `RedeliveryTest` | lapsed leases, acknowledgement after a lapse, poison messages, dead-letter atomicity across a crash, arrival counts that a redelivery must not inflate, and the two counts kept apart: twenty lapses not reaching a redelivery limit of two, either limit dead-lettering, and both surviving a restart along with the limit they are measured against |
 | `FrameCodecTest` | every command and response round-tripped, truncated frames, declared lengths that exceed the frame, one property of every type surviving the wire, an unknown property type code answered as a protocol error rather than an exception, and a get frame from a client older than selectors reading as no selector |
 | `ReleasedFramesTest` | 97 frames the published 0.1.0 jars encoded, read by this build and written by it again byte for byte at version 12 |
-| `VersionedFramesTest` | what version 13 changed and nothing else: the frames that differ, each new field where it belongs, an old peer's silence read as format 1, and bytes left over refused from 13 on |
+| `VersionedFramesTest` | what version 13 changed and nothing else: the frames that differ, each new field where it belongs, an old peer's silence read as format 1, a whole epoch discarded only where that can be said, and bytes left over refused from 13 on |
 | `PropertyTypeTest` | the eight type codes pinned as format — several of these types are the same width, so a renumbering would read old logs as the wrong type in silence — plus that nothing is exact without being numeric, and that a string is not numeric however numeric it looks |
 | `PropertyValueTest` | that an `int` and a `long` holding the same number are not the same property, which is the distinction a text store cannot make; locale-independent rendering checked under a comma-decimal locale; and that `ofText` reads every value as the string it is rather than the number it looks like |
 | `SelectorTest` | the selector language, in eight nested groups: the specification's worked example both ways round, unlike-type comparison being *false* while an absent property is *unknown*, every row of the three-valued truth tables reached through `NOT` because that is the only way to tell unknown from false, `LIKE` patterns whose ordinary characters must stay literal, exact against approximate division, and thirty-odd selectors that are refused — each naming the character it stopped at |
@@ -4357,11 +4402,12 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `LauncherTest` | the two command-line flags that take a number with a unit attached, because a flag read wrongly misconfigures a broker in production rather than failing in a build: megabytes read as megabytes and not overflowing, `--body-cache 0` accepted — the setting that proves the cache is not load-bearing — where `--prune-period 0` is refused in favour of spelling `off`, and every refusal quoting back what was typed |
 | `PutConcurrencyTest` | the same thing over a socket against a broker with **one** broker thread: five hundred pipelined puts all at the disk at once -- sent while the committer is held, with a ping behind them that must be answered first and exactly one force for the lot afterwards, because a blocking put on one thread could have one at the disk at a time and neither the clock nor a ratio of forces is a fair witness on a fast disk -- a ping and a queue-stats answered from behind two hundred puts, eight connections sharing the one thread, refusals still refused, and every acknowledged put still on the disk after a kill |
 | `SessionTest` | what one connection remembers it is holding, tested directly because the broker-wide message id counter means no sequence of commands can present a session with the same id on two queues — plus eight threads using one session at once, and a transaction resolved on one thread while another works, which is the pair that fails every run against the unlocked version this class used to be |
-| `HandshakeTest` | what a connection settles first: the newest version in common for eight pairs of ranges, a refusal that names both, two hundred guesses in one write tried once, nothing behind a refusal carried out, the reason still readable by a client that goes on sending, a refused client that stays hung up on after five seconds in the clear and over TLS, and a client that reads no answers not read from, and owed every one of them when it does |
-| `ConnectionCodecTest` | the version changing between two frames of one read, only the first handshake settling it, answers written in the version agreed byte for byte, and an answer too large to send replaced by one that says so |
+| `HandshakeTest` | what a connection settles first: the newest version in common for eight pairs of ranges, a refusal that names both, two hundred guesses in one write tried once, nothing behind a refusal carried out, the reason still readable by a client that goes on sending, a refused client that stays hung up on after five seconds in the clear and over TLS, what it had leased given back at once and not then, and a client that reads no answers not read from, and owed every one of them when it does |
+| `ConnectionCodecTest` | the version changing between two frames of one read, only the first handshake settling it, answers written in the version agreed byte for byte, and an answer too large to send replaced by one that says so. Also what one connection may have waiting before a login and after it, nothing kept behind a frame that was refused, and a connection that says nothing closed |
 | `LogFormatInterlockTest` | a leader of a later log format, which is this build with another number, and replicas that cannot read it: sent nothing, counted for nothing, keeping what they have, warned about once, and catching up once upgraded. And replication between versions 12 and 13 in both directions |
 | `LargeMessageTest` | the largest message accepted delivered and replicated, one byte more refused, a follower behind by twenty mebibytes catching up without an answer that could not be sent, and the core's two limits held to the protocol's |
-| `FollowerTest` | a real follower whose peer is a script, for what no broker of this tree will do: lead an epoch that is over, be in one nobody voted for, ask for a vote in the middle of a pre-vote, answer nothing, or something unreadable, or in a version not offered, or as 0.1.x does |
+| `FollowerTest` | a real follower whose peer is a script, for what no broker of this tree will do: lead an epoch that is over, be in one nobody voted for, ask for a vote in the middle of a pre-vote, answer nothing, or something unreadable, or in a version not offered, or as 0.1.x does. A vote decided on the log as it is once the epoch has moved, a vote for a broker that is then gone, and a promotion that takes no epoch it was told is taken |
+| `LostLeadershipTest` | a write waiting for its replicas when its broker is told of a later epoch, or stands down for want of followers: refused then, and not acknowledged by whatever leadership comes after. And one waiting while a broker comes back with a longer log than its leader's, which must not count |
 | `ServerIntegrationTest` | real sockets: ordering per connection, malformed frames, what a disconnect releases |
 | `LongPollTest` | parked requests: delivery on arrival, timeout, disconnect, two consumers on one queue, no leaked waiters |
 | `RelayMqClientTest` | pipelining, correlation, timeouts, statistics |
@@ -4383,9 +4429,9 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `ControlPlaneTest` | who may send an administrative command: a consumer that cannot purge, `admin:*` that does not grant `$broker`, a queue that cannot be named `$broker`, a refused purge changing nothing, a policy reload taking effect on a live session, a claimed delivery showing up in the broker's own statistics, because a claim that pins the log and cannot be seen is a support call, and the body cache reported with a put-then-get costing no disk read at all |
 | `PreparedTransactionTest` | two-phase commit as a client sees it, where the session is the part that only exists at this layer: a prepared transaction surviving `onDisconnect` while an open one beside it is rolled back, its reserved message not handed back by that disconnect, its old transaction id naming nothing afterwards, an application with `put` on one queue and no broker rights still able to prepare and commit its own branch, the same application refused on somebody else's branch and on the list, an operator resolving what it left behind, and a 64-byte branch qualifier arriving unmangled |
 | `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise -- and costing it nothing to do so, six looks at a message whose limit is two with the dead letter queue still empty afterwards -- a prune that removed nothing explaining why, and `info` showing the body cache and its hit rate |
-| `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, a follower refusing every client operation, and a batch holding a record from a newer release refused whole — not even the records before it written — as a matter of release and not of damage |
+| `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, only the epoch nobody else saw discarded, two leaders of one epoch told apart, exactly the shared records kept through random histories of two brokers, a follower refusing every client operation, and a batch holding a record from a newer release refused whole — not even the records before it written — as a matter of release and not of damage |
 | `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, a replica below the pruned base told where to start again rather than refused, a parked fetch woken by a write, a write concern satisfied on a broker with **one** broker thread, and a commit held open until a replica has it — distinguished from an outright refusal by which of the two messages comes back, so the test cannot pass by the write never happening |
-| `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch. Also a follower made to believe a dead broker leads it -- by a real vote, the only way in from outside, since granting one counts as contact with the candidate -- which must find the live leader again before that leader loses its majority and stands down. Every wait in it re-asks who leads instead of being handed an answer, which is what it got wrong for three milestones: see [What the flaky election suite turned out to be](#what-the-flaky-election-suite-turned-out-to-be) |
+| `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch. Also a follower made to believe a dead broker leads it -- by a real vote, the only way in from outside, since granting one counts as contact with the candidate -- after which one of the two that are left must be leading and the other following it. Every wait in it re-asks who leads instead of being handed an answer, which is what it got wrong for three milestones: see [What the flaky election suite turned out to be](#what-the-flaky-election-suite-turned-out-to-be) |
 | `PrometheusExporterTest` | the scrape read as a string, with no socket: every sample line matched against the format’s grammar, HELP and TYPE declared once per family rather than once per sample, counters named `_total` and gauges not, and the two mistakes that are silently fatal — histogram buckets emitted non-cumulatively, which makes every quantile wrong while nothing complains, and a decimal comma, which makes the metric vanish on exactly the hosts nobody tested on. Plus a queue name that would otherwise close its own label, and replica lag floored at zero for a replica ahead of its leader |
 | `AmqpInteropTest` (selectors) | somebody else's client sending a selector as an AMQP filter: qpid-jms refuses the attach unless the broker echoes the filter it asked for, so reaching the assertion at all proves the handshake was honest, and the message being the right one proves the filter was obeyed. Plus an int sent by an AMQP sender compared as a number, which had nothing to work with before the property types went into the format |
 | `MetricsEndpointTest` | the part only a socket shows: the content type a scraper checks before parsing, `/healthz`, an unknown path refused without leaking metrics, every write method refused because no route here changes anything, `HEAD` with no body, the port gone when the broker stops, and no listener at all unless one was asked for |
@@ -4665,6 +4711,15 @@ replica numbers what it is given by counting. The test written with the fix aske
 was the right length. The one that caught it asks, from every position and for every limit, whether
 it is the next records and all of them.
 
+Two more reviews of the finished change found as much again, and most of it was older than it. On the
+listeners it was ways of using up the broker's memory without logging in, and a session that outlived
+being thrown out. In replication it was faults that need two failures close together and could each
+cost an acknowledged write its second copy or its existence: a vote decided on a log that was still
+growing, a write acknowledged by a leadership it was not made in, a replica told to throw away far
+more than was wrong. None of them had been seen to happen. What became of them is under
+[Epochs](#epochs) and [Wire protocol](#wire-protocol), and what is left is under
+[Known limits](#known-limits).
+
 Thirty-nine mutations, and all of them are caught, one only at the second try. It put the client
 back to abandoning a broker that left in the moment of reconnecting, and a test that did exactly
 that a hundred times passed every time, because the moment is a few microseconds long and it never
@@ -4904,6 +4959,9 @@ AMQP 1.0, specifically. Each of these is refused with a reason rather than ignor
   symmetric would mean a log record per delivery, which is the cost producing pays and consuming
   does not.
 - **No dynamic nodes, no filters, no topics.**
+- **Delivery does not wait for a consumer to read.** A consumer is sent as much as it gave credit for,
+  and what its socket will not take waits in the broker's memory. One that gives a great deal of credit
+  and reads nothing can put a whole queue there, so an account that may consume is one to trust.
 - **SASL `PLAIN` and `ANONYMOUS` only.** No `SCRAM`, no `GSSAPI`, no `EXTERNAL` — so a client
   certificate authenticates the *channel* but cannot by itself name the principal.
 - **A message that does not fit the projection is readable only over AMQP.** It is kept byte for
@@ -4918,9 +4976,6 @@ AMQP 1.0, specifically. Each of these is refused with a reason rather than ignor
 
 Availability, specifically:
 
-- **Membership is static.** Every member needs the same peer list, and changing it means stopping
-  the cluster. Joint consensus is what would fix this; see [Roadmap](#roadmap) for why it is not
-  approximated.
 - **Split brain is prevented between brokers, not against configuration.** A cluster that elects
   cannot produce two leaders by itself, but inconsistent peer lists, a `--role leader` beside a
   cluster, or `promote --force` on a member still can. See
@@ -4975,6 +5030,13 @@ Availability, specifically:
   replicas attached counts nobody until each has fetched once, so its first writes are refused under
   a write concern. Correct, but it reads as an outage for a second or two.
 - **The write-concern timeout is not configurable**; it is ten seconds.
+- **Discarding an uncommitted membership change does not undo it.** A leader that wrote one, failed
+  before anybody had fetched it, and came back as a follower has the record cut from its log and goes
+  on counting by it. If it is elected later it finishes the change. `relaymq-admin replication` on each
+  broker shows who disagrees, and making the change again, or undoing it, puts it right.
+- **`promote --force` at the moment a broker is about to stand for election** can leave it leading
+  and not knowing to stand down for a later epoch. The moment is a few milliseconds long. Restarting
+  the broker ends it.
 
 Security, specifically:
 

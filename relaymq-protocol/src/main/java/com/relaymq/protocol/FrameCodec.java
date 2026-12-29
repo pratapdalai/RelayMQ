@@ -162,6 +162,7 @@ public final class FrameCodec {
                 if (version >= Protocol.V13) {
                     out.writeInt(c.logFormat());
                     out.writeLong(c.epoch());
+                    WireFormat.writeString(out, c.lastLeader());
                 }
             }
             case Command.RequestVote c -> {
@@ -307,6 +308,9 @@ public final class FrameCodec {
                 out.writeLong(r.epoch());
                 out.writeLong(r.resumeFromSequence());
                 out.writeLong(r.leaderNextSequence());
+                if (version >= Protocol.V13) {
+                    out.writeBoolean(r.discardEpoch());
+                }
             }
             case Response.Reseed r -> {
                 out.writeLong(r.epoch());
@@ -501,18 +505,20 @@ public final class FrameCodec {
                 }
                 int logFormat = readLogFormat(in, "fetchRecords.logFormat");
                 long epoch = 0L;
+                String lastLeader = "";
                 if (version >= Protocol.V13) {
                     WireFormat.require(in, Long.BYTES, "fetchRecords.epoch");
                     epoch = in.readLong();
                     if (epoch < 0) {
                         throw new ProtocolException("fetchRecords: negative epoch " + epoch);
                     }
+                    lastLeader = WireFormat.readString(in, "fetchRecords.lastLeader");
                 }
                 // Clamped rather than refused: a replica asking for more than the cap is not
                 // misbehaving, and the leader deciding how much to send is the leader's business.
                 yield new Command.FetchRecords(replicaId, fromSequence, lastEpoch,
                         Math.min(Math.max(maxRecords, 1), Protocol.MAX_FETCH_RECORDS), waitMillis,
-                        logFormat, epoch);
+                        logFormat, epoch, lastLeader);
             }
             case Command.CODE_REQUEST_VOTE -> {
                 String candidateId = WireFormat.readString(in, "requestVote.candidateId");
@@ -754,7 +760,16 @@ public final class FrameCodec {
             }
             case Response.CODE_LOG_MISMATCH -> {
                 WireFormat.require(in, Long.BYTES * 3, "logMismatch");
-                yield new Response.LogMismatch(in.readLong(), in.readLong(), in.readLong());
+                long epoch = in.readLong();
+                long resumeFromSequence = in.readLong();
+                long leaderNextSequence = in.readLong();
+                boolean discardEpoch = false;
+                if (version >= Protocol.V13) {
+                    WireFormat.require(in, 1, "logMismatch.discardEpoch");
+                    discardEpoch = WireFormat.readBoolean(in);
+                }
+                yield new Response.LogMismatch(epoch, resumeFromSequence, leaderNextSequence,
+                        discardEpoch);
             }
             case Response.CODE_RESEED -> {
                 WireFormat.require(in, Long.BYTES * 4, "reseed");

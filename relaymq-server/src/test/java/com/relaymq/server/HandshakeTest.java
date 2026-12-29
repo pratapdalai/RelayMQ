@@ -437,6 +437,36 @@ class HandshakeTest {
     }
 
     @Test
+    @DisplayName("a client that is hung up on gives back what it held before its socket goes")
+    void aSessionEndsWhenItIsHungUpOn() throws Exception {
+        start(VersionRange.SPOKEN);
+        try (TestClient broken = open(); TestClient other = open()) {
+            assertInstanceOf(Response.Connected.class, broken.send(offering(12, 13)));
+            assertInstanceOf(Response.Connected.class, other.send(offering(12, 13)));
+            assertInstanceOf(Response.PutAccepted.class, other.send(put("leased")));
+            assertInstanceOf(Response.Delivered.class, broken.send(new Command.Get(QUEUE, 0, null)));
+            broken.sendWithoutWaiting(new Command.Get(QUEUE, 60_000, null));
+
+            // A whole frame that says nothing any release has said. The client is told, and its
+            // socket is held open for a while so that it can read it.
+            broken.sendRawBytes(new byte[] {0, 0, 0, 6, 0x7E, 0, 0, 0, 0, 1});
+            Response answer = broken.receive().response();
+            if (answer instanceof Response.NoMessage) {
+                answer = broken.receive().response(); // the Get it left waiting, which is over too
+            }
+            refusal(answer);
+
+            long asked = System.nanoTime();
+            assertInstanceOf(Response.Delivered.class, other.send(new Command.Get(QUEUE, 20_000, null)));
+            assertInstanceOf(Response.PutAccepted.class, other.send(put("not for one that is gone")));
+            assertInstanceOf(Response.Delivered.class, other.send(new Command.Get(QUEUE, 20_000, null)));
+            assertTrue(System.nanoTime() - asked < Duration.ofMillis(
+                            BrokerChannelHandler.LINGER_MILLIS).minusMillis(500).toNanos(),
+                    "and not once the socket had been closed");
+        }
+    }
+
+    @Test
     @DisplayName("an authenticator that breaks ends the connection too")
     void aBrokenAuthenticatorIsARefusal() throws Exception {
         AtomicInteger tried = new AtomicInteger();

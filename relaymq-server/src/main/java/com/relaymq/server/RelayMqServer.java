@@ -286,7 +286,7 @@ public final class RelayMqServer implements AutoCloseable {
                                 .addLast("frameEncoder", new ResponseFrameEncoder(decoder))
                                 // On the broker pool, not the I/O pool: this one blocks on disk.
                                 .addLast(brokerThreads, "broker",
-                                        new BrokerChannelHandler(dispatcher, tls != null,
+                                        new BrokerChannelHandler(dispatcher, decoder, tls != null,
                                                 String.valueOf(channel.remoteAddress())));
                     }
                 });

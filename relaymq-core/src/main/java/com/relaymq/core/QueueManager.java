@@ -487,6 +487,16 @@ public final class QueueManager implements AutoCloseable {
      */
     private final java.util.TreeMap<Long, Long> epochStarts = new java.util.TreeMap<>();
 
+    /**
+     * Who led each of those epochs, by the same sequences, where the log says.
+     *
+     * <p>Beside the numbers because the numbers are not always enough. An election gives an epoch to
+     * one broker, but a promotion by hand, and a broker started as a fixed leader, take the one after
+     * their own without asking, and two of them can take the same. An entry is missing where the
+     * record that said was pruned away, and then the number is all there is.
+     */
+    private final java.util.TreeMap<Long, String> epochLeaders = new java.util.TreeMap<>();
+
     /** The vote and epoch floor this broker must remember across a crash. */
     private ConsensusState consensus;
 
@@ -644,7 +654,7 @@ public final class QueueManager implements AutoCloseable {
                 // The boundary goes in whatever the comparison above decided. A record's epoch is a
                 // fact about the log at that position, not about what this broker currently
                 // believes, and the agreement check reads it as such.
-                epochStarts.put(sequence, begin.epoch());
+                noteEpochStart(sequence, begin.epoch(), begin.leaderId());
             }
             case LogRecord.MembershipChange change -> {
                 // In force from the moment this broker holds the record, which is here. Not when it
@@ -3625,8 +3635,10 @@ public final class QueueManager implements AutoCloseable {
                 // new oldest record asks about exactly that position, and after this prune nothing
                 // in the log can answer it.
                 consensus.recordEpochFloor(newOldest, epochAt(newOldest));
+                String ledBy = leaderAt(newOldest);
                 epochStarts.headMap(newOldest, false).clear();
-                epochStarts.put(newOldest, consensus.epochFloorEpoch());
+                epochLeaders.headMap(newOldest, false).clear();
+                noteEpochStart(newOldest, consensus.epochFloorEpoch(), ledBy);
             });
             PruneReport report = new PruneReport(horizon, result.segmentsRemoved(),
                     result.bytesReclaimed(), log.segmentCount(), log.totalBytes());
@@ -4148,6 +4160,35 @@ public final class QueueManager implements AutoCloseable {
         }
     }
 
+    /** Who led the epoch the record at {@code sequence} was written in, or empty if unknown. */
+    private String leaderAt(long sequence) {
+        Long start = sequence < 0 ? null : epochStarts.floorKey(sequence);
+        return start == null ? "" : epochLeaders.getOrDefault(start, "");
+    }
+
+    private void noteEpochStart(long sequence, long epoch, String leaderId) {
+        epochStarts.put(sequence, epoch);
+        if (leaderId == null || leaderId.isBlank()) {
+            epochLeaders.remove(sequence);
+        } else {
+            epochLeaders.put(sequence, leaderId);
+        }
+    }
+
+    /** Who led the epoch of the last record in this log, or empty if this broker cannot say. */
+    public String lastLeader() {
+        synchronized (lock) {
+            return leaderAt(log.nextSequence() - 1);
+        }
+    }
+
+    /** Whether this broker leads, and leads that epoch and not a later one. */
+    public boolean leadsEpoch(long epoch) {
+        synchronized (lock) {
+            return role.isLeader() && this.epoch == epoch;
+        }
+    }
+
     /** The epoch of the last record in this log, which is what a vote is judged against. */
     public long lastEpoch() {
         synchronized (lock) {
@@ -4193,20 +4234,71 @@ public final class QueueManager implements AutoCloseable {
      * if this log has a different epoch at that position, the two logs have diverged there and
      * everything the replica holds from that point on belongs to a leadership that was superseded.
      *
-     * <p>Answered as the sequence to resume from. Agreement gives back {@code fromSequence} itself;
-     * disagreement gives back the first sequence of the epoch that covers the disputed position, so
-     * the replica jumps straight to a point the two logs could agree at rather than walking back one
-     * record at a time.
+     * <p>Agreement gives back {@code fromSequence} itself. Disagreement says how much has to go, and
+     * no more than that: what the two logs share may have been acknowledged on the strength of both,
+     * and until the replica has fetched it again this broker would be the only one holding it. Which
+     * end of the disagreement can be known here depends on whose epoch is the later:
      *
-     * @return where the replica should resume from, which is {@code fromSequence} when they agree
+     * <ul>
+     *   <li>This broker's. The replica has none of the epoch in force here, and what it holds from
+     *       the start of that epoch onwards is wrong, so it goes back to there.
+     *   <li>The replica's. This broker has none of <em>its</em> epoch, and everything the replica
+     *       holds of it is wrong. Where that began only the replica knows, so it is told to discard
+     *       the epoch and works out the rest. One that cannot be told goes back to the start of the
+     *       epoch in force here, which is safe and may be much further.
+     *   <li>Neither, but two brokers led an epoch of that number. Both of the above.
+     * </ul>
+     *
+     * <p>Either way the replica jumps to a point the two logs could agree at rather than walking back
+     * one record at a time, and asks again from there.
+     *
+     * @param claimedLeader        who the replica says led that epoch, or empty if it does not say
+     * @param canDiscardAnEpoch    whether the replica understands being told to
      */
-    public long reconcile(long fromSequence, long claimedEpoch) {
+    public Agreement reconcile(long fromSequence, long claimedEpoch, String claimedLeader,
+                               boolean canDiscardAnEpoch) {
+        synchronized (lock) {
+            if (fromSequence > log.nextSequence()) {
+                // It holds more than this log does. A leader has everything written in its epoch, so
+                // the rest was written by nobody who still counts, whatever epoch it says.
+                return new Agreement(log.nextSequence(), false);
+            }
+            long here = epochAt(fromSequence - 1);
+            long resumeFrom = resumeFrom(fromSequence, claimedEpoch, here);
+            if (resumeFrom < 0 || fromSequence == 0) {
+                return new Agreement(resumeFrom, false);
+            }
+            if (resumeFrom == fromSequence) {
+                String ledHere = leaderAt(fromSequence - 1);
+                if (here == 0 || claimedLeader.isEmpty() || ledHere.isEmpty()
+                        || ledHere.equals(claimedLeader)) {
+                    return new Agreement(fromSequence, false);
+                }
+                return new Agreement(epochStarts.floorKey(fromSequence - 1), true);
+            }
+            if (claimedEpoch > here && canDiscardAnEpoch) {
+                return new Agreement(fromSequence - 1, true);
+            }
+            return new Agreement(resumeFrom, false);
+        }
+    }
+
+    /**
+     * What a replica has to do before it can be sent anything.
+     *
+     * @param resumeFrom   where to resume from: what was asked for if the logs agree, less if they do
+     *                     not, and -1 if this broker cannot say
+     * @param discardEpoch whether everything the replica holds of its last epoch goes too
+     */
+    public record Agreement(long resumeFrom, boolean discardEpoch) {
+    }
+
+    private long resumeFrom(long fromSequence, long claimedEpoch, long here) {
         synchronized (lock) {
             if (fromSequence == 0) {
                 // Nothing precedes the first record, so there is nothing to disagree about.
                 return 0;
             }
-            long here = epochAt(fromSequence - 1);
             if (here == claimedEpoch && here != 0) {
                 return fromSequence;
             }
@@ -4335,7 +4427,7 @@ public final class QueueManager implements AutoCloseable {
             // Durable before the record that claims it. A leader that wrote EpochBegin and then
             // forgot the epoch in a crash would come back willing to vote in it.
             consensus.recordVote(this.epoch, leaderId);
-            epochStarts.put(log.append(new LogRecord.EpochBegin(epoch, leaderId)), epoch);
+            noteEpochStart(log.append(new LogRecord.EpochBegin(epoch, leaderId)), epoch, leaderId);
             log.sync();
             LOG.log(Level.INFO, () -> "epoch " + epoch + " begins, led by " + leaderId);
             return epoch;
@@ -4489,6 +4581,15 @@ public final class QueueManager implements AutoCloseable {
      * @return the epoch this broker now leads
      */
     public long promote(String leaderId) throws IOException {
+        return promote(leaderId, 0);
+    }
+
+    /**
+     * Takes over as leader, in an epoch later than one this broker has heard is in use.
+     *
+     * @param taken an epoch somebody else is known to be in, which must not be taken a second time
+     */
+    public long promote(String leaderId, long taken) throws IOException {
         synchronized (lock) {
             requireOpen();
             if (role.isLeader()) {
@@ -4496,12 +4597,12 @@ public final class QueueManager implements AutoCloseable {
             }
             int abandoned = settleBufferedTransactions();
             role = ReplicationRole.LEADER;
-            this.epoch = epoch + 1;
+            this.epoch = Math.max(epoch, taken) + 1;
             this.leaderId = leaderId;
             // A promotion is this broker voting for itself in the new epoch, recorded as such so it
             // cannot also vote for somebody else in that epoch after a restart.
             consensus.recordVote(this.epoch, leaderId);
-            epochStarts.put(log.append(new LogRecord.EpochBegin(epoch, leaderId)), epoch);
+            noteEpochStart(log.append(new LogRecord.EpochBegin(epoch, leaderId)), epoch, leaderId);
             log.sync();
             LOG.log(Level.WARNING, () -> "promoted to leader of epoch " + epoch + " as " + leaderId
                     + "; dropped " + abandoned + " transaction(s) the previous leader left open");
@@ -4535,7 +4636,7 @@ public final class QueueManager implements AutoCloseable {
             // Durable before the record that claims it, and recorded as a vote because that is what
             // it is: this broker holding the epoch it voted for itself in.
             consensus.recordVote(epoch, leaderId);
-            epochStarts.put(log.append(new LogRecord.EpochBegin(epoch, leaderId)), epoch);
+            noteEpochStart(log.append(new LogRecord.EpochBegin(epoch, leaderId)), epoch, leaderId);
             log.sync();
             LOG.log(Level.WARNING, () -> "took leadership of epoch " + epoch + " as " + leaderId
                     + "; dropped " + abandoned + " transaction(s) the previous leader left open");
@@ -4562,6 +4663,44 @@ public final class QueueManager implements AutoCloseable {
      *                             may be ones its successor acknowledged
      */
     public long repairDivergence(long epoch, long sequence) throws IOException {
+        return repairDivergence(epoch, sequence, false);
+    }
+
+    /**
+     * Discards from {@code sequence} onwards, and everything of this log's last epoch.
+     *
+     * @param discardEpoch the leader has no part of the epoch this log ends in; see
+     *                     {@link #reconcile}
+     */
+    public long repairDivergence(long epoch, long sequence, boolean discardEpoch)
+            throws IOException {
+        synchronized (lock) {
+            long from = discardEpoch ? Math.min(sequence, startOfLastEpoch()) : sequence;
+            return discardFrom(epoch, from);
+        }
+    }
+
+    /**
+     * Where the epoch this log ends in began, as far back as the log goes.
+     *
+     * <p>Not simply the last boundary. Pruning says again which epoch it is in the segment it is
+     * about to keep, so one leadership can have several.
+     */
+    private long startOfLastEpoch() {
+        var start = epochStarts.floorEntry(log.nextSequence() - 1);
+        if (start == null) {
+            return 0;
+        }
+        while (true) {
+            var before = epochStarts.lowerEntry(start.getKey());
+            if (before == null || !before.getValue().equals(start.getValue())) {
+                return start.getKey();
+            }
+            start = before;
+        }
+    }
+
+    private long discardFrom(long epoch, long sequence) throws IOException {
         synchronized (lock) {
             requireOpen();
             if (role.isLeader()) {
@@ -4578,6 +4717,7 @@ public final class QueueManager implements AutoCloseable {
 
             // The discarded records included whatever epochs began among them.
             epochStarts.tailMap(sequence, true).clear();
+            epochLeaders.tailMap(sequence, true).clear();
             queues.clear();
             putSequence.clear();
             unsettled.clear();
@@ -4711,6 +4851,7 @@ public final class QueueManager implements AutoCloseable {
             long discarded = log.resetTo(baseSequence);
 
             epochStarts.clear();
+            epochLeaders.clear();
             epochStarts.put(baseSequence, baseEpoch);
             queues.clear();
             putSequence.clear();

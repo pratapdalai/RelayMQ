@@ -7,6 +7,7 @@ import com.relaymq.protocol.VersionRange;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
+import io.netty.handler.codec.TooLongFrameException;
 
 /**
  * Splits the inbound byte stream into frames and decodes each into a command.
@@ -27,9 +28,24 @@ import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
  */
 public final class CommandFrameDecoder extends LengthFieldBasedFrameDecoder {
 
+    /**
+     * The largest frame a client may send before its {@code Connect}, which is the only one it has
+     * any business sending. A partial frame is kept until the rest of it comes, and nobody has said
+     * yet who is asking for that.
+     */
+    static final int MAX_FRAME_BYTES_BEFORE_LOGIN = 64 * 1024;
+
+    /** One command as it arrived, and how much of the connection's backlog it accounts for. */
+    record Inbound(FrameCodec.CommandEnvelope envelope, int bytes) {
+    }
+
     private final VersionRange spoken;
+    private final InboundBacklog backlog = new InboundBacklog(true);
     private FrameCodec codec;
     private boolean handshakeSeen;
+
+    /** Nothing more on this connection will be acted on. Set from the handler's thread as well. */
+    private volatile boolean discarding;
 
     /**
      * @param spoken the protocol versions this broker speaks. Until a client has said which it
@@ -50,6 +66,26 @@ public final class CommandFrameDecoder extends LengthFieldBasedFrameDecoder {
         return codec;
     }
 
+    InboundBacklog backlog() {
+        return backlog;
+    }
+
+    /**
+     * Throws away everything that arrives from now on.
+     *
+     * <p>For a connection that is being ended and is still open so that its client can read why. What
+     * it goes on sending has to be read, or closing would be a reset, and must not be kept.
+     */
+    void discardTheRest() {
+        discarding = true;
+    }
+
+    @Override
+    public void channelActive(ChannelHandlerContext ctx) throws Exception {
+        InboundBacklog.closeUnless(() -> handshakeSeen, ctx);
+        super.channelActive(ctx);
+    }
+
     /**
      * Stops reading from a client that is not reading its answers, until it does.
      *
@@ -63,16 +99,41 @@ public final class CommandFrameDecoder extends LengthFieldBasedFrameDecoder {
      */
     @Override
     public void channelWritabilityChanged(ChannelHandlerContext ctx) throws Exception {
-        ctx.channel().config().setAutoRead(ctx.channel().isWritable());
+        backlog.update(ctx.channel());
         super.channelWritabilityChanged(ctx);
     }
 
     @Override
     protected Object decode(ChannelHandlerContext ctx, ByteBuf in) throws Exception {
+        if (discarding) {
+            in.skipBytes(in.readableBytes());
+            return null;
+        }
+        try {
+            return decodeFrame(ctx, in);
+        } catch (Exception e) {
+            // Whatever follows cannot be told apart into frames, or is from a client that is about to
+            // be hung up on. Left where it is, it would be kept, and more of it added to it, for as
+            // long as the client is given to read the reason.
+            discarding = true;
+            in.skipBytes(in.readableBytes());
+            throw e;
+        }
+    }
+
+    private Object decodeFrame(ChannelHandlerContext ctx, ByteBuf in) throws Exception {
+        if (!handshakeSeen && in.readableBytes() >= Protocol.LENGTH_FIELD_BYTES) {
+            int length = in.getInt(in.readerIndex());
+            if (length > MAX_FRAME_BYTES_BEFORE_LOGIN) {
+                throw new TooLongFrameException("a frame of " + length + " bytes before a login, "
+                        + "which may be " + MAX_FRAME_BYTES_BEFORE_LOGIN);
+            }
+        }
         ByteBuf frame = (ByteBuf) super.decode(ctx, in);
         if (frame == null) {
             return null; // not a whole frame yet
         }
+        int bytes = frame.readableBytes();
         try {
             FrameCodec.CommandEnvelope envelope = codec.decodeCommand(frame);
             if (!handshakeSeen && envelope.command() instanceof Command.Connect connect) {
@@ -80,7 +141,8 @@ public final class CommandFrameDecoder extends LengthFieldBasedFrameDecoder {
                 spoken.agreeWith(connect.versions())
                         .ifPresent(agreed -> codec = FrameCodec.at(agreed));
             }
-            return envelope;
+            backlog.arrived(ctx, bytes);
+            return new Inbound(envelope, bytes);
         } finally {
             // The decoded command owns copies of everything it needs, so the frame goes back to the
             // pool here rather than being left for the handler to remember to free.

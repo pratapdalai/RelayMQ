@@ -2,6 +2,7 @@ package com.relaymq.server.amqp;
 
 import com.relaymq.amqp.codec.AmqpDecodeException;
 import com.relaymq.amqp.transport.AmqpFraming;
+import com.relaymq.server.InboundBacklog;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.handler.codec.ByteToMessageDecoder;
@@ -53,6 +54,15 @@ public final class AmqpFrameDecoder extends ByteToMessageDecoder {
     // Written by the broker thread, read by the I/O thread; see the class comment.
     private volatile boolean expectHeader = true;
 
+    /**
+     * Reading does not wait for a peer that is not reading. A client may send on one thread and
+     * receive on the same, and then each end would be waiting for the other to read first.
+     */
+    private final InboundBacklog backlog = new InboundBacklog(false);
+
+    /** The stream has been lost, and the rest of it is thrown away. */
+    private boolean discarding;
+
     public AmqpFrameDecoder(int maxFrameSize) {
         this.maxFrameSize = maxFrameSize;
     }
@@ -62,8 +72,29 @@ public final class AmqpFrameDecoder extends ByteToMessageDecoder {
         expectHeader = true;
     }
 
+    InboundBacklog backlog() {
+        return backlog;
+    }
+
     @Override
     protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) {
+        if (discarding) {
+            in.skipBytes(in.readableBytes());
+            return;
+        }
+        try {
+            decodeOne(ctx, in, out);
+        } catch (RuntimeException e) {
+            // Once, and not again for every read that follows. The peer is being told why and given
+            // a few seconds to read it; a second failure would close the socket under it, and what
+            // it goes on sending would be kept until then.
+            discarding = true;
+            in.skipBytes(in.readableBytes());
+            throw e;
+        }
+    }
+
+    private void decodeOne(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) {
         if (expectHeader) {
             if (in.readableBytes() < AmqpFraming.PROTOCOL_HEADER_BYTES) {
                 return;
@@ -96,6 +127,7 @@ public final class AmqpFrameDecoder extends ByteToMessageDecoder {
         ByteBuf frame = in.readRetainedSlice(size);
         try {
             AmqpFraming.Header header = AmqpFraming.readHeader(frame);
+            backlog.arrived(ctx, frame.readableBytes());
             out.add(new Frame(header.type(), header.channel(), frame));
         } catch (RuntimeException e) {
             frame.release();

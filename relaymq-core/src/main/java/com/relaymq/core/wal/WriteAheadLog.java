@@ -935,6 +935,11 @@ public final class WriteAheadLog implements AutoCloseable {
         }
 
         List<Path> segments = listSegments();
+        if (sequenceOf(segments.get(0)) > fromSequence) {
+            // Pruned away since the caller looked. Nothing, and not the oldest records there are: a
+            // replica files what it is sent under the sequence it asked for.
+            return List.of();
+        }
         List<byte[]> records = new ArrayList<>(Math.min(maxRecords, 256));
         int bytes = 0;
         long next = fromSequence;
@@ -950,7 +955,6 @@ public final class WriteAheadLog implements AutoCloseable {
             if (base == active.baseSequence()) {
                 forceForReading();
             }
-            next = Math.max(next, base);
             List<byte[]> fromSegment = LogSegment.readEncodedFrom(path, base, next,
                     maxRecords - records.size(), maxBytes - bytes, records.isEmpty());
             for (byte[] record : fromSegment) {

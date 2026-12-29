@@ -47,10 +47,14 @@ broker that reads one release's bytes as another's.
 - **An AMQP peer that left the login out was given a session.** It could not read or write a queue,
   but it took a place in the connection count and could tell from the answers which queues exist.
   Anything before the login is complete now ends the connection.
-- **A client that never read its answers could use up the broker's memory**, before logging in, on
-  the native listener. The broker now stops reading from a client that is not reading.
+- **A client that had not logged in could use up the broker's memory**, on either listener: by never
+  reading its answers, by sending faster than its frames were dealt with, or by promising large
+  frames and sending most of each. The broker now stops reading from a client that is not reading,
+  or that has too much waiting, and before the login no frame may be larger than 64 KiB.
+- **A connection that never logged in was kept for ever**, and counted against no limit. It is
+  now closed after thirty seconds.
 
-All three are in 0.1.0 and 0.1.1. Take this release if either listener can be reached by anybody you
+All of these are in 0.1.0 and 0.1.1. Take this release if either listener can be reached by anybody you
 would not give an account to.
 
 ### Changed
@@ -58,9 +62,13 @@ would not give an account to.
 - **`promote` on a member of a cluster that elects its leader now needs `--force`.** It could make
   the cluster discard writes acknowledged since, however up to date the promoted broker was.
 - **A message has a limit that counts what goes with it**: 16 MiB less 4 KiB for the body,
-  properties and destination together, and 16 MiB less 64 KiB for the body. One past either used to
-  be accepted, by AMQP or by way of its properties, and could then not be delivered to a native or
-  JMS consumer or copied to a replica.
+  properties and destination together, and 16 MiB less 64 KiB for the body. For a publication the
+  names of the durable subscriptions it goes to count as well, at twelve bytes and the name for each.
+  Most messages past these could be accepted before, and then not delivered to a native or JMS
+  consumer or copied to a replica. Two kinds did work, and are now refused: a message within about
+  4 KiB of the old limit, and an AMQP message with a body in the last 64 KiB below it that was read
+  over AMQP by a broker with no replicas.
+- A connection has thirty seconds to log in, on either listener.
 - A native client that is refused has five seconds to hang up before the broker does, so that the
   reason is not lost to a connection reset.
 - In the Java client, `BrokerStatistics` has two more components, which matters only to code that
@@ -83,6 +91,22 @@ would not give an account to.
 - **A write could be confirmed a moment before it was on the disk**, on a broker with a replica, if
   the replica fetched while the write was being forced. A power cut in that moment would have lost it.
 - A superseded leader could make a follower discard records its successor had written.
+- **A replica could be made to discard far more than it had wrong**, up to its whole log, after a
+  leadership that nobody else had heard of. Until it had fetched them again, records that had been
+  acknowledged were on one broker fewer than promised. It now discards that leadership and nothing
+  else, when both ends are on this release.
+- **Two brokers that had led the same epoch number could end with different logs and not notice**,
+  after a promotion by hand or two brokers started as leaders.
+- **A write could be acknowledged by a leadership it was not made in**, if the broker stopped leading
+  and led again while the write was waiting for its replicas. It is now refused when the leadership
+  ends, as `NOT_REPLICATED`.
+- A voter could judge a candidate against a log that was still being added to, and so elect a broker
+  that did not have a write acknowledged a moment before.
+- A replica that asked for a record just as it was pruned could be sent later ones in its place.
+- A client that was hung up on for an error could be handed messages for the five seconds until its
+  socket closed, and nobody else would see them until then.
+- An AMQP peer whose frame was too large was told so only if nothing more of it arrived, and a message
+  an AMQP sender abandoned partway was never let go of.
 - A client whose broker went away in the moment of reconnecting never tried again.
 - An answer the broker could not send is now an error, where the client waited for nothing.
 - **A replica behind a leader on a newer release says so.** It refuses a batch holding a record it
