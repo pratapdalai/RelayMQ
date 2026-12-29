@@ -4225,8 +4225,8 @@ that one arrives.
 
 A release that changes the protocol version has the same step for the same reason: `ReleasedFrames`,
 run with its jars, writes the frames later builds are held to, under
-`relaymq-protocol/src/test/resources/released`. **0.2.0 is one**, and version 13 is only this tree's
-word until that is done. And every release moves the three lines at the top of
+`relaymq-protocol/src/test/resources/released`. 0.2.0 was one, and version 13 is what its jars wrote.
+And every release moves the three lines at the top of
 `.github/scripts/interop-test.sh` to itself — version, checksum, protocol — once it is published.
 
 ### Benchmarks
