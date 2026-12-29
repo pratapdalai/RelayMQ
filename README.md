@@ -418,7 +418,7 @@ record is down; an acknowledgement must not drop the message *before* its record
 either and a crash in the window loses work: the put's reverse invents a message, the
 acknowledgement's redelivers one a consumer has already dealt with.
 
-Four things make that work:
+Five things make that work:
 
 - **Somebody has to force.** A registered waiter has no thread at the disk by definition, so if every
   producer registered and returned there would be nobody left to call `fsync`. One thread —
@@ -436,6 +436,14 @@ Four things make that work:
   **strictly below** the mark, and releasing the one *at* it would tell a producer its bytes were on
   the disk while they were still in a buffer. That is one comparison, it is silent when wrong, and
   `DurabilityWaitTest` is there for it.
+- **Nobody raises the mark while a force is under way.** A force first takes what is in the buffer
+  and then writes it out, so for a moment the records are in neither the buffer nor the file. A
+  replica's fetch makes the log durable before it reads it, and in 0.1.0 and 0.1.1 it did so without
+  waiting: it found the buffer empty, forced a file that did not have the records yet, and moved the
+  mark past them. A producer asking just then was told its message was safe. It takes a power cut in
+  that moment to lose the message, which is why nobody would ever have found it by losing one. A
+  fetch now waits for the force in flight like everybody else, and forces nothing if there is
+  nothing to force.
 - **Already-durable means no hand-off at all.** Under load one force covers many records, so by the
   time a producer asks, its record is usually already down. That case applies inline on the calling
   thread and never touches the committer — which is also why the policies that do not force on the
@@ -3974,7 +3982,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,538 tests
+mvn test        # 1,540 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4198,7 +4206,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,538 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,540 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -4308,7 +4316,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `MessageSizeLimitTest` | the most a message may come to: the limit and one byte past it, for a body, for properties, for the name an AMQP sender gives a delivery and for the subscriptions a publication is written down for; and what a replica is handed, which has to stop short of the limit and, across segments of a few records each and from every position, never leave one out |
 | `LogFormatVersionTest` | two releases over one directory, by opening it as a build that writes format 1 and as one that writes format 2: an older log read in place and its segment left byte for byte as it was, the newer build's first record in a new segment stamped with its own version, an older build refusing the result with a message that names the format and never says "corrupt", the refusal coming before any segment is replayed so that not even a torn tail is trimmed, a newer build that writes nothing leaving the log readable by the older one, an empty older segment having its header replaced — and keeping the sequence it is numbered from — because the next segment would share its name, and a log truncated back into an older segment still not appending to it |
 | `ReleasedFormatTest` | what released brokers wrote, read by this build: twenty-two records covering every record type and every property type, and a consensus file holding a vote, an epoch floor and a joint membership, all encoded by the jars in the published 0.1.0 archive. Also the converse — that a build which calls its format 1 writes exactly those bytes — and that every format this build claims to read has a fixture written in it |
-| `DurabilityWaitTest` | being told a record is on the disk without waiting for it, and the one comparison that makes it a lie. A force covers what was appended before it began, so releasing the waiter *at* the forced mark rather than below it reports a record that is still in a buffer -- invisible afterwards and unreachable by a crash test, so six threads append while every callback checks the invariant for itself. Plus: an already-forced record settling on the caller's thread with no hand-off, a registered waiter forced for by the committer with no second producer to ride along with, a closed log answering its waiters instead of dropping them, and the non-forcing policies registering nothing |
+| `DurabilityWaitTest` | being told a record is on the disk without waiting for it, and the one comparison that makes it a lie. A force covers what was appended before it began, so releasing the waiter *at* the forced mark rather than below it reports a record that is still in a buffer -- invisible afterwards and unreachable by a crash test, so six threads append while every callback checks the invariant for itself. Plus: an already-forced record settling on the caller's thread with no hand-off, a registered waiter forced for by the committer with no second producer to ride along with, a closed log answering its waiters instead of dropping them, the non-forcing policies registering nothing, and a replica's read not calling a record durable that another thread is still writing, checked against the size of the file |
 | `PutContinuationTest` | the put that gives its thread back, with the apply driven by hand so the window between "the producer has gone" and "the message is on the queue" can be looked at: the thread returned before the message is deliverable, nothing visible before it is durable, two thousand puts in flight from one thread, a thousand puts costing far fewer than a thousand forces, a delete made to wait for a put it must not overtake, `close` waiting for an unapplied put, a refused apply undone rather than left pinned, and -- the promise itself -- every put answered before a kill still there after it |
 | `AckContinuationTest` | the acknowledgement that gives its thread back, which runs the opposite way round from the put: a message must not leave memory *before* its record is down. The apply is driven by hand so the window can be inspected — the thread returned while the message is still held, the answer known before the disk, a lapsed lease refused on the caller's thread for no force at all, a transactional acknowledgement settled at once because its commit owns its durability, an unknown queue thrown rather than failed through the future, five hundred in flight from one thread sharing their forces, a delete made to wait and `close` made to wait, a refused apply undone — and the promise itself, an acknowledgement forced but never applied still honoured after a kill |
 | `CommitContinuationTest` | the sharpest line in the broker, crossed by a different thread: a transaction's puts and acknowledgements all take effect at the instant its commit record is durable, and never half of them. Before the apply runs the transaction looks entirely uncommitted on every queue it touched; after it, all of it is there. Plus a commit forced but unapplied replaying in full after a kill, an uncommitted one leaving nothing, a transaction with nothing logged committing on the calling thread with no force, an unknown transaction thrown rather than failed through the future, two hundred commits in flight, and `close` waiting for one that has not applied |

@@ -769,13 +769,13 @@ public final class WriteAheadLog implements AutoCloseable {
      * Forces one segment, timing it and counting it.
      *
      * <p>The single place a durability force happens, so the count and the latency cannot disagree
-     * about what was measured. Both callers already hold {@code forceLock}, or have claimed the
+     * about what was measured. Every caller already holds {@code forceLock}, or has claimed the
      * force with the {@code forcing} flag, so the segment cannot be swapped underneath this.
      *
-     * <p>Housekeeping forces -- rolling a segment, truncating, closing, flushing before a read -- go
-     * straight to {@code LogSegment.force()} and are deliberately not counted here. They are not
-     * latency any writer waits on, and folding them in would spoil the one ratio {@code forceCount}
-     * exists for: records appended per force, which is the group-commit batch size.
+     * <p>Housekeeping forces -- rolling a segment, truncating, closing -- go straight to
+     * {@code LogSegment.force()} and are deliberately not counted here. They are not latency any
+     * writer waits on, and folding them in would spoil the one ratio {@code forceCount} exists for:
+     * records appended per force, which is the group-commit batch size.
      */
     private void forceAndRecord(LogSegment segment) throws IOException {
         long started = System.nanoTime();
@@ -947,14 +947,8 @@ public final class WriteAheadLog implements AutoCloseable {
             if (i + 1 < segments.size() && sequenceOf(segments.get(i + 1)) <= fromSequence) {
                 continue;
             }
-            // Flushed first so a reader on another channel sees what this log has appended. Under
-            // NEVER the data is still only in the page cache, which a read on the same machine sees;
-            // this matters for INTERVAL, where a force may be pending.
             if (base == active.baseSequence()) {
-                active.force();
-                if (nextSequence > forcedBefore) {
-                    forcedBefore = nextSequence;
-                }
+                forceForReading();
             }
             next = Math.max(next, base);
             List<byte[]> fromSegment = LogSegment.readEncodedFrom(path, base, next,
@@ -973,6 +967,30 @@ public final class WriteAheadLog implements AutoCloseable {
             }
         }
         return records;
+    }
+
+    /**
+     * Makes everything appended so far durable before a replica is shown it, whatever the policy.
+     *
+     * <p>A leader that shipped a record and then lost it in a crash would come back and give its
+     * sequence number to a different one, and the replica would hold a history nobody else has.
+     *
+     * <p>Under the force lock, and after any force in flight. That one has taken what was in the
+     * segment's buffer and may still be writing it, so a force from here would find the buffer empty,
+     * cover nothing, and credit records that are in neither the file nor the buffer. Their producers
+     * would be told that a message was safe before it had been written down.
+     */
+    private void forceForReading() throws IOException {
+        if (forcedBefore >= nextSequence) {
+            return;
+        }
+        synchronized (forceLock) {
+            awaitNoForce();
+            if (forcedBefore < nextSequence) {
+                forceAndRecord(active);
+                forcedBefore = nextSequence;
+            }
+        }
     }
 
     /**

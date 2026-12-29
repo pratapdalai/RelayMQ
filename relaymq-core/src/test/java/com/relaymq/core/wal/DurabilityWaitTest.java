@@ -7,6 +7,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -14,10 +15,13 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -101,6 +105,77 @@ class DurabilityWaitTest {
             assertEquals(threads * each, settled.get(), "every waiter must be settled exactly once");
             assertTrue(violations.isEmpty(), () -> violations.size() + " waiter(s) were told too "
                     + "early, first: " + violations.peek());
+        }
+    }
+
+    @Test
+    @DisplayName("a replica reading the log does not make a record durable that is still being written")
+    void aReplicaReadDoesNotOvertakeAForce() throws Exception {
+        // Large records, so that writing one out takes milliseconds and not microseconds. While it is
+        // being written the buffer it came from is already empty, which is all a reader that did not
+        // wait for the force in flight had to go on.
+        WriteAheadLog.Config config =
+                new WriteAheadLog.Config(SyncPolicy.ALWAYS, 1024L * 1024 * 1024, 50);
+        try (WriteAheadLog log = WriteAheadLog.open(directory, config)) {
+            log.recover((location, record) -> { });
+            log.append(record(0));
+            log.sync();
+            Path segment = log.segmentFiles().get(0);
+            byte[] large = new byte[4 * 1024 * 1024];
+            large[0] = 1;
+
+            AtomicBoolean reading = new AtomicBoolean(true);
+            AtomicReference<Throwable> readerFailure = new AtomicReference<>();
+            Thread replica = new Thread(() -> {
+                try {
+                    while (reading.get()) {
+                        log.readEncodedFrom(0, 1, 1024);
+                    }
+                } catch (IOException | RuntimeException e) {
+                    readerFailure.set(e);
+                }
+            }, "replica");
+            replica.start();
+            try {
+                for (int i = 0; i < 40; i++) {
+                    WriteAheadLog.Location written = log.appendEncodedLocating(large);
+                    CountDownLatch settled = new CountDownLatch(1);
+                    log.awaitDurable(written.sequence(), failure -> settled.countDown());
+                    while (!log.isDurable(written.sequence())) {
+                        Thread.onSpinWait();
+                    }
+                    // What a producer is told on the strength of that answer is that its message is
+                    // safe. The least it can mean is that the file has the bytes.
+                    long inTheFile = Files.size(segment);
+                    long end = written.offset() + LogSegment.FRAME_PREFIX_BYTES + written.length();
+                    assertTrue(inTheFile >= end, "record " + written.sequence()
+                            + " was called durable with " + (end - inTheFile)
+                            + " of its bytes not yet written to the file");
+                    assertTrue(settled.await(30, TimeUnit.SECONDS), "and its producer is told");
+                }
+            } finally {
+                reading.set(false);
+                replica.join();
+            }
+            assertNull(readerFailure.get(), "the reader must not fail either");
+        }
+    }
+
+    @Test
+    @DisplayName("a replica reading what is already on the disk does not force it again")
+    void aReplicaReadForcesOnlyWhatNeedsIt() throws Exception {
+        try (WriteAheadLog log = durableLog()) {
+            log.append(record(0));
+            assertFalse(log.isFullyForced());
+
+            assertEquals(1, log.readEncodedFrom(0, 10, 1 << 20).size());
+            assertTrue(log.isFullyForced(), "nothing is shipped that this broker could still lose");
+            long forces = log.forceCount();
+
+            for (int i = 0; i < 20; i++) {
+                assertEquals(1, log.readEncodedFrom(0, 10, 1 << 20).size());
+            }
+            assertEquals(forces, log.forceCount(), "and nothing is forced twice");
         }
     }
 

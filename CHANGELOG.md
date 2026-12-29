@@ -80,6 +80,8 @@ would not give an account to.
 - **A follower could be left following nobody**, refusing its leader's records as out of date and
   never standing for election, after an election that nobody won. The leader now hears of it and the
   cluster elects again.
+- **A write could be confirmed a moment before it was on the disk**, on a broker with a replica, if
+  the replica fetched while the write was being forced. A power cut in that moment would have lost it.
 - A superseded leader could make a follower discard records its successor had written.
 - A client whose broker went away in the moment of reconnecting never tried again.
 - An answer the broker could not send is now an error, where the client waited for nothing.
