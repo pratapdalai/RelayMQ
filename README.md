@@ -2386,8 +2386,12 @@ each other, and reads the first line of a key it cannot use. That tells a missin
 one, and both from a cipher the JDK does not have, which openssl's old default of triple DES is. It
 finds the key in the older `BEGIN RSA PRIVATE KEY` form, which is a good key that this broker does not
 read: it takes PKCS #8, and `openssl pkcs8 -topk8` converts the other. And it finds a chain that does
-not begin with the broker's own certificate. A key that is sound and belongs to some other certificate
-is not noticed. The broker starts, and every handshake fails.
+not begin with the broker's own certificate.
+
+A key that is sound and belongs to some other certificate is not something the libraries mind. Through
+0.2.1 the broker started with one, said that it was listening, and failed every handshake. It now
+compares the two before it binds: the modulus of an RSA pair, a signature made and verified for
+anything else. A pair it has no way to compare is let through.
 
 **The client verifies the hostname, and that is not Netty's default.** An `SslContext` built for a
 client checks that the certificate chains to a trusted authority and, by default, nothing about
@@ -2413,6 +2417,7 @@ unusable, or insecure, in practice. All are reported as a sentence, not a stack 
 | `--users` without `--policy` | Authenticates everyone and then permits none of them anything. |
 | `--policy` without `--users` | Rules about roles that nothing can ever hold. |
 | Client certificates without `--tls-client-ca` | See above: the public trust store would decide. |
+| A `--tls-key` that is not the key of the `--tls-cert` | Every handshake would fail, on a port that accepts connections. |
 
 ### The audit log
 
@@ -4141,7 +4146,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,633 tests
+mvn test        # 1,635 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4365,7 +4370,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,633 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,635 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -4540,7 +4545,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `AccessPolicyTest` | deny by default, prefix bounds (`SHIP.*` must not reach `SHIPPING`), ambiguous patterns refused, the reserved system principal |
 | `PasswordFileAuthenticatorTest` | an unknown user and a wrong password refused in identical words, reserved names, duplicate users, all-or-nothing reload |
 | `SecurityIntegrationTest` | authentication and authorization through a socket: the connection dropped after a refusal, `NOT_AUTHORIZED` before `UNKNOWN_QUEUE`, filtered listing, the dead-letter injection path, a transaction not widening permissions, a subscription authorized against its **topic filter** rather than against the `RelayMQ.SUB.*` queue it is stored in — and the other half of that, a principal who may not consume the topic refused when it names the backing queue directly, so the indirection is not a back door — and every command that bypasses `handle` — a put, an acknowledgement, a commit — refused before `Connect` just as the ones that go through it are |
-| `TlsRefusalTest` | TLS files that are there and cannot be used, one mistake to a test: a wrong password, a forgotten one, one too many, a cipher the JDK does not have, a key in the older form, a damaged one, a chain out of order, and a file with no key or no certificate in it, each refused in a sentence that names the file and never the password |
+| `TlsRefusalTest` | TLS files that are there and cannot be used, one mistake to a test: a wrong password, a forgotten one, one too many, a cipher the JDK does not have, a key in the older form, a damaged one, a chain out of order, a file with no key or no certificate in it, and a key that belongs to another certificate, each refused in a sentence that names the file and never the password |
 | `TlsConnectionTest` | real certificates: a wrong authority refused, a hostname the certificate does not cover refused, plaintext refused by a TLS listener, mutual TLS, re-authentication on reconnect |
 | `JmsSecurityTest` | `createConnection(user, password)` end to end, `JMSSecurityException` for both kinds of refusal, a session surviving a refusal |
 | `ControlPlaneTest` | who may send an administrative command: a consumer that cannot purge, `admin:*` that does not grant `$broker`, a queue that cannot be named `$broker`, a refused purge changing nothing, a policy reload taking effect on a live session, a claimed delivery showing up in the broker's own statistics, because a claim that pins the log and cannot be seen is a support call, and the body cache reported with a put-then-get costing no disk read at all |

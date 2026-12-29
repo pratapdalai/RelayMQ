@@ -472,6 +472,7 @@ public final class RelayMqServer implements AutoCloseable {
         if (tls == null) {
             return null;
         }
+        SslContext context;
         try {
             SslContextBuilder builder = SslContextBuilder
                     .forServer(tls.certificateChain().toFile(), tls.privateKey().toFile(),
@@ -487,16 +488,17 @@ public final class RelayMqServer implements AutoCloseable {
                 // use the JVM's default trust store and let any publicly issued certificate in.
                 builder.trustManager(tls.clientCertificateAuthorities().toFile());
             }
-            SslContext context = builder.build();
-            LOG.info(() -> "TLS enabled: " + TlsConfig.PROTOCOLS
-                    + ", client certificates " + tls.clientCertificates());
-            return context;
+            context = builder.build();
         } catch (Exception e) {
             // Fatal on purpose. A broker that bound without the TLS it was configured for would be
             // serving plaintext on the port its clients believe is encrypted. And an argument that
             // is refused, like a file that is not there: it is for whoever wrote the command line.
             throw new IllegalArgumentException(tls.explain(e), e);
         }
+        tls.requireKeyOfCertificate();
+        LOG.info(() -> "TLS enabled: " + TlsConfig.PROTOCOLS
+                + ", client certificates " + tls.clientCertificates());
+        return context;
     }
 
     private void closeMetrics() {

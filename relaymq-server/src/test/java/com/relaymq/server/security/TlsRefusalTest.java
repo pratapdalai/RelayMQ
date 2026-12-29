@@ -3,6 +3,8 @@ package com.relaymq.server.security;
 import com.relaymq.core.QueueManager;
 import com.relaymq.server.RelayMqServer;
 import com.relaymq.server.ServerConfig;
+import io.netty.pkitesting.CertificateBuilder;
+import io.netty.pkitesting.X509Bundle;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -27,10 +29,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * A broker given TLS files that are there and cannot be used.
  *
- * <p>It never started with any of these. What it said was a stack trace, whose first line named
+ * <p>It never started with any of these but the last. What it said was a stack trace, whose first line named
  * three files and whose last, for a password that had been forgotten, was that a DER value was not
  * expected to be 48. Each test here is one mistake, made with a real file, and the sentence whoever
  * made it is told.
+ *
+ * <p>The last is a key that belongs to some other certificate. That one did start, and then failed
+ * every handshake.
  */
 class TlsRefusalTest {
 
@@ -56,7 +61,7 @@ class TlsRefusalTest {
         SecurityConfig security = SecurityConfig.insecureDevelopment().withTls(tls);
         try (QueueManager manager = QueueManager.open(tempDir.resolve("data"))) {
             return assertThrows(IllegalArgumentException.class, () -> RelayMqServer.start(manager,
-                    ServerConfig.ephemeral().withSecurity(security)).close()).getMessage();
+                    ServerConfig.ephemeral().withSecurity(security)).close(), tls::toString).getMessage();
         }
     }
 
@@ -156,6 +161,47 @@ class TlsRefusalTest {
         assertTrue(said.startsWith("TLS private key is in the older \"BEGIN RSA PRIVATE KEY\" form"),
                 said);
         assertTrue(said.contains("openssl pkcs8 -topk8 -in " + older + " -out "), said);
+    }
+
+    private TlsConfig selfSigned(String name, CertificateBuilder.Algorithm algorithm) throws Exception {
+        X509Bundle issued = new CertificateBuilder().subject("CN=" + name).algorithm(algorithm)
+                .setIsCertificateAuthority(true).buildSelfSigned();
+        return TlsConfig.of(
+                Files.writeString(tempDir.resolve(name + ".crt"), issued.getCertificatePEM()),
+                Files.writeString(tempDir.resolve(name + ".key"), issued.getPrivateKeyPEM()));
+    }
+
+    @Test
+    @DisplayName("a key that belongs to another certificate, whichever kind either is")
+    void anotherCertificatesKey() throws Exception {
+        TlsConfig ec = selfSigned("ec", CertificateBuilder.Algorithm.ecp256);
+        TlsConfig otherEc = selfSigned("other-ec", CertificateBuilder.Algorithm.ecp256);
+        TlsConfig longerEc = selfSigned("longer-ec", CertificateBuilder.Algorithm.ecp384);
+        TlsConfig edwards = selfSigned("edwards", CertificateBuilder.Algorithm.ed25519);
+        TlsConfig rsa = selfSigned("rsa", CertificateBuilder.Algorithm.rsa2048);
+        TlsConfig otherRsa = selfSigned("other-rsa", CertificateBuilder.Algorithm.rsa2048);
+
+        assertEquals("TLS private key does not belong to the certificate: " + otherEc.privateKey()
+                + " is not the key of the first certificate in " + ec.certificateChain()
+                + ", which is for CN=ec", refusal(TlsConfig.of(ec.certificateChain(), otherEc.privateKey())));
+        for (TlsConfig[] pair : new TlsConfig[][] {
+                {ec, longerEc}, {longerEc, ec}, {rsa, otherRsa}, {rsa, ec}, {ec, rsa},
+                {edwards, rsa}, {edwards, ec}}) {
+            String said = refusal(TlsConfig.of(pair[0].certificateChain(), pair[1].privateKey()));
+            assertTrue(said.startsWith("TLS private key does not belong to the certificate"), said);
+        }
+    }
+
+    @Test
+    @DisplayName("a key and its own certificate are let through, whichever kind they are")
+    void itsOwnKey() throws Exception {
+        for (CertificateBuilder.Algorithm algorithm : new CertificateBuilder.Algorithm[] {
+                CertificateBuilder.Algorithm.ecp256, CertificateBuilder.Algorithm.ecp384,
+                CertificateBuilder.Algorithm.rsa2048, CertificateBuilder.Algorithm.rsa3072}) {
+            selfSigned("own", algorithm).requireKeyOfCertificate();
+        }
+        // Read by nothing here, and so not something to have an opinion on.
+        selfSigned("unread", CertificateBuilder.Algorithm.ed25519).requireKeyOfCertificate();
     }
 
     @Test

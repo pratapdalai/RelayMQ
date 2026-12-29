@@ -20,6 +20,12 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
+### Changed
+
+- **The broker refuses to start with a TLS key that belongs to another certificate.** It used to
+  start, say that it was listening, and fail every client's handshake. It now names the two files and
+  exits with status 2.
+
 ### Fixed
 
 - **A TLS key or certificate that cannot be used is refused in a sentence.** A wrong or missing key

@@ -1,5 +1,6 @@
 package com.relaymq.server.security;
 
+import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 
 import javax.crypto.EncryptedPrivateKeyInfo;
@@ -9,9 +10,18 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
+import java.security.KeyFactory;
+import java.security.PrivateKey;
+import java.security.PublicKey;
+import java.security.Signature;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.security.interfaces.DSAKey;
+import java.security.interfaces.ECKey;
+import java.security.interfaces.EdECKey;
+import java.security.interfaces.RSAKey;
+import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.Base64;
 import java.util.List;
 import java.util.Objects;
@@ -106,6 +116,87 @@ public record TlsConfig(
         }
         if (!Files.isReadable(path)) {
             throw new IllegalArgumentException("TLS " + what + " is not readable: " + path);
+        }
+    }
+
+    /**
+     * Refuses a private key that belongs to some other certificate.
+     *
+     * <p>Nothing else does. Each file is sound, TLS is set up from the two of them without complaint,
+     * and then every handshake fails, because what the broker signs does not verify against what it
+     * presents: a broker that looks healthy to everything except its clients.
+     *
+     * <p>Asked once TLS has been set up, so both files are known to be readable. A pair that cannot
+     * be compared is let through, since this is here to catch a mistake and not to approve a key.
+     *
+     * @throws IllegalArgumentException if the key is certainly not the certificate's
+     */
+    public void requireKeyOfCertificate() {
+        X509Certificate own;
+        PrivateKey key;
+        try {
+            own = AsNettyReads.certificates(certificateChain)[0];
+            key = AsNettyReads.key(privateKey, privateKeyPassword);
+        } catch (IOException | GeneralSecurityException e) {
+            return;
+        }
+        if (!mayBelong(key, own.getPublicKey())) {
+            throw new IllegalArgumentException("TLS private key does not belong to the certificate: "
+                    + privateKey + " is not the key of the first certificate in " + certificateChain
+                    + ", which is for " + own.getSubjectX500Principal());
+        }
+    }
+
+    private static boolean mayBelong(PrivateKey key, PublicKey certified) {
+        if (key instanceof RSAKey mine && certified instanceof RSAKey theirs) {
+            return mine.getModulus().equals(theirs.getModulus());
+        }
+        if (key instanceof ECKey && certified instanceof ECKey) {
+            return verifies("EC", "SHA256withECDSA", key, certified);
+        }
+        if (key instanceof DSAKey && certified instanceof DSAKey) {
+            return verifies("DSA", "SHA256withDSA", key, certified);
+        }
+        // Of two kinds, then, or of one not known here. An Ed25519 certificate is known not to be an
+        // RSA, EC or DSA key's, and nothing is said of a key that might be its own.
+        return !(isOfAKnownKind(key) && (isOfAKnownKind(certified) || certified instanceof EdECKey));
+    }
+
+    private static boolean isOfAKnownKind(Object key) {
+        return key instanceof RSAKey || key instanceof ECKey || key instanceof DSAKey;
+    }
+
+    /** Whether {@code certified} accepts what {@code key} signs, or this JVM cannot tell. */
+    private static boolean verifies(String kind, String algorithm, PrivateKey key,
+                                    PublicKey certified) {
+        byte[] signed = {1, 2, 3, 4};
+        try {
+            Signature signer = Signature.getInstance(algorithm);
+            // Netty reads keys with Bouncy Castle where a program has it, and those go by a name of
+            // their own that the JDK will not sign with.
+            signer.initSign(KeyFactory.getInstance(kind)
+                    .generatePrivate(new PKCS8EncodedKeySpec(key.getEncoded())));
+            signer.update(signed);
+            byte[] signature = signer.sign();
+            Signature verifier = Signature.getInstance(algorithm);
+            verifier.initVerify(certified);
+            verifier.update(signed);
+            return verifier.verify(signature);
+        } catch (GeneralSecurityException e) {
+            return true;
+        }
+    }
+
+    /** The two files as {@link SslContextBuilder} reads them, which it lets only a subclass ask for. */
+    private abstract static class AsNettyReads extends SslContext {
+
+        static X509Certificate[] certificates(Path path) throws GeneralSecurityException {
+            return toX509Certificates(path.toFile());
+        }
+
+        static PrivateKey key(Path path, String password)
+                throws IOException, GeneralSecurityException {
+            return toPrivateKey(path.toFile(), password);
         }
     }
 
