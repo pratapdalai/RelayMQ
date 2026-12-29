@@ -198,23 +198,65 @@ class ClusterReseedTest {
         return leaders.size() == 1 ? leaders.get(0) : null;
     }
 
-    private Broker awaitLeaderAcceptingWrites() throws Exception {
+    /**
+     * Waits until one broker leads, every other broker is following it with everything it holds,
+     * and it is accepting writes; and says which broker that is.
+     *
+     * <p>This used to wait for a leader that accepts writes and nothing more. A leader accepts
+     * writes with ONE follower in contact, which is a majority of three and says nothing about the
+     * third. Three of these tests then stop a follower and go on to work the leader hard, and the
+     * leader keeps the lead only if the follower that is left is already following it. Stop the one
+     * that was in contact while the other is still finding out who won the election, and the leader
+     * has nobody inside its lease; if the other takes a few seconds more, the leader stands down,
+     * correctly, and the test's next call on it is refused: "this broker is a follower and cannot
+     * deliver a message; it does not currently know which broker is the leader". A Windows runner
+     * reported that refusal from the middle of {@link #fillAndPrune}. The runner's log could not be
+     * read, so how its leader came to go is an inference. What was measured is that a leader
+     * started with only two of the three founders stood down 4.8 seconds after its follower was
+     * stopped, and refused the next call the same way.
+     *
+     * <p>So every test starts from a cluster that has settled. Following is judged from the
+     * follower's side -- the leader's epoch, the leader's name, and a log at least as long -- since
+     * a follower holds its leader's {@code EpochBegin} only by having fetched it from that leader.
+     */
+    private Broker awaitSettledCluster() throws Exception {
         long deadline = System.currentTimeMillis() + 30_000;
         while (System.currentTimeMillis() < deadline) {
             Broker leader = currentLeader();
-            if (leader != null) {
-                try (TestClient client = connect(leader)) {
-                    Response response = client.send(new Command.ReplicationStatus());
-                    if (response instanceof Response.Replication state && state.acceptingWrites()) {
-                        return leader;
-                    }
-                } catch (IOException e) {
-                    // It stopped leading, or stopped answering, while being asked.
-                }
+            if (leader != null && everyOtherBrokerFollows(leader) && acceptsWrites(leader)) {
+                return leader;
             }
             Thread.sleep(25);
         }
-        throw new AssertionError("no leader became able to acknowledge a write; " + states());
+        throw new AssertionError("the brokers never settled on one leader that every other was "
+                + "following and that could acknowledge a write; " + states());
+    }
+
+    private boolean everyOtherBrokerFollows(Broker leader) {
+        QueueManager.ReplicationState leading = leader.manager().replicationState();
+        for (Broker broker : brokers.values()) {
+            if (broker == leader) {
+                continue;
+            }
+            QueueManager.ReplicationState state = broker.manager().replicationState();
+            if (state.role() != ReplicationRole.FOLLOWER
+                    || state.epoch() != leading.epoch()
+                    || !leader.id().equals(state.leaderId())
+                    || state.nextSequence() < leading.nextSequence()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean acceptsWrites(Broker leader) {
+        try (TestClient client = connect(leader)) {
+            Response response = client.send(new Command.ReplicationStatus());
+            return response instanceof Response.Replication state && state.acceptingWrites();
+        } catch (IOException e) {
+            // It stopped leading, or stopped answering, while being asked.
+            return false;
+        }
     }
 
     private void awaitTrue(java.util.function.BooleanSupplier condition, String what)
@@ -327,7 +369,7 @@ class ClusterReseedTest {
     @DisplayName("a replica the leader pruned past rejoins without an operator touching it")
     void aReplicaPrunedPastRejoinsByItself() throws Exception {
         startFounders();
-        Broker leader = awaitLeaderAcceptingWrites();
+        Broker leader = awaitSettledCluster();
 
         // The replica goes down. Whichever one is not leading will do; the cluster keeps its majority.
         Broker casualty = brokers.values().stream()
@@ -357,7 +399,7 @@ class ClusterReseedTest {
     @DisplayName("a reseeded replica holds the messages, not just the sequence numbers")
     void aReseededReplicaHoldsTheMessages() throws Exception {
         startFounders();
-        Broker leader = awaitLeaderAcceptingWrites();
+        Broker leader = awaitSettledCluster();
         Broker casualty = brokers.values().stream()
                 .filter(broker -> !broker.id().equals(leader.id()))
                 .findFirst().orElseThrow();
@@ -379,7 +421,7 @@ class ClusterReseedTest {
     @DisplayName("a broker joins a cluster that has already pruned, which used to be impossible")
     void aJoinerCatchesUpWithAPrunedCluster() throws Exception {
         startFounders();
-        Broker leader = awaitLeaderAcceptingWrites();
+        Broker leader = awaitSettledCluster();
 
         long base = fillAndPrune(leader, 400);
 
@@ -411,7 +453,7 @@ class ClusterReseedTest {
     @DisplayName("a reseeded broker learns who the cluster is, so it can vote")
     void aReseededBrokerLearnsTheMembership() throws Exception {
         startFounders();
-        Broker leader = awaitLeaderAcceptingWrites();
+        Broker leader = awaitSettledCluster();
         Membership founding = Membership.of(List.of(
                 address("broker-1").asMember(), address("broker-2").asMember(),
                 address("broker-3").asMember()));

@@ -4004,6 +4004,21 @@ So it still passes with no `fsync` behind it at all, but by less than sixteen th
 suggested. Making it exact needs a way to hold a force that is already in flight, which nothing but
 a test would use and the log does not offer.
 
+The build that carried those six tests passed on Linux and failed on Windows, in a test the change
+had not touched. `ClusterReseedTest.aReseededReplicaHoldsTheMessages` was part of the way through
+filling its leader's log when the leader refused it: "this broker is a follower and cannot deliver
+a message; it does not currently know which broker is the leader". The four tests in that class
+waited for a leader that was accepting writes, which takes one follower in contact and says nothing
+about the other, and three of them then stopped a follower without asking which. Stop the one the
+leader was counting on while the third broker is not yet following, and the leader is alone; left
+alone for its lease and two election timeouts it stands down, as it should, and refuses whatever it
+is asked next. A leader started with only two of the three founders did that 4.8 seconds after its
+follower was stopped. That the runner's leader was left alone in that way, and not by a follower
+that was following and fell silent under load, is not established: the annotation carries the
+refusal and nothing that came before it. What is established is that the tests allowed it. So the
+four now wait for a cluster that has settled — every other broker a follower of the leader, in its
+epoch, with a log as long as its own — before any of them stops a broker or leans on the leader.
+
 ### Releasing
 
 A release is a tag. Pushing `v0.1.0` runs `.github/workflows/release.yml`, which builds that commit,
