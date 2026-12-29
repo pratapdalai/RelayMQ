@@ -8,23 +8,55 @@ package com.relaymq.protocol;
  * <pre>
  *   frameLength    int32   bytes following this field, at most {@link #MAX_FRAME_BYTES}
  *   type           uint8   command or response discriminator
- *   flags          uint8   reserved; must be zero in version 1
+ *   flags          uint8   reserved; must be zero
  *   correlationId  int32   client-assigned, echoed in the response
  *   payload        bytes   type-specific
  * </pre>
  *
  * <p>The length prefix comes first so a reader can frame the stream without understanding any of
- * the rest, which is what lets the version be negotiated inside the protocol rather than outside
- * it. The high bit of {@code type} is set on responses, so a frame captured in isolation can be
+ * the rest, which is what lets the version be agreed inside the protocol rather than outside it. The high bit of {@code type} is set on responses, so a frame captured in isolation can be
  * told from a command at a glance.
  *
  * <p>{@code correlationId} is chosen by the client and echoed untouched. It exists so a client may
  * have several requests outstanding on one connection; the server imposes no meaning on it.
+ *
+ * <h2>Agreeing a version</h2>
+ *
+ * <p>The client's {@code Connect} says which versions it speaks, oldest and newest. The broker picks
+ * the newest that both know and names it in {@code Connected}; every frame after that, in both
+ * directions, has the shape that version gives it. Where the two have none in common the broker
+ * answers {@code UNSUPPORTED_VERSION} and closes. See {@link VersionRange} and {@link FrameCodec}.
+ *
+ * <p>So a cluster can be upgraded one broker at a time, and clients before, after or during it.
+ *
+ * <h2>What can never change</h2>
+ *
+ * <p>The handshake is read before a version is agreed, so it is the one part no version can alter:
+ *
+ * <ul>
+ *   <li>the frame header above, with its flags zero;
+ *   <li>the fields {@code Connect}, {@code Connected} and {@code Error} have now, in their order;
+ *   <li>that a reader of those three ignores whatever follows the fields it knows, which is how a
+ *       later release adds to them; and
+ *   <li>that an error code nobody recognises reads as {@code INTERNAL_ERROR}.
+ * </ul>
+ *
+ * <h2>Changing anything else</h2>
+ *
+ * <p>Raise {@link #VERSION}, and in {@link FrameCodec} put the change behind the new number, in the
+ * encoder and in the decoder: {@code if (version >= V14) out.writeInt(r.newField())}. Anywhere in a
+ * frame will do, inside a list's elements included. The decoder has to say what an older peer means
+ * by leaving the field out. A new command needs no such test, but whoever sends it has to look at
+ * the version first, because an older broker drops a connection that carries a code it does not
+ * know.
+ *
+ * <p>{@link #OLDEST_VERSION} goes up only when a release stops speaking to an older one, which is a
+ * decision about users and belongs in the change log.
  */
 public final class Protocol {
 
     /**
-     * The only protocol version this build speaks.
+     * The newest protocol version this build speaks, and the one it uses with a peer that knows it.
      *
      * <p>Version 2 added a wait to {@code Get}, so a consumer can ask the broker to hold the
      * request open until a message arrives instead of asking again in a loop. That changed an
@@ -81,8 +113,35 @@ public final class Protocol {
      * too. A transaction manager that cannot ask "what is still in doubt?" cannot be told it is
      * talking to a resource manager that would answer; finding that out partway through a recovery
      * scan is finding it out too late.
+     *
+     * <p>Every version up to 12 was the only one its build spoke, and a peer that spoke another was
+     * refused. Version 13 is the first that two different builds can differ over and still talk. It
+     * adds what a cluster upgraded one broker at a time has to know: a replica says, in each fetch
+     * and each vote, the newest log format it can read, and a broker reports the versions it speaks
+     * and the log format it writes. A fetch also says which epoch the replica is in, so that a leader
+     * which has been superseded hears of it from the replica that will no longer follow it.
      */
-    public static final int VERSION = 12;
+    public static final int VERSION = 13;
+
+    /**
+     * What a frame's shape is compared with where version 13 changed it. Deleted when
+     * {@link #OLDEST_VERSION} reaches it, and the compiler then lists every test that has become
+     * dead.
+     */
+    static final int V13 = 13;
+
+    /**
+     * The oldest protocol version this build still speaks: that of the 0.1.x releases.
+     */
+    public static final int OLDEST_VERSION = 12;
+
+    /**
+     * The log format a peer reads if it speaks a version too old to say.
+     *
+     * <p>Not a guess. Every release that speaks nothing newer than version 12 reads log format 1 and
+     * no other, and they are published and cannot change.
+     */
+    static final int LOG_FORMAT_BEFORE_IT_WAS_STATED = 1;
 
     /**
      * What a client asks for when it has no opinion about unanswered deliveries.

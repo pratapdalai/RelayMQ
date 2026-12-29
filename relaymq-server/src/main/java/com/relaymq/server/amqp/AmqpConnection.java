@@ -24,6 +24,7 @@ import com.relaymq.amqp.transport.Performative;
 import com.relaymq.amqp.transport.PerformativeCodec;
 import com.relaymq.amqp.transport.SaslPerformative;
 import com.relaymq.amqp.transport.Terminus;
+import com.relaymq.core.MessageTooLargeException;
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.ResourceLimitException;
 import com.relaymq.core.wal.DeliveryKey;
@@ -2011,6 +2012,10 @@ public final class AmqpConnection {
                 }
             } catch (TopicException e) {
                 reject(deliveryId, presettled, AmqpError.of(AmqpError.INVALID_FIELD, e.getMessage()));
+                return;
+            } catch (MessageTooLargeException e) {
+                reject(deliveryId, presettled,
+                        AmqpError.of(AmqpError.MESSAGE_SIZE_EXCEEDED, e.getMessage()));
                 return;
             } catch (IllegalArgumentException e) {
                 reject(deliveryId, presettled, AmqpError.of(AmqpError.NOT_FOUND, e.getMessage()));

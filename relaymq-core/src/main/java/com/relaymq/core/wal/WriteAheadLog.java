@@ -204,6 +204,11 @@ public final class WriteAheadLog implements AutoCloseable {
         this.appendListener = Objects.requireNonNull(listener, "listener");
     }
 
+    /** The format this log writes, which is also the newest it can read. */
+    public int formatVersion() {
+        return formatVersion;
+    }
+
     /** Opens, or creates, a log directory. The caller must then call {@link #recover}. */
     public static WriteAheadLog open(Path directory, Config config) throws IOException {
         return open(directory, config, LogSegment.FORMAT_VERSION);
@@ -216,7 +221,7 @@ public final class WriteAheadLog implements AutoCloseable {
      * that a test can be two releases in turn over the same directory. Outside tests it is always
      * {@link LogSegment#FORMAT_VERSION}.
      */
-    static WriteAheadLog open(Path directory, Config config, int formatVersion)
+    public static WriteAheadLog open(Path directory, Config config, int formatVersion)
             throws IOException {
         Files.createDirectories(directory);
         ScheduledExecutorService flusher = null;
@@ -932,6 +937,7 @@ public final class WriteAheadLog implements AutoCloseable {
         List<Path> segments = listSegments();
         List<byte[]> records = new ArrayList<>(Math.min(maxRecords, 256));
         int bytes = 0;
+        long next = fromSequence;
 
         for (int i = 0; i < segments.size() && records.size() < maxRecords && bytes < maxBytes; i++) {
             Path path = segments.get(i);
@@ -950,14 +956,19 @@ public final class WriteAheadLog implements AutoCloseable {
                     forcedBefore = nextSequence;
                 }
             }
-            List<byte[]> fromSegment = LogSegment.readEncodedFrom(path, base,
-                    Math.max(fromSequence, base), maxRecords - records.size(), maxBytes - bytes);
+            next = Math.max(next, base);
+            List<byte[]> fromSegment = LogSegment.readEncodedFrom(path, base, next,
+                    maxRecords - records.size(), maxBytes - bytes, records.isEmpty());
             for (byte[] record : fromSegment) {
                 records.add(record);
                 bytes += record.length;
             }
-            if (fromSegment.isEmpty()) {
-                // Nothing more to be had from here or anywhere after it in this pass.
+            next += fromSegment.size();
+            if (i + 1 < segments.size() && sequenceOf(segments.get(i + 1)) != next) {
+                // Stopped short of this segment's end, by a record too large for the room left. The
+                // next segment may begin with one that would fit, and it must not go: a replica
+                // numbers what it is sent by counting, so a batch with a gap in it is filed under
+                // the wrong sequences.
                 break;
             }
         }

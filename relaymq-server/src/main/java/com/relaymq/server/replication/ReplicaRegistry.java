@@ -78,6 +78,9 @@ public final class ReplicaRegistry {
 
     private final Map<String, Replica> replicas = new ConcurrentHashMap<>();
 
+    /** Replicas this leader will not serve, and why, until each is next served. */
+    private final Refusals refusals = new Refusals();
+
     /** Guards {@link #waiters}. */
     private final Object progress = new Object();
 
@@ -122,6 +125,7 @@ public final class ReplicaRegistry {
      * is behind, so its position does fall — see {@link #resetPosition}.
      */
     public void recordFetch(String replicaId, long fromSequence) {
+        refusals.forget(replicaId);
         replicas.compute(replicaId, (id, existing) -> {
             long position = existing == null
                     ? fromSequence
@@ -139,8 +143,28 @@ public final class ReplicaRegistry {
      * replica actually holds.
      */
     public void resetPosition(String replicaId, long fromSequence) {
+        refusals.forget(replicaId);
         replicas.put(replicaId, new Replica(replicaId, fromSequence, System.currentTimeMillis()));
         releaseSatisfiedWaiters();
+    }
+
+    /**
+     * Records that this leader will not serve a replica, and stops counting it towards anything.
+     *
+     * <p>Its position goes too. A replica that was served and now is not -- the same broker started
+     * again as an older release -- still holds what it held, but it will take nothing more, and one
+     * that is asking and being turned away is not one this leader is in contact with.
+     *
+     * @return whether to log it; see {@link Refusals}
+     */
+    public boolean refuse(String replicaId, String why) {
+        replicas.remove(replicaId);
+        return refusals.isNews(replicaId, why);
+    }
+
+    /** Why this leader last refused to serve a replica, or null if it has served it since. */
+    public String refusalOf(String replicaId) {
+        return refusals.of(replicaId);
     }
 
     /**
@@ -152,12 +176,14 @@ public final class ReplicaRegistry {
      */
     public void forgetAll() {
         replicas.clear();
+        refusals.forgetAll();
         releaseSatisfiedWaiters();
     }
 
     /** Forgets a replica, so a decommissioned one stops counting towards a quorum. */
     public void forget(String replicaId) {
         replicas.remove(replicaId);
+        refusals.forget(replicaId);
         releaseSatisfiedWaiters();
     }
 

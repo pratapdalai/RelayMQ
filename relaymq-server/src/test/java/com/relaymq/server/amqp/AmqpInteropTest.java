@@ -200,6 +200,32 @@ class AmqpInteropTest {
     }
 
     @Test
+    @DisplayName("a message with a longer body than a native client reads is refused, and says so")
+    void aMessageTooLargeIsRejected() throws Exception {
+        try (Connection connection = connect()) {
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            try (MessageProducer producer = session.createProducer(session.createQueue(QUEUE))) {
+                BytesMessage tooLong = session.createBytesMessage();
+                tooLong.writeBytes(new byte[QueueManager.MAX_BODY_BYTES + 1]);
+                JMSException refusal =
+                        assertThrows(JMSException.class, () -> producer.send(tooLong));
+                assertTrue(refusal.getMessage().contains("message-size-exceeded")
+                                && refusal.getMessage().contains(
+                                        "the limit is " + QueueManager.MAX_BODY_BYTES),
+                        refusal.getMessage());
+
+                // Only the message was refused, and not the link it came on.
+                BytesMessage fits = session.createBytesMessage();
+                fits.writeBytes(new byte[QueueManager.MAX_BODY_BYTES]);
+                producer.send(fits);
+            }
+        }
+        assertEquals(1, manager.queueStats(QUEUE).orElseThrow().depth());
+        assertEquals(QueueManager.MAX_BODY_BYTES,
+                manager.get(QUEUE).orElseThrow().bodyNoCopy().length);
+    }
+
+    @Test
     @DisplayName("credit holds messages back until the consumer asks for them")
     void creditIsRespected() throws Exception {
         for (int i = 0; i < 20; i++) {

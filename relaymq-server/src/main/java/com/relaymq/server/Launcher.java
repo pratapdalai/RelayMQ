@@ -208,7 +208,8 @@ public final class Launcher {
         }, "relaymq-shutdown"));
 
         System.out.println("RelayMQ listening on " + server.bindAddress() + ":" + server.port()
-                + " (protocol v" + Protocol.VERSION + ", sync=" + syncPolicy + ")");
+                + " (protocol v" + Protocol.OLDEST_VERSION + " to v" + Protocol.VERSION
+                + ", log format " + manager.logFormat() + ", sync=" + syncPolicy + ")");
         if (serverConfig.isAmqpEnabled()) {
             // On its own line and in the same place an operator looks for the first one. A second
             // listener nobody mentions is a port somebody finds open and cannot account for.

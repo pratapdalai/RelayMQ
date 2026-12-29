@@ -5,6 +5,7 @@ import com.relaymq.core.QueueManager;
 import com.relaymq.core.ReplicationRole;
 import com.relaymq.protocol.Command;
 import com.relaymq.protocol.Response;
+import com.relaymq.protocol.VersionRange;
 
 import java.io.IOException;
 import java.util.List;
@@ -74,7 +75,21 @@ public final class ReplicationService implements AutoCloseable {
     private volatile ConsensusNode node;
     private volatile boolean started;
 
+    /** The protocol versions this broker offers the ones it connects to. */
+    private final VersionRange versions;
+
     public ReplicationService(ReplicationConfig config, QueueManager manager, int parkedFetchLimit) {
+        this(config, manager, parkedFetchLimit, VersionRange.SPOKEN);
+    }
+
+    public ReplicationService(ReplicationConfig config, QueueManager manager,
+                              VersionRange versions) {
+        this(config, manager, DEFAULT_PARKED_FETCH_LIMIT, versions);
+    }
+
+    private ReplicationService(ReplicationConfig config, QueueManager manager, int parkedFetchLimit,
+                               VersionRange versions) {
+        this.versions = versions;
         this.config = config;
         this.manager = manager;
         this.parkedFetchLimit = Math.max(0, parkedFetchLimit);
@@ -148,7 +163,7 @@ public final class ReplicationService implements AutoCloseable {
             boolean founded = manager.bootstrapMembership(config.bootstrapMembership());
             Membership cluster = manager.membership();
             registry.useMembership(cluster, config.brokerId());
-            ConsensusNode consensus = new ConsensusNode(config, manager, registry);
+            ConsensusNode consensus = new ConsensusNode(config, manager, registry, versions);
             consensus.onLeadership(this::finishInheritedChange);
             this.node = consensus;
             consensus.start();
@@ -170,7 +185,7 @@ public final class ReplicationService implements AutoCloseable {
                 // safe to overwrite from the leader's.
                 manager.demote(config.leaderHost() + ":" + config.leaderPort());
             }
-            ConsensusNode follower = new ConsensusNode(config, manager, registry);
+            ConsensusNode follower = new ConsensusNode(config, manager, registry, versions);
             this.node = follower;
             follower.start();
         } else {
@@ -191,7 +206,8 @@ public final class ReplicationService implements AutoCloseable {
         ConsensusNode consensus = node;
         if (consensus == null || !config.electsItsLeader()) {
             return new Response.Vote(manager.epoch(), false, config.brokerId(),
-                    "this broker is not a member of a cluster that elects its leader");
+                    "this broker is not a member of a cluster that elects its leader",
+                    manager.logFormat());
         }
         Membership cluster = manager.membership();
         if (cluster.isEmpty()) {
@@ -200,13 +216,32 @@ public final class ReplicationService implements AutoCloseable {
             // membership record, and a vote it gave meanwhile would be a vote counted by brokers
             // arriving at a majority it has no way to compute.
             return new Response.Vote(manager.epoch(), false, config.brokerId(),
-                    "this broker does not yet know who is in the cluster");
+                    "this broker does not yet know who is in the cluster", manager.logFormat());
         }
         if (!cluster.isVoter(request.candidateId())) {
             return new Response.Vote(manager.epoch(), false, config.brokerId(),
-                    "'" + request.candidateId() + "' is not a member of " + cluster);
+                    "'" + request.candidateId() + "' is not a member of " + cluster,
+                    manager.logFormat());
         }
         return consensus.vote(request);
+    }
+
+    /**
+     * Stands this broker down if a replica asking to be served is in a later epoch than it leads.
+     *
+     * <p>Such a replica will take nothing from this broker again, and this broker would otherwise
+     * never learn why it stopped asking for more. It is a broker that voted in an election nobody won,
+     * or that was promoted by hand beside a leader still running. Only a voter is believed: a broker
+     * outside the cluster has no say in who leads it.
+     * And only a leader acts on it: a follower that moved to a later epoch than its leader's would be
+     * another replica that follows nobody.
+     */
+    public void standDownIfSuperseded(String replicaId, long epoch) throws IOException {
+        ConsensusNode consensus = node;
+        if (epoch > manager.epoch() && manager.role() == ReplicationRole.LEADER && consensus != null
+                && config.electsItsLeader() && manager.membership().isVoter(replicaId)) {
+            consensus.superseded(epoch, "replica '" + replicaId + "' is in epoch " + epoch);
+        }
     }
 
     /**
@@ -737,6 +772,10 @@ public final class ReplicationService implements AutoCloseable {
             }
             Thread.sleep(50);
         }
+        String refusal = registry.refusalOf(joining);
+        if (refusal != null) {
+            return refusal;
+        }
         if (seen < 0) {
             return "'" + joining + "' has never fetched from this broker, so it holds none of the "
                     + "log and cannot be made a voter. Start it with a seed list naming this "
@@ -754,6 +793,16 @@ public final class ReplicationService implements AutoCloseable {
             return PromotionResult.refused("this broker already leads epoch " + manager.epoch());
         }
         ConsensusNode loop = node;
+        if (!force && config.electsItsLeader()) {
+            // Being level with the leader is no protection here. The others may still be following
+            // it, whether or not this broker can hear it, and it goes on acknowledging writes to
+            // them; a promoted broker's log counts as the later one from then on, whatever those
+            // writes were. An election is what can tell, and the cluster holds one by itself.
+            return PromotionResult.refused("this broker is a member of a cluster that elects its "
+                    + "leader, and does so by itself when it has lost one. Another broker may be "
+                    + "acknowledging writes that this one, once promoted, would have it discard; "
+                    + "promote with force to accept that loss");
+        }
         long observed = loop == null ? -1 : loop.observedLeaderNextSequence();
         long here = manager.nextSequence();
 
@@ -781,10 +830,12 @@ public final class ReplicationService implements AutoCloseable {
             loop.close();
             node = null;
         }
-        long epoch = manager.promote(config.brokerId());
-        registry.forgetAll();
+        long epoch;
         if (loop != null && config.electsItsLeader()) {
-            loop.assumedLeadership();
+            epoch = loop.promote();
+        } else {
+            epoch = manager.promote(config.brokerId());
+            registry.forgetAll();
         }
         if (lost > 0) {
             LOG.warning(() -> "forced promotion discarded " + lost

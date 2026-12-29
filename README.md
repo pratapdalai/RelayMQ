@@ -2,7 +2,7 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 35** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 36** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
 administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
@@ -42,7 +42,9 @@ one.
 It can be **upgraded in place**: a release opens the data directory an earlier one left, reads the
 older log where it lies and migrates nothing, and an older release handed a newer directory refuses
 it untouched and says which release to start instead — held to that by fixtures the released brokers
-wrote themselves.
+wrote themselves. Clients and brokers of different releases **agree a protocol version** when they
+connect, so an upgrade can be taken one broker at a time under load, and its clients whenever suits
+them.
 It is not wire-compatible with IBM MQ and does not try to be.
 
 ## What it guarantees today
@@ -536,16 +538,16 @@ The length prefix comes first so a reader can frame the stream without understan
 Response codes have the high bit set, so a captured frame is obviously a request or an answer.
 `correlationId` carries no meaning for the server; it exists so a client can pipeline.
 
-The version is **12**. It is bumped whenever a payload changes shape, not only when a command is
-added, because a client that reads a new field as an old one reports numbers that are wrong rather
-than missing — which is worse than failing at the handshake. Version 12 added two-phase commit and,
-with it, an in-doubt count to each queue's statistics; version 11 added the body-cache counters to
-`BrokerInfo`, version 10 the `Release` command, and version 9 split a delivery's redelivery count in
-two. `Protocol.VERSION` carries the full history.
+The version is **13**, and this release also speaks **12**, which is what 0.1.0 and 0.1.1 speak. It
+is bumped whenever a payload changes shape, not only when a command is added, because a client that
+reads a new field as an old one reports numbers that are wrong rather than missing — which is worse
+than failing at the handshake. Version 13 has a replica say which log format it can read and which
+epoch it is in, has a vote say the same of the format, and tells an operator the oldest version a
+broker speaks; version 12 added two-phase commit. `Protocol.VERSION` carries the full history.
 
 | Command | Answer |
 |---|---|
-| `Connect(version, clientId, credentials)` | `Connected`, or `Error(UNSUPPORTED_VERSION / AUTHENTICATION_FAILED / TLS_REQUIRED / TOO_MANY_CONNECTIONS)` |
+| `Connect(oldestVersion, clientId, credentials, newestVersion)` | `Connected(version, sessionId)`, or `Error(UNSUPPORTED_VERSION / AUTHENTICATION_FAILED / TLS_REQUIRED / TOO_MANY_CONNECTIONS)` |
 | `DefineQueue` | `Ok`, or `Error(QUEUE_EXISTS)` |
 | `Put` | `PutAccepted(messageId)`, or `Error(QUEUE_FULL / STORAGE_LOW)` when a [limit](#limits) has been reached |
 | `Get(queue, waitMillis)` | `Delivered`, or `NoMessage` once the wait runs out |
@@ -561,9 +563,9 @@ two. `Protocol.VERSION` carries the full history.
 | `BrokerInfo` | `BrokerInfo` |
 | `PruneLog` | `Pruned(horizon, segmentsRemoved, bytesReclaimed, …)` |
 | `ReloadSecurity` | `Ok`, or `Error(INVALID_ARGUMENT)` naming the file and line |
-| `FetchRecords(replicaId, fromSequence, lastEpoch, …)` | `Records(epoch, fromSequence, leaderNextSequence, records)`, `LogMismatch(epoch, resumeFromSequence, leaderNextSequence)`, or `Error(NOT_LEADER)` |
-| `RequestVote(candidateId, epoch, lastSequence, lastEpoch, preVote)` | `Vote(epoch, granted, voterId, reason)` |
-| `Promote(force)` | `Promoted(epoch, nextSequence)`, or `Error(INVALID_ARGUMENT)` saying how far behind it is |
+| `FetchRecords(replicaId, fromSequence, lastEpoch, …, logFormat, epoch)` | `Records(epoch, fromSequence, leaderNextSequence, records)`, `LogMismatch(epoch, resumeFromSequence, leaderNextSequence)`, `Reseed(epoch, baseSequence, …)`, or `Error(NOT_LEADER / LOG_FORMAT_UNSUPPORTED)` |
+| `RequestVote(candidateId, epoch, lastSequence, lastEpoch, preVote)` | `Vote(epoch, granted, voterId, reason, logFormat)` |
+| `Promote(force)` | `Promoted(epoch, nextSequence)`, or `Error(INVALID_ARGUMENT)` saying why not: how far behind it is, or that its cluster elects |
 | `ReplicationStatus` | `Replication(role, state, epoch, lastEpoch, leaderId, votedFor, clusterSize, …, replicas)` |
 | `ChangeMembership(add, brokerId, host, port)` | `Membership(succeeded, detail, members, membersLeaving)` — answered when the change is **committed**, and `succeeded: false` with the current membership for every refusal that is about the cluster rather than about the caller |
 
@@ -572,10 +574,26 @@ Rules worth stating:
 - **`Connect` comes first, and carries the credentials.** Anything before it is refused with
   `NOT_CONNECTED`. The credentials travel in the first command rather than in a handshake of their
   own, so there is no window in which a connection exists with no identity attached to it.
-- **A refused handshake is answered, then dropped.** The client is told why — a dropped connection
-  is indistinguishable from a network fault, and a client that cannot tell them apart retries
-  forever — and then the connection closes, which makes each guess cost a TCP connection and a TLS
-  handshake.
+- **A refused handshake is answered, then dropped, and nothing behind it is looked at.** The client
+  is told why — a dropped connection is indistinguishable from a network fault, and a client that
+  cannot tell them apart retries forever — and then the connection closes, which makes each guess
+  cost a TCP connection and a TLS handshake. Closing was not enough to make that true. A client may
+  write its next frame without waiting, and until 0.2.0 the broker acted on what had already
+  arrived: two hundred handshakes in one write were two hundred passwords tried, and the right one
+  among them was let in. Now the first refusal is the last thing done for that connection.
+- **The version is agreed in the handshake, and settled before the next frame.** See
+  [Agreeing a version](#agreeing-a-version).
+- **An answer that cannot be sent is replaced by one that says so.** Under the same correlation id,
+  because the caller is waiting for exactly one. It used to get none.
+- **A message has to fit in a frame twice more after the one it arrived in**: on its way to a
+  consumer and on its way to a replica, and each adds a few bytes of its own. So body, properties,
+  destination and the name an AMQP sender gave the delivery may together come to 16 MiB less 4 KiB,
+  and the body by itself to 16 MiB less 64 KiB. A message past either is refused, with
+  `INVALID_ARGUMENT` or `amqp:link:message-size-exceeded`, instead of being accepted, stored, and
+  sent to nobody.
+- **A client that does not read its answers is not read from.** Every request has an answer, and one
+  that cannot be sent waits in the broker's memory. Until 0.2.0 a client could go on sending without
+  reading, before it had even logged in, until there was no memory left.
 - **Every queue operation is authorized before the queue is looked up.** `NOT_AUTHORIZED` is
   returned without checking whether the queue exists, so the difference between it and
   `UNKNOWN_QUEUE` cannot be used as a directory of the broker's queues.
@@ -606,6 +624,41 @@ Rules worth stating:
   records that would be filed under the wrong history.
 - **Every length is bounds-checked.** Each one is a number a client chose; a declared length longer
   than the frame is refused before anything is allocated for it.
+- **From version 13, a payload with bytes left over is refused.** Version 12 ignored them. They are
+  what a peer sends that believes in a field this build has never heard of, and it said it was
+  speaking a version in which there is no such field.
+
+### Agreeing a version
+
+A `Connect` names a range: the oldest version the client speaks where the only version used to be,
+and the newest after everything else. The broker picks the highest that both ends speak, says which
+in `Connected`, and both use it from the next frame on.
+
+The odd order is what makes it work with releases that were out before it was thought of. 0.1.0 and
+0.1.1 compare the first number with 12 and refuse anything else; they stop reading at the last field
+they know. So a new client's `Connect` is, to them, a version 12 `Connect` with something after it
+they do not look at, and they answer 12. An old client's has nothing after it, which says 12 and
+nothing else. Neither needs a second attempt, and neither had to be changed, which was as well.
+
+Three things follow and are kept by tests:
+
+- **`Connect`, `Connected` and `Error` never change shape.** They are read before a version is
+  agreed, or when none can be. Something may be added after what is there. Nothing else about them
+  may move.
+- **What version 12 looks like is not up to this tree.** `FrameCodec.at(12)` has to write what 0.1.x
+  reads. `ReleasedFramesTest` holds it to 97 frames the published 0.1.0 jars encoded.
+- **The codec is chosen where the frames are cut up, on the event loop**, and not by the handler
+  that answers the `Connect` on another thread. A client that speaks one version has nothing to wait
+  for and may write its next frame at once; by the time the handler had run, that frame would have
+  been read in the wrong shape.
+
+A client and a broker with no version in common get `UNSUPPORTED_VERSION` and a sentence naming both
+ranges and which end to upgrade, and the connection ends. A client that was connected before goes on
+trying, because what refuses it today may be put back or upgraded by the next attempt. It logs the
+reason once, and every call that gives up waiting for a connection carries it.
+
+There is no setting that holds a broker to an older version. One would be set during an upgrade and
+found still set some years later.
 
 ### Threading
 
@@ -2965,11 +3018,11 @@ What has to match what:
 | | Rule | A mismatch is |
 |---|---|---|
 | Data directory | A release opens a directory written by any earlier release, back to 0.1.0. | An older release pointed at a directory a newer one has written to refuses to start, says so, and leaves the directory as it found it. |
-| Clients | A client and its broker speak the same wire protocol version. | `UNSUPPORTED_VERSION` at connect. |
-| Brokers in a cluster | The same, since brokers replicate over that protocol. | A replica that cannot follow, and says why. |
+| Clients | A client and its broker have a wire protocol version in common. Each release speaks a range, and they use the highest both know. | `UNSUPPORTED_VERSION` at connect, naming both ranges. |
+| Brokers in a cluster | The same, and a follower reads the log format its leader writes. | A replica that is sent nothing, keeps what it has, says why, and catches up once it is upgraded. |
 
 [`CHANGELOG.md`](CHANGELOG.md) states, for each release, the log format it writes and the protocol
-version it speaks. Where neither has changed, as between 0.1.0 and 0.1.1, the releases are
+versions it speaks. Where neither has changed, as between 0.1.0 and 0.1.1, the releases are
 interchangeable in both directions and none of what follows applies.
 
 #### Nothing is migrated
@@ -3051,35 +3104,56 @@ leaves the segment byte for byte as it was.
 #### A cluster
 
 One broker at a time, **followers first and the leader last**, each allowed to catch up before the
-next is stopped. Replication ships the leader's bytes, so the two directions are the two above:
+next is stopped. Clients before, during or after: they agree a version with whichever broker they
+reach, and again each time they reconnect.
+
+A replica upgraded to 0.2.0 while its leader is still 0.1.x may take half a minute to begin catching
+up, if a run of large messages was written while it was down. A 0.1.x leader that has more than a
+frame's worth to send sends nothing, and the replica has to find that out by waiting for an answer
+before it asks for less. Between two brokers of 0.2.0 it does not arise.
+
+Replication ships the leader's bytes, so the two directions are the two above:
 
 - An upgraded follower behind an older leader stores that leader's records in its own newer
   segments. A newer decoder reads an older record, so there is nothing to it.
-- An older follower behind a newer leader is the one that must not carry on. It decodes a batch
-  before it writes any of it, so a record it cannot read is refused whole — the batch is not half
-  applied — and the broker logs that its leader is on a newer release and that upgrading is the
-  fix. It goes on asking, counts for nothing towards a write's majority in the meantime, and catches
-  up once it is upgraded.
+- An older follower behind a newer leader is the one that must not carry on, and it cannot be relied
+  on to notice. A record type it does not know stops it. A field added to one it does know does not:
+  it would read the record short, store it, and be counted as holding it. So each fetch says which
+  log format the replica reads, and **the leader refuses one that reads less than it writes**, with
+  `LOG_FORMAT_UNSUPPORTED`, before it says anything a replica acts on. Nothing is sent and nothing
+  is discarded. The replica goes on asking, counts for nothing towards a write's majority in the
+  meantime, and catches up once it is upgraded. A 0.1.x replica has no way to say which format it
+  reads, and is taken to read the one it writes, which is format 1.
 
-That is the procedure for a release that changes the log format and not the protocol. **A release
-that changes the wire protocol version cannot be taken one broker at a time**: the handshake
-requires the two ends to be equal, brokers handshake with each other like any client, and a replica
-treats `UNSUPPORTED_VERSION` as permanent. Stop the cluster, replace every broker, start it. The same
-handshake is why clients move with their broker. Both are in [Known limits](#known-limits), and
-both are the next thing an upgrade needs.
+**A broker also does not count the votes of brokers that could not follow it.** One that writes
+format 2, among others that read format 1, could win their votes and then not keep one of them. It
+would lead nobody, and the record that opens a leadership would have put its log ahead of theirs, so
+that none of them could be elected instead. It leaves the leading to an older broker until enough of
+them have been upgraded. Counting fewer votes than were given can cost an election and cannot make
+two leaders.
 
-0.1.x brokers were released before the second check existed. A record type they do not know stops
-them; a field appended to one they do know does not, and they would follow such a leader reading
-every record short. So the first release to change the log format has to change the protocol
-version with it, which keeps a 0.1.x replica from connecting to a leader it would misread.
-`FormatAndProtocolTest` fails the build that forgets.
+No release has changed the log format yet, so none of the last two paragraphs has had to happen.
+**The first one that does has a condition to meet first**, and it is written here because it is a
+decision and not a test. With only what is described above, a cluster in the middle of that upgrade
+is worse at losing a broker than one that is not: once the upgraded brokers are a majority and one
+of them leads, the older ones follow nobody, so the loss of an upgraded broker can leave no majority
+until the rest are done, although most of the cluster is running. A two-broker cluster can get there
+by upgrading its leader first and losing nobody. So the release that raises
+`LogSegment.FORMAT_VERSION` should have a leader go on writing the old format until every member has
+said it reads the new one. Every member already says it, in every fetch and vote.
+
+And during such an upgrade **do not promote by hand**. `relaymq-admin promote --force` on an
+upgraded broker takes an epoch nobody voted for, and older brokers that cannot follow it cannot
+learn of it by following it. An election that asks a broker already in the epoch leaves that epoch
+alone, which covers every case where the promoted broker can be reached, and not the one where it
+cannot.
 
 #### What holds this to its word
 
 Every test of the record format before this one encoded a record with the build under test and
 decoded it with the same build. That finds a decoder that disagrees with its own encoder, and is
 blind to the failure an upgrade actually meets, where the two are a release apart. Two suites now
-read what something else wrote, and two stand in for the releases that do not exist yet:
+read what something else wrote, and one stands in for the releases that do not exist yet:
 
 - **`ReleasedFormatTest`** decodes twenty-two records — every record type, with every property
   type — and a consensus file, as the jars in the published 0.1.0 archive encoded them. The
@@ -3098,17 +3172,29 @@ read what something else wrote, and two stand in for the releases that do not ex
 - **`LogFormatVersionTest`** is the two releases a single-format codebase does not have. The format
   a log writes is a parameter, so each test opens one directory as a build writing format 1 and
   again as one writing format 2, and sees what an upgrade and a rollback would.
-- **`FormatAndProtocolTest`** is one assertion in the one module that can see both version numbers,
-  for the debt to 0.1.x described above.
 
 A fixture is never regenerated with a later build. One that a current build wrote proves a build can
 read itself, which is what there was already. When a release changes the format, its archive is
 used to write its own fixtures, once it is published, and `ReleasedRecords` and `ReleasedDirectory`
 carry the commands.
 
-**What is not tested** is two real releases in one cluster, because only one format has ever been
-released: the replica's refusal is tested against a record with bytes appended to it, in the core,
-and the line it logs is not tested at all.
+The wire protocol is held to its word in the same way, and in one more:
+
+- **`ReleasedFramesTest`** reads and writes 97 frames as the published 0.1.0 jars encoded them:
+  every command, every answer, every error code. Version 12 is whatever that file says it is.
+- **`LogFormatInterlockTest`** puts a leader of a later log format, which is this build with a
+  different number, in front of replicas that read an earlier one, or cannot say which they read.
+- **`.github/scripts/interop-test.sh`** is the only check here with somebody else at the other end.
+  It downloads the last published release and runs it: its client through every operation against
+  this broker, this client against that broker, and then three brokers of it replaced one at a time
+  by this build, with a client writing throughout. On the way the leader is killed with the cluster
+  half upgraded, so that both releases vote in one election; each release is made to lead the other;
+  and eighteen messages of a mebibyte each are written while each follower is down. It ends by
+  reading everything back and comparing it with what was acknowledged. CI runs it on Linux for every
+  push, and a release is not published without it.
+
+**What is not tested** is two real log formats in one cluster, because only one has ever been
+released.
 
 ## Availability
 
@@ -3346,7 +3432,10 @@ candidate that collects a majority leads. Three rules carry the whole guarantee:
 - **A voter grants at most one vote per epoch, and remembers that it did across a crash.** The vote
   is written to a small `consensus` file in the data directory and forced before the answer is sent.
   Without that, a broker could vote, be restarted, and vote again in the same epoch — two candidates
-  would each count a majority and both would lead.
+  would each count a majority and both would lead. Its vote for *itself* is the same vote. Until
+  0.2.0 a candidate that voted for a quicker one while it was still asking for its own pre-votes
+  went on to write its own name over that vote; now it looks again before it writes, and the file
+  refuses to replace one name with another in an epoch.
 - **A vote is granted only to a candidate at least as up to date as the voter.** Up-to-dateness is
   the last record's epoch first and its sequence only as a tiebreak, never the sequence alone: a
   longer log can be the *wrong* log, holding records an abandoned leadership wrote and nobody
@@ -3409,6 +3498,21 @@ the highest anybody has seen, and the sitting leader — which did nothing wrong
 down and the cluster to hold an election it did not need. A pre-vote is not recorded by the voter and
 binds nobody, so a candidate that cannot win does not disturb a cluster that is working.
 
+**An epoch somebody is already in is not contested.** Every answer to a pre-vote says which epoch
+the answering broker is in. If that is the one being contested, or a later one, somebody may be
+leading it, because a promotion by hand takes an epoch without asking for votes; so the next attempt
+is for the epoch after. The candidate remembers what it was told and does not move there. An epoch
+is moved to for good, and a follower in a later one than its leader's can take nothing from that
+leader.
+
+**Which is a state a follower can be in**, all the same: it voted in an election that nobody won, or
+was promoted by force and stood down. It refuses its leader's records, and used to go on counting
+their arrival as hearing from a leader, so that it neither followed nor stood, and said nothing
+worse than a warning. An answer from an epoch that is over now counts as no answer. And each fetch
+says which epoch the replica is in, so that a leader who hears of a later one from a member of the
+cluster stands down, and an election puts everybody in the same epoch. It costs one election. A
+0.1.x replica does not say, and is as stuck as it was until the next election.
+
 **A leader that loses a majority stops.** It already stops *acknowledging* — the write concern sees
 to that, and that is the part that matters for safety. After twice the election timeout with no
 majority in contact it also stands itself down and goes back to following, so that it starts
@@ -3456,9 +3560,13 @@ messages that were in flight come back as ready, since a lease is consumer state
 logged, so they are redelivered, which is what at-least-once promises. An election does exactly the
 same thing, by the same code.
 
-`promote` still works on a member of a cluster, and is still audited, but it is rarely the right
-instrument: the cluster was about to do it anyway, and a forced promotion is the one way to lose an
-acknowledged write in a configuration designed not to.
+On a member of a cluster that elects, `promote` always wants `--force`. Holding everything the
+leader had is no protection there: the leader may be alive and acknowledging writes to the others,
+whether or not this broker can hear it, and a promoted broker's log counts as the later one from
+that moment on. When it next wins an election, those writes are discarded. So a forced promotion is
+the one way to lose an acknowledged write in a configuration designed not to, and the cluster was
+about to elect somebody anyway. It is still there, and audited, for a cluster that has lost its
+majority for good.
 
 ### Changing who is in the cluster
 
@@ -3866,7 +3974,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,456 tests
+mvn test        # 1,538 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4049,10 +4157,11 @@ development tree does not report itself as a release.
 
 Until 1.0.0 a minor version may change the log format or the wire protocol, and the changelog entry
 says when one does. Both are versioned — `LogSegment.FORMAT_VERSION`, `Protocol.VERSION` — and they
-are not alike. A change to the log format costs whoever takes the release nothing: the new release
-reads the old directory in place, and [Upgrading](#upgrading) is the whole procedure. A change to
-the protocol version still means every client and every broker in a cluster moving together,
-because the handshake requires the two ends to be equal.
+are not alike. A change to the log format costs whoever takes the release nothing until they want to
+go back: the new release reads the old directory in place, and [Upgrading](#upgrading) is the whole
+procedure. A change to the protocol version costs nobody anything for as long as the older version
+is still spoken. `Protocol.OLDEST_VERSION` is raised only to be rid of code that is in the way, in a
+release that says so, and never past what the previous minor version speaks.
 
 A release that changes the log format has one more step, after it is published and not before:
 its archive is used to write the fixtures every later build will read — `ReleasedRecords` for the
@@ -4060,6 +4169,12 @@ records and `ReleasedDirectory` for a data directory, each carrying its command 
 committed with the release's name on them. Until then a build that claims to read that format has
 nothing to prove it against, and the suites that check the fixtures say so when the format after
 that one arrives.
+
+A release that changes the protocol version has the same step for the same reason: `ReleasedFrames`,
+run with its jars, writes the frames later builds are held to, under
+`relaymq-protocol/src/test/resources/released`. **0.2.0 is one**, and version 13 is only this tree's
+word until that is done. And every release moves the three lines at the top of
+`.github/scripts/interop-test.sh` to itself — version, checksum, protocol — once it is published.
 
 ### Benchmarks
 
@@ -4083,7 +4198,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,456 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,538 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -4190,6 +4305,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `HeldDeliveryTest` | the core half of waiting for a consumer: a held delivery offered to nobody else and not reclaimed while its hold runs, resumed as the very same message with a fresh lease, still acknowledgeable, refused for anything not in flight, and — the case that carries the design — a hold that runs out taking the ordinary lapsed-lease path, backout count and dead-letter queue included, plus a restart proving it was never durable |
 | `ClaimedDeliveryTest` | the producer's half of exactly-once: a resend answered rather than stored, a different tag being a different message, a tag reusable once settled, a claim outliving the message it was made for and pinning its log record until it is given up, a bounded index that refuses rather than forgets, a transaction's claims committing and rolling back with it, and — the one that carries the feature — all of it surviving `stopAbruptly()` |
 | `LogSegmentTest` | framing, torn-tail truncation, zero-filled tails, mid-segment corruption, foreign files, and reading one record back by its offset: the right record returned, an offset that names something else refused rather than decoded, an offset past the end refused |
+| `MessageSizeLimitTest` | the most a message may come to: the limit and one byte past it, for a body, for properties, for the name an AMQP sender gives a delivery and for the subscriptions a publication is written down for; and what a replica is handed, which has to stop short of the limit and, across segments of a few records each and from every position, never leave one out |
 | `LogFormatVersionTest` | two releases over one directory, by opening it as a build that writes format 1 and as one that writes format 2: an older log read in place and its segment left byte for byte as it was, the newer build's first record in a new segment stamped with its own version, an older build refusing the result with a message that names the format and never says "corrupt", the refusal coming before any segment is replayed so that not even a torn tail is trimmed, a newer build that writes nothing leaving the log readable by the older one, an empty older segment having its header replaced — and keeping the sequence it is numbered from — because the next segment would share its name, and a log truncated back into an older segment still not appending to it |
 | `ReleasedFormatTest` | what released brokers wrote, read by this build: twenty-two records covering every record type and every property type, and a consensus file holding a vote, an epoch floor and a joint membership, all encoded by the jars in the published 0.1.0 archive. Also the converse — that a build which calls its format 1 writes exactly those bytes — and that every format this build claims to read has a fixture written in it |
 | `DurabilityWaitTest` | being told a record is on the disk without waiting for it, and the one comparison that makes it a lie. A force covers what was appended before it began, so releasing the waiter *at* the forced mark rather than below it reports a record that is still in a buffer -- invisible afterwards and unreachable by a crash test, so six threads append while every callback checks the invariant for itself. Plus: an already-forced record settling on the caller's thread with no hand-off, a registered waiter forced for by the committer with no second producer to ride along with, a closed log answering its waiters instead of dropping them, and the non-forcing policies registering nothing |
@@ -4216,6 +4332,8 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `GroupCommitTest` | the write path with several producers on it, which is the one place the lock is let go mid-operation: that forces really are shared rather than one per record, that every put which returned survives a kill, that priority order is indifferent to the order applies land in, and that a purge, a delete or a commit racing concurrent puts leaves memory and replay describing the same queue |
 | `RedeliveryTest` | lapsed leases, acknowledgement after a lapse, poison messages, dead-letter atomicity across a crash, arrival counts that a redelivery must not inflate, and the two counts kept apart: twenty lapses not reaching a redelivery limit of two, either limit dead-lettering, and both surviving a restart along with the limit they are measured against |
 | `FrameCodecTest` | every command and response round-tripped, truncated frames, declared lengths that exceed the frame, one property of every type surviving the wire, an unknown property type code answered as a protocol error rather than an exception, and a get frame from a client older than selectors reading as no selector |
+| `ReleasedFramesTest` | 97 frames the published 0.1.0 jars encoded, read by this build and written by it again byte for byte at version 12 |
+| `VersionedFramesTest` | what version 13 changed and nothing else: the frames that differ, each new field where it belongs, an old peer's silence read as format 1, and bytes left over refused from 13 on |
 | `PropertyTypeTest` | the eight type codes pinned as format — several of these types are the same width, so a renumbering would read old logs as the wrong type in silence — plus that nothing is exact without being numeric, and that a string is not numeric however numeric it looks |
 | `PropertyValueTest` | that an `int` and a `long` holding the same number are not the same property, which is the distinction a text store cannot make; locale-independent rendering checked under a comma-decimal locale; and that `ofText` reads every value as the string it is rather than the number it looks like |
 | `SelectorTest` | the selector language, in eight nested groups: the specification's worked example both ways round, unlike-type comparison being *false* while an absent property is *unknown*, every row of the three-valued truth tables reached through `NOT` because that is the only way to tell unknown from false, `LIKE` patterns whose ordinary characters must stay literal, exact against approximate division, and thirty-odd selectors that are refused — each naming the character it stopped at |
@@ -4231,9 +4349,15 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `LauncherTest` | the two command-line flags that take a number with a unit attached, because a flag read wrongly misconfigures a broker in production rather than failing in a build: megabytes read as megabytes and not overflowing, `--body-cache 0` accepted — the setting that proves the cache is not load-bearing — where `--prune-period 0` is refused in favour of spelling `off`, and every refusal quoting back what was typed |
 | `PutConcurrencyTest` | the same thing over a socket against a broker with **one** broker thread: five hundred pipelined puts all at the disk at once -- sent while the committer is held, with a ping behind them that must be answered first and exactly one force for the lot afterwards, because a blocking put on one thread could have one at the disk at a time and neither the clock nor a ratio of forces is a fair witness on a fast disk -- a ping and a queue-stats answered from behind two hundred puts, eight connections sharing the one thread, refusals still refused, and every acknowledged put still on the disk after a kill |
 | `SessionTest` | what one connection remembers it is holding, tested directly because the broker-wide message id counter means no sequence of commands can present a session with the same id on two queues — plus eight threads using one session at once, and a transaction resolved on one thread while another works, which is the pair that fails every run against the unlocked version this class used to be |
+| `HandshakeTest` | what a connection settles first: the newest version in common for eight pairs of ranges, a refusal that names both, two hundred guesses in one write tried once, nothing behind a refusal carried out, the reason still readable by a client that goes on sending, a refused client that stays hung up on after five seconds in the clear and over TLS, and a client that reads no answers not read from, and owed every one of them when it does |
+| `ConnectionCodecTest` | the version changing between two frames of one read, only the first handshake settling it, answers written in the version agreed byte for byte, and an answer too large to send replaced by one that says so |
+| `LogFormatInterlockTest` | a leader of a later log format, which is this build with another number, and replicas that cannot read it: sent nothing, counted for nothing, keeping what they have, warned about once, and catching up once upgraded. And replication between versions 12 and 13 in both directions |
+| `LargeMessageTest` | the largest message accepted delivered and replicated, one byte more refused, a follower behind by twenty mebibytes catching up without an answer that could not be sent, and the core's two limits held to the protocol's |
+| `FollowerTest` | a real follower whose peer is a script, for what no broker of this tree will do: lead an epoch that is over, be in one nobody voted for, ask for a vote in the middle of a pre-vote, answer nothing, or something unreadable, or in a version not offered, or as 0.1.x does |
 | `ServerIntegrationTest` | real sockets: ordering per connection, malformed frames, what a disconnect releases |
 | `LongPollTest` | parked requests: delivery on arrival, timeout, disconnect, two consumers on one queue, no leaked waiters |
 | `RelayMqClientTest` | pipelining, correlation, timeouts, statistics |
+| `ClientVersionTest` | a client and brokers of other releases: followed through an upgrade and a rollback, refused at first and then not trying again, refused while reconnecting and saying why once in the log and to every caller, a broker that lets it in and leaves, and a handshake nobody answers leaving no socket behind |
 | `UpgradeFromReleaseTest` | the upgrade itself: this build started on a data directory the 0.1.0 broker wrote and was killed over. Five queues and not the deleted sixth, the purged one empty, the in-flight message back at the front and not counted as redelivered, typed properties found by a selector, an expiry a century out, a 100 KiB body read from the old segment, two prepared transactions still in doubt and then resolved one each way, two subscriptions with their backlogs and still filtering new publications, a dead-lettered message and the rule that sends the next one after it, and a second restart over the release's records and this build's as one log |
 | `ClientTransactionTest` | isolation between clients, rollback on an unresolved close |
 | `ClientReconnectionTest` | a broker killed mid-flight: session epoch, refused stale work, held messages returned |
@@ -4252,7 +4376,6 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `PreparedTransactionTest` | two-phase commit as a client sees it, where the session is the part that only exists at this layer: a prepared transaction surviving `onDisconnect` while an open one beside it is rolled back, its reserved message not handed back by that disconnect, its old transaction id naming nothing afterwards, an application with `put` on one queue and no broker rights still able to prepare and commit its own branch, the same application refused on somebody else's branch and on the list, an operator resolving what it left behind, and a 64-byte branch qualifier arriving unmangled |
 | `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise -- and costing it nothing to do so, six looks at a message whose limit is two with the dead letter queue still empty afterwards -- a prune that removed nothing explaining why, and `info` showing the body cache and its hit rate |
 | `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, a follower refusing every client operation, and a batch holding a record from a newer release refused whole — not even the records before it written — as a matter of release and not of damage |
-| `FormatAndProtocolTest` | the one thing the two version numbers owe each other: a build that writes a log format 0.1.x cannot read must also speak a protocol 0.1.x cannot join, since a 0.1.x replica does not check what its leader sends |
 | `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, a replica below the pruned base told where to start again rather than refused, a parked fetch woken by a write, a write concern satisfied on a broker with **one** broker thread, and a commit held open until a replica has it — distinguished from an outright refusal by which of the two messages comes back, so the test cannot pass by the write never happening |
 | `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch. Also a follower made to believe a dead broker leads it -- by a real vote, the only way in from outside, since granting one counts as contact with the candidate -- which must find the live leader again before that leader loses its majority and stands down. Every wait in it re-asks who leads instead of being handed an answer, which is what it got wrong for three milestones: see [What the flaky election suite turned out to be](#what-the-flaky-election-suite-turned-out-to-be) |
 | `PrometheusExporterTest` | the scrape read as a string, with no socket: every sample line matched against the format’s grammar, HELP and TYPE declared once per family rather than once per sample, counters named `_total` and gauges not, and the two mistakes that are silently fatal — histogram buckets emitted non-cumulatively, which makes every quantile wrong while nothing complains, and a decimal comma, which makes the metric vanish on exactly the hosts nobody tested on. Plus a queue name that would otherwise close its own label, and replica lag floored at zero for a replica ahead of its leader |
@@ -4500,8 +4623,47 @@ and no test could have seen it.
 Not covered: the line a replica logs when its leader is on a newer release, and two real releases in
 one cluster, since there has only ever been one format. And the wire protocol still demands equality
 at the handshake, so a release that moves `Protocol.VERSION` moves every client and every broker at
-once. That is now the largest thing an upgrade can still cost, and it is under
-[Known limits](#known-limits).
+once. That was the largest thing an upgrade could still cost, and it is milestone 36.
+
+Milestone 36 is the agreement on a protocol version, so that an upgrade can be taken one broker at a
+time. The negotiating is small: a range in the `Connect`, a `min`, and a codec that knows which
+version it is writing. It had to be small, because the releases it has to work with were already
+out, and the whole design is a way of saying something new to a program that will not be changed.
+What was not small is what it stands on. A cluster of two releases asks questions a cluster of one
+never does, and most of the milestone is the answers.
+
+The rehearsal is three brokers of the published 0.1.1 replaced one by one by this build, under load.
+Made harder, with messages of a mebibyte written while each follower was down, it was also run with
+the old release replacing the old release, and that failed. **A 0.1.x follower that is behind by a
+run of large messages may never catch up.** The leader collected records until they passed the limit
+and not until they reached it, the answer did not fit in a frame, and an answer that does not fit
+was dropped without a word. Nothing in this suite had put a follower that far behind. The leader now
+stops short, a dropped answer is an error, and the follower asks for less, which is what gets it
+past a leader that has not been upgraded.
+
+The review of the change found more than the change had put in, which is a statement about reviews.
+That a candidate could write its own name over a vote it had just given another: two leaders in one
+epoch, and the one guarantee the whole of replication rests on, open in both releases and closed by
+a lock whose own comment said it was already held. That a follower counted a leader it was refusing
+as a leader it was hearing from. That one connection could try two hundred passwords, on both
+listeners, and that on the AMQP one it could leave the password out and still be given a session.
+That a client which never read could fill the broker's memory before it logged in.
+
+And it found one that the change *had* put in, which is the one to remember. The fix for the large
+batch stopped reading before the record that would not fit, inside a segment; the loop around it,
+which had been right for as long as the only way to stop was to be full, went on to the next segment
+and found a small record that did. A batch with a hole in it is applied without complaint, because a
+replica numbers what it is given by counting. The test written with the fix asked whether the batch
+was the right length. The one that caught it asks, from every position and for every limit, whether
+it is the next records and all of them.
+
+Thirty-nine mutations, and all of them are caught, one only at the second try. It put the client
+back to abandoning a broker that left in the moment of reconnecting, and a test that did exactly
+that a hundred times passed every time, because the moment is a few microseconds long and it never
+landed in it. The step was taken out into a method of its own and is now handed a connection that
+has already closed. Another gap was in the test that holds version 12 to what 0.1.x reads: the
+frames it compared were the ones that had not changed, so a version 13 field written to a version 12
+peer went past it.
 
 ### Known limits
 
@@ -4784,14 +4946,21 @@ Availability, specifically:
   stopped by a flag and a monitor and joined, never by `interrupt()` or `shutdownNow()`. Any new
   background thread has to follow the same rule; it cost three failures in five stress runs to find
   the first time.
+- **Each fetch walks its segment from the start.** A sequence number does not say where in the file
+  a record is, so the leader reads frame headers from the segment's first until it reaches the one
+  asked for, holding the log while it does. On the machine this was written on, fetching the one
+  newest record costs 13 ms with two thousand records in the segment and 114 ms with twenty
+  thousand. A large segment of small messages is where it shows, as a follower that catches up
+  slowly and a leader that writes slowly meanwhile. An index of where records begin is the fix.
 - **A follower does not prune**, so its disk use is bounded only by its leader's, and a leader does
   not fold its replicas' positions into the prune horizon. A replica that is down therefore gets
   pruned past, and repairs itself by reseeding when it returns.
 - **A replica is only ever one hop from the leader.** There is no chained or cascading replication,
   so every replica's fetches land on the leader.
 - **Promotion does not demote the old leader**, because it cannot reach it — that is usually why it
-  is being promoted. In a cluster this resolves itself: the old leader stands down on seeing a higher
-  epoch, or when it has had no majority in contact for twice the election timeout. With fixed roles,
+  is being promoted. In a cluster that ends by itself: the old leader stands down on seeing a higher
+  epoch, or when it has had no majority in contact for twice the election timeout. What it
+  acknowledged meanwhile is lost, which is why that takes `--force`. With fixed roles,
   restarting it with `--role follower` is what stands it down, and until then it still believes it
   leads.
 - **A replica's position is remembered only while the broker runs.** A leader restarted with its
@@ -4801,7 +4970,7 @@ Availability, specifically:
 
 Security, specifically:
 
-- **No rate limiting and no account lockout.** A refused handshake is dropped, so each guess costs a
+- **No rate limiting and no account lockout.** One connection gets one guess, so each guess costs a
   TCP connection and a TLS handshake, and each verification costs the broker a PBKDF2 derivation. But
   nothing stops an attacker making many attempts, and nothing stops those attempts from being the
   broker's whole workload. Put it behind something that counts.
@@ -4868,13 +5037,12 @@ Security, specifically:
 - **The limits are not in `relaymq-admin info`.** They are printed when the broker starts and
   exported as metrics. Putting them in `BrokerInfo` changes a payload's shape and so the protocol
   version, which was not worth spending on three numbers an operator set themselves.
-- **A client and a broker must speak the same protocol version, and so must two brokers.** The
-  handshake accepts one version and refuses every other. A data directory now carries across a
-  release with nothing to do ([Upgrading](#upgrading)); a release that changes `Protocol.VERSION`
-  still has every client redeployed with its broker and a cluster stopped whole, because an upgraded
-  broker and one that is not cannot replicate to each other. A broker that accepts a range of
-  versions, and answers each client in the one it asked for, has to exist before the version number
-  says 1.
+- **A cluster part way through a change of log format tolerates less than it should.** Once a
+  majority has been upgraded, losing one of those can stop writes until the rest are. No release has
+  changed the format, and [Upgrading](#a-cluster) says what the first one to do so has to add.
+- **A client says which protocol version it agreed, and a broker does not say who is on which.** The
+  version is in the log line each session starts with. There is no list of the clients still on an
+  old one, which is what somebody about to drop a version would want to see.
 - **Going back across a log format change means restoring a copy.** An older release refuses a
   directory a newer one has written to, which is safe and is all it is. There is no tool that
   writes a newer log back out in an older format; it would have to drop exactly the records the

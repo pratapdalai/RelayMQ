@@ -1,9 +1,11 @@
 package com.relaymq.server;
 
 import com.relaymq.protocol.Command;
+import com.relaymq.protocol.Credentials;
 import com.relaymq.protocol.FrameCodec;
 import com.relaymq.protocol.Protocol;
 import com.relaymq.protocol.Response;
+import com.relaymq.protocol.VersionRange;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 
@@ -30,6 +32,9 @@ final class TestClient implements AutoCloseable {
     private final DataInputStream in;
     private final DataOutputStream out;
     private int nextCorrelationId = 1;
+
+    /** The oldest version until the server has answered a Connect, as a real client has it. */
+    private FrameCodec codec = FrameCodec.at(Protocol.OLDEST_VERSION);
 
     private TestClient(Socket socket) throws IOException {
         this.socket = socket;
@@ -59,7 +64,8 @@ final class TestClient implements AutoCloseable {
     /** Opens a socket and completes the handshake, which is what most tests want. */
     static TestClient openAndConnect(String host, int port, String clientId) throws IOException {
         TestClient client = TestClient.open(host, port);
-        Response response = client.send(Command.Connect.anonymous(Protocol.VERSION, clientId));
+        Response response = client.send(
+                new Command.Connect(VersionRange.SPOKEN, clientId, Credentials.anonymous()));
         if (!(response instanceof Response.Connected)) {
             client.close();
             throw new IOException("handshake refused: " + response);
@@ -83,7 +89,7 @@ final class TestClient implements AutoCloseable {
         int correlationId = nextCorrelationId++;
         ByteBuf buffer = Unpooled.buffer();
         try {
-            FrameCodec.encodeCommand(buffer, correlationId, command);
+            codec.encodeCommand(buffer, correlationId, command);
             byte[] bytes = new byte[buffer.readableBytes()];
             buffer.readBytes(bytes);
             out.write(bytes);
@@ -100,6 +106,16 @@ final class TestClient implements AutoCloseable {
         out.flush();
     }
 
+    /** Waits until something has arrived, and leaves it where it is. */
+    void awaitAnswerUnread() throws IOException, InterruptedException {
+        for (int i = 0; i < 1_000 && in.available() == 0; i++) {
+            Thread.sleep(10);
+        }
+        if (in.available() == 0) {
+            throw new IOException("the server has answered nothing");
+        }
+    }
+
     record Received(int correlationId, Response response) {
     }
 
@@ -113,7 +129,10 @@ final class TestClient implements AutoCloseable {
         in.readFully(frame);
         ByteBuf buffer = Unpooled.wrappedBuffer(frame);
         try {
-            FrameCodec.ResponseEnvelope envelope = FrameCodec.decodeResponse(buffer);
+            FrameCodec.ResponseEnvelope envelope = codec.decodeResponse(buffer);
+            if (envelope.response() instanceof Response.Connected connected) {
+                codec = FrameCodec.at(connected.protocolVersion());
+            }
             return new Received(envelope.correlationId(), envelope.response());
         } finally {
             buffer.release();

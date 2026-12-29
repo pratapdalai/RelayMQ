@@ -107,6 +107,21 @@ class ReplicationTest {
     }
 
     @Test
+    @DisplayName("a vote that has been given cannot be given to somebody else, whoever asks")
+    void aVoteIsNotReplaced() throws IOException {
+        try (QueueManager voter = openFollower()) {
+            voter.recordVote(4, "one");
+            voter.recordVote(4, "one");
+            assertThrows(IllegalStateException.class, () -> voter.recordVote(4, "another"));
+            assertThrows(IllegalStateException.class, () -> voter.recordVote(4, ""));
+            assertEquals("one", voter.votedFor());
+
+            voter.recordVote(5, "another");
+            assertEquals("another", voter.votedFor(), "a vote binds its own epoch and only that");
+        }
+    }
+
+    @Test
     @DisplayName("a replica's log is byte-identical to its leader's")
     void theLogsAreByteIdentical() throws IOException {
         try (QueueManager leader = openLeader(); QueueManager follower = openFollower()) {
@@ -336,7 +351,13 @@ class ReplicationTest {
             replicate(leader, follower);
             assertEquals(3, follower.queueStats(ORDERS).orElseThrow().depth());
 
-            long discarded = follower.repairDivergence(agreedThrough);
+            long held = follower.nextSequence();
+            assertThrows(StaleEpochException.class,
+                    () -> follower.repairDivergence(follower.epoch() - 1, agreedThrough),
+                    "a leader this broker has moved past has no say in what it keeps");
+            assertEquals(held, follower.nextSequence());
+
+            long discarded = follower.repairDivergence(follower.epoch(), agreedThrough);
 
             assertEquals(2, discarded);
             assertEquals(agreedThrough, follower.nextSequence());
@@ -357,7 +378,7 @@ class ReplicationTest {
 
             leader.put(ORDERS, bytes("orphan"));
             replicate(leader, follower);
-            follower.repairDivergence(agreedThrough);
+            follower.repairDivergence(follower.epoch(), agreedThrough);
 
             // The real leader's own continuation, from the agreed point onwards.
             leader.put(ORDERS, bytes("the real next message"));
@@ -390,7 +411,7 @@ class ReplicationTest {
             broker.demote("the-other-leader");
 
             DivergedBeyondRepairException unrepairable = assertThrows(
-                    DivergedBeyondRepairException.class, () -> broker.repairDivergence(0));
+                    DivergedBeyondRepairException.class, () -> broker.repairDivergence(broker.epoch(), 0));
             assertTrue(unrepairable.getMessage().contains("rebuilt"),
                     "the message has to say what the operator must actually do: "
                             + unrepairable.getMessage());

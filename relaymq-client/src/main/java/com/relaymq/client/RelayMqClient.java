@@ -11,8 +11,8 @@ import com.relaymq.client.internal.ResponseFrameDecoder;
 import com.relaymq.api.txn.Xid;
 import com.relaymq.protocol.Command;
 import com.relaymq.protocol.FrameCodec;
-import com.relaymq.protocol.Protocol;
 import com.relaymq.protocol.Response;
+import com.relaymq.protocol.VersionRange;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
@@ -34,7 +34,9 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
@@ -97,11 +99,19 @@ public final class RelayMqClient implements AutoCloseable {
 
     private volatile Channel channel;
     private volatile String sessionId;
+    private volatile OptionalInt protocolVersion = OptionalInt.empty();
     private volatile boolean closed;
     private volatile boolean reconnecting;
 
-    private RelayMqClient(ClientConfig config) {
+    /** Why the last attempt to reconnect failed, until one succeeds. Guarded by connectionLock. */
+    private RuntimeException lastFailure;
+
+    /** The protocol versions offered to the broker. */
+    private final VersionRange offered;
+
+    private RelayMqClient(ClientConfig config, VersionRange offered) {
         this.config = config;
+        this.offered = offered;
         this.tlsContext = buildTlsContext(config);
         this.group = new MultiThreadIoEventLoopGroup(config.ioThreads(), NioIoHandler.newFactory());
         this.reconnector = Executors.newSingleThreadScheduledExecutor(runnable -> {
@@ -118,7 +128,12 @@ public final class RelayMqClient implements AutoCloseable {
      * one that is ready to use.
      */
     public static RelayMqClient connect(ClientConfig config) {
-        RelayMqClient client = new RelayMqClient(config);
+        return connect(config, VersionRange.SPOKEN);
+    }
+
+    /** Connects as a client that speaks fewer versions than this build does; for tests. */
+    static RelayMqClient connect(ClientConfig config, VersionRange offered) {
+        RelayMqClient client = new RelayMqClient(config, offered);
         try {
             client.openConnection();
         } catch (RuntimeException e) {
@@ -147,9 +162,10 @@ public final class RelayMqClient implements AutoCloseable {
                         if (config.tls() != null) {
                             socketChannel.pipeline().addLast("tls", newTlsHandler(socketChannel));
                         }
+                        ResponseFrameDecoder decoder = new ResponseFrameDecoder(offered);
                         socketChannel.pipeline()
-                                .addLast("frameDecoder", new ResponseFrameDecoder())
-                                .addLast("frameEncoder", new CommandFrameEncoder())
+                                .addLast("frameDecoder", decoder)
+                                .addLast("frameEncoder", new CommandFrameEncoder(decoder))
                                 .addLast("client", new ClientChannelHandler(
                                         pending, RelayMqClient.this::onDisconnect));
                     }
@@ -170,8 +186,16 @@ public final class RelayMqClient implements AutoCloseable {
         // The handshake goes over the new channel directly: the client is not "connected" until the
         // broker has agreed a version, so it must not go through the normal send path, which waits
         // for exactly that.
-        Response response = sendOn(newChannel,
-                new Command.Connect(Protocol.VERSION, config.clientId(), config.credentials()));
+        Response response;
+        try {
+            response = sendOn(newChannel,
+                    new Command.Connect(offered, config.clientId(), config.credentials()));
+        } catch (RuntimeException e) {
+            // Not answered in time, most likely. Left open, the socket would be a connection the
+            // broker goes on holding for a client that has given up on it.
+            newChannel.close().awaitUninterruptibly();
+            throw e;
+        }
         if (response instanceof Response.Error error) {
             newChannel.close().awaitUninterruptibly();
             throw new BrokerException(error.errorCode(), "handshake refused: " + error.message());
@@ -180,22 +204,45 @@ public final class RelayMqClient implements AutoCloseable {
             newChannel.close().awaitUninterruptibly();
             throw new ConnectionException("expected a handshake answer, got " + response);
         }
+        if (!offered.includes(connected.protocolVersion())) {
+            newChannel.close().awaitUninterruptibly();
+            throw new ConnectionException("the broker answered in protocol version "
+                    + connected.protocolVersion() + ", which this client did not offer");
+        }
 
+        use(newChannel, connected);
+        LOG.fine(() -> "connected to " + config.host() + ":" + config.port()
+                + " as session " + connected.sessionId());
+    }
+
+    /**
+     * Makes a channel whose handshake is done the one this client sends on.
+     *
+     * @throws ConnectionException if it has closed in the meantime
+     */
+    void use(Channel newChannel, Response.Connected connected) {
         synchronized (connectionLock) {
+            if (!newChannel.isActive()) {
+                // Gone already. The event that would have said so has been and passed, and found a
+                // reconnection under way that would deal with it: this one. Kept, the channel would
+                // be a dead connection nobody was ever told about.
+                throw new ConnectionException("the broker accepted the connection and closed it");
+            }
             channel = newChannel;
             sessionId = connected.sessionId();
+            protocolVersion = OptionalInt.of(connected.protocolVersion());
+            lastFailure = null;
             sessionEpoch.incrementAndGet();
             reconnecting = false;
             connectionLock.notifyAll();
         }
-        LOG.fine(() -> "connected to " + config.host() + ":" + config.port()
-                + " as session " + connected.sessionId());
     }
 
     private void onDisconnect(Throwable cause) {
         synchronized (connectionLock) {
             channel = null;
             sessionId = null;
+            protocolVersion = OptionalInt.empty();
         }
         if (closed || !config.reconnectPolicy().enabled()) {
             return;
@@ -224,8 +271,21 @@ public final class RelayMqClient implements AutoCloseable {
                 LOG.info(() -> "reconnected to " + config.host() + ":" + config.port()
                         + " after " + attempt + " attempt(s)");
             } catch (RuntimeException e) {
+                boolean news;
+                synchronized (connectionLock) {
+                    news = lastFailure == null
+                            || !Objects.equals(lastFailure.getMessage(), e.getMessage());
+                    lastFailure = e;
+                }
                 if (config.reconnectPolicy().shouldRetry(attempt)) {
-                    LOG.fine(() -> "reconnect attempt " + attempt + " failed: " + e.getMessage());
+                    // A broker that is not there comes back. One that answers and refuses -- a
+                    // changed password, a release that no longer speaks to this one -- does not
+                    // until somebody does something, so it is said where they will see it, once.
+                    // Still retried: what refuses today may have been upgraded, or put back, by the
+                    // next attempt.
+                    LOG.log(news && e instanceof BrokerException ? Level.WARNING : Level.FINE,
+                            () -> "reconnect attempt " + attempt + " to " + config.host() + ":"
+                                    + config.port() + " failed: " + e.getMessage());
                     scheduleReconnect(attempt + 1);
                 } else {
                     LOG.log(Level.WARNING, "giving up reconnecting after " + attempt + " attempt(s)", e);
@@ -275,9 +335,14 @@ public final class RelayMqClient implements AutoCloseable {
             if (reconnected != null && reconnected.isActive()) {
                 return reconnected;
             }
+            String none = "no connection to " + config.host() + ":" + config.port()
+                    + (reconnecting ? " after waiting " + config.connectTimeout()
+                            : ", and no attempt to make one is under way");
+            throw lastFailure == null
+                    ? new ConnectionException(none)
+                    : new ConnectionException(none + "; the last attempt failed: "
+                            + lastFailure.getMessage(), lastFailure);
         }
-        throw new ConnectionException("no connection to " + config.host() + ":" + config.port()
-                + " after waiting " + config.connectTimeout());
     }
 
     /** Whether there is a usable connection right now. */
@@ -341,6 +406,16 @@ public final class RelayMqClient implements AutoCloseable {
     /** The broker's id for the current session, if connected. */
     public Optional<String> sessionId() {
         return Optional.ofNullable(sessionId);
+    }
+
+    /**
+     * The protocol version agreed with the broker for the current connection, if connected.
+     *
+     * <p>The newest that both speak. It can change when the client reconnects, because the broker
+     * may have been upgraded meanwhile, or be a different one.
+     */
+    public OptionalInt protocolVersion() {
+        return protocolVersion;
     }
 
     /**
@@ -938,7 +1013,9 @@ public final class RelayMqClient implements AutoCloseable {
                 info.bodyCacheHits(),
                 info.bodyCacheMisses(),
                 info.encrypted(),
-                info.authenticationRequired());
+                info.authenticationRequired(),
+                info.oldestProtocolVersion(),
+                info.logFormat());
     }
 
     // ----------------------------------------------------------------------------------------

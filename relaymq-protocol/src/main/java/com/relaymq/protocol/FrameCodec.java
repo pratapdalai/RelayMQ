@@ -18,6 +18,15 @@ import java.util.Map;
  * <p>The {@code encode} methods write a complete frame, length prefix included. The {@code decode}
  * methods expect a single frame with the length prefix already stripped, which is what Netty's
  * length-based framing hands over.
+ *
+ * <h2>One for each version</h2>
+ *
+ * <p>The shape of a frame depends on the version its connection has agreed, so a codec is bound to
+ * one, and there is no way to encode or decode anything without having said which. A connection
+ * starts with the codec of the oldest version its end speaks and changes to the agreed one when the
+ * handshake settles it. The handshake itself reads the same in every codec.
+ *
+ * <p>Immutable, and one instance serves every connection of its version.
  */
 public final class FrameCodec {
 
@@ -29,20 +38,53 @@ public final class FrameCodec {
     public record ResponseEnvelope(int correlationId, Response response) {
     }
 
-    private FrameCodec() {
+    private static final FrameCodec[] BY_VERSION = java.util.stream.IntStream
+            .rangeClosed(Protocol.OLDEST_VERSION, Protocol.VERSION)
+            .mapToObj(FrameCodec::new)
+            .toArray(FrameCodec[]::new);
+
+    private final int version;
+
+    private FrameCodec(int version) {
+        this.version = version;
+    }
+
+    /**
+     * The codec for one version of the protocol.
+     *
+     * @throws IllegalArgumentException if this build does not speak it
+     */
+    public static FrameCodec at(int version) {
+        if (!VersionRange.SPOKEN.includes(version)) {
+            throw new IllegalArgumentException("this build speaks protocol " + VersionRange.SPOKEN
+                    + ", not " + version);
+        }
+        return BY_VERSION[version - Protocol.OLDEST_VERSION];
+    }
+
+    /** The version whose frames this reads and writes. */
+    public int version() {
+        return version;
     }
 
     // ----------------------------------------------------------------------------------------
     // Encoding
     // ----------------------------------------------------------------------------------------
 
-    public static void encodeCommand(ByteBuf out, int correlationId, Command command) {
+    public void encodeCommand(ByteBuf out, int correlationId, Command command) {
         int lengthIndex = beginFrame(out, command.code(), correlationId);
         switch (command) {
             case Command.Connect c -> {
-                out.writeInt(c.protocolVersion());
+                // The oldest version goes first, where a 0.1.x broker looks for the only one it
+                // knows; it never reads as far as the newest. With one version to offer the newest
+                // is left out, and the frame is the one a 0.1.x client sends, to the byte.
+                VersionRange versions = c.versions();
+                out.writeInt(versions.oldest());
                 WireFormat.writeString(out, c.clientId());
                 encodeCredentials(out, c.credentials());
+                if (versions.newest() > versions.oldest()) {
+                    out.writeInt(versions.newest());
+                }
             }
             case Command.DefineQueue c -> {
                 WireFormat.writeString(out, c.queue());
@@ -117,6 +159,10 @@ public final class FrameCodec {
                 out.writeLong(c.lastEpoch());
                 out.writeInt(c.maxRecords());
                 out.writeLong(c.waitMillis());
+                if (version >= Protocol.V13) {
+                    out.writeInt(c.logFormat());
+                    out.writeLong(c.epoch());
+                }
             }
             case Command.RequestVote c -> {
                 WireFormat.writeString(out, c.candidateId());
@@ -137,7 +183,7 @@ public final class FrameCodec {
         endFrame(out, lengthIndex);
     }
 
-    public static void encodeResponse(ByteBuf out, int correlationId, Response response) {
+    public void encodeResponse(ByteBuf out, int correlationId, Response response) {
         int lengthIndex = beginFrame(out, response.code(), correlationId);
         switch (response) {
             case Response.Connected r -> {
@@ -217,6 +263,10 @@ public final class FrameCodec {
                 out.writeLong(r.bodyCacheMisses());
                 WireFormat.writeBoolean(out, r.encrypted());
                 WireFormat.writeBoolean(out, r.authenticationRequired());
+                if (version >= Protocol.V13) {
+                    out.writeInt(r.oldestProtocolVersion());
+                    out.writeInt(r.logFormat());
+                }
             }
             case Response.Pruned r -> {
                 out.writeLong(r.horizonSequence());
@@ -249,6 +299,9 @@ public final class FrameCodec {
                 WireFormat.writeBoolean(out, r.granted());
                 WireFormat.writeString(out, r.voterId());
                 WireFormat.writeString(out, r.reason());
+                if (version >= Protocol.V13) {
+                    out.writeInt(r.logFormat());
+                }
             }
             case Response.LogMismatch r -> {
                 out.writeLong(r.epoch());
@@ -312,7 +365,7 @@ public final class FrameCodec {
     // ----------------------------------------------------------------------------------------
 
     /** Decodes one frame, length prefix already stripped. */
-    public static CommandEnvelope decodeCommand(ByteBuf in) {
+    public CommandEnvelope decodeCommand(ByteBuf in) {
         WireFormat.require(in, Protocol.HEADER_BYTES, "frame header");
         byte type = in.readByte();
         readAndCheckFlags(in);
@@ -321,9 +374,19 @@ public final class FrameCodec {
         Command command = switch (type) {
             case Command.CODE_CONNECT -> {
                 WireFormat.require(in, Integer.BYTES, "connect.protocolVersion");
-                int version = in.readInt();
+                int oldest = in.readInt();
                 String clientId = WireFormat.readString(in, "connect.clientId");
-                yield new Command.Connect(version, clientId, decodeCredentials(in));
+                Credentials credentials = decodeCredentials(in);
+                int newest = oldest;
+                if (in.isReadable()) {
+                    WireFormat.require(in, Integer.BYTES, "connect.newestVersion");
+                    newest = in.readInt();
+                }
+                if (newest < oldest) {
+                    throw new ProtocolException("connect: the newest version offered, " + newest
+                            + ", is older than the oldest, " + oldest);
+                }
+                yield new Command.Connect(new VersionRange(oldest, newest), clientId, credentials);
             }
             case Command.CODE_DEFINE_QUEUE -> {
                 String queue = WireFormat.readString(in, "defineQueue.queue");
@@ -436,10 +499,20 @@ public final class FrameCodec {
                 if (fromSequence < 0 || lastEpoch < 0 || waitMillis < 0) {
                     throw new ProtocolException("fetchRecords: negative sequence, epoch or wait");
                 }
+                int logFormat = readLogFormat(in, "fetchRecords.logFormat");
+                long epoch = 0L;
+                if (version >= Protocol.V13) {
+                    WireFormat.require(in, Long.BYTES, "fetchRecords.epoch");
+                    epoch = in.readLong();
+                    if (epoch < 0) {
+                        throw new ProtocolException("fetchRecords: negative epoch " + epoch);
+                    }
+                }
                 // Clamped rather than refused: a replica asking for more than the cap is not
                 // misbehaving, and the leader deciding how much to send is the leader's business.
                 yield new Command.FetchRecords(replicaId, fromSequence, lastEpoch,
-                        Math.min(Math.max(maxRecords, 1), Protocol.MAX_FETCH_RECORDS), waitMillis);
+                        Math.min(Math.max(maxRecords, 1), Protocol.MAX_FETCH_RECORDS), waitMillis,
+                        logFormat, epoch);
             }
             case Command.CODE_REQUEST_VOTE -> {
                 String candidateId = WireFormat.readString(in, "requestVote.candidateId");
@@ -481,11 +554,14 @@ public final class FrameCodec {
             default -> throw new ProtocolException("unknown command code 0x"
                     + Integer.toHexString(type & 0xFF));
         };
+        if (type != Command.CODE_CONNECT) {
+            requireNothingLeft(in, command);
+        }
         return new CommandEnvelope(correlationId, command);
     }
 
     /** Decodes one frame, length prefix already stripped. */
-    public static ResponseEnvelope decodeResponse(ByteBuf in) {
+    public ResponseEnvelope decodeResponse(ByteBuf in) {
         WireFormat.require(in, Protocol.HEADER_BYTES, "frame header");
         byte type = in.readByte();
         readAndCheckFlags(in);
@@ -590,13 +666,21 @@ public final class FrameCodec {
                 yield new Response.Purged(in.readLong());
             }
             case Response.CODE_BROKER_INFO -> {
-                String version = WireFormat.readString(in, "brokerInfo.version");
+                String release = WireFormat.readString(in, "brokerInfo.version");
                 WireFormat.require(in, Integer.BYTES * 6 + Long.BYTES * 10 + 2, "brokerInfo.counters");
-                yield new Response.BrokerInfo(version, in.readInt(), in.readLong(), in.readInt(),
+                int newest = in.readInt();
+                yield new Response.BrokerInfo(release, newest, in.readLong(), in.readInt(),
                         in.readLong(), in.readLong(), in.readInt(), in.readInt(), in.readInt(),
                         in.readLong(), in.readLong(), in.readLong(), in.readInt(),
                         in.readLong(), in.readLong(), in.readLong(), in.readLong(),
-                        WireFormat.readBoolean(in), WireFormat.readBoolean(in));
+                        WireFormat.readBoolean(in), WireFormat.readBoolean(in),
+                        // A broker that knows of these two and agreed version 12 agreed it with a
+                        // client that does not. So a client which gets here at version 12 is talking
+                        // to a 0.1.x broker, and that speaks one version.
+                        version >= Protocol.V13
+                                ? readAtLeastOne(in, "brokerInfo.oldestProtocolVersion")
+                                : newest,
+                        readLogFormat(in, "brokerInfo.logFormat"));
             }
             case Response.CODE_PRUNED -> {
                 WireFormat.require(in, Long.BYTES * 3 + Integer.BYTES * 2, "pruned.counters");
@@ -665,7 +749,8 @@ public final class FrameCodec {
                 boolean granted = WireFormat.readBoolean(in);
                 yield new Response.Vote(epoch, granted,
                         WireFormat.readString(in, "vote.voterId"),
-                        WireFormat.readString(in, "vote.reason"));
+                        WireFormat.readString(in, "vote.reason"),
+                        readLogFormat(in, "vote.logFormat"));
             }
             case Response.CODE_LOG_MISMATCH -> {
                 WireFormat.require(in, Long.BYTES * 3, "logMismatch");
@@ -683,7 +768,43 @@ public final class FrameCodec {
             default -> throw new ProtocolException("unknown response code 0x"
                     + Integer.toHexString(type & 0xFF));
         };
+        if (type != Response.CODE_CONNECTED && type != Response.CODE_ERROR) {
+            requireNothingLeft(in, response);
+        }
         return new ResponseEnvelope(correlationId, response);
+    }
+
+    /** The newest log format a broker reads, as it states it or, before version 13, as is known. */
+    private int readLogFormat(ByteBuf in, String what) {
+        if (version < Protocol.V13) {
+            return Protocol.LOG_FORMAT_BEFORE_IT_WAS_STATED;
+        }
+        return readAtLeastOne(in, what);
+    }
+
+    private static int readAtLeastOne(ByteBuf in, String what) {
+        WireFormat.require(in, Integer.BYTES, what);
+        int number = in.readInt();
+        if (number < 1) {
+            throw new ProtocolException(what + ": expected at least 1, got " + number);
+        }
+        return number;
+    }
+
+    /**
+     * Refuses a frame that goes on after its last field.
+     *
+     * <p>Two ends that have agreed a version agree on where each frame stops, so more of it means one
+     * of them changed a frame and did not change the version. Read past in silence, that is a field
+     * lost with nothing to show for it. Version 12 never checked, and frames of version 12 are still
+     * read as leniently as its own releases read them. The three frames of the handshake are never
+     * checked, because what follows their last known field is how a later release adds to them.
+     */
+    private void requireNothingLeft(ByteBuf in, Object frame) {
+        if (version >= Protocol.V13 && in.isReadable()) {
+            throw new ProtocolException(in.readableBytes() + " bytes left over after a "
+                    + frame.getClass().getSimpleName() + " in protocol version " + version);
+        }
     }
 
     /**
@@ -734,10 +855,10 @@ public final class FrameCodec {
     private static void readAndCheckFlags(ByteBuf in) {
         byte flags = in.readByte();
         if (flags != 0) {
-            // Reserved in version 1. Refusing unknown flags now keeps the option of giving them
-            // meaning later without an older server misreading a frame that relies on them.
-            throw new ProtocolException("flags must be zero in protocol version "
-                    + Protocol.VERSION + ", got 0x" + Integer.toHexString(flags & 0xFF));
+            // Refusing unknown flags keeps the option of giving them meaning later without an older
+            // server misreading a frame that relies on them.
+            throw new ProtocolException(
+                    "flags must be zero, got 0x" + Integer.toHexString(flags & 0xFF));
         }
     }
 

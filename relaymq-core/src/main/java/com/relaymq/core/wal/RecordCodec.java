@@ -296,6 +296,42 @@ public final class RecordCodec {
                 fanout);
     }
 
+    /** How many bytes {@code properties} come to when a record or a frame carries them. */
+    public static long encodedSize(Map<String, PropertyValue> properties) {
+        long bytes = Integer.BYTES;
+        for (Map.Entry<String, PropertyValue> e : properties.entrySet()) {
+            bytes += encodedSize(e.getKey()) + 1 + switch (e.getValue()) {
+                case PropertyValue.BooleanValue v -> 1;
+                case PropertyValue.ByteValue v -> Byte.BYTES;
+                case PropertyValue.ShortValue v -> Short.BYTES;
+                case PropertyValue.IntValue v -> Integer.BYTES;
+                case PropertyValue.LongValue v -> Long.BYTES;
+                case PropertyValue.FloatValue v -> Float.BYTES;
+                case PropertyValue.DoubleValue v -> Double.BYTES;
+                case PropertyValue.StringValue v -> encodedSize(v.value());
+            };
+        }
+        return bytes;
+    }
+
+    /** How many bytes a string comes to, counted without encoding it. */
+    public static long encodedSize(String value) {
+        long bytes = Integer.BYTES;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            // Half of a pair is two of the four bytes the pair comes to. One without its other half
+            // is written as a single '?', and is counted here as two: over, never under.
+            bytes += c < 0x80 ? 1 : c < 0x800 || Character.isSurrogate(c) ? 2 : 3;
+        }
+        return bytes;
+    }
+
+    /** How many bytes a delivery key comes to, or nothing if there is none. */
+    public static long encodedSize(DeliveryKey key) {
+        return key == null ? 0 : encodedSize(key.sender()) + encodedSize(key.link())
+                + Integer.BYTES + key.tagNoCopy().length;
+    }
+
     /**
      * Writes message properties: a count, then each name, its type code and its value.
      *

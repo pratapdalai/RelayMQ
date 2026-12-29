@@ -32,10 +32,13 @@ class FrameCodecTest {
 
     private static final int CORRELATION = 4711;
 
+    /** The newest version; VersionedFramesTest covers what the older ones do differently. */
+    private static final FrameCodec CODEC = FrameCodec.at(Protocol.VERSION);
+
     /** Encodes a command and hands back the frame with the length prefix stripped, as Netty would. */
     private static ByteBuf encodedCommand(Command command) {
         ByteBuf buffer = Unpooled.buffer();
-        FrameCodec.encodeCommand(buffer, CORRELATION, command);
+        CODEC.encodeCommand(buffer, CORRELATION, command);
         int declaredLength = buffer.readInt();
         assertEquals(declaredLength, buffer.readableBytes(),
                 "the length prefix must match the bytes that follow it");
@@ -44,7 +47,7 @@ class FrameCodecTest {
 
     private static ByteBuf encodedResponse(Response response) {
         ByteBuf buffer = Unpooled.buffer();
-        FrameCodec.encodeResponse(buffer, CORRELATION, response);
+        CODEC.encodeResponse(buffer, CORRELATION, response);
         int declaredLength = buffer.readInt();
         assertEquals(declaredLength, buffer.readableBytes(),
                 "the length prefix must match the bytes that follow it");
@@ -65,13 +68,13 @@ class FrameCodecTest {
     }
 
     private static Command roundTrip(Command command) {
-        FrameCodec.CommandEnvelope envelope = FrameCodec.decodeCommand(encodedCommand(command));
+        FrameCodec.CommandEnvelope envelope = CODEC.decodeCommand(encodedCommand(command));
         assertEquals(CORRELATION, envelope.correlationId(), "correlation id must be echoed exactly");
         return envelope.command();
     }
 
     private static Response roundTrip(Response response) {
-        FrameCodec.ResponseEnvelope envelope = FrameCodec.decodeResponse(encodedResponse(response));
+        FrameCodec.ResponseEnvelope envelope = CODEC.decodeResponse(encodedResponse(response));
         assertEquals(CORRELATION, envelope.correlationId(), "correlation id must be echoed exactly");
         return envelope.response();
     }
@@ -98,8 +101,8 @@ class FrameCodecTest {
         assertEquals(new Command.BrokerInfo(), roundTrip(new Command.BrokerInfo()));
         assertEquals(new Command.PruneLog(), roundTrip(new Command.PruneLog()));
         assertEquals(new Command.ReloadSecurity(), roundTrip(new Command.ReloadSecurity()));
-        assertEquals(new Command.FetchRecords("replica-2", 4096L, 3L, 64, 5000L),
-                roundTrip(new Command.FetchRecords("replica-2", 4096L, 3L, 64, 5000L)));
+        assertEquals(new Command.FetchRecords("replica-2", 4096L, 3L, 64, 5000L, 2, 9L),
+                roundTrip(new Command.FetchRecords("replica-2", 4096L, 3L, 64, 5000L, 2, 9L)));
         assertEquals(new Command.Promote(true), roundTrip(new Command.Promote(true)));
         assertEquals(new Command.ReplicationStatus(), roundTrip(new Command.ReplicationStatus()));
         assertEquals(new Command.RequestVote("broker-b", 7L, 4096L, 6L, false),
@@ -201,7 +204,7 @@ class FrameCodecTest {
     @DisplayName("a fetch asking for absurdly many records is clamped, not obeyed")
     void fetchCountsAreClamped() {
         Command.FetchRecords greedy =
-                new Command.FetchRecords("replica", 0L, 0L, Integer.MAX_VALUE, 0L);
+                new Command.FetchRecords("replica", 0L, 0L, Integer.MAX_VALUE, 0L, 1, 0L);
 
         Command.FetchRecords decoded = (Command.FetchRecords) roundTrip(greedy);
 
@@ -224,7 +227,7 @@ class FrameCodecTest {
         frame.setInt(0, frame.readableBytes() - 4);
         frame.readInt();
 
-        assertThrows(ProtocolException.class, () -> FrameCodec.decodeResponse(frame));
+        assertThrows(ProtocolException.class, () -> CODEC.decodeResponse(frame));
     }
 
     @Test
@@ -234,7 +237,7 @@ class FrameCodecTest {
         // passing by coincidence.
         Response.BrokerInfo original = new Response.BrokerInfo(
                 "0.1.0-SNAPSHOT", 4, 123_456L, 7, 1_001L, 1_002L, 11, 13, 17,
-                1_003L, 1_004L, 1_005L, 19, 1_006L, 1_007L, 1_008L, 1_009L, true, false);
+                1_003L, 1_004L, 1_005L, 19, 1_006L, 1_007L, 1_008L, 1_009L, true, false, 12, 2);
 
         assertEquals(original, roundTrip(original));
     }
@@ -243,10 +246,10 @@ class FrameCodecTest {
     @DisplayName("a truncated broker info frame is refused, not read past its end")
     void refusesTruncatedBrokerInfo() {
         ByteBuf full = encodedResponse(new Response.BrokerInfo(
-                "0.1.0", 4, 1L, 1, 1L, 1L, 1, 1, 1, 1L, 1L, 1L, 1, 1L, 1L, 1L, 1L, false, false));
+                "0.1.0", 4, 1L, 1, 1L, 1L, 1, 1, 1, 1L, 1L, 1L, 1, 1L, 1L, 1L, 1L, false, false, 12, 2));
         ByteBuf cut = full.copy(0, full.readableBytes() - 6);
 
-        assertThrows(ProtocolException.class, () -> FrameCodec.decodeResponse(cut));
+        assertThrows(ProtocolException.class, () -> CODEC.decodeResponse(cut));
     }
 
     @Test
@@ -354,14 +357,14 @@ class FrameCodecTest {
     void refusesAnImpossibleBranchIdentifier() {
         // A global identifier whose declared length is longer than anything that could follow it.
         assertThrows(ProtocolException.class,
-                () -> FrameCodec.decodeCommand(commitPreparedFrame(1, Integer.MAX_VALUE)));
+                () -> CODEC.decodeCommand(commitPreparedFrame(1, Integer.MAX_VALUE)));
     }
 
     @Test
     @DisplayName("a branch identifier with no global id is refused by the codec, not built")
     void refusesAnEmptyGlobalIdentifierOffTheWire() {
         ProtocolException refused = assertThrows(ProtocolException.class,
-                () -> FrameCodec.decodeCommand(commitPreparedFrame(1, 0, 0)));
+                () -> CODEC.decodeCommand(commitPreparedFrame(1, 0, 0)));
         assertTrue(refused.getMessage().contains("global transaction id"), refused.getMessage());
     }
 
@@ -485,7 +488,7 @@ class FrameCodecTest {
         WireFormat.writeString(frame, "ORDERS");
         frame.writeLong(5_000L);
 
-        Command.Get decoded = (Command.Get) FrameCodec.decodeCommand(frame).command();
+        Command.Get decoded = (Command.Get) CODEC.decodeCommand(frame).command();
 
         assertEquals("ORDERS", decoded.queue());
         assertEquals(5_000L, decoded.waitMillis());
@@ -503,7 +506,7 @@ class FrameCodecTest {
         frame.writeByte(0x7E).writeByte(0).writeInt(CORRELATION);
 
         ProtocolException failure = assertThrows(ProtocolException.class,
-                () -> FrameCodec.decodeCommand(frame));
+                () -> CODEC.decodeCommand(frame));
         assertTrue(failure.getMessage().contains("unknown command code"), failure.getMessage());
     }
 
@@ -514,7 +517,7 @@ class FrameCodecTest {
         frame.writeByte(Command.CODE_PING).writeByte(0x01).writeInt(CORRELATION);
 
         ProtocolException failure = assertThrows(ProtocolException.class,
-                () -> FrameCodec.decodeCommand(frame));
+                () -> CODEC.decodeCommand(frame));
         assertTrue(failure.getMessage().contains("flags must be zero"), failure.getMessage());
     }
 
@@ -524,7 +527,7 @@ class FrameCodecTest {
         ByteBuf frame = Unpooled.buffer();
         frame.writeByte(Command.CODE_PING).writeByte(0);
 
-        assertThrows(ProtocolException.class, () -> FrameCodec.decodeCommand(frame));
+        assertThrows(ProtocolException.class, () -> CODEC.decodeCommand(frame));
     }
 
     @Test
@@ -536,7 +539,7 @@ class FrameCodecTest {
         frame.writeBytes("ORDERS".getBytes(StandardCharsets.UTF_8));
 
         ProtocolException failure = assertThrows(ProtocolException.class,
-                () -> FrameCodec.decodeCommand(frame));
+                () -> CODEC.decodeCommand(frame));
         assertTrue(failure.getMessage().contains("declares"), failure.getMessage());
     }
 
@@ -548,7 +551,7 @@ class FrameCodecTest {
         frame.writeInt(-1);
 
         ProtocolException failure = assertThrows(ProtocolException.class,
-                () -> FrameCodec.decodeCommand(frame));
+                () -> CODEC.decodeCommand(frame));
         assertTrue(failure.getMessage().contains("negative length"), failure.getMessage());
     }
 
@@ -564,7 +567,7 @@ class FrameCodecTest {
         frame.writeInt(Integer.MAX_VALUE); // property count
 
         ProtocolException failure = assertThrows(ProtocolException.class,
-                () -> FrameCodec.decodeCommand(frame));
+                () -> CODEC.decodeCommand(frame));
         assertTrue(failure.getMessage().contains("entries"), failure.getMessage());
     }
 
@@ -574,7 +577,7 @@ class FrameCodecTest {
         ByteBuf frame = Unpooled.buffer();
         frame.writeByte(Response.CODE_OK).writeByte(0).writeInt(CORRELATION);
 
-        assertThrows(ProtocolException.class, () -> FrameCodec.decodeCommand(frame));
+        assertThrows(ProtocolException.class, () -> CODEC.decodeCommand(frame));
     }
 
     @Test
@@ -585,7 +588,7 @@ class FrameCodecTest {
         frame.writeInt(9999);
         frame.writeInt(4).writeBytes("oops".getBytes(StandardCharsets.UTF_8));
 
-        Response.Error decoded = (Response.Error) FrameCodec.decodeResponse(frame).response();
+        Response.Error decoded = (Response.Error) CODEC.decodeResponse(frame).response();
 
         assertEquals(ErrorCode.INTERNAL_ERROR, decoded.errorCode());
         assertEquals("oops", decoded.message());
@@ -621,7 +624,7 @@ class FrameCodecTest {
         // into the log and shipped to brokers that then could not connect to anybody.
         ByteBuf frame = encodedCommand(new Command.ChangeMembership(true, "broker-4", "", 0));
         ProtocolException e = assertThrows(ProtocolException.class,
-                () -> FrameCodec.decodeCommand(frame));
+                () -> CODEC.decodeCommand(frame));
         assertTrue(e.getMessage().contains("host and port"), e.getMessage());
     }
 
@@ -646,7 +649,7 @@ class FrameCodecTest {
         int at = frame.readerIndex() + Integer.BYTES + 1 + 1 + Integer.BYTES + "ok".length();
         frame.setInt(at, Integer.MAX_VALUE);
         ProtocolException e = assertThrows(ProtocolException.class,
-                () -> FrameCodec.decodeResponse(frame));
+                () -> CODEC.decodeResponse(frame));
         assertTrue(e.getMessage().contains("implausible count"), e.getMessage());
     }
 
@@ -669,7 +672,7 @@ class FrameCodecTest {
         buffer.writeLong(4_000L);
         // The last two longs never arrive. Read as zeros, the base epoch would be zero -- which
         // reseedFrom refuses -- but a replica should not be relying on that to catch a short frame.
-        assertThrows(ProtocolException.class, () -> FrameCodec.decodeResponse(buffer));
+        assertThrows(ProtocolException.class, () -> CODEC.decodeResponse(buffer));
     }
     @Test
     @DisplayName("a publication survives the wire with its properties and body")
@@ -742,7 +745,7 @@ class FrameCodecTest {
         frame.writeInt(-1);
 
         ProtocolException e = assertThrows(ProtocolException.class,
-                () -> FrameCodec.decodeResponse(frame));
+                () -> CODEC.decodeResponse(frame));
         assertTrue(e.getMessage().contains("negative"), e.getMessage());
     }
 
@@ -782,7 +785,7 @@ class FrameCodecTest {
         frame.writeInt(-1);
 
         ProtocolException e = assertThrows(ProtocolException.class,
-                () -> FrameCodec.decodeResponse(frame));
+                () -> CODEC.decodeResponse(frame));
         assertTrue(e.getMessage().contains("negative"), e.getMessage());
     }
 

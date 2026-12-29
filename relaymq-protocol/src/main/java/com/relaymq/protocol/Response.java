@@ -47,7 +47,10 @@ public sealed interface Response {
 
     byte code();
 
-    /** The session is open and the version agreed. */
+    /**
+     * The session is open, and this is the version agreed: the newest that both ends speak, and the
+     * one that decides the shape of every frame from here on.
+     */
     record Connected(int protocolVersion, String sessionId) implements Response {
         @Override
         public byte code() {
@@ -284,6 +287,11 @@ public sealed interface Response {
      * rate is the number to read, and on a queue being drained from a deep backlog it is expected
      * to be low — that is the design, not a fault. What the numbers answer is whether a *shallow*
      * queue has started paying for reads it should not need to.
+     *
+     * @param protocolVersion       the newest protocol version the broker speaks, which is not
+     *                              necessarily the one this connection is using
+     * @param oldestProtocolVersion the oldest it speaks
+     * @param logFormat             the log format it writes, and the newest it can read
      */
     record BrokerInfo(
             String version,
@@ -304,7 +312,9 @@ public sealed interface Response {
             long bodyCacheHits,
             long bodyCacheMisses,
             boolean encrypted,
-            boolean authenticationRequired) implements Response {
+            boolean authenticationRequired,
+            int oldestProtocolVersion,
+            int logFormat) implements Response {
         @Override
         public byte code() {
             return CODE_BROKER_INFO;
@@ -504,8 +514,11 @@ public sealed interface Response {
      * @param granted whether the vote was given
      * @param voterId who answered
      * @param reason  why not, for the log; never the thing a candidate decides on
+     * @param logFormat the newest log format the voter can read. A candidate that writes a newer one
+     *                  does not count the vote: it would be elected by brokers that cannot follow it
      */
-    record Vote(long epoch, boolean granted, String voterId, String reason) implements Response {
+    record Vote(long epoch, boolean granted, String voterId, String reason, int logFormat)
+            implements Response {
         @Override
         public byte code() {
             return CODE_VOTE;

@@ -29,7 +29,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     # The suite takes about six minutes on a laptop. The limit is for the failure this code base
     # actually has: a broker that cannot close hangs rather than fails, and no test timeout breaks it.
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -64,6 +64,13 @@ jobs:
           for archive in relaymq-dist/target/relaymq-*.tar.gz relaymq-dist/target/relaymq-*.zip; do
             .github/scripts/smoke-test.sh "$archive"
           done
+
+      # Everything above was built from this tree, both ends of it. This has the last published
+      # release at the other end: its client, its broker, and a cluster of it upgraded under load.
+      # On one platform, because what it asks is about bytes and not about files.
+      - name: Work with the published release
+        if: runner.os == 'Linux'
+        run: .github/scripts/interop-test.sh relaymq-dist/target/relaymq-*.tar.gz
 
       - name: Keep the test reports of a failed run
         if: failure() || cancelled()

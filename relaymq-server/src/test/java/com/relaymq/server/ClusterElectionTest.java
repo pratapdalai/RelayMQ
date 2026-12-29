@@ -629,6 +629,62 @@ class ClusterElectionTest {
     }
 
     @Test
+    @DisplayName("a leader hears from a replica's fetch that it has been superseded, and a new one is elected")
+    void aFetchFromALaterEpochUnseatsTheLeader() throws Exception {
+        startAll();
+        awaitLeaderAcceptingWrites();
+        Broker leader = awaitEveryoneCaughtUp();
+        Broker replica = brokers.values().stream().filter(b -> b != leader).findFirst().orElseThrow();
+        long later = leader.manager().epoch() + 3;
+
+        try (TestClient client = connect(leader, "replica", new String(SECRET))) {
+            QueueManager.LogPosition end = leader.manager().logPosition();
+            Response answer = client.send(new Command.FetchRecords(replica.id(), end.nextSequence(),
+                    end.lastEpoch(), 10, 0, leader.manager().logFormat(), later));
+            assertEquals(ErrorCode.NOT_LEADER,
+                    assertInstanceOf(Response.Error.class, answer).errorCode());
+        }
+
+        Broker next = awaitLeaderAcceptingWrites();
+        assertTrue(next.manager().epoch() > later, states());
+    }
+
+    @Test
+    @DisplayName("promoting a member of a cluster that elects takes force, and then one leader is left")
+    void promotingBesideALiveLeader() throws Exception {
+        startAll();
+        awaitLeaderAcceptingWrites();
+        defineThrough();
+        Broker leader = awaitEveryoneCaughtUp();
+        Broker follower = brokers.values().stream().filter(b -> b != leader).findFirst().orElseThrow();
+        awaitFollowersKnowLeader(leader);
+
+        long promoted;
+        try (TestClient client = connect(follower, "operator", "operator-password")) {
+            Response.Error refusal = assertInstanceOf(Response.Error.class,
+                    client.send(new Command.Promote(false)));
+            assertEquals(ErrorCode.INVALID_ARGUMENT, refusal.errorCode());
+            assertTrue(refusal.message().contains("a cluster that elects its leader"),
+                    refusal.message());
+
+            promoted = assertInstanceOf(Response.Promoted.class,
+                    client.send(new Command.Promote(true))).epoch();
+        }
+
+        // Two of them lead now, in different epochs, and neither can see the other. What must not
+        // happen is that it stays so, or that the cluster settles on the epoch that was left behind.
+        long deadline = System.currentTimeMillis() + 30_000;
+        while (System.currentTimeMillis() < deadline && !(currentLeader() != null
+                && currentLeader().manager().epoch() >= promoted)) {
+            assertAtMostOneLeaderPerEpoch();
+            Thread.sleep(25);
+        }
+        putThroughLeader("after");
+        Broker settled = awaitEveryoneCaughtUp();
+        assertTrue(settled.manager().epoch() >= promoted, states());
+    }
+
+    @Test
     @DisplayName("a vote is remembered across a restart, so it cannot be given twice")
     void aVoteSurvivesARestart() throws Exception {
         Broker broker = start("broker-1");

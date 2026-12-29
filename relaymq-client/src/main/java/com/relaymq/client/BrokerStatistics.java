@@ -10,7 +10,8 @@ import java.time.Duration;
  * the broker invented.
  *
  * @param version                what the broker build calls itself
- * @param protocolVersion        the wire protocol it speaks
+ * @param protocolVersion        the newest version of the wire protocol it speaks; what this
+ *                               connection uses is {@link RelayMqClient#protocolVersion()}
  * @param uptime                 how long it has been accepting connections
  * @param queues                 how many queues it holds
  * @param totalDepth             messages waiting, across every queue
@@ -26,6 +27,9 @@ import java.time.Duration;
  *                               come down is the explanation for a prune that will not reclaim
  * @param encrypted              whether the connection is over TLS
  * @param authenticationRequired whether the broker requires credentials
+ * @param oldestProtocolVersion  the oldest version of the wire protocol it still speaks
+ * @param logFormat              the format its log is written in. A replica that cannot read its
+ *                               leader's is not served
  */
 public record BrokerStatistics(
         String version,
@@ -46,7 +50,9 @@ public record BrokerStatistics(
         long bodyCacheHits,
         long bodyCacheMisses,
         boolean encrypted,
-        boolean authenticationRequired) {
+        boolean authenticationRequired,
+        int oldestProtocolVersion,
+        int logFormat) {
 
     /**
      * How much of the log is records recovery no longer needs, as a fraction.

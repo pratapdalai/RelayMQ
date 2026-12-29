@@ -5,6 +5,7 @@ import com.relaymq.api.selector.SelectorException;
 import com.relaymq.api.topic.TopicException;
 import com.relaymq.api.topic.TopicFilter;
 
+import com.relaymq.core.MessageTooLargeException;
 import com.relaymq.core.NotLeaderException;
 import com.relaymq.core.Membership;
 import com.relaymq.core.QueueManager;
@@ -18,6 +19,7 @@ import com.relaymq.protocol.ErrorCode;
 import com.relaymq.protocol.Protocol;
 import com.relaymq.protocol.Credentials;
 import com.relaymq.protocol.Response;
+import com.relaymq.protocol.VersionRange;
 import com.relaymq.server.security.AuthenticationException;
 import com.relaymq.server.security.Audit;
 import com.relaymq.server.security.Permission;
@@ -27,6 +29,7 @@ import com.relaymq.server.replication.ReplicationService;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.OptionalInt;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
@@ -61,9 +64,21 @@ public final class CommandHandler {
     private final BrokerMetrics metrics;
     private final ReplicationService replication;
     private final ConnectionLimit connections;
+    private final VersionRange versions;
 
     public CommandHandler(QueueManager manager, SecurityConfig security, BrokerMetrics metrics,
                           ReplicationService replication, ConnectionLimit connections) {
+        this(manager, security, metrics, replication, connections, VersionRange.SPOKEN);
+    }
+
+    /**
+     * @param versions the protocol versions this broker speaks. The same range the connection's
+     *                 {@link CommandFrameDecoder} is given: both work out the agreed version from it
+     */
+    CommandHandler(QueueManager manager, SecurityConfig security, BrokerMetrics metrics,
+                   ReplicationService replication, ConnectionLimit connections,
+                   VersionRange versions) {
+        this.versions = java.util.Objects.requireNonNull(versions, "versions");
         this.manager = manager;
         this.security = java.util.Objects.requireNonNull(security, "security");
         this.metrics = java.util.Objects.requireNonNull(metrics, "metrics");
@@ -239,6 +254,11 @@ public final class CommandHandler {
         if (failure instanceof SelectorException e) {
             return new Response.Error(ErrorCode.INVALID_SELECTOR, String.valueOf(e.getMessage()));
         }
+        if (failure instanceof MessageTooLargeException e) {
+            // Ahead of the general case, which goes by what the message says, and this one quotes
+            // a queue name that could say anything.
+            return new Response.Error(ErrorCode.INVALID_ARGUMENT, e.getMessage());
+        }
         if (failure instanceof IllegalArgumentException e) {
             // The queue manager uses this for an unknown queue and for an unknown transaction.
             return new Response.Error(classify(e), String.valueOf(e.getMessage()));
@@ -289,19 +309,30 @@ public final class CommandHandler {
     /**
      * Opens a session, if the credentials are good.
      *
-     * <p>Three refusals, in this order: a version this server does not speak, a password on an
-     * unencrypted connection, and credentials that do not check out. The second comes before the
-     * third on purpose — verifying a password that has already crossed the network in the clear
-     * would confirm to anyone listening that the one they just read is the right one.
+     * <p>Four refusals, in this order: no protocol version in common, a password on an unencrypted
+     * connection, credentials that do not check out, and a broker that is full. The second comes
+     * before the third on purpose — verifying a password that has already crossed the network in the
+     * clear would confirm to anyone listening that the one they just read is the right one.
+     *
+     * <p>Each of them ends the connection; {@link BrokerChannelHandler} sees to that. A second
+     * {@code Connect} on a session that is already open is a mistake and not a handshake: it is
+     * answered, and the session goes on as it was.
      */
     private Response connect(Session session, Command.Connect connect) {
-        if (connect.protocolVersion() != Protocol.VERSION) {
-            return new Response.Error(ErrorCode.UNSUPPORTED_VERSION,
-                    "this server speaks protocol version " + Protocol.VERSION
-                            + ", the client asked for " + connect.protocolVersion());
-        }
         if (session.isConnected()) {
             return new Response.Error(ErrorCode.PROTOCOL_ERROR, "this session is already connected");
+        }
+        OptionalInt agreed = versions.agreeWith(connect.versions());
+        if (agreed.isEmpty()) {
+            String refusal = "this broker speaks protocol " + versions + " and the client speaks "
+                    + connect.versions() + "; "
+                    + (connect.versions().oldest() > versions.newest()
+                            ? "upgrade the broker, or use an older client"
+                            : "upgrade the client");
+            // Audited, because a client shut out by an upgrade may keep trying and say nothing
+            // where anybody is looking.
+            Audit.refused(session.sessionId(), session.remoteAddress(), refusal);
+            return new Response.Error(ErrorCode.UNSUPPORTED_VERSION, refusal);
         }
 
         if (connect.credentials() instanceof Credentials.Password
@@ -338,8 +369,8 @@ public final class CommandHandler {
         Audit.authenticated(session.sessionId(), session.remoteAddress(), principal,
                 session.isEncrypted());
         LOG.info(() -> "session " + session.sessionId() + " connected as " + session.clientId()
-                + " (principal " + principal.name() + ")");
-        return new Response.Connected(Protocol.VERSION, session.sessionId());
+                + " (principal " + principal.name() + ", protocol " + agreed.getAsInt() + ")");
+        return new Response.Connected(agreed.getAsInt(), session.sessionId());
     }
 
     /**
@@ -1101,7 +1132,7 @@ public final class CommandHandler {
         QueueManager.BodyCacheStats cache = manager.bodyCacheStats();
         return new Response.BrokerInfo(
                 BrokerVersion.VERSION,
-                Protocol.VERSION,
+                versions.newest(),
                 metrics.uptimeMillis(),
                 stats.size(),
                 depth,
@@ -1118,7 +1149,9 @@ public final class CommandHandler {
                 cache.hits(),
                 cache.misses(),
                 security.isEncrypted(),
-                security.authenticator().requiresCredentials());
+                security.authenticator().requiresCredentials(),
+                versions.oldest(),
+                manager.logFormat());
     }
 
     private Response pruneLog(Session session) throws IOException {
@@ -1181,7 +1214,23 @@ public final class CommandHandler {
      */
     private Response fetchRecords(Session session, Command.FetchRecords c) throws IOException {
         requirePermission(session, Permission.REPLICATE, Protocol.BROKER_TARGET);
+        replication.standDownIfSuperseded(c.replicaId(), c.epoch());
         requireLeadership("serve a replica");
+
+        // Before anything below, because everything below is something a replica acts on: a reseed or
+        // a mismatch has it throw its own records away, a batch has it store ours, and a recorded
+        // position counts it towards a write. A replica that cannot read this log must do none of
+        // them. It would not notice for itself: a record with a field it does not know is read short,
+        // stored and acknowledged.
+        if (c.logFormat() < manager.logFormat()) {
+            String refusal = "this leader writes log format " + manager.logFormat() + " and replica '"
+                    + c.replicaId() + "' reads up to " + c.logFormat() + "; it has been sent nothing "
+                    + "and has discarded nothing. Upgrade it and it will catch up";
+            if (replication.registry().refuse(c.replicaId(), refusal)) {
+                LOG.warning(refusal);
+            }
+            return new Response.Error(ErrorCode.LOG_FORMAT_UNSUPPORTED, refusal);
+        }
 
         long oldest = manager.oldestSequence();
         if (c.fromSequence() < oldest) {
@@ -1219,8 +1268,10 @@ public final class CommandHandler {
 
         replication.recordFetch(c.replicaId(), c.fromSequence());
 
-        List<byte[]> records = manager.readReplicationRecords(
-                c.fromSequence(), c.maxRecords(), Protocol.MAX_BODY_BYTES);
+        // Capped in number too, because each record costs the answer four bytes beyond its own and
+        // the room left for that is not endless.
+        List<byte[]> records = manager.readReplicationRecords(c.fromSequence(),
+                Math.min(c.maxRecords(), Protocol.MAX_FETCH_RECORDS), Protocol.MAX_BODY_BYTES);
         // Answers with what there is, which may be nothing. Holding a caught-up replica's request
         // open until the log grows is the dispatcher's job, for the same reason a waiting Get is: it
         // must not be done by blocking the thread this is running on.

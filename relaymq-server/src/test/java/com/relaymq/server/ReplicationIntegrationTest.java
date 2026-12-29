@@ -3,6 +3,7 @@ package com.relaymq.server;
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.ReplicationRole;
 import com.relaymq.core.queue.QueueConfig;
+import com.relaymq.core.wal.LogSegment;
 import com.relaymq.core.wal.SyncPolicy;
 import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.protocol.Command;
@@ -252,7 +253,8 @@ class ReplicationIntegrationTest {
     void fetchingNeedsReplicatePermission() throws Exception {
         startLeader(0);
         try (TestClient client = connect(leader, "operator", "operator-password")) {
-            Response response = client.send(new Command.FetchRecords("impostor", 0, 0, 10, 0));
+            Response response = client.send(new Command.FetchRecords("impostor", 0, 0, 10, 0,
+                                    LogSegment.FORMAT_VERSION, 0));
             Response.Error error = assertInstanceOf(Response.Error.class, response);
             assertEquals(ErrorCode.NOT_AUTHORIZED, error.errorCode());
             assertTrue(error.message().contains("replicate"), error.message());
@@ -260,7 +262,8 @@ class ReplicationIntegrationTest {
         try (TestClient client = connect(leader, "app", "app-password")) {
             assertEquals(ErrorCode.NOT_AUTHORIZED,
                     assertInstanceOf(Response.Error.class,
-                            client.send(new Command.FetchRecords("impostor", 0, 0, 10, 0))).errorCode());
+                            client.send(new Command.FetchRecords("impostor", 0, 0, 10, 0,
+                                    LogSegment.FORMAT_VERSION, 0))).errorCode());
         }
     }
 
@@ -424,7 +427,8 @@ class ReplicationIntegrationTest {
         awaitCaughtUp();
 
         try (TestClient client = connect(follower, "replica", new String(SECRET))) {
-            Response response = client.send(new Command.FetchRecords("replica-2", 0, 0, 10, 0));
+            Response response = client.send(new Command.FetchRecords("replica-2", 0, 0, 10, 0,
+                                    LogSegment.FORMAT_VERSION, 0));
             assertEquals(ErrorCode.NOT_LEADER,
                     assertInstanceOf(Response.Error.class, response).errorCode());
         }
@@ -445,7 +449,8 @@ class ReplicationIntegrationTest {
         assertTrue(leaderManager.oldestSequence() > 0, "the prune should have moved the oldest record");
 
         try (TestClient client = connect(leader, "replica", new String(SECRET))) {
-            Response response = client.send(new Command.FetchRecords("replica-1", 0, 0, 10, 0));
+            Response response = client.send(new Command.FetchRecords("replica-1", 0, 0, 10, 0,
+                                    LogSegment.FORMAT_VERSION, 0));
 
             // This was an INVALID_ARGUMENT error until reseeding existed, and the message told an
             // operator to copy the leader's data directory by hand. The records are just as gone as
@@ -475,7 +480,7 @@ class ReplicationIntegrationTest {
             long caughtUp = leaderManager.nextSequence();
             int correlation = client.sendWithoutWaiting(
                     new Command.FetchRecords("replica-1", caughtUp, leaderManager.lastEpoch(),
-                            10, 5_000));
+                            10, 5_000, LogSegment.FORMAT_VERSION, 0));
 
             // The fetch is parked: there is nothing at that sequence yet. Give it a moment to park,
             // then write, and the answer should come back long before the five-second wait.

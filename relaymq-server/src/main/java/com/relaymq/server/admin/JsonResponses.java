@@ -122,6 +122,8 @@ final class JsonResponses {
         return Json.object(
                 "version", Json.string(r.version()),
                 "protocolVersion", Json.number(r.protocolVersion()),
+                "oldestProtocolVersion", Json.number(r.oldestProtocolVersion()),
+                "logFormat", Json.number(r.logFormat()),
                 "uptimeMillis", Json.number(r.uptimeMillis()),
                 "queues", Json.number(r.queues()),
                 "totalDepth", Json.number(r.totalDepth()),

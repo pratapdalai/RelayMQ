@@ -14,7 +14,7 @@ JDK 21 and Maven 3.9+. `mvn` and `java` are **not** on `PATH` in a tool shell he
 source the untracked, machine-specific helper first, in the same command:
 
 ```bash
-. ./env.sh && mvn test                 # all 1,456 tests, about 5 minutes; most of it is relaymq-server
+. ./env.sh && mvn test                 # all 1,538 tests, about 6 minutes; most of it is relaymq-server
 . ./env.sh && mvn -pl relaymq-core test    # one module that has no upstream changes to pick up
 
 # One class, or one method, in a module that depends on others. -am builds the upstream modules
@@ -32,7 +32,11 @@ mvn -pl relaymq-server -am test -Dtest='SessionTest#methodName' -Dsurefire.failI
 - There is no linter or formatter. CI is `.github/workflows/ci.yml`: `mvn clean verify` on Linux and
   Windows, then `.github/scripts/smoke-test.sh <archive>`, which unpacks a built distribution and
   runs it through a hard kill and a restart. Run that script locally after touching `relaymq-dist`,
-  the launcher or the CLI; `mvn test` cannot see a broken start script.
+  the launcher or the CLI; `mvn test` cannot see a broken start script. On Linux it then runs
+  `.github/scripts/interop-test.sh <archive>`: this build against the last published release, as
+  client, as broker, and replacing it a broker at a time in a cluster under load. Run that one after
+  touching the wire protocol, the handshake or replication. It takes about four minutes; give it
+  `operations` for the half that takes one.
 
 ### Running things
 
@@ -175,8 +179,12 @@ are worded so they cannot be used to probe for queues, transactions or other con
 
 ### Formats are contracts
 
-- `Protocol.VERSION` is bumped whenever any payload changes shape, not only when a command is
-  added. Its javadoc carries the history; add to it.
+- `Protocol.VERSION` is bumped whenever any payload changes shape, not only when a command is added.
+  Its javadoc carries the history; add to it. Two ends use the highest version both speak
+  (`OLDEST_VERSION` to `VERSION`), agreed in the `Connect`, so a changed payload is written by
+  `FrameCodec` in the shape of the connection's version, and a new field is read with a default
+  where the version has none. `Connect`, `Connected` and `Error` never change shape: they are read
+  before a version is agreed.
 - `RecordCodec` discriminators and `PropertyType` codes are the on-disk format and are never
   renumbered or reused.
 - **A newer build reads every older data directory in place; nothing is migrated.** That holds only
@@ -187,13 +195,15 @@ are worded so they cannot be used to probe for queues, transactions or other con
   directory**, including an appended field an older build could parse — that build would read the
   record short and say nothing. The version is what makes it refuse instead. A segment written by
   an older build is never appended to (`WriteAheadLog.startNewSegmentIfNeeded`), so a header says
-  what its newest record may contain. The first bump must also bump `Protocol.VERSION`
-  (`FormatAndProtocolTest` says why).
+  what its newest record may contain. A leader sends nothing to a replica that reads an older format
+  than it writes (`LogFormatInterlockTest`). The first bump has a condition to meet, in the README
+  under *Upgrading*.
 - `ReleasedFormatTest` fails a change to any record's encoding that does not raise the version. Do
   not "fix" it by regenerating a fixture: the files under `relaymq-core/src/test/resources/released`
-  and `relaymq-client/src/test/resources/golden` were written by published releases and are never
-  rewritten by a later build. A release that changes the format gets fixtures of its own, written
-  by its archive after it is published; `ReleasedRecords` and `ReleasedDirectory` carry the commands.
+  and `relaymq-protocol/src/test/resources/released`, and
+  `relaymq-client/src/test/resources/golden`, were written by published releases and are never
+  rewritten by a later build. A release that changes the format gets fixtures of its own, written by
+  its archive after it is published; `ReleasedRecords` and `ReleasedDirectory` carry the commands.
 - `Command`, `Response`, `LogRecord` and `PropertyValue` are sealed interfaces of records, so adding
   a case surfaces every switch that has to handle it. A new `LogRecord` also goes at the end of
   `ReleasedRecords.all()`.
@@ -215,6 +225,9 @@ are worded so they cannot be used to probe for queues, transactions or other con
   takes it from `TestPorts.next()` (server test-jar). Never bind port 0, read the number and bind
   it again later: the system hands that number to the next AMQP listener or outbound connection,
   and the test fails with "Address already in use" one build in dozens.
+- What no broker built from this tree will do (lead an epoch that is over, answer in another
+  version, say nothing) is played by `ScriptedBroker` (server test-jar). What a broker logs is read
+  with `LogLines`, and a build that writes a later log format is `LaterLogFormat`.
 - Interoperability is tested against Apache Qpid JMS, a client this project did not write.
 - Compatibility across releases is tested against bytes a released broker wrote, for the same
   reason: a round trip through one build's encoder and decoder passes when both are wrong together.

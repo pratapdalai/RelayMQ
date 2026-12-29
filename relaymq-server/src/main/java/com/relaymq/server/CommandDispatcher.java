@@ -176,8 +176,7 @@ final class CommandDispatcher implements AutoCloseable {
      * request.
      */
     private CompletableFuture<Response> fetchAndWait(Session session, Command.FetchRecords fetch) {
-        Command.FetchRecords now = new Command.FetchRecords(
-                fetch.replicaId(), fetch.fromSequence(), fetch.lastEpoch(), fetch.maxRecords(), 0);
+        Command.FetchRecords now = fetch.withoutWaiting();
         Response immediate = commands.handle(session, now);
         if (!(immediate instanceof Response.Records records) || !records.records().isEmpty()) {
             return CompletableFuture.completedFuture(immediate);

@@ -17,6 +17,7 @@ import com.relaymq.api.txn.Xid;
 import com.relaymq.core.wal.CorruptLogException;
 import com.relaymq.core.wal.DeliveryKey;
 import com.relaymq.core.wal.LogRecord;
+import com.relaymq.core.wal.LogSegment;
 import com.relaymq.core.wal.RecordCodec;
 import com.relaymq.core.wal.UnsupportedLogFormatException;
 import com.relaymq.core.wal.WriteAheadLog;
@@ -306,6 +307,25 @@ public final class QueueManager implements AutoCloseable {
      */
     private final Map<DeliveryKey, Unsettled> unsettled = new LinkedHashMap<>();
 
+    /**
+     * The most a message may come to, counting its body, its properties and where it is going.
+     *
+     * <p>Not a setting. It is what fits in one frame of the wire protocol, 16 MiB, less the fixed
+     * fields of whichever record or answer carries it and some room for a move to a dead-letter queue
+     * with a longer name. The protocol is not this module's business, so a test in the server module
+     * holds the two numbers together.
+     */
+    public static final int MAX_MESSAGE_BYTES = 16 * 1024 * 1024 - 4 * 1024;
+
+    /**
+     * The most a message's body may come to by itself.
+     *
+     * <p>Also the wire protocol's number, and held to it by the same test. A native client reads no
+     * longer a body than this, so one that arrived some other way would fail every such consumer it
+     * was offered to.
+     */
+    public static final int MAX_BODY_BYTES = 16 * 1024 * 1024 - 64 * 1024;
+
     /** The default ceiling on claimed deliveries; see {@link #limitUnsettledDeliveries(int)}. */
     public static final int DEFAULT_MAX_UNSETTLED_DELIVERIES = 10_000;
 
@@ -509,8 +529,19 @@ public final class QueueManager implements AutoCloseable {
      */
     public static QueueManager open(Path dataDirectory, WriteAheadLog.Config walConfig, Clock clock,
                                     ReplicationRole role, long bodyCacheBytes) throws IOException {
+        return open(dataDirectory, walConfig, clock, role, bodyCacheBytes,
+                LogSegment.FORMAT_VERSION);
+    }
+
+    /**
+     * Opens as a build writing {@code logFormat} would, so that a test can put two releases in one
+     * cluster. Outside tests it is always {@link LogSegment#FORMAT_VERSION}.
+     */
+    static QueueManager open(Path dataDirectory, WriteAheadLog.Config walConfig, Clock clock,
+                             ReplicationRole role, long bodyCacheBytes, int logFormat)
+            throws IOException {
         Files.createDirectories(dataDirectory);
-        WriteAheadLog log = WriteAheadLog.open(dataDirectory.resolve("wal"), walConfig);
+        WriteAheadLog log = WriteAheadLog.open(dataDirectory.resolve("wal"), walConfig, logFormat);
         QueueManager manager = new QueueManager(dataDirectory, log, clock, bodyCacheBytes);
         manager.role = role;
         try {
@@ -526,6 +557,17 @@ public final class QueueManager implements AutoCloseable {
     /** Opens with the system clock and assured-delivery log settings. */
     public static QueueManager open(Path dataDirectory) throws IOException {
         return open(dataDirectory, WriteAheadLog.Config.durable(), Clock.systemUTC());
+    }
+
+    /**
+     * The log format this broker writes, which is also the newest it can read.
+     *
+     * <p>A replica has to be able to read what its leader writes, and neither can tell from the
+     * records: a field added to one that already existed is simply not seen by an older reader. So
+     * each says its number, and the leader compares them.
+     */
+    public int logFormat() {
+        return log.formatVersion();
     }
 
     // ----------------------------------------------------------------------------------------
@@ -1375,6 +1417,7 @@ public final class QueueManager implements AutoCloseable {
             // broker already holds is owed the id it was given, however full the queue has become
             // since: that message is already counted, and refusing the question would leave the
             // sender unable to tell a stored message from a lost one.
+            refuseIfTooLarge(queueName, body, options, RecordCodec.encodedSize(options.deliveryKey()));
             refuseIfQueueFull(queue, options.txnId());
             if (queue.config().persistent()) {
                 refuseIfShortOfSpace(body.length);
@@ -1554,6 +1597,31 @@ public final class QueueManager implements AutoCloseable {
                     "queue " + queue.name() + " is full: it holds " + holding + " message(s) and "
                             + "this broker allows " + maxQueueDepth + " on a queue. A consumer has "
                             + "to take some before it accepts more");
+        }
+    }
+
+    /**
+     * Refuses a message that could be stored and then sent to nobody.
+     *
+     * <p>A body has its own limit, and the properties beside it can take the whole past what one
+     * frame holds. Such a message is accepted, because it arrived in one; its record and its
+     * delivery are both a little longer than what it arrived in, and are not sent. It would sit at
+     * the head of its queue failing every consumer that reached it, and no replica could fetch past
+     * it, so that nothing after it would be replicated either.
+     *
+     * @param alsoCarried bytes the record has to hold besides the message itself
+     */
+    private static void refuseIfTooLarge(String target, byte[] body, PutOptions options,
+                                         long alsoCarried) {
+        if (body.length > MAX_BODY_BYTES) {
+            throw new MessageTooLargeException("a message to " + target + " has a body of "
+                    + body.length + " bytes, and the limit is " + MAX_BODY_BYTES);
+        }
+        long bytes = body.length + alsoCarried + RecordCodec.encodedSize(target)
+                + RecordCodec.encodedSize(options.properties());
+        if (bytes > MAX_MESSAGE_BYTES) {
+            throw new MessageTooLargeException("a message to " + target + " comes to " + bytes
+                    + " bytes with its properties, and the limit is " + MAX_MESSAGE_BYTES);
         }
     }
 
@@ -2046,6 +2114,17 @@ public final class QueueManager implements AutoCloseable {
                     matched.add(entry.subscription());
                 }
             }
+            // One record holds the publication and the name of every durable subscription it goes
+            // to, so how large it is depends on how many of those are listening. The others are in
+            // no record, and their number is nothing to do with whether this can be sent.
+            long names = 0;
+            for (Subscription subscription : matched) {
+                if (queues.get(subscription.queueName()).config().persistent()) {
+                    names += RecordCodec.encodedSize(subscription.name()) + Long.BYTES;
+                }
+            }
+            refuseIfTooLarge(topic, body, options, names);
+
             // Only the disk is asked about, never a subscription's depth. A publication goes to
             // every subscription or to none, so a depth limit here could only mean one of two bad
             // things: one subscriber that has stopped reading silences the topic for all the
@@ -4477,14 +4556,20 @@ public final class QueueManager implements AutoCloseable {
      * does not remember what it removed — and a replica is serving nobody, so the cost of a full
      * replay is cost nobody is waiting on.
      *
+     * @param epoch the epoch the leader asking for this leads
      * @return how many records were discarded
+     * @throws StaleEpochException if this broker has moved past that epoch, in which case the records
+     *                             may be ones its successor acknowledged
      */
-    public long repairDivergence(long sequence) throws IOException {
+    public long repairDivergence(long epoch, long sequence) throws IOException {
         synchronized (lock) {
             requireOpen();
             if (role.isLeader()) {
                 throw new IllegalStateException(
                         "a leader does not truncate its own log; demote it first");
+            }
+            if (epoch < this.epoch) {
+                throw new StaleEpochException(epoch, this.epoch);
             }
             long removed = log.truncateFrom(sequence);
             if (removed == 0) {

@@ -154,7 +154,21 @@ public enum ErrorCode {
      * handshakes, so a client can tell being turned away from a network fault and does not retry
      * the second as though it were the first.
      */
-    TOO_MANY_CONNECTIONS(21);
+    TOO_MANY_CONNECTIONS(21),
+
+    /**
+     * The replica asking for records cannot read the ones this leader writes.
+     *
+     * <p>In the middle of an upgrade that changes the log format, a newer broker may come to lead one
+     * that is still older. It answers the older one's fetch with this and with nothing else: a record
+     * with a field the replica does not know would be read short, stored and acknowledged.
+     *
+     * <p>Its own code, and deliberately not {@link #UNSUPPORTED_VERSION}. A 0.1.x replica that is told
+     * that stops for good, while one that is told something it does not recognise reads
+     * {@link #INTERNAL_ERROR}, asks again, and goes on standing for election -- and it may be needed:
+     * if the newer leader cannot hold its place, an older broker is who takes it back.
+     */
+    LOG_FORMAT_UNSUPPORTED(22);
 
     private final int wireValue;
 

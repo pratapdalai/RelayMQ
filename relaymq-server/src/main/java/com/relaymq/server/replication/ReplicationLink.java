@@ -5,7 +5,9 @@ import com.relaymq.protocol.Credentials;
 import com.relaymq.protocol.ErrorCode;
 import com.relaymq.protocol.FrameCodec;
 import com.relaymq.protocol.Protocol;
+import com.relaymq.protocol.ProtocolException;
 import com.relaymq.protocol.Response;
+import com.relaymq.protocol.VersionRange;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 
@@ -47,12 +49,14 @@ final class ReplicationLink implements AutoCloseable {
     private final DataInputStream in;
     private final OutputStream out;
     private final String sessionId;
+    private final FrameCodec codec;
 
     private int correlationId;
 
-    private ReplicationLink(ReplicationConfig config, Socket socket, String sessionId)
-            throws IOException {
+    private ReplicationLink(ReplicationConfig config, Socket socket, String sessionId,
+                            FrameCodec codec) throws IOException {
         this.config = config;
+        this.codec = codec;
         this.socket = socket;
         this.in = new DataInputStream(socket.getInputStream());
         this.out = socket.getOutputStream();
@@ -64,16 +68,13 @@ final class ReplicationLink implements AutoCloseable {
      *
      * <p>Authenticates as an ordinary client, so a replica is subject to the same authentication,
      * authorization and audit as anything else that connects. There is no second door.
+     *
+     * @param spoken the protocol versions this broker speaks. The other end picks one, and in a
+     *               cluster that is part way through an upgrade it may not be the newest
+     * @throws HandshakeRefusedException if the other end answered, and would not have this broker
      */
-    static ReplicationLink connect(ReplicationConfig config, int connectTimeoutMillis,
-                                   int readTimeoutMillis) throws IOException {
-        return connect(config, config.leaderHost(), config.leaderPort(), connectTimeoutMillis,
-                readTimeoutMillis);
-    }
-
-    /** Connects to a named broker, which in a cluster is any peer rather than a fixed leader. */
-    static ReplicationLink connect(ReplicationConfig config, String host, int port,
-                                   int connectTimeoutMillis, int readTimeoutMillis)
+    static ReplicationLink connect(ReplicationConfig config, VersionRange spoken, String host,
+                                   int port, int connectTimeoutMillis, int readTimeoutMillis)
             throws IOException {
         Socket socket = config.isLeaderTlsConfigured()
                 ? tlsSocket(config)
@@ -90,21 +91,28 @@ final class ReplicationLink implements AutoCloseable {
             throw e;
         }
 
-        ReplicationLink link = new ReplicationLink(config, socket, "");
         try {
+            // A second link is made of the same socket once the version is known, so that a link
+            // somebody can fetch with never changes the shape of what it sends.
+            ReplicationLink link = new ReplicationLink(config, socket, "",
+                    FrameCodec.at(spoken.oldest()));
             Response response = link.exchange(new Command.Connect(
-                    Protocol.VERSION, "replica:" + config.brokerId(), link.credentials()));
+                    spoken, "replica:" + config.brokerId(), link.credentials()));
             if (response instanceof Response.Error error) {
-                throw new IOException("the leader refused this replica: "
-                        + error.errorCode() + ": " + error.message());
+                throw new HandshakeRefusedException(error.errorCode(), error.message());
             }
             if (!(response instanceof Response.Connected connected)) {
                 throw new IOException("the leader answered a handshake with "
                         + response.getClass().getSimpleName());
             }
-            return new ReplicationLink(config, socket, connected.sessionId());
+            if (!spoken.includes(connected.protocolVersion())) {
+                throw new IOException("the leader answered in protocol version "
+                        + connected.protocolVersion() + ", which this broker did not offer");
+            }
+            return new ReplicationLink(config, socket, connected.sessionId(),
+                    FrameCodec.at(connected.protocolVersion()));
         } catch (IOException | RuntimeException e) {
-            link.close();
+            closeQuietly(socket);
             throw e;
         }
     }
@@ -163,12 +171,15 @@ final class ReplicationLink implements AutoCloseable {
      *
      * <p>{@code lastEpoch} is the epoch this replica holds at {@code fromSequence - 1}. The leader
      * ships nothing until it agrees, which is what stops a replica splicing a superseded leadership's
-     * records onto the end of a log that has moved on.
+     * records onto the end of a log that has moved on. {@code logFormat} is the newest format this
+     * replica can read, which stops the leader sending it records it would misread. {@code epoch} is
+     * the one this replica is in, which tells a leader that has been superseded that it has.
      */
-    Response fetch(long fromSequence, long lastEpoch, int maxRecords, long waitMillis)
-            throws IOException {
+    Response fetch(long fromSequence, long lastEpoch, int maxRecords, long waitMillis, int logFormat,
+                   long epoch) throws IOException {
         return exchange(new Command.FetchRecords(
-                config.brokerId(), fromSequence, lastEpoch, maxRecords, waitMillis));
+                config.brokerId(), fromSequence, lastEpoch, maxRecords, waitMillis, logFormat,
+                epoch));
     }
 
     /** Asks this peer for its vote. */
@@ -182,7 +193,7 @@ final class ReplicationLink implements AutoCloseable {
         int correlation = ++correlationId;
         ByteBuf frame = Unpooled.buffer();
         try {
-            FrameCodec.encodeCommand(frame, correlation, command);
+            codec.encodeCommand(frame, correlation, command);
             byte[] bytes = new byte[frame.readableBytes()];
             frame.readBytes(bytes);
             out.write(bytes);
@@ -199,27 +210,39 @@ final class ReplicationLink implements AutoCloseable {
         in.readFully(payload);
         ByteBuf answer = Unpooled.wrappedBuffer(payload);
         try {
-            FrameCodec.ResponseEnvelope envelope = FrameCodec.decodeResponse(answer);
+            FrameCodec.ResponseEnvelope envelope = codec.decodeResponse(answer);
             if (envelope.correlationId() != correlation) {
                 throw new IOException("the leader answered correlation " + envelope.correlationId()
                         + " to request " + correlation + "; this link is out of step");
             }
             return envelope.response();
+        } catch (ProtocolException e) {
+            // To whoever is waiting for the answer this is a link that has failed, like any other.
+            throw new IOException("the answer could not be read: " + e.getMessage(), e);
         } finally {
             answer.release();
         }
     }
 
-    /** Whether an error means this replica is not allowed to replicate, rather than merely unlucky. */
+    /**
+     * Whether an error means this replica is not allowed to replicate, rather than merely unlucky.
+     *
+     * <p>Not a difference between releases. That is put right by upgrading either end, and while it
+     * lasts a broker that had stopped taking part would be one fewer to elect a leader from.
+     */
     static boolean isPermanent(ErrorCode code) {
         return code == ErrorCode.AUTHENTICATION_FAILED
                 || code == ErrorCode.NOT_AUTHORIZED
-                || code == ErrorCode.TLS_REQUIRED
-                || code == ErrorCode.UNSUPPORTED_VERSION;
+                || code == ErrorCode.TLS_REQUIRED;
     }
 
     String sessionId() {
         return sessionId;
+    }
+
+    /** The protocol version agreed with the broker at the other end. */
+    int protocolVersion() {
+        return codec.version();
     }
 
     @Override

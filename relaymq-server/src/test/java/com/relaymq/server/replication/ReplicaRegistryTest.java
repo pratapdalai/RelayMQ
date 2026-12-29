@@ -6,7 +6,9 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -63,6 +65,25 @@ class ReplicaRegistryTest {
 
         registry.recordFetch("broker-3", 10);
         assertTrue(registry.isReplicated(10), "three of four is");
+    }
+
+    @Test
+    @DisplayName("a replica that is turned away is forgotten, and why is remembered until it is served")
+    void aRefusedReplicaIsNotInContact() {
+        ReplicaRegistry registry = registryOfThree();
+        registry.recordFetch("broker-2", 10);
+        assertTrue(registry.acceptingWrites());
+
+        assertTrue(registry.refuse("broker-2", "reads an older format"), "news the first time");
+        assertFalse(registry.refuse("broker-2", "reads an older format"), "and not the second");
+        assertEquals(0, registry.inContact());
+        assertEquals(-1, registry.positionOf("broker-2"));
+        assertFalse(registry.acceptingWrites());
+        assertEquals("reads an older format", registry.refusalOf("broker-2"));
+
+        registry.recordFetch("broker-2", 10);
+        assertNull(registry.refusalOf("broker-2"));
+        assertEquals(1, registry.inContact());
     }
 
     @Test

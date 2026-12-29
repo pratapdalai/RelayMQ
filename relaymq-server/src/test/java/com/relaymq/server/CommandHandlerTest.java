@@ -10,6 +10,7 @@ import com.relaymq.protocol.ErrorCode;
 import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.protocol.Protocol;
 import com.relaymq.protocol.Response;
+import com.relaymq.protocol.VersionRange;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -23,6 +24,7 @@ import java.time.Duration;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -97,7 +99,8 @@ class CommandHandlerTest {
         Response response = handler.handle(session, Command.Connect.anonymous(Protocol.VERSION + 1, "future"));
 
         assertEquals(ErrorCode.UNSUPPORTED_VERSION, errorCodeOf(response));
-        assertTrue(((Response.Error) response).message().contains(String.valueOf(Protocol.VERSION)));
+        assertTrue(((Response.Error) response).message().contains(VersionRange.SPOKEN.toString()));
+        assertFalse(session.isConnected());
     }
 
     @Test

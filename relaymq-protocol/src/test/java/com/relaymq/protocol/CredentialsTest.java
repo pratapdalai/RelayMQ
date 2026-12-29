@@ -27,12 +27,14 @@ class CredentialsTest {
 
     private static final String PASSWORD = "correct horse battery staple";
 
+    private static final FrameCodec CODEC = FrameCodec.at(Protocol.VERSION);
+
     private static Command roundTrip(Command command) {
         ByteBuf buffer = Unpooled.buffer();
         try {
-            FrameCodec.encodeCommand(buffer, 1, command);
+            CODEC.encodeCommand(buffer, 1, command);
             buffer.readInt(); // the length prefix, which the frame decoder would have consumed
-            return FrameCodec.decodeCommand(buffer).command();
+            return CODEC.decodeCommand(buffer).command();
         } finally {
             buffer.release();
         }
@@ -143,14 +145,14 @@ class CredentialsTest {
     void unknownMechanismRefused() {
         ByteBuf buffer = Unpooled.buffer();
         try {
-            FrameCodec.encodeCommand(buffer, 1,
+            CODEC.encodeCommand(buffer, 1,
                     Command.Connect.anonymous(Protocol.VERSION, "client"));
             buffer.readInt();
             // Overwrite the mechanism byte, which is the last one an anonymous connect writes.
             buffer.setByte(buffer.writerIndex() - 1, (byte) 99);
 
             ProtocolException failure = assertThrows(ProtocolException.class,
-                    () -> FrameCodec.decodeCommand(buffer));
+                    () -> CODEC.decodeCommand(buffer));
             assertTrue(failure.getMessage().contains("mechanism"), failure.getMessage());
         } finally {
             buffer.release();
@@ -171,7 +173,7 @@ class CredentialsTest {
             WireFormat.writeString(buffer, "alice");
             buffer.writeInt(Integer.MAX_VALUE); // a length the frame plainly does not contain
 
-            assertThrows(ProtocolException.class, () -> FrameCodec.decodeCommand(buffer));
+            assertThrows(ProtocolException.class, () -> CODEC.decodeCommand(buffer));
         } finally {
             buffer.release();
         }

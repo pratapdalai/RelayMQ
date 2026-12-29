@@ -2,9 +2,10 @@
 #
 # The tag is the decision and this is only its consequence, so everything that can be checked is
 # checked before anything is published: that the tag names the version the poms build, that it is
-# not a snapshot, that every test passes, that the archives start and survive a kill, and that
-# somebody wrote down what the release contains. A release that fails any of those does not exist,
-# which is easier to live with than one that has to be withdrawn.
+# not a snapshot, that every test passes, that the archives start and survive a kill, that they work
+# with the release before them, and that somebody wrote down what the release contains. A release
+# that fails any of those does not exist, which is easier to live with than one that has to be
+# withdrawn.
 #
 # How to cut one is in the README, under "Releasing".
 name: Release
@@ -21,7 +22,7 @@ jobs:
   release:
     name: Build, verify and publish
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
 
@@ -69,6 +70,12 @@ jobs:
           for archive in "relaymq-dist/target/relaymq-$VERSION.tar.gz" "relaymq-dist/target/relaymq-$VERSION.zip"; do
             .github/scripts/smoke-test.sh "$archive" "$VERSION"
           done
+
+      # Whoever takes this release has the one before it running.
+      - name: Work with the published release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: .github/scripts/interop-test.sh "relaymq-dist/target/relaymq-$VERSION.tar.gz"
 
       - name: Write the checksums
         working-directory: relaymq-dist/target

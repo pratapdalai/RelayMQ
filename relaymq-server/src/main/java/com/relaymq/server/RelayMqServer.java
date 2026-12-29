@@ -1,7 +1,6 @@
 package com.relaymq.server;
 
 import com.relaymq.core.QueueManager;
-import com.relaymq.protocol.Protocol;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelInitializer;
@@ -17,6 +16,7 @@ import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import io.netty.util.concurrent.EventExecutorGroup;
 
+import com.relaymq.protocol.VersionRange;
 import com.relaymq.server.amqp.AmqpChannelHandler;
 import com.relaymq.server.amqp.AmqpLinkRegistry;
 import com.relaymq.server.amqp.AmqpConnection;
@@ -135,10 +135,14 @@ public final class RelayMqServer implements AutoCloseable {
     private boolean closed;
     private long lastPruneMillis = System.currentTimeMillis();
 
-    private RelayMqServer(QueueManager manager, ServerConfig config) {
+    /** The protocol versions this broker speaks, to clients and to other brokers alike. */
+    private final VersionRange versions;
+
+    private RelayMqServer(QueueManager manager, ServerConfig config, VersionRange versions) {
         this.manager = manager;
         this.config = config;
-        this.replication = new ReplicationService(config.replication(), manager);
+        this.versions = versions;
+        this.replication = new ReplicationService(config.replication(), manager, versions);
         // One instance, shared by the BrokerInfo command and the metrics exporter. Two would be two
         // answers to "how long has this been up", and the first time they differed somebody would be
         // comparing a dashboard against a CLI and believing neither.
@@ -157,7 +161,7 @@ public final class RelayMqServer implements AutoCloseable {
         // port a socket came in on.
         this.connections = new ConnectionLimit(config.maxConnections());
         this.commands = new CommandHandler(manager, config.security(), brokerMetrics, replication,
-                connections);
+                connections, versions);
         this.acceptors = new MultiThreadIoEventLoopGroup(
                 config.acceptorThreads(), NioIoHandler.newFactory());
         this.ioThreads = new MultiThreadIoEventLoopGroup(
@@ -202,7 +206,19 @@ public final class RelayMqServer implements AutoCloseable {
      */
     public static RelayMqServer start(QueueManager manager, ServerConfig config)
             throws InterruptedException, IOException {
-        RelayMqServer server = new RelayMqServer(manager, config);
+        return start(manager, config, VersionRange.SPOKEN);
+    }
+
+    /**
+     * Starts a broker that speaks fewer protocol versions than this build does.
+     *
+     * <p>For tests, which need a broker that behaves as an older or a newer release would. Not a
+     * setting: one that holds a broker to an old version would be set during an upgrade and still be
+     * there years later.
+     */
+    static RelayMqServer start(QueueManager manager, ServerConfig config, VersionRange versions)
+            throws InterruptedException, IOException {
+        RelayMqServer server = new RelayMqServer(manager, config, versions);
         try {
             // Before the socket is bound. A leader establishes its epoch before the first client can
             // connect, so no client is ever served under an epoch that is not yet in its log.
@@ -263,9 +279,11 @@ public final class RelayMqServer implements AutoCloseable {
                             channel.pipeline().addLast("tls",
                                     tls.newHandler(channel.alloc()));
                         }
+                        CommandFrameDecoder decoder =
+                                new CommandFrameDecoder(config.maxFrameBytes(), versions);
                         channel.pipeline()
-                                .addLast("frameDecoder", new CommandFrameDecoder(config.maxFrameBytes()))
-                                .addLast("frameEncoder", new ResponseFrameEncoder())
+                                .addLast("frameDecoder", decoder)
+                                .addLast("frameEncoder", new ResponseFrameEncoder(decoder))
                                 // On the broker pool, not the I/O pool: this one blocks on disk.
                                 .addLast(brokerThreads, "broker",
                                         new BrokerChannelHandler(dispatcher, tls != null,
@@ -286,7 +304,7 @@ public final class RelayMqServer implements AutoCloseable {
         housekeeping.scheduleWithFixedDelay(this::runHousekeeping,
                 periodMillis, periodMillis, TimeUnit.MILLISECONDS);
 
-        LOG.info(() -> "RelayMQ protocol v" + Protocol.VERSION + " listening on "
+        LOG.info(() -> "RelayMQ, speaking protocol " + versions + ", listening on "
                 + config.bindAddress() + ":" + port());
     }
 

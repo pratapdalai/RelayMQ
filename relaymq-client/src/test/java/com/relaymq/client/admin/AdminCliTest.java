@@ -282,7 +282,8 @@ class AdminCliTest {
         assertEquals(0, cli("info"));
 
         String report = output();
-        assertTrue(report.contains("protocol"), report);
+        assertTrue(report.contains("v12 to v13, this connection v13"), report);
+        assertTrue(report.lines().anyMatch(line -> line.matches("\\W*log format\\W+1\\W*")), report);
         assertTrue(report.contains("messages waiting"), report);
         assertTrue(report.contains("log size"), report);
         assertTrue(report.contains("body cache"),
@@ -291,6 +292,18 @@ class AdminCliTest {
         assertTrue(report.contains("hit rate"), report);
         assertTrue(errors().contains("not encrypted"),
                 "an unencrypted admin session is worth saying out loud: " + errors());
+    }
+
+    @Test
+    @DisplayName("info --json gives each version a name of its own")
+    void infoAsJsonNamesTheVersions() {
+        assertEquals(0, cli("--json", "info"));
+
+        String json = output();
+        assertTrue(json.contains("\"protocolVersion\":13"), json);
+        assertTrue(json.contains("\"oldestProtocolVersion\":12"), json);
+        assertTrue(json.contains("\"connectionProtocolVersion\":13"), json);
+        assertTrue(json.contains("\"logFormat\":1"), json);
     }
 
     @Test

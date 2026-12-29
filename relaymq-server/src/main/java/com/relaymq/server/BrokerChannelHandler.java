@@ -1,15 +1,19 @@
 package com.relaymq.server;
 
+import com.relaymq.protocol.Command;
 import com.relaymq.protocol.ErrorCode;
 import com.relaymq.protocol.FrameCodec;
 import com.relaymq.protocol.ProtocolException;
 import com.relaymq.protocol.Response;
-import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
+import io.netty.channel.socket.DuplexChannel;
 import io.netty.handler.codec.DecoderException;
 import io.netty.handler.codec.TooLongFrameException;
+import io.netty.handler.ssl.SslHandler;
+import io.netty.util.concurrent.ScheduledFuture;
 
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -36,8 +40,25 @@ public final class BrokerChannelHandler extends SimpleChannelInboundHandler<Fram
      */
     private static final int UNKNOWN_CORRELATION_ID = 0;
 
+    /** How long a client that has been refused gets to hang up before the broker does. */
+    static final long LINGER_MILLIS = 5_000;
+
     private final CommandDispatcher dispatcher;
     private final Session session;
+
+    /**
+     * This broker has said the last thing it has to say on this connection, and is hanging up.
+     *
+     * <p>Hanging up does not reach what the client had already sent. Those frames have been read and
+     * are queued for this thread, ahead of the close, and each one acted on is a request carried out
+     * for a client that has been turned away. Two hundred handshakes in one write used to be two
+     * hundred passwords tried, the right one among them accepted, on a connection that was closed
+     * after the first.
+     *
+     * <p>Touched only on this connection's own thread. A {@code Connect} is answered on that thread
+     * before {@link #channelRead0} returns, so this is set before the next frame is looked at.
+     */
+    private boolean hangingUp;
 
     public BrokerChannelHandler(CommandDispatcher dispatcher, boolean encrypted,
                                 String remoteAddress) {
@@ -49,6 +70,10 @@ public final class BrokerChannelHandler extends SimpleChannelInboundHandler<Fram
 
     @Override
     protected void channelRead0(ChannelHandlerContext ctx, FrameCodec.CommandEnvelope envelope) {
+        if (hangingUp) {
+            return;
+        }
+        boolean handshake = envelope.command() instanceof Command.Connect;
         // Most commands are answered before this returns. A waiting Get is not, so the answer is
         // written from whichever thread completes it; Netty moves that onto the event loop itself.
         dispatcher.dispatch(session, envelope.command())
@@ -56,28 +81,60 @@ public final class BrokerChannelHandler extends SimpleChannelInboundHandler<Fram
                     Response toSend = failure == null
                             ? response
                             : new Response.Error(ErrorCode.INTERNAL_ERROR, String.valueOf(failure));
-                    if (ctx.channel().isActive()) {
-                        ctx.writeAndFlush(
-                                new FrameCodec.ResponseEnvelope(envelope.correlationId(), toSend))
-                                .addListener(written -> closeIfRefused(ctx, toSend));
+                    // A refused handshake is the end of the connection, whatever it was refused
+                    // for. The client is told why first -- a dropped connection is
+                    // indistinguishable from a network fault, and a client that cannot tell the
+                    // two apart will retry forever. Then the connection goes, which is what makes
+                    // guessing passwords expensive: each attempt costs a TCP connection and, where
+                    // TLS is configured, a handshake. A second Connect on a session that is open is
+                    // refused too, and changes nothing.
+                    boolean refused = handshake && toSend instanceof Response.Error
+                            && !session.isConnected();
+                    FrameCodec.ResponseEnvelope answer =
+                            new FrameCodec.ResponseEnvelope(envelope.correlationId(), toSend);
+                    if (refused) {
+                        answerAndHangUp(ctx, answer);
+                    } else if (ctx.channel().isActive()) {
+                        ctx.writeAndFlush(answer);
                     }
                 });
     }
 
     /**
-     * Drops the connection after a refused handshake, once the refusal has been written.
+     * Ends a connection whose client has been refused, without taking the refusal back.
      *
-     * <p>The client is told why first — a dropped connection is indistinguishable from a network
-     * fault, and a client that cannot tell the two apart will retry forever. Then the connection
-     * goes, which is what makes guessing passwords expensive: each attempt costs a TCP connection
-     * and, where TLS is configured, a handshake.
+     * <p>Closing a socket that still has unread bytes in it, or that receives some afterwards, is a
+     * reset, and a reset can throw away what the client had not yet read: here, the reason. A client
+     * that sends more than its {@code Connect} before hearing back -- which one that speaks a single
+     * version is free to do -- would be told of a network fault, and try again for ever. So only this
+     * end's half is closed. The client reads its answer and then the end of the stream, whatever it
+     * goes on sending is read and thrown away, and the rest closes when it hangs up, or shortly.
+     *
+     * <p>Shortly is counted from here and not from when the answer has gone, because the answer to a
+     * client that reads nothing may never go.
      */
-    private static void closeIfRefused(ChannelHandlerContext ctx, Response response) {
-        if (response instanceof Response.Error error
-                && (error.errorCode() == ErrorCode.AUTHENTICATION_FAILED
-                        || error.errorCode() == ErrorCode.TLS_REQUIRED
-                        || error.errorCode() == ErrorCode.TOO_MANY_CONNECTIONS)) {
+    private void answerAndHangUp(ChannelHandlerContext ctx, FrameCodec.ResponseEnvelope last) {
+        hangingUp = true;
+        if (!ctx.channel().isActive()) {
             ctx.close();
+            return;
+        }
+        ScheduledFuture<?> giveUp = ctx.executor().schedule(
+                () -> { ctx.close(); }, LINGER_MILLIS, TimeUnit.MILLISECONDS);
+        ctx.channel().closeFuture().addListener(closed -> giveUp.cancel(false));
+        ctx.writeAndFlush(last).addListener(sent -> closeOurHalf(ctx));
+    }
+
+    private static void closeOurHalf(ChannelHandlerContext ctx) {
+        if (!(ctx.channel() instanceof DuplexChannel channel)) {
+            ctx.close();
+            return;
+        }
+        SslHandler tls = channel.pipeline().get(SslHandler.class);
+        if (tls == null) {
+            channel.shutdownOutput();
+        } else {
+            tls.closeOutbound().addListener(told -> channel.shutdownOutput());
         }
     }
 
@@ -92,6 +149,9 @@ public final class BrokerChannelHandler extends SimpleChannelInboundHandler<Fram
         // A client that sent something unparseable is told so and then disconnected. It cannot be
         // kept on the connection: framing is lost, so nothing after this point can be trusted to be
         // a frame boundary.
+        if (hangingUp) {
+            return;
+        }
         Throwable root = unwrap(cause);
 
         ErrorCode code;
@@ -108,13 +168,8 @@ public final class BrokerChannelHandler extends SimpleChannelInboundHandler<Fram
             LOG.log(Level.WARNING, "unexpected failure on session " + session.sessionId(), cause);
         }
 
-        if (ctx.channel().isActive()) {
-            ctx.writeAndFlush(new FrameCodec.ResponseEnvelope(UNKNOWN_CORRELATION_ID,
-                            new Response.Error(code, message)))
-                    .addListener(ChannelFutureListener.CLOSE);
-        } else {
-            ctx.close();
-        }
+        answerAndHangUp(ctx, new FrameCodec.ResponseEnvelope(UNKNOWN_CORRELATION_ID,
+                new Response.Error(code, message)));
     }
 
     /**

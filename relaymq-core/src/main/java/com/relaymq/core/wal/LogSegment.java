@@ -67,10 +67,10 @@ public final class LogSegment implements AutoCloseable {
      * {@code relaymq-client/src/test/resources/golden} and every record type in
      * {@code ReleasedFormatTest} -- are read by every build, which is what holds this to its word.
      *
-     * <p>Version 1 is what 0.1.0 and 0.1.1 write. Those two releases predate the replica's check on
-     * what its leader sends, so the release that first raises this has to raise
-     * {@code Protocol.VERSION} with it; {@code FormatAndProtocolTest} in the server module holds
-     * that, and says why.
+     * <p>Version 1 is what 0.1.0 and 0.1.1 write. A replica says which format it can read each time
+     * it asks for records, those two releases are taken to read format 1, and a leader that writes a
+     * later one sends an older replica nothing. So raising this does not oblige anybody to raise
+     * {@code Protocol.VERSION}; {@code LogFormatInterlockTest} in the server module holds the rule.
      */
     public static final int FORMAT_VERSION = 1;
 
@@ -358,12 +358,14 @@ public final class LogSegment implements AutoCloseable {
      *
      * @param fromSequence the first sequence wanted; earlier records in the segment are skipped
      * @param maxRecords   stop after this many
-     * @param maxBytes     stop once the collected payloads reach this size, but always return at
-     *                     least one record so a large record cannot stall replication forever
+     * @param maxBytes     stop before the record that would take the collected payloads past this
+     * @param atLeastOne   return the first record whatever its size, so that a large one cannot
+     *                     stall replication for ever
      * @return the encoded records, in order, starting at {@code fromSequence}
      */
     public static List<byte[]> readEncodedFrom(Path path, long baseSequence, long fromSequence,
-                                               int maxRecords, int maxBytes) throws IOException {
+                                               int maxRecords, int maxBytes, boolean atLeastOne)
+            throws IOException {
         List<byte[]> records = new ArrayList<>();
         if (maxRecords <= 0) {
             return records;
@@ -372,7 +374,7 @@ public final class LogSegment implements AutoCloseable {
             long fileSize = channel.size();
             long position = HEADER_BYTES;
             long sequence = baseSequence;
-            int bytes = 0;
+            long bytes = 0;
             ByteBuffer prefix = ByteBuffer.allocate(FRAME_PREFIX_BYTES);
 
             while (position < fileSize) {
@@ -390,6 +392,12 @@ public final class LogSegment implements AutoCloseable {
                 }
 
                 if (sequence >= fromSequence) {
+                    // Before it is read, not after it is added. The caller's limit is what fits in
+                    // one answer, and an answer one record too long is not sent late or in part: it
+                    // is not sent, and asking again gets the same one.
+                    if (bytes + payloadLength > maxBytes && !(atLeastOne && records.isEmpty())) {
+                        break;
+                    }
                     ByteBuffer payload = ByteBuffer.allocate(payloadLength);
                     readFully(channel, payload, position + FRAME_PREFIX_BYTES);
                     byte[] encoded = payload.array();
@@ -400,7 +408,7 @@ public final class LogSegment implements AutoCloseable {
                     }
                     records.add(encoded);
                     bytes += payloadLength;
-                    if (records.size() >= maxRecords || bytes >= maxBytes) {
+                    if (records.size() >= maxRecords) {
                         break;
                     }
                 }

@@ -54,28 +54,39 @@ public sealed interface Command {
     byte code();
 
     /**
-     * Opens the session and agrees a protocol version. Must be the first command on a connection;
-     * anything else before it is refused with {@link ErrorCode#NOT_CONNECTED}.
-     */
-    /**
-     * Opens a session and says who is asking.
+     * Opens a session: says which protocol versions the client speaks, and who is asking. Must be
+     * the first command on a connection; anything else before it is refused with
+     * {@link ErrorCode#NOT_CONNECTED}.
      *
      * <p>The credentials travel in the first command rather than in a separate handshake, so there
      * is no window in which a connection exists but has no identity attached to it.
      *
      * <p>The generated {@code toString} is safe to log: it delegates to
      * {@link Credentials.Password#toString()}, which redacts the password.
+     *
+     * @param versions the versions the client speaks. The broker picks one of them.
      */
-    record Connect(int protocolVersion, String clientId, Credentials credentials)
+    record Connect(VersionRange versions, String clientId, Credentials credentials)
             implements Command {
 
         public Connect {
-            java.util.Objects.requireNonNull(credentials, "credentials");
+            Objects.requireNonNull(versions, "versions");
+            Objects.requireNonNull(credentials, "credentials");
+        }
+
+        /** Connects as a client that speaks one version and no other. */
+        public Connect(int protocolVersion, String clientId, Credentials credentials) {
+            this(VersionRange.only(protocolVersion), clientId, credentials);
         }
 
         /** Connects with no credentials, for a broker configured to allow that. */
         public static Connect anonymous(int protocolVersion, String clientId) {
             return new Connect(protocolVersion, clientId, Credentials.anonymous());
+        }
+
+        /** Connects with no credentials, offering a choice of versions. */
+        public static Connect anonymous(VersionRange versions, String clientId) {
+            return new Connect(versions, clientId, Credentials.anonymous());
         }
 
         @Override
@@ -533,9 +544,21 @@ public sealed interface Command {
      *                     is empty or it cannot say
      * @param maxRecords   the most records to return, capped at {@link Protocol#MAX_FETCH_RECORDS}
      * @param waitMillis   how long the leader may hold the request open when there is nothing new
+     * @param logFormat    the newest log format the replica can read. The leader sends nothing to one
+     *                     that could not read what it writes: a record with a field the replica does
+     *                     not know would be read short, stored, and acknowledged as if it were whole
+     * @param epoch        the epoch the replica is in, which may be later than that of any record it
+     *                     holds, or 0 from one that does not say. It will take nothing from a leader
+     *                     of an earlier one, so a leader told of a later one has been superseded
      */
     record FetchRecords(String replicaId, long fromSequence, long lastEpoch, int maxRecords,
-                        long waitMillis) implements Command {
+                        long waitMillis, int logFormat, long epoch) implements Command {
+
+        /** The same request, to be answered at once. */
+        public FetchRecords withoutWaiting() {
+            return new FetchRecords(replicaId, fromSequence, lastEpoch, maxRecords, 0L, logFormat,
+                    epoch);
+        }
 
         public FetchRecords {
             if (fromSequence < 0) {
@@ -545,6 +568,9 @@ public sealed interface Command {
             if (lastEpoch < 0) {
                 throw new IllegalArgumentException(
                         "lastEpoch must not be negative, got " + lastEpoch);
+            }
+            if (epoch < 0) {
+                throw new IllegalArgumentException("epoch must not be negative, got " + epoch);
             }
             if (waitMillis < 0) {
                 throw new IllegalArgumentException(

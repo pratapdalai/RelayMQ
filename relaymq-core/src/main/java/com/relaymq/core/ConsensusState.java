@@ -208,14 +208,22 @@ public final class ConsensusState {
      *
      * <p>Called before the answer goes out, never after. A vote that is sent and then lost in a crash
      * is a vote this broker will give again to somebody else.
+     *
+     * @throws IllegalStateException if somebody else already has this broker's vote in that epoch. Two
+     *                               brokers may each believe they hold it otherwise, and lead at once
      */
     public synchronized void recordVote(long epoch, String votedFor) throws IOException {
         if (epoch < this.epoch) {
             throw new IllegalArgumentException("cannot record a vote in epoch " + epoch
                     + " having already reached epoch " + this.epoch);
         }
+        String candidate = votedFor == null ? NOBODY : votedFor;
+        if (epoch == this.epoch && !this.votedFor.isEmpty() && !this.votedFor.equals(candidate)) {
+            throw new IllegalStateException("the vote in epoch " + epoch + " was given to '"
+                    + this.votedFor + "' and cannot be given to '" + candidate + "' as well");
+        }
         this.epoch = epoch;
-        this.votedFor = votedFor == null ? NOBODY : votedFor;
+        this.votedFor = candidate;
         write();
     }
 

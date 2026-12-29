@@ -411,7 +411,10 @@ class AdminEndpointTest {
                 .withTransport(AdminConfig.Transport.PLAINTEXT).readOnly(), null);
 
         assertEquals(200, get("/api/v1/queues", "admin:admin-password").statusCode());
-        assertEquals(200, get("/api/v1/broker", "admin:admin-password").statusCode());
+        HttpResponse<String> broker = get("/api/v1/broker", "admin:admin-password");
+        assertEquals(200, broker.statusCode());
+        assertTrue(broker.body().contains("\"protocolVersion\":13,\"oldestProtocolVersion\":12,"
+                + "\"logFormat\":1"), broker.body());
     }
 
     @Test

@@ -10,8 +10,9 @@ between minor versions, and when either does the entry here says so. They cost d
 - **The log format.** A release reads the data directory any earlier release left, back to 0.1.0,
   as it stands. Upgrading across a format change is replacing the release and starting it. Going
   back across one means restoring a copy of the directory taken beforehand.
-- **The wire protocol.** A client and a broker, and two brokers in a cluster, must be the same
-  version. A release that changes it is taken by all of them together.
+- **The wire protocol.** Each release speaks a range of versions, and the two ends of a connection
+  use the highest both know. Clients and brokers may be upgraded in any order, one at a time, for as
+  long as their ranges meet; an entry that drops an older version says so.
 
 Both are versioned, so the result of a mismatch is a refusal with a reason — a broker that will not
 open a data directory newer than itself, a handshake answered `UNSUPPORTED_VERSION` — and never a
@@ -26,22 +27,62 @@ broker that reads one release's bytes as another's.
   directory. An older log is read where it lies and is never rewritten; the newer release's own
   records go into new segments beside it. The procedure, for one broker and for a cluster, is
   under [Upgrading](README.md#upgrading) in the README.
+- **Upgrading one broker at a time, with clients connected.** A client and a broker, and two brokers
+  of a cluster, now agree on a protocol version instead of having to be the same. This release works
+  with 0.1.0 and 0.1.1 in every pairing: their clients with this broker, this client with their
+  brokers, and both in one cluster, elections included.
+- `relaymq-admin info`, `GET /api/v1/broker` and `BrokerStatistics` report the oldest protocol
+  version the broker speaks and the log format it writes. `RelayMqClient.protocolVersion()` says
+  which version a connection agreed.
+- A leader refuses a replica that could not read the log format it writes, sending it nothing and
+  discarding nothing, until the replica is upgraded (`LOG_FORMAT_UNSUPPORTED`). No release has
+  changed the format yet.
 
 ### Security
 
+- **One connection could try many passwords.** On both listeners a client that wrote its logins
+  without waiting for answers had every one of them checked, although the connection was closed
+  after the first refusal. On the native listener a right one among them was let in. The first
+  refusal is now the last thing that connection gets.
 - **An AMQP peer that left the login out was given a session.** It could not read or write a queue,
   but it took a place in the connection count and could tell from the answers which queues exist.
   Anything before the login is complete now ends the connection.
-- **One AMQP connection could try many passwords.** A client that wrote its logins without waiting
-  for answers had every one of them checked, although the connection was closed after the first
-  refusal. The first refusal is now the last thing that connection gets.
+- **A client that never read its answers could use up the broker's memory**, before logging in, on
+  the native listener. The broker now stops reading from a client that is not reading.
+
+All three are in 0.1.0 and 0.1.1. Take this release if either listener can be reached by anybody you
+would not give an account to.
 
 ### Changed
 
+- **`promote` on a member of a cluster that elects its leader now needs `--force`.** It could make
+  the cluster discard writes acknowledged since, however up to date the promoted broker was.
+- **A message has a limit that counts what goes with it**: 16 MiB less 4 KiB for the body,
+  properties and destination together, and 16 MiB less 64 KiB for the body. One past either used to
+  be accepted, by AMQP or by way of its properties, and could then not be delivered to a native or
+  JMS consumer or copied to a replica.
+- A native client that is refused has five seconds to hang up before the broker does, so that the
+  reason is not lost to a connection reset.
+- In the Java client, `BrokerStatistics` has two more components, which matters only to code that
+  constructs one.
 - **A data directory written by a newer release is refused as that, not as corruption.** An older
   release pointed at one stops before replaying any of it, names the log format it found and the ones
   it reads, and says to start the release that wrote it. The directory is left exactly as it was.
   The same condition used to be reported with the wording of a damaged log.
+
+### Fixed
+
+- **A follower behind by a run of large messages might never catch up.** The leader could collect
+  more than the 16 MiB that fit in one answer, and then sent none. Upgrading only the follower is
+  enough to get it past this, after a wait; between two brokers of this release it does not happen.
+- **Two brokers could be elected in one epoch**, if one of them voted for the other at the moment it
+  was about to stand itself. Rare, and it would have lost acknowledged writes.
+- **A follower could be left following nobody**, refusing its leader's records as out of date and
+  never standing for election, after an election that nobody won. The leader now hears of it and the
+  cluster elects again.
+- A superseded leader could make a follower discard records its successor had written.
+- A client whose broker went away in the moment of reconnecting never tried again.
+- An answer the broker could not send is now an error, where the client waited for nothing.
 - **A replica behind a leader on a newer release says so.** It refuses a batch holding a record it
   cannot read without writing any of the batch, and logs that upgrading it is the fix, where it
   used to log that it could not make the records durable.
@@ -51,13 +92,14 @@ broker that reads one release's bytes as another's.
 
 ### Compatibility
 
-- Wire protocol version **12** and log segment format **1**, both unchanged: interchangeable with
-  0.1.0 and 0.1.1 in both directions, data directories, clients and replicas alike.
+- Wire protocol version **13**, and **12** as well, which is what 0.1.0 and 0.1.1 speak. Log segment
+  format **1**, unchanged. Interchangeable with 0.1.0 and 0.1.1 in both directions: data
+  directories, clients and replicas alike.
+- In a cluster, upgrade the followers first and the leader last. A follower that was down while
+  large messages were written may take half a minute to begin catching up from a 0.1.x leader.
 - From here on a release that changes the log format reads the older one in place. Going **back**
   across such a release means restoring a copy of the data directory taken before it; an older
   release refuses a directory a newer format has been written into.
-- A client and a broker, and two brokers in a cluster, must still be the same protocol version. A
-  release that changes it has to be taken by clients and brokers together.
 
 ## [0.1.1] - 2026-12-28
 

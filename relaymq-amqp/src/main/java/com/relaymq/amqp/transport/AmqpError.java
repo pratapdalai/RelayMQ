@@ -27,6 +27,7 @@ public record AmqpError(Symbol condition, String description, Map<Symbol, Object
     public static final Symbol FRAME_SIZE_TOO_SMALL = Symbol.of("amqp:frame-size-too-small");
     public static final Symbol CONNECTION_FORCED = Symbol.of("amqp:connection:forced");
     public static final Symbol LINK_DETACH_FORCED = Symbol.of("amqp:link:detach-forced");
+    public static final Symbol MESSAGE_SIZE_EXCEEDED = Symbol.of("amqp:link:message-size-exceeded");
 
     public static AmqpError of(Symbol condition, String description) {
         return new AmqpError(condition, description, null);

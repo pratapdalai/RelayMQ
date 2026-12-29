@@ -8,12 +8,17 @@ import com.relaymq.core.wal.DivergedBeyondRepairException;
 import com.relaymq.core.wal.UnsupportedLogFormatException;
 import com.relaymq.protocol.Command;
 import com.relaymq.protocol.ErrorCode;
+import com.relaymq.protocol.Protocol;
 import com.relaymq.protocol.Response;
+import com.relaymq.protocol.VersionRange;
 
 import java.io.IOException;
+import java.net.SocketTimeoutException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -81,7 +86,14 @@ final class ConsensusNode implements AutoCloseable {
     private final Thread thread;
     private final Random random = new Random();
 
-    /** Serialises voting against the loop's own epoch changes; see {@link #vote}. */
+    /**
+     * Held for every change to what this broker is, or to the epoch it is in; see {@link #vote}.
+     *
+     * <p>The loop decides something about an epoch and then acts on it, and a request for a vote, a
+     * replica in a later epoch or an operator's promotion can arrive in between, on another thread.
+     * So the loop looks again once it holds this, before it writes its vote down or takes a
+     * leadership.
+     */
     private final Object electionLock = new Object();
 
     /**
@@ -117,11 +129,37 @@ final class ConsensusNode implements AutoCloseable {
     private volatile long recordsApplied;
     private volatile long reseeds;
 
+    /**
+     * What each peer last refused this broker with. By peer, because a broker looking for its leader
+     * asks them in turn, and one remembered refusal would be a new one every time.
+     */
+    private final Refusals refusals = new Refusals();
+
+    /** How many records to ask for next: the configured number, or fewer after an answer failed. */
+    private int batchRecords;
+
+    /** Voters whose votes this broker cannot use, and the log format each reads. Same thread. */
+    private final Map<String, Integer> votersThatCannotFollow = new HashMap<>();
+
+    private final VersionRange versions;
+
+    /**
+     * The latest epoch a peer has turned down a pre-vote from. Touched only by this node's thread.
+     *
+     * <p>Remembered and not written down. A broker that moved itself to that epoch would refuse the
+     * records of a leader in an earlier one, and there may well be such a leader: whoever answered
+     * may have been in that epoch alone. Knowing of it is enough to contest the one after.
+     */
+    private long latestEpochHeardOf;
+
     /** Round-robin starting point when no leader is believed in, so peers are not all tried first. */
     private int nextPeerToTry;
 
-    ConsensusNode(ReplicationConfig config, QueueManager manager, ReplicaRegistry registry) {
+    ConsensusNode(ReplicationConfig config, QueueManager manager, ReplicaRegistry registry,
+                  VersionRange versions) {
         this.config = config;
+        this.versions = versions;
+        this.batchRecords = config.fetchBatchRecords();
         this.manager = manager;
         this.registry = registry;
         this.thread = new Thread(this::run, "relaymq-consensus-" + config.brokerId());
@@ -177,16 +215,36 @@ final class ConsensusNode implements AutoCloseable {
         return observedLeaderNextSequence;
     }
 
-    /** Tells the loop this broker has taken leadership some other way, such as a manual promotion. */
     void onLeadership(Runnable action) {
         this.onLeadership = action == null ? () -> { } : action;
     }
 
-    void assumedLeadership() {
-        state = State.LEADER;
-        noteContact(config.brokerId());
+    /**
+     * Takes leadership because an operator said so, without asking anybody.
+     *
+     * @return the epoch this broker now leads
+     */
+    long promote() throws IOException {
+        long epoch;
+        synchronized (electionLock) {
+            epoch = manager.promote(config.brokerId());
+            registry.forgetAll();
+            noteContact(config.brokerId());
+            state = State.LEADER;
+        }
         closeLink();
         announceLeadership();
+        return epoch;
+    }
+
+    /** Told that somebody is in a later epoch than this broker, which therefore leads nobody. */
+    void superseded(long epoch, String why) throws IOException {
+        synchronized (electionLock) {
+            if (epoch > manager.epoch()) {
+                manager.observeEpoch(epoch, "");
+                stepDown(why);
+            }
+        }
     }
 
     /**
@@ -273,16 +331,15 @@ final class ConsensusNode implements AutoCloseable {
                 // test asking for a pre-vote cannot otherwise tell a broker that answered correctly
                 // from one that answered while it happened to be out of touch.
                 return new Response.Vote(myEpoch, true, config.brokerId(),
-                        "this broker has heard from no leader for " + sinceContactMillis() + "ms");
+                        "this broker has heard from no leader for " + sinceContactMillis() + "ms",
+                        manager.logFormat());
             }
 
-            if (request.epoch() > myEpoch) {
-                // Durable before anything is done about it, and it clears any earlier vote: a vote
-                // binds its own epoch and only its own.
-                manager.observeEpoch(request.epoch(), "");
-                stepDown("epoch " + request.epoch() + " was offered by " + request.candidateId());
-                myEpoch = manager.epoch();
-            }
+            // Durable before anything is done about it, and it clears any earlier vote: a vote binds
+            // its own epoch and only its own.
+            superseded(request.epoch(), "epoch " + request.epoch() + " was offered by "
+                    + request.candidateId());
+            myEpoch = manager.epoch();
 
             String already = manager.votedFor();
             if (!already.isEmpty() && !already.equals(request.candidateId())) {
@@ -299,12 +356,12 @@ final class ConsensusNode implements AutoCloseable {
 
     private Response.Vote grant(long epoch, String candidate) {
         LOG.info(() -> "vote granted to '" + candidate + "' in epoch " + epoch);
-        return new Response.Vote(epoch, true, config.brokerId(), "");
+        return new Response.Vote(epoch, true, config.brokerId(), "", manager.logFormat());
     }
 
     private Response.Vote refuse(long epoch, String reason) {
         LOG.fine(() -> "vote refused: " + reason);
-        return new Response.Vote(epoch, false, config.brokerId(), reason);
+        return new Response.Vote(epoch, false, config.brokerId(), reason, manager.logFormat());
     }
 
     // ----------------------------------------------------------------------------------------
@@ -341,15 +398,17 @@ final class ConsensusNode implements AutoCloseable {
             return;
         }
 
-        try (ReplicationLink link = ReplicationLink.connect(config, target.host(), target.port(),
-                CONNECT_TIMEOUT_MILLIS, readTimeoutMillis())) {
+        try (ReplicationLink link = ReplicationLink.connect(config, versions, target.host(),
+                target.port(), CONNECT_TIMEOUT_MILLIS, readTimeoutMillis())) {
             current = link;
-            lastError = "";
-            LOG.info(() -> "fetching from " + target + " as replica " + config.brokerId());
             fetchUntilLost(link, target);
         } catch (IOException e) {
             lastError = target + ": " + e.getMessage();
-            LOG.log(Level.FINE, () -> "could not fetch from " + target + ": " + e.getMessage());
+            if (e instanceof HandshakeRefusedException) {
+                noteRefusal(target, e.getMessage());
+            } else {
+                LOG.log(Level.FINE, () -> "could not fetch from " + target + ": " + e.getMessage());
+            }
             // The guard survives dropping -- clearing unconditionally here passes every test, and
             // on inspection it would be no worse: nextTarget returns the believed leader whenever
             // that name resolves to a peer, so a failed fetch is a failed fetch against the believed
@@ -388,10 +447,44 @@ final class ConsensusNode implements AutoCloseable {
     /** Fetches on one connection until it stops being usable or this broker stops following. */
     private void fetchUntilLost(ReplicationLink link, ReplicationConfig.Peer target)
             throws IOException {
+        boolean served = false;
         while (running && state == State.FOLLOWER) {
             QueueManager.LogPosition position = manager.logPosition();
-            Response response = link.fetch(position.nextSequence(), position.lastEpoch(),
-                    config.fetchBatchRecords(), config.fetchWait().toMillis());
+            Response response;
+            try {
+                response = link.fetch(position.nextSequence(), position.lastEpoch(),
+                        batchRecords, config.fetchWait().toMillis(), manager.logFormat(),
+                        manager.epoch());
+            } catch (SocketTimeoutException e) {
+                IOException unanswered = new IOException(
+                        "no answer to a fetch of up to " + batchRecords + " record(s)", e);
+                askForLess();
+                throw unanswered;
+            }
+            long offered = epochOf(response);
+            long held = manager.epoch();
+            if (offered < held) {
+                // A leadership this broker has already left behind. Its records would be refused, and
+                // what this broker holds and it lacks is what a successor has written since, so doing
+                // as it says would discard records that were acknowledged. Not counted as having
+                // heard from a leader either: a broker that did would neither follow this one nor
+                // look for another.
+                lastError = target.id() + " leads epoch " + offered + " and this broker is in epoch "
+                        + held;
+                noteRefusal(target, "leads epoch " + offered + " and this broker is in epoch " + held
+                        + ", so nothing it says is acted on; looking for the current leader");
+                believedLeader = "";
+                return;
+            }
+            if (!(response instanceof Response.Error) && !served) {
+                // Said when the leader has served this broker and not when it was connected to. One
+                // that refuses is connected to over and over, and that is not following it.
+                served = true;
+                lastError = "";
+                refusals.forget(target.id());
+                LOG.info(() -> "fetching from " + target + " as replica " + config.brokerId()
+                        + " in protocol version " + link.protocolVersion());
+            }
 
             switch (response) {
                 case Response.Records records -> {
@@ -401,6 +494,7 @@ final class ConsensusNode implements AutoCloseable {
                     if (!records.records().isEmpty() && !apply(records)) {
                         return;
                     }
+                    askForMoreAfter(records);
                 }
                 case Response.LogMismatch mismatch -> {
                     noteContact(target.id());
@@ -426,6 +520,42 @@ final class ConsensusNode implements AutoCloseable {
                 default -> throw new IOException("the leader answered a fetch with "
                         + response.getClass().getSimpleName());
             }
+        }
+    }
+
+    /** The epoch an answer to a fetch was given in; an answer that names none is never out of date. */
+    private static long epochOf(Response response) {
+        return switch (response) {
+            case Response.Records records -> records.epoch();
+            case Response.LogMismatch mismatch -> mismatch.epoch();
+            case Response.Reseed reseed -> reseed.epoch();
+            default -> Long.MAX_VALUE;
+        };
+    }
+
+    /**
+     * Asks for fewer records from now on, because the last answer did not come.
+     *
+     * <p>The leader may be gone, and then this costs nothing. Or it may have had more to say than one
+     * answer holds: 0.1.0 and 0.1.1 collect records until they pass the limit and not until they
+     * reach it, so a run of large messages makes an answer they cannot send, and asking the same
+     * question again gets the same silence. A broker being upgraded is behind by just such a run.
+     */
+    private void askForLess() {
+        batchRecords = Math.max(1, batchRecords / 4);
+    }
+
+    /** Goes back towards the configured number, for as long as twice as many would surely fit. */
+    private void askForMoreAfter(Response.Records answer) {
+        if (batchRecords == config.fetchBatchRecords()) {
+            return;
+        }
+        long bytes = 0;
+        for (byte[] record : answer.records()) {
+            bytes += record.length;
+        }
+        if (bytes < Protocol.MAX_BODY_BYTES / 4) {
+            batchRecords = Math.min(config.fetchBatchRecords(), batchRecords * 2);
         }
     }
 
@@ -456,9 +586,17 @@ final class ConsensusNode implements AutoCloseable {
             }
             return false;
         }
-        LOG.log(Level.WARNING, () -> "fetch from " + target + " refused: " + error.errorCode()
-                + ": " + error.message());
+        if (error.errorCode() == ErrorCode.INTERNAL_ERROR) {
+            askForLess();
+        }
+        noteRefusal(target, "refused a fetch: " + error.errorCode() + ": " + error.message());
         return false;
+    }
+
+    /** Logs that a peer will not have this broker: as a warning when it is news, or quietly. */
+    private void noteRefusal(ReplicationConfig.Peer target, String why) {
+        LOG.log(refusals.isNews(target.id(), why) ? Level.WARNING : Level.FINE,
+                () -> target + " " + why);
     }
 
     /** @return true to keep fetching on this connection */
@@ -515,7 +653,8 @@ final class ConsensusNode implements AutoCloseable {
         LOG.warning(() -> "the leader disagrees with this log below " + wasAt
                 + "; discarding back to " + mismatch.resumeFromSequence());
         try {
-            long removed = manager.repairDivergence(mismatch.resumeFromSequence());
+            long removed = manager.repairDivergence(mismatch.epoch(),
+                    mismatch.resumeFromSequence());
             LOG.warning(() -> "discarded " + removed + " record(s) that no leader had");
             return true;
         } catch (DivergedBeyondRepairException e) {
@@ -601,54 +740,81 @@ final class ConsensusNode implements AutoCloseable {
         }
 
         QueueManager.LogPosition position = manager.logPosition();
-        long contested = manager.epoch() + 1;
+        long own = manager.epoch();
+        long contested = Math.max(own, latestEpochHeardOf) + 1;
 
         if (!canvass(contested, position, true)) {
             LOG.fine(() -> "pre-vote for epoch " + contested + " did not find a majority");
-            state = State.FOLLOWER;
+            standAside();
             noteAttempt();
             return;
         }
 
         try {
-            // Only now does anything become durable, and the first vote recorded is this broker's
-            // own: a candidate votes for itself, and must not be able to vote for anybody else in
-            // the epoch it is contesting.
-            manager.recordVote(contested, config.brokerId());
-        } catch (IOException e) {
+            synchronized (electionLock) {
+                if (state != State.CANDIDATE || manager.epoch() != own || hasLeaderContact()) {
+                    // This broker voted for somebody else while it was asking, perhaps in this very
+                    // epoch, and it has one vote.
+                    state = manager.role() == ReplicationRole.LEADER ? State.LEADER : State.FOLLOWER;
+                    return;
+                }
+                // Only now does anything become durable, and the first vote recorded is this
+                // broker's own: a candidate votes for itself, and must not be able to vote for
+                // anybody else in the epoch it is contesting.
+                manager.recordVote(contested, config.brokerId());
+            }
+        } catch (IOException | IllegalStateException e) {
             lastError = String.valueOf(e.getMessage());
             LOG.log(Level.SEVERE, "could not record this broker's own vote; not standing", e);
-            state = State.FOLLOWER;
+            standAside();
             return;
         }
         elections++;
 
         if (!canvass(contested, position, false)) {
             LOG.info(() -> "lost the election for epoch " + contested);
-            state = State.FOLLOWER;
+            standAside();
             noteAttempt();
             return;
         }
 
         try {
-            manager.assumeLeadership(contested, config.brokerId());
-            // Positions learned while following a different leader say nothing about what this one
-            // has sent, so every replica proves itself again before it counts towards a write.
-            registry.forgetAll();
-            registry.useMembership(membership(), config.brokerId());
-            // The contact clock starts now. It was last set while this broker was following somebody
-            // else, and a leader reads it as "when I last had a majority behind me" — so leaving it
-            // alone means a new leader stands itself down before its replicas have had a chance to
-            // fetch from it even once. The first three-broker run outside a test did exactly that.
-            noteContact(config.brokerId());
-            state = State.LEADER;
+            synchronized (electionLock) {
+                if (state != State.CANDIDATE || manager.epoch() != contested) {
+                    LOG.info(() -> "won epoch " + contested + ", which has been superseded by "
+                            + manager.epoch() + " in the meantime");
+                    return;
+                }
+                manager.assumeLeadership(contested, config.brokerId());
+                // Positions learned while following a different leader say nothing about what this
+                // one has sent, so every replica proves itself again before it counts towards a
+                // write.
+                registry.forgetAll();
+                registry.useMembership(membership(), config.brokerId());
+                // The contact clock starts now. It was last set while this broker was following
+                // somebody else, and a leader reads it as "when I last had a majority behind me" —
+                // so leaving it alone means a new leader stands itself down before its replicas have
+                // had a chance to fetch from it even once. The first three-broker run outside a test
+                // did exactly that.
+                noteContact(config.brokerId());
+                state = State.LEADER;
+            }
             Membership won = membership();
             LOG.warning(() -> "elected leader of epoch " + contested + " by a majority of " + won);
             announceLeadership();
         } catch (IOException | IllegalStateException e) {
             lastError = String.valueOf(e.getMessage());
             LOG.log(Level.SEVERE, "won the election but could not take leadership", e);
-            state = State.FOLLOWER;
+            standAside();
+        }
+    }
+
+    /** Stops being a candidate, unless something has already decided what this broker is. */
+    private void standAside() {
+        synchronized (electionLock) {
+            if (state == State.CANDIDATE) {
+                state = State.FOLLOWER;
+            }
         }
     }
 
@@ -680,8 +846,8 @@ final class ConsensusNode implements AutoCloseable {
             List<Callable<Response>> asks = new ArrayList<>(others.size());
             for (ReplicationConfig.Peer peer : others) {
                 asks.add(() -> {
-                    try (ReplicationLink link = ReplicationLink.connect(config, peer.host(),
-                            peer.port(), CONNECT_TIMEOUT_MILLIS,
+                    try (ReplicationLink link = ReplicationLink.connect(config, versions,
+                            peer.host(), peer.port(), CONNECT_TIMEOUT_MILLIS,
                             (int) config.electionTimeout().toMillis())) {
                         return link.requestVote(epoch, position.nextSequence(),
                                 position.lastEpoch(), preVote);
@@ -694,11 +860,24 @@ final class ConsensusNode implements AutoCloseable {
             for (Future<Response> answer : answers) {
                 Response response = resultOf(answer);
                 if (response instanceof Response.Vote vote) {
+                    if (preVote && vote.epoch() >= epoch) {
+                        // Somebody is already in the epoch being contested, or past it. Nobody has
+                        // voted here yet, so it may have a leader: one that was promoted by hand,
+                        // which takes an epoch without asking for votes. Going on to win the same
+                        // epoch would make two leaders in it, whose records nothing tells apart
+                        // afterwards. That holds whether or not the broker saying so would vote for
+                        // this one. The next attempt is for the epoch after.
+                        latestEpochHeardOf = Math.max(latestEpochHeardOf, vote.epoch());
+                        return false;
+                    }
                     if (vote.granted()) {
-                        granted.add(vote.voterId());
+                        if (couldFollow(vote)) {
+                            granted.add(vote.voterId());
+                        }
                     } else if (vote.epoch() > epoch) {
                         // Somebody is further ahead than the epoch being contested. Stand down and
-                        // adopt it rather than keep asking; this election cannot be won.
+                        // adopt it rather than keep asking; this election cannot be won. An equal
+                        // epoch, in this round, is only a voter that chose another.
                         observeHigherEpoch(vote.epoch());
                         return false;
                     }
@@ -716,6 +895,31 @@ final class ConsensusNode implements AutoCloseable {
         LOG.fine(() -> (preVote ? "pre-vote" : "vote") + " for epoch " + epoch + ": " + counted
                 + (won ? " is" : " is not") + " a majority of " + cluster);
         return won;
+    }
+
+    /**
+     * Whether a broker that votes for this one could then follow it.
+     *
+     * <p>A broker that writes a newer log format than the others read can win their votes and not
+     * keep one of them as a follower. It would lead nobody, and the record that opens its
+     * leadership would put its log ahead of theirs, so that none of them could be elected in its
+     * place. So in the middle of an upgrade that changes the format it leaves the leading to an
+     * older broker until enough of them have been upgraded. Counting fewer votes than were given
+     * can cost an election and can never elect two leaders.
+     */
+    private boolean couldFollow(Response.Vote vote) {
+        int written = manager.logFormat();
+        if (vote.logFormat() >= written) {
+            votersThatCannotFollow.remove(vote.voterId());
+            return true;
+        }
+        Integer before = votersThatCannotFollow.put(vote.voterId(), vote.logFormat());
+        if (before == null || before != vote.logFormat()) {
+            LOG.warning(() -> "'" + vote.voterId() + "' would vote for this broker but reads log "
+                    + "format " + vote.logFormat() + " and this one writes " + written
+                    + ", so its vote is not counted; upgrade it");
+        }
+        return false;
     }
 
     private static Response resultOf(Future<Response> answer) {
@@ -737,11 +941,11 @@ final class ConsensusNode implements AutoCloseable {
 
     private void observeHigherEpoch(long epoch) {
         try {
-            manager.observeEpoch(epoch, "");
+            superseded(epoch, "a voter is in epoch " + epoch);
         } catch (IOException e) {
             LOG.log(Level.SEVERE, "could not record a later epoch", e);
         }
-        state = State.FOLLOWER;
+        standAside();
     }
 
     private void noteAttempt() throws InterruptedException {
@@ -778,16 +982,21 @@ final class ConsensusNode implements AutoCloseable {
         if (sinceContactMillis() < config.electionTimeout().toMillis() * 2) {
             return;
         }
-        LOG.warning(() -> "standing down from epoch " + manager.epoch() + ": "
-                + registry.inContact() + " replica(s) in contact is not a majority of " + cluster);
-        try {
-            manager.demote("");
-        } catch (IOException | IllegalStateException e) {
-            LOG.log(Level.SEVERE, "could not stand down cleanly", e);
+        synchronized (electionLock) {
+            if (state != State.LEADER) {
+                return;
+            }
+            LOG.warning(() -> "standing down from epoch " + manager.epoch() + ": "
+                    + registry.inContact() + " replica(s) in contact is not a majority of " + cluster);
+            try {
+                manager.demote("");
+            } catch (IOException | IllegalStateException e) {
+                LOG.log(Level.SEVERE, "could not stand down cleanly", e);
+            }
+            believedLeader = "";
+            state = State.FOLLOWER;
+            noteContact(config.brokerId());
         }
-        believedLeader = "";
-        state = State.FOLLOWER;
-        noteContact(config.brokerId());
     }
 
     // ----------------------------------------------------------------------------------------

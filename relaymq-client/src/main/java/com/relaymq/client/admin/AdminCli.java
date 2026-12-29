@@ -29,6 +29,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.OptionalInt;
 
 /**
  * The administrator's command line.
@@ -304,12 +305,25 @@ public final class AdminCli {
         table.print(out);
     }
 
+    /** {@code v12}, or {@code v12 to v13, this connection v13} for a broker that speaks several. */
+    private static String protocol(BrokerStatistics info, OptionalInt connection) {
+        if (info.oldestProtocolVersion() == info.protocolVersion()) {
+            return "v" + info.protocolVersion();
+        }
+        return "v" + info.oldestProtocolVersion() + " to v" + info.protocolVersion()
+                + (connection.isPresent() ? ", this connection v" + connection.getAsInt() : "");
+    }
+
     private void showInfo(RelayMqClient client, Options options) {
         BrokerStatistics info = client.brokerStatistics();
         if (options.json()) {
             out.println(Json.object(
                     "version", Json.string(info.version()),
                     "protocolVersion", Json.number(info.protocolVersion()),
+                    "oldestProtocolVersion", Json.number(info.oldestProtocolVersion()),
+                    "connectionProtocolVersion", client.protocolVersion().isPresent()
+                            ? Json.number(client.protocolVersion().getAsInt()) : Json.nothing(),
+                    "logFormat", Json.number(info.logFormat()),
                     "uptimeSeconds", Json.number(info.uptime().toSeconds()),
                     "queues", Json.number(info.queues()),
                     "totalDepth", Json.number(info.totalDepth()),
@@ -331,7 +345,8 @@ public final class AdminCli {
         }
         Table table = new Table("FIELD", "VALUE");
         table.row("version", info.version());
-        table.row("protocol", "v" + info.protocolVersion());
+        table.row("protocol", protocol(info, client.protocolVersion()));
+        table.row("log format", Integer.toString(info.logFormat()));
         table.row("uptime", humanDuration(info.uptime()));
         table.row("queues", Integer.toString(info.queues()));
         table.row("messages waiting", Long.toString(info.totalDepth()));
