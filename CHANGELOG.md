@@ -20,7 +20,14 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
-Nothing yet.
+### Fixed
+
+- **A TLS key or certificate that cannot be used is refused in a sentence.** A wrong or missing key
+  password, a password for a key that has none, a key in the older `BEGIN RSA PRIVATE KEY` form, a
+  chain in the wrong order and a file with nothing usable in it were each a stack trace and exit
+  status 1. The broker now names the file, says what is wrong with it, and exits with status 2 like
+  any other start it refuses. To a program that embeds the broker, `RelayMqServer.start` throws
+  `IllegalArgumentException` for these in place of `IllegalStateException`.
 
 ## [0.2.1] - 2026-12-29
 

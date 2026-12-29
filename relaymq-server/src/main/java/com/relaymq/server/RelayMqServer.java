@@ -493,9 +493,9 @@ public final class RelayMqServer implements AutoCloseable {
             return context;
         } catch (Exception e) {
             // Fatal on purpose. A broker that bound without the TLS it was configured for would be
-            // serving plaintext on the port its clients believe is encrypted.
-            throw new IllegalStateException(
-                    "could not set up TLS from " + tls + "; refusing to bind unencrypted", e);
+            // serving plaintext on the port its clients believe is encrypted. And an argument that
+            // is refused, like a file that is not there: it is for whoever wrote the command line.
+            throw new IllegalArgumentException(tls.explain(e), e);
         }
     }
 

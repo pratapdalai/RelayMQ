@@ -1,9 +1,22 @@
 package com.relaymq.server.security;
 
+import io.netty.handler.ssl.SslContextBuilder;
+
+import javax.crypto.EncryptedPrivateKeyInfo;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.util.Base64;
 import java.util.List;
 import java.util.Objects;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * The broker's TLS settings.
@@ -94,6 +107,114 @@ public record TlsConfig(
         if (!Files.isReadable(path)) {
             throw new IllegalArgumentException("TLS " + what + " is not readable: " + path);
         }
+    }
+
+    private static final Pattern OLDER_KEY = Pattern.compile("BEGIN (RSA|EC|DSA) PRIVATE KEY");
+    private static final Pattern ENCRYPTED_KEY =
+            Pattern.compile("BEGIN ENCRYPTED PRIVATE KEY-+([^-]*)");
+
+    /**
+     * Says which of these files cannot be used and what is wrong with it, once TLS could not be set
+     * up from them.
+     *
+     * <p>Asked of the files and not of the failure. What the libraries throw for a missing password
+     * is that neither RSA, DSA nor EC worked, for a wrong one that a block was not padded, and for a
+     * key in the older form that a sequence was not one: each is true and none says what to do.
+     *
+     * <p>Never includes the private key's password.
+     */
+    public String explain(Exception failure) {
+        if (!holdsCertificates(certificateChain)) {
+            return "TLS certificate chain is not a file of PEM certificates, or one in it is damaged: "
+                    + certificateChain;
+        }
+        if (clientCertificateAuthorities != null && !holdsCertificates(clientCertificateAuthorities)) {
+            return "TLS client certificate authorities are not a file of PEM certificates, or one in"
+                    + " it is damaged: " + clientCertificateAuthorities;
+        }
+        try {
+            SslContextBuilder.forServer(certificateChain.toFile(), privateKey.toFile(),
+                    privateKeyPassword);
+        } catch (RuntimeException e) {
+            return explainKey();
+        }
+        if (isOutOfOrder(certificateChain)) {
+            return "TLS certificate chain is out of order: " + certificateChain + ". The broker's own"
+                    + " certificate comes first, then the one that issued it, and so on, each once";
+        }
+        Throwable reason = failure;
+        while (reason.getCause() != null) {
+            reason = reason.getCause();
+        }
+        return "could not set up TLS from " + this + ": " + reason.getMessage();
+    }
+
+    /** Whether some certificate in the file was not issued by the one after it. */
+    private static boolean isOutOfOrder(Path chain) {
+        try (InputStream file = Files.newInputStream(chain)) {
+            X509Certificate before = null;
+            for (Certificate each : CertificateFactory.getInstance("X.509").generateCertificates(file)) {
+                X509Certificate certificate = (X509Certificate) each;
+                if (before != null && (before.equals(certificate) || !before.getIssuerX500Principal()
+                        .equals(certificate.getSubjectX500Principal()))) {
+                    return true;
+                }
+                before = certificate;
+            }
+            return false;
+        } catch (IOException | GeneralSecurityException e) {
+            return false;
+        }
+    }
+
+    private static boolean holdsCertificates(Path path) {
+        try {
+            SslContextBuilder.forClient().trustManager(path.toFile());
+            return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private String explainKey() {
+        String pem;
+        try {
+            // One character a byte, so that a file which is no kind of text is still looked at.
+            pem = Files.readString(privateKey, StandardCharsets.ISO_8859_1);
+        } catch (IOException e) {
+            return "TLS private key could not be read: " + privateKey + " (" + e + ")";
+        }
+        Matcher older = OLDER_KEY.matcher(pem);
+        if (older.find()) {
+            return "TLS private key is in the older \"" + older.group() + "\" form, which this broker"
+                    + " does not read: " + privateKey + ". Convert it with: openssl pkcs8 -topk8 -in "
+                    + privateKey + " -out NEW.pem (and -nocrypt, to leave it without a password)";
+        }
+        Matcher encrypted = ENCRYPTED_KEY.matcher(pem);
+        if (encrypted.find()) {
+            if (privateKeyPassword == null) {
+                return "TLS private key is encrypted, and no password was given for it with"
+                        + " --tls-key-password: " + privateKey;
+            }
+            try {
+                // Fails for a cipher the JDK does not have, before any password comes into it.
+                new EncryptedPrivateKeyInfo(Base64.getMimeDecoder().decode(encrypted.group(1)));
+            } catch (IOException | IllegalArgumentException e) {
+                return "TLS private key is encrypted in a way this broker cannot undo, or is damaged: "
+                        + privateKey + ". The password is not the trouble. Encrypt it again with:"
+                        + " openssl pkcs8 -topk8 -v2 aes-256-cbc -in " + privateKey + " -out NEW.pem";
+            }
+            return "TLS private key cannot be read with the password given: " + privateKey
+                    + ". Either the password is wrong, or it is not an RSA, DSA or EC key";
+        }
+        if (!pem.contains("BEGIN PRIVATE KEY")) {
+            return "TLS private key file holds no PEM private key: " + privateKey;
+        }
+        return privateKeyPassword != null
+                ? "TLS private key is not encrypted, and a password was given for it: " + privateKey
+                        + ". Leave out --tls-key-password"
+                : "TLS private key cannot be read: " + privateKey
+                        + ". Either it is damaged, or it is not an RSA, DSA or EC key";
     }
 
     /** Never includes the private key's password. */
