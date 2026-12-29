@@ -274,7 +274,8 @@ one with further valid records behind it was damaged after being written.
 
 The first write or force that fails is the last thing this log does. Everything after it is refused
 until the broker is restarted: a put, an acknowledgement, a commit, a roll to the next segment, a
-force of what is already in the buffer. Reading still works, and what had been confirmed is safe.
+force of what is already in the buffer. Reading still works, and what had been forced is safe, which
+under `--sync always` is everything that had been confirmed.
 
 It has to be that blunt because of what a failed write leaves behind. An append takes its place in the
 segment before the bytes are written, so when the write fails the place is there and the bytes are
@@ -870,9 +871,10 @@ top of those for JMS. Nothing is shaded, so the client can be taken without the 
   --leader-trust FILE       the CA that issued the leader's certificate
 ```
 
-It exits with status 2 when it will not start, and says why, and with status 3 when a write to its log
-has failed and it has to be [started again](#a-write-the-disk-refuses). Run it under something that
-restarts it.
+It exits with status 3 when a write to its log has failed and it has to be
+[started again](#a-write-the-disk-refuses), so run it under something that restarts it. A command line
+or a data directory it will not start with is status 2, and the reason in a sentence. TLS material that
+can be read and not used, which a wrong key password is, is status 1 and a stack trace.
 
 Every default is the one that cannot lose a message or expose a queue by accident. Binding beyond
 loopback is **refused** unless `--users` and `--policy` are given; see [Security](#security) for the
@@ -5049,8 +5051,6 @@ told to discard an epoch, could have discarded it a record at a time and arrived
   which is what the outcome is for.
 - Queue statistics are rebuilt from the log, so `totalEnqueued` and `totalAcknowledged` reset across
   a restart and shrink after a prune. They describe the current log, not the broker's lifetime.
-- An `IOException` from the log is treated as fatal by convention but not yet enforced — the queue
-  manager should latch into a failed state and refuse further work.
 
 AMQP 1.0, specifically. Each of these is refused with a reason rather than ignored; see
 [What is deliberately not supported](#what-is-deliberately-not-supported):

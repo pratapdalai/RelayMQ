@@ -59,7 +59,7 @@ public final class Launcher {
         manager.onLogFailure(cause -> {
             System.err.println("relaymq: a write to the log failed (" + cause.getMessage() + ")."
                     + " Stopping, because nothing can be accepted or acknowledged until the broker"
-                    + " is restarted. Everything confirmed before this is on the disk.");
+                    + " is restarted. Everything forced to the disk before this is safe.");
             new Thread(() -> exit.accept(LOG_FAILED), "relaymq-log-failed").start();
         });
     }

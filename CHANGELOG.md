@@ -20,6 +20,14 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
+Nothing yet.
+
+## [0.2.1] - 2026-12-29
+
+Take this one. Every release before it can lose messages it has acknowledged, if the disk refuses a
+write and the broker is then restarted. It also stops a replica that is catching up from slowing its
+leader to a crawl.
+
 ### Changed
 
 - **The broker stops when a write to its log fails.** `bin/relaymq` says what failed and exits with
@@ -39,11 +47,19 @@ broker that reads one release's bytes as another's.
   there. A message could also be acknowledged while its record was still being written by another
   thread, and be lost if the power went or the write failed in that moment. Both are in 0.1.0, 0.1.1
   and 0.2.0. If one of those has reported a failed write or force and is still running, have its
-  messages consumed before restarting it.
+  messages consumed before restarting it. That saves the messages and not the record of their having
+  been consumed, so expect many of them to be delivered a second time after the restart.
 - A replica whose disk refused a write no longer goes on asking its leader for more, which counted as
   having stored what it had been sent.
 - Stopping a broker started with `--sync interval` while it was flushing could leave the last messages
   unforced.
+
+### Compatibility
+
+- Wire protocol version **13**, and **12** as well; log segment format version **1**. Neither has
+  changed since 0.2.0, so clients and brokers can be moved in any order, one at a time, and back.
+- **The broker now stops where it used to carry on.** Something has to start it again when it exits
+  with status 3: a service manager, a container's restart policy, or a loop in a script.
 
 ## [0.2.0] - 2026-12-29
 

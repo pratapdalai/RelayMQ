@@ -1617,7 +1617,7 @@ public final class WriteAheadLog implements AutoCloseable {
                 ? refused : new IOException(thrown.toString(), thrown);
         if (failure.compareAndSet(null, cause)) {
             LOG.log(Level.ERROR, "a write to the log in " + directory + " failed. It takes nothing "
-                    + "more until this broker is restarted; what was confirmed before this is safe",
+                    + "more until this broker is restarted; what was forced before this is safe",
                     cause);
             failureListener.accept(cause);
         }
