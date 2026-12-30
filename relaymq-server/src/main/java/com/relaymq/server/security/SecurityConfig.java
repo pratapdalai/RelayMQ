@@ -1,5 +1,7 @@
 package com.relaymq.server.security;
 
+import com.relaymq.protocol.Credentials;
+
 import java.io.IOException;
 import java.util.Objects;
 
@@ -13,16 +15,29 @@ import java.util.Objects;
  * fail at the first command, so the alternative is a process that looks healthy to its monitoring
  * and is unusable by its clients. The two ways out are both deliberate: configure TLS, or pass the
  * flag whose name says what it costs.
+ *
+ * @param logins how often a password may be wrong. Here, with the authenticator, because every
+ *               listener is given this one object: a guess counts the same whichever port it came in
+ *               by, and a guesser who is stopped on one gains nothing by moving to the next.
  */
 public record SecurityConfig(
         Authenticator authenticator,
         AccessPolicy policy,
         TlsConfig tls,
-        boolean allowPasswordsOverPlaintext) {
+        boolean allowPasswordsOverPlaintext,
+        LoginLimit logins) {
+
+    /** With the usual limit on failed logins. */
+    public SecurityConfig(Authenticator authenticator, AccessPolicy policy, TlsConfig tls,
+                          boolean allowPasswordsOverPlaintext) {
+        this(authenticator, policy, tls, allowPasswordsOverPlaintext,
+                new LoginLimit(LoginLimit.DEFAULT_FAILURES));
+    }
 
     public SecurityConfig {
         Objects.requireNonNull(authenticator, "authenticator");
         Objects.requireNonNull(policy, "policy");
+        Objects.requireNonNull(logins, "logins");
 
         if (authenticator.requiresCredentials() && tls == null && !allowPasswordsOverPlaintext) {
             throw new IllegalArgumentException(
@@ -53,15 +68,49 @@ public record SecurityConfig(
     }
 
     public SecurityConfig withTls(TlsConfig tls) {
-        return new SecurityConfig(authenticator, policy, tls, allowPasswordsOverPlaintext);
+        return new SecurityConfig(authenticator, policy, tls, allowPasswordsOverPlaintext, logins);
     }
 
     public SecurityConfig withPolicy(AccessPolicy policy) {
-        return new SecurityConfig(authenticator, policy, tls, allowPasswordsOverPlaintext);
+        return new SecurityConfig(authenticator, policy, tls, allowPasswordsOverPlaintext, logins);
     }
 
     public SecurityConfig withAuthenticator(Authenticator authenticator) {
-        return new SecurityConfig(authenticator, policy, tls, allowPasswordsOverPlaintext);
+        return new SecurityConfig(authenticator, policy, tls, allowPasswordsOverPlaintext, logins);
+    }
+
+    public SecurityConfig withLoginLimit(LoginLimit logins) {
+        return new SecurityConfig(authenticator, policy, tls, allowPasswordsOverPlaintext, logins);
+    }
+
+    /**
+     * Finds out who somebody is, or refuses to look.
+     *
+     * <p>The way every listener asks. Going to {@link #authenticator()} for it instead would be a port
+     * on which passwords can be guessed without limit.
+     *
+     * @param remote where the credentials came from, as a socket address prints itself
+     * @throws TooManyAttemptsException if this caller has been wrong too often to be looked at yet
+     * @throws AuthenticationException  if the credentials are not accepted
+     */
+    public Principal authenticate(Credentials credentials, String remote)
+            throws AuthenticationException {
+        if (!(credentials instanceof Credentials.Password password)
+                || !authenticator.requiresCredentials()) {
+            return authenticator.authenticate(credentials);
+        }
+        LoginLimit.Attempt attempt = logins.begin(remote, password.username());
+        try {
+            Principal principal = authenticator.authenticate(credentials);
+            attempt.succeeded();
+            return principal;
+        } catch (AuthenticationException e) {
+            attempt.failed();
+            throw e;
+        } catch (RuntimeException | Error e) {
+            attempt.abandoned();
+            throw e;
+        }
     }
 
     /**
@@ -71,7 +120,7 @@ public record SecurityConfig(
      * VPN. On an open network this hands every password to anything that can see the traffic.
      */
     public SecurityConfig allowingPasswordsOverPlaintext() {
-        return new SecurityConfig(authenticator, policy, tls, true);
+        return new SecurityConfig(authenticator, policy, tls, true, logins);
     }
 
     public boolean isEncrypted() {
@@ -105,6 +154,10 @@ public record SecurityConfig(
      */
     public ReloadReport reload() throws IOException {
         int users = authenticator.isReloadable() ? authenticator.reload() : -1;
+        if (users >= 0) {
+            // What was wrong a moment ago may be right now, and it is usually why this was asked for.
+            logins.forget();
+        }
         int rules = policy.isReloadable() ? policy.reload() : -1;
         return new ReloadReport(users, rules);
     }

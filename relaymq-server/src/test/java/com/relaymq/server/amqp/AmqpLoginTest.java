@@ -11,6 +11,7 @@ import com.relaymq.server.ConnectionLimit;
 import com.relaymq.server.security.AccessPolicy;
 import com.relaymq.server.security.AuthenticationException;
 import com.relaymq.server.security.Authenticator;
+import com.relaymq.server.security.LoginLimit;
 import com.relaymq.server.security.Principal;
 import com.relaymq.server.security.SecurityConfig;
 import io.netty.buffer.ByteBuf;
@@ -25,6 +26,9 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -147,6 +151,27 @@ class AmqpLoginTest {
         assertEquals(1, checked.get(), "one connection, one password checked");
         assertEquals(List.of(SaslPerformative.Outcome.AUTH_FAILED), peer.outcomes);
         assertTrue(peer.closed);
+    }
+
+    @Test
+    @DisplayName("a peer that has been wrong too often is told to come back, and not that it failed")
+    void tooManyFailuresIsATemporaryRefusal() {
+        SecurityConfig security = new SecurityConfig(counting(), AccessPolicy.allowEverything(),
+                null, true, new LoginLimit(1, Clock.fixed(Instant.EPOCH, ZoneOffset.UTC)));
+        List<Integer> outcomes = new ArrayList<>();
+        for (String password : List.of("guess", "right")) {
+            Peer peer = new Peer();
+            AmqpConnection connection = new AmqpConnection(manager, security, peer, false, "test",
+                    new AmqpLinkRegistry(), Runnable::run, Runnable::run);
+            connection.onProtocolHeader(AmqpFraming.SASL_PROTOCOL_HEADER);
+            connection.onSaslPerformative(plain(password));
+            outcomes.addAll(peer.outcomes);
+            assertTrue(peer.closed);
+        }
+
+        assertEquals(List.of(SaslPerformative.Outcome.AUTH_FAILED, SaslPerformative.Outcome.SYS_TEMP),
+                outcomes);
+        assertEquals(1, checked.get(), "the second was not looked at");
     }
 
     @Test

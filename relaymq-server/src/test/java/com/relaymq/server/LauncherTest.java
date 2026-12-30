@@ -240,17 +240,19 @@ class LauncherTest {
     @Test
     @DisplayName("the start-up line says what each limit is, and says so when there is none")
     void theLimitsAreDescribedAtStartUp() {
-        String all = Launcher.describeLimits(50_000, 200, 512L * 1024 * 1024);
+        String all = Launcher.describeLimits(50_000, 200, 512L * 1024 * 1024, 5);
         assertTrue(all.contains("50000 message(s) a queue"), all);
         assertTrue(all.contains("200 client connection(s)"), all);
         assertTrue(all.contains("512 MiB of disk kept free"), all);
+        assertTrue(all.contains("5 failed login(s) before a wait"), all);
 
         // An absent limit is stated rather than left out. Somebody reading a log to find out why a
         // disk filled should not have to infer a setting from a missing phrase.
-        String none = Launcher.describeLimits(0, 0, 0);
+        String none = Launcher.describeLimits(0, 0, 0, 0);
         assertTrue(none.contains("no queue depth limit"), none);
         assertTrue(none.contains("no connection limit"), none);
         assertTrue(none.contains("no free disk floor"), none);
+        assertTrue(none.contains("no limit on failed logins"), none);
     }
 
     @Test

@@ -6,6 +6,7 @@ import com.relaymq.server.security.Audit;
 import com.relaymq.server.security.AuthenticationException;
 import com.relaymq.server.security.Principal;
 import com.relaymq.server.security.SecurityConfig;
+import com.relaymq.server.security.TooManyAttemptsException;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
@@ -139,8 +140,14 @@ public final class AdminAuthentication {
          * @param status    the HTTP status
          * @param message   what the client is told, which for a credential failure is never specific
          * @param challenge whether to send {@link #CHALLENGE}, inviting the client to try again
+         * @param retryAfterSeconds when it is worth asking again, or 0 if waiting will not help
          */
-        record Refused(int status, String message, boolean challenge) implements Outcome {
+        record Refused(int status, String message, boolean challenge, long retryAfterSeconds)
+                implements Outcome {
+
+            Refused(int status, String message, boolean challenge) {
+                this(status, message, challenge, 0);
+            }
         }
     }
 
@@ -226,6 +233,10 @@ public final class AdminAuthentication {
                                 + "if the network in front of it is already protected", false);
             }
 
+            // Before what is remembered is looked at. A password somebody else proved a moment ago is
+            // in there, and answering for it now would tell a guesser which of their guesses it was.
+            security.logins().check(session.remoteAddress(), offered.username());
+
             long generation = security.authenticator().generation();
             String key = fingerprint(offered);
             Verified hit = remembered.get(key);
@@ -241,7 +252,9 @@ public final class AdminAuthentication {
 
             Principal principal;
             try {
-                principal = security.authenticator().authenticate(offered);
+                principal = security.authenticate(offered, session.remoteAddress());
+            } catch (TooManyAttemptsException e) {
+                throw e;
             } catch (AuthenticationException e) {
                 // The real reason to the audit log, the general one to the client -- the same split
                 // the wire protocol makes, so that a browser cannot be used to tell an unknown user
@@ -254,6 +267,8 @@ public final class AdminAuthentication {
             remember(key, principal, generation);
             Audit.authenticated(session.sessionId(), session.remoteAddress(), principal, encrypted);
             return allow(principal, session);
+        } catch (TooManyAttemptsException e) {
+            return new Outcome.Refused(429, e.clientMessage(), false, e.retryAfterSeconds());
         } finally {
             // The request is answered; this copy of the password has no further use.
             offered.clear();

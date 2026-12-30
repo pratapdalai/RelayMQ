@@ -616,7 +616,7 @@ full history.
 
 | Command | Answer |
 |---|---|
-| `Connect(oldestVersion, clientId, credentials, newestVersion)` | `Connected(version, sessionId)`, or `Error(UNSUPPORTED_VERSION / AUTHENTICATION_FAILED / TLS_REQUIRED / TOO_MANY_CONNECTIONS)` |
+| `Connect(oldestVersion, clientId, credentials, newestVersion)` | `Connected(version, sessionId)`, or `Error(UNSUPPORTED_VERSION / AUTHENTICATION_FAILED / TOO_MANY_ATTEMPTS / TLS_REQUIRED / TOO_MANY_CONNECTIONS)` |
 | `DefineQueue` | `Ok`, or `Error(QUEUE_EXISTS)` |
 | `Put` | `PutAccepted(messageId)`, or `Error(QUEUE_FULL / STORAGE_LOW)` when a [limit](#limits) has been reached |
 | `Get(queue, waitMillis)` | `Delivered`, or `NoMessage` once the wait runs out |
@@ -969,7 +969,8 @@ result in practice is a great deal of code that catches and swallows.
 | `SessionLostException` | A reconnection invalidated this transaction or message. |
 
 A security refusal arrives as a `BrokerException` carrying `AUTHENTICATION_FAILED`, `NOT_AUTHORIZED`
-or `TLS_REQUIRED`. A reconnection re-authenticates: the credentials are sent again and checked again,
+or `TLS_REQUIRED`, or `TOO_MANY_ATTEMPTS` if the password was [not looked
+at](#guessing-a-password) and is worth offering again later. A reconnection re-authenticates: the credentials are sent again and checked again,
 rather than the old session being resumed on trust, which is why `ClientConfig` keeps them for the
 life of the client rather than for one handshake.
 
@@ -2336,6 +2337,53 @@ Three things the broker does that are easy to leave out:
   redacts. That is the usual route by which passwords reach a log file, and
   `CredentialsTest.passwordIsNeverPrinted` is what holds it shut.
 
+#### Guessing a password
+
+Through 0.2.1 the only thing between a weak password and a patient stranger was the tenth of a second
+each guess costs the broker. That is a few million guesses a day for as long as nobody reads the audit
+log, and it is the broker's processor they are made on.
+
+Now a user may be wrong five times from one address. After that each further try has to wait, a second
+at first and twice as long every time, up to five minutes, and **while it waits no password is looked
+at, the right one included**. That is a dozen guesses an hour. Getting it right wipes the slate, an
+hour without a failure does too, and so does `reload-security`, since an operator who has just put a
+password right should not have to wait to see it work. `--max-login-failures` sets the five, or `off`.
+
+| Asked by | Told |
+|---|---|
+| Native protocol | `TOO_MANY_ATTEMPTS`, and for how long |
+| JMS provider | `JMSSecurityException`, with the same sentence |
+| AMQP 1.0 | the SASL outcome `sys-temp`, which has no room for a sentence |
+| Admin API and console | `429` with `Retry-After` |
+
+- **It is one count for every port.** The check is in `SecurityConfig.authenticate`, which all of them
+  ask, so a guesser stopped on one gains nothing by moving to the next.
+- **It counts a user from an address, and not a user.** Counting by user alone is what most login pages
+  do, and here it would hand anybody who can reach the port a way to keep an administrator, or the
+  application a business runs on, out of its own broker: be wrong on its behalf, every few minutes.
+- **An address has a limit of its own, ten times as high**, for somebody who tries one common password
+  against every name there is. Only the failures a name was allowed for nothing go on it. So a service
+  left running with an old password never uses up the tries of the others on its machine, however
+  long that goes on. An IPv6 address counts as the network it is in, since whoever has one has them all.
+- **When a wait ends, one try is let through and not everybody who was waiting.** The rest are told to
+  wait until that one is settled. A burst of good logins is not affected, because nothing is held back
+  until the free failures are gone.
+- **It has a code of its own, and says "later" and not "no".** A replica told `AUTHENTICATION_FAILED`
+  stops for good, which is right for a wrong password and would be a lasting outage for one that was
+  only never looked at. An older client reads the new code as `INTERNAL_ERROR`, with the sentence.
+- **The admin port asks before it looks at what it remembers.** Passwords proved in the last thirty
+  seconds are answered from memory. Asked in the other order, a guesser who had run out would have been
+  told `429` for every wrong password and `200` for the right one.
+- **Whoever is already in stays in**, on a connection or in the console.
+
+The audit log has one line for each wait and none for each refusal in it, because refusing costs
+nothing and a log that took a line for every one would be something to fill. The next line says how
+many there were:
+
+```
+WARNING login limited remote=10.0.0.7 user=admin failures=6 wait=2s refused=41
+```
+
 ### Authorization
 
 Four permissions — `put`, `consume`, `browse`, `admin` — granted to roles over queue patterns.
@@ -2611,7 +2659,8 @@ relaymq --data ./relaymq-data --max-queue-depth 100000 --max-connections 500 --m
 `off` is spelled out and `0` is refused, for the reason `--prune-period` does the same: zero is what
 somebody types for "none allowed" and for "no limit", and a broker that accepts no connections
 because of it looks exactly like a broker that is down. The line a broker prints at start-up states
-all three, including the ones that are off.
+all three, including the ones that are off, and the limit on [failed logins](#guessing-a-password),
+which is of another kind: it is not about room, and it is on unless switched off.
 
 #### A refusal is an answer, on every protocol
 
@@ -2942,6 +2991,7 @@ issue, expire or revoke. A person at the console signs in once instead; see
 | `401` with `WWW-Authenticate: Basic` | no credentials, or they were not accepted; the console is told the same without the header |
 | `400` | the `Authorization` header could not be read at all |
 | `403` | a password was offered to an **unencrypted** admin endpoint, or the principal is not allowed the operation |
+| `429` with `Retry-After` | [too many wrong passwords](#guessing-a-password) came before this one, which was not looked at |
 
 A wrong password and an unknown user are refused in exactly the same words, so a browser cannot be
 used to find out which names exist. Which it was goes to the audit log, where an operator needs it.
@@ -4200,7 +4250,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,666 tests
+mvn test        # 1,689 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4424,7 +4474,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,666 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,689 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -5223,6 +5273,14 @@ Security, specifically:
 - **PBKDF2, not Argon2.** PBKDF2 is in the JDK; Argon2 is the better algorithm and would mean a
   dependency with native code. The encoded hash names its algorithm precisely so another can be
   added beside it without invalidating what is already written.
+- **Guesses at one password from many addresses are each counted where they came from.** Every address
+  gets its own five and then its own dozen an hour, so somebody with a thousand machines has a thousand
+  times as many. Counting them together would let that same somebody lock the user out. A password that
+  is long and used nowhere else is what stands up to this; the limit is for the ones that are not.
+- **Clients that all come from one address are limited as one.** Behind a proxy or a load balancer that
+  hides where a connection came from, somebody guessing at a user keeps that user waiting for everybody
+  who arrives the same way. Forwarded addresses are not believed, because anybody can send one. Raise
+  `--max-login-failures` there, or limit logins in the proxy and switch this off.
 - **Successful data operations are not audited.** Authentications, denials and administrative
   operations are recorded — purging a queue is exactly the kind of act that has to be attributable
   afterwards — but a successful put is not. Reconstructing who wrote what is not possible from the

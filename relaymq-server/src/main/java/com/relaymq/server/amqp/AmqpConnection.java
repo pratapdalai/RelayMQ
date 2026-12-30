@@ -38,6 +38,7 @@ import com.relaymq.server.security.Audit;
 import com.relaymq.server.security.Permission;
 import com.relaymq.server.security.Principal;
 import com.relaymq.server.security.SecurityConfig;
+import com.relaymq.server.security.TooManyAttemptsException;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
 
@@ -567,7 +568,7 @@ public final class AmqpConnection {
         }
 
         try {
-            Principal authenticated = security.authenticator().authenticate(credentials);
+            Principal authenticated = security.authenticate(credentials, remoteAddress);
             acceptPrincipal(authenticated, mechanism.isEmpty() ? "ANONYMOUS" : mechanism);
             saslComplete = true;
             // Before the outcome, not after: the client replies to it with the second protocol
@@ -576,6 +577,10 @@ public final class AmqpConnection {
             out.expectProtocolHeader();
             sendSasl(SaslPerformative.Outcome.of(SaslPerformative.Outcome.OK));
             out.flush();
+        } catch (TooManyAttemptsException e) {
+            // SASL has an outcome for "not now", and clients that reconnect go by it: one told that
+            // it failed to authenticate may take that as final.
+            refuseSasl(SaslPerformative.Outcome.SYS_TEMP);
         } catch (AuthenticationException e) {
             failSasl(e);
         } finally {
@@ -625,7 +630,11 @@ public final class AmqpConnection {
         // The reason goes to the audit log; the client is told only that it failed. A client that
         // learns which half of a credential was wrong learns which user names exist.
         Audit.authenticationFailed(connectionId, remoteAddress, why.getMessage());
-        sendSasl(SaslPerformative.Outcome.of(SaslPerformative.Outcome.AUTH_FAILED));
+        refuseSasl(SaslPerformative.Outcome.AUTH_FAILED);
+    }
+
+    private void refuseSasl(int outcome) {
+        sendSasl(SaslPerformative.Outcome.of(outcome));
         out.flush();
         closed = true;
         out.closeWhenFlushed();

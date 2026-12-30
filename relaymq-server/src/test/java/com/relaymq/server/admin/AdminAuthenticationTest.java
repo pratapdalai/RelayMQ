@@ -7,6 +7,7 @@ import com.relaymq.server.security.AccessPolicy;
 import com.relaymq.server.security.AuthenticationException;
 import com.relaymq.server.security.Authenticator;
 import com.relaymq.server.security.TlsConfig;
+import com.relaymq.server.security.LoginLimit;
 import com.relaymq.server.security.Principal;
 import com.relaymq.server.security.SecurityConfig;
 import org.junit.jupiter.api.DisplayName;
@@ -130,6 +131,28 @@ class AdminAuthenticationTest {
     private static String basic(String user, String password) {
         return "Basic " + Base64.getEncoder().encodeToString(
                 (user + ":" + password).getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Test
+    @DisplayName("a password somebody proved a moment ago does not tell a guesser which one it was")
+    void whatIsRememberedAnswersNoGuesses() {
+        // From another address, and through the memory of verifications, which looks nothing up.
+        TestClock still = TestClock.startingAt(1_000_000);
+        AdminAuthentication auth = new AdminAuthentication(
+                enforcing(new CountingAuthenticator()).withLoginLimit(new LoginLimit(5, still)), true,
+                AdminAuthentication.DEFAULT_CACHE_DURATION, still);
+        allowed(auth.authenticate(basic("alice", ALICE_PASSWORD), session()));
+        Session guesser = new Session(false, "/10.0.0.8:51000");
+        for (int i = 0; i < 5; i++) {
+            assertEquals(401, refused(auth.authenticate(basic("alice", "guess-" + i), guesser)).status());
+        }
+
+        AdminAuthentication.Outcome.Refused right =
+                refused(auth.authenticate(basic("alice", ALICE_PASSWORD), guesser));
+
+        assertEquals(429, right.status());
+        assertEquals(1, right.retryAfterSeconds());
+        allowed(auth.authenticate(basic("alice", ALICE_PASSWORD), session()));
     }
 
     private static Principal allowed(AdminAuthentication.Outcome outcome) {

@@ -60,6 +60,7 @@ final class JmsSupport {
 
     private static boolean isSecurityRefusal(BrokerException broker) {
         return broker.errorCode() == com.relaymq.protocol.ErrorCode.AUTHENTICATION_FAILED
+                || broker.errorCode() == com.relaymq.protocol.ErrorCode.TOO_MANY_ATTEMPTS
                 || broker.errorCode() == com.relaymq.protocol.ErrorCode.NOT_AUTHORIZED
                 || broker.errorCode() == com.relaymq.protocol.ErrorCode.TLS_REQUIRED;
     }

@@ -9,6 +9,7 @@ import com.relaymq.server.RelayMqServer;
 import com.relaymq.server.ServerConfig;
 import com.relaymq.server.TestPorts;
 import com.relaymq.server.security.AccessPolicy;
+import com.relaymq.server.security.LoginLimit;
 import com.relaymq.server.security.PasswordFileAuthenticator;
 import com.relaymq.server.security.PasswordHash;
 import com.relaymq.server.security.Permission;
@@ -32,6 +33,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -78,7 +81,10 @@ class JmsSecurityTest {
                 AccessPolicy.of(List.of(AccessPolicy.rule("orders", "ORDERS.*",
                         Permission.PUT, Permission.CONSUME, Permission.BROWSE, Permission.ADMIN))),
                 TlsConfig.of(certificates.serverCertificate(), certificates.serverKey()),
-                false);
+                false)
+                // Stopped, so that waiting out a refusal is not something a slow machine does.
+                .withLoginLimit(new LoginLimit(LoginLimit.DEFAULT_FAILURES,
+                        Clock.fixed(Instant.EPOCH, ZoneOffset.UTC)));
 
         manager = QueueManager.open(tempDir.resolve("data"), WriteAheadLog.Config.durable(),
                 Clock.systemUTC());
@@ -146,6 +152,18 @@ class JmsSecurityTest {
         JMSSecurityException refusal = assertThrows(JMSSecurityException.class,
                 () -> factory.createConnection("alice", "not-her-password"));
         assertEquals(JmsSupport.CODE_SECURITY, refusal.getErrorCode());
+    }
+
+    @Test
+    @DisplayName("so is being wrong too often, and it says when to try again")
+    void tooManyAttemptsIsASecurityException() {
+        for (int i = 0; i < 5; i++) {
+            assertThrows(JMSSecurityException.class,
+                    () -> factory.createConnection("alice", "not-her-password"));
+        }
+        JMSSecurityException refusal = assertThrows(JMSSecurityException.class,
+                () -> factory.createConnection("alice", "alice-password"));
+        assertTrue(refusal.getMessage().contains("try again in 1 second"), refusal.getMessage());
     }
 
     @Test

@@ -14,7 +14,7 @@ JDK 21 and Maven 3.9+. `mvn` and `java` are **not** on `PATH` in a tool shell he
 source the untracked, machine-specific helper first, in the same command:
 
 ```bash
-. ./env.sh && mvn test                 # all 1,666 tests, about 6 minutes; most of it is relaymq-server
+. ./env.sh && mvn test                 # all 1,689 tests, about 6 minutes; most of it is relaymq-server
 . ./env.sh && mvn -pl relaymq-core test    # one module that has no upstream changes to pick up
 
 # One class, or one method, in a module that depends on others. -am builds the upstream modules
@@ -157,10 +157,14 @@ that blocks stalls every other connection on that thread.
 ### One gate
 
 Both listeners, the HTTP admin API and the replication link reach the queue manager through the
-same `Authenticator` + `AccessPolicy` check, and native commands, admin routes and the console all
-go through `CommandHandler`. An admin route builds the same `Command` the wire protocol would and
-hands it over; it does not call `QueueManager`. A new administrative action is a `Command`, never a
-second path — a path that bypassed the dispatcher has already been a security bug here.
+same `SecurityConfig.authenticate` + `AccessPolicy` check, and native commands, admin routes and the
+console all go through `CommandHandler`. An admin route builds the same `Command` the wire protocol
+would and hands it over; it does not call `QueueManager`. A new administrative action is a `Command`,
+never a second path — a path that bypassed the dispatcher has already been a security bug here.
+
+Never call `authenticator().authenticate` from a listener: `SecurityConfig.authenticate` is what counts
+wrong passwords (`LoginLimit`), over all the ports together. Anything that remembers a proved password
+asks `logins().check` before it looks.
 
 The console signs a person in through that same check and then holds a cookie (`ConsoleSessions`). A
 request with the `X-RelayMQ-Console` header is identified by the cookie alone, and one without it by

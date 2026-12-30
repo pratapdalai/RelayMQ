@@ -41,6 +41,18 @@ public final class Audit {
     }
 
     /**
+     * Somebody has been wrong too often, and will not be listened to for a while.
+     *
+     * @param user     who they said they were, or null when it is the address that is limited
+     * @param refused  how many were turned away, unlooked at, during the wait before this one
+     */
+    static void loginLimited(String address, String user, int failures, long seconds, int refused) {
+        LOG.log(Level.WARNING, "login limited remote={0} user={1} failures={2} wait={3}s refused={4}",
+                address, user == null ? "(any)" : user.replaceAll("\\p{Cntrl}", "?"), failures, seconds,
+                refused);
+    }
+
+    /**
      * Somebody signed in to the console, and was given a session of it.
      *
      * <p>The session named here is the one named when it ends, and by everything administered from the

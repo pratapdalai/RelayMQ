@@ -25,6 +25,7 @@ import com.relaymq.server.security.Audit;
 import com.relaymq.server.security.Permission;
 import com.relaymq.server.security.Principal;
 import com.relaymq.server.security.SecurityConfig;
+import com.relaymq.server.security.TooManyAttemptsException;
 import com.relaymq.server.replication.ReplicationService;
 
 import java.io.IOException;
@@ -309,9 +310,9 @@ public final class CommandHandler {
     /**
      * Opens a session, if the credentials are good.
      *
-     * <p>Four refusals, in this order: no protocol version in common, a password on an unencrypted
-     * connection, credentials that do not check out, and a broker that is full. The second comes
-     * before the third on purpose — verifying a password that has already crossed the network in the
+     * <p>Five refusals, in this order: no protocol version in common, a password on an unencrypted
+     * connection, too many wrong ones before it, credentials that do not check out, and a broker that
+     * is full. The second comes before the passwords are looked at on purpose — verifying a password that has already crossed the network in the
      * clear would confirm to anyone listening that the one they just read is the right one.
      *
      * <p>Each of them ends the connection; {@link BrokerChannelHandler} sees to that. A second
@@ -347,7 +348,10 @@ public final class CommandHandler {
 
         Principal principal;
         try {
-            principal = security.authenticator().authenticate(connect.credentials());
+            principal = security.authenticate(connect.credentials(), session.remoteAddress());
+        } catch (TooManyAttemptsException e) {
+            // Not audited one by one: see LoginLimit, which says so once for each wait.
+            return new Response.Error(ErrorCode.TOO_MANY_ATTEMPTS, e.clientMessage());
         } catch (AuthenticationException e) {
             // The specific reason goes to the audit log; the client gets the general one.
             Audit.authenticationFailed(session.sessionId(), session.remoteAddress(), e.getMessage());

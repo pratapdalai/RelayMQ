@@ -11,6 +11,7 @@ import com.relaymq.server.admin.AdminConfig;
 import com.relaymq.server.replication.ReplicationConfig;
 import com.relaymq.server.security.AccessPolicy;
 import com.relaymq.server.security.Authenticator;
+import com.relaymq.server.security.LoginLimit;
 import com.relaymq.server.security.PasswordFileAuthenticator;
 import com.relaymq.server.security.SecurityConfig;
 import com.relaymq.server.security.TlsConfig;
@@ -108,6 +109,7 @@ public final class Launcher {
         long bodyCacheBytes = BodyCache.DEFAULT_MAX_BYTES;
         int maxQueueDepth = QueueManager.UNLIMITED_QUEUE_DEPTH;
         int maxConnections = ConnectionLimit.UNLIMITED;
+        int maxLoginFailures = LoginLimit.DEFAULT_FAILURES;
         long minFreeDiskBytes = DEFAULT_MIN_FREE_DISK_BYTES;
         String role = null;
         String brokerId = null;
@@ -154,6 +156,8 @@ public final class Launcher {
                         parseLimit(flag, requireValue(args, ++i, flag));
                 case "--max-connections" -> maxConnections =
                         parseLimit(flag, requireValue(args, ++i, flag));
+                case "--max-login-failures" -> maxLoginFailures =
+                        parseLimit(flag, requireValue(args, ++i, flag));
                 case "--min-free-disk" -> minFreeDiskBytes =
                         parseMinFreeDisk(requireValue(args, ++i, flag));
                 case "--role" -> role = requireValue(args, ++i, flag);
@@ -185,7 +189,7 @@ public final class Launcher {
 
         SecurityConfig security = buildSecurity(userFile, policyFile, tlsCertificate, tlsKey,
                 tlsKeyPassword, clientCertificates, tlsClientAuthorities,
-                allowPasswordsOverPlaintext);
+                allowPasswordsOverPlaintext).withLoginLimit(new LoginLimit(maxLoginFailures));
         ReplicationConfig replication = buildReplication(role, brokerId, leaderAddress,
                 minimumReplicas, replicaUser, replicaPassword, leaderTrust, peers, electionTimeout);
         ServerConfig serverConfig = new ServerConfig(bindAddress, port, amqpPort, 1, 0, brokerThreads,
@@ -220,7 +224,8 @@ public final class Launcher {
         // that has not yet been told its limits.
         manager.limitQueueDepth(maxQueueDepth);
         manager.requireFreeSpace(minFreeDiskBytes);
-        System.out.println(describeLimits(maxQueueDepth, maxConnections, minFreeDiskBytes));
+        System.out.println(describeLimits(maxQueueDepth, maxConnections, minFreeDiskBytes,
+                maxLoginFailures));
 
         RelayMqServer server;
         try {
@@ -614,7 +619,7 @@ public final class Launcher {
     static final long DEFAULT_MIN_FREE_DISK_BYTES = 512L * 1024 * 1024;
 
     /**
-     * Reads a count for {@code --max-queue-depth} or {@code --max-connections}, or {@code off}.
+     * Reads a count for {@code --max-queue-depth} and the like, or {@code off}.
      *
      * <p>{@code off} is spelled out and zero is refused, for the reason {@code --prune-period} does
      * the same: zero is the natural thing to type for "none allowed", which is the opposite of what
@@ -663,7 +668,8 @@ public final class Launcher {
     }
 
     /** The limits a broker is starting with, as the one line an operator reads at start-up. */
-    static String describeLimits(int maxQueueDepth, int maxConnections, long minFreeDiskBytes) {
+    static String describeLimits(int maxQueueDepth, int maxConnections, long minFreeDiskBytes,
+                                 int maxLoginFailures) {
         return "limits: "
                 + (maxQueueDepth == 0 ? "no queue depth limit"
                         : maxQueueDepth + " message(s) a queue")
@@ -672,7 +678,10 @@ public final class Launcher {
                         : maxConnections + " client connection(s)")
                 + ", "
                 + (minFreeDiskBytes == 0 ? "no free disk floor"
-                        : (minFreeDiskBytes / (1024 * 1024)) + " MiB of disk kept free");
+                        : (minFreeDiskBytes / (1024 * 1024)) + " MiB of disk kept free")
+                + ", "
+                + (maxLoginFailures == 0 ? "no limit on failed logins"
+                        : maxLoginFailures + " failed login(s) before a wait");
     }
 
     static Duration parsePrunePeriod(String value) {
@@ -764,6 +773,13 @@ public final class Launcher {
                                   certificates are asked for: without it the public
                                   trust store would decide, and any certificate from
                                   any public authority would be accepted.
+                  --max-login-failures N             wrong passwords for one user from
+                                  one address before each further try has to wait,
+                                  1 second and then twice as long each time up to 5
+                                  minutes, or 'off' (default: 5). Counted over every
+                                  port together. Raise it, or switch it off, if
+                                  clients reach the broker through something that
+                                  makes them all come from one address.
                   --insecure-allow-plaintext-passwords
                                   accept passwords without TLS. Only where something
                                   else already encrypts the path.

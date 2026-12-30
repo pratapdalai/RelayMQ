@@ -207,6 +207,7 @@ public final class ReleasedFrames {
         responses.add(error(ErrorCode.STORAGE_LOW));
         responses.add(error(ErrorCode.TOO_MANY_CONNECTIONS));
         responses.add(error(ErrorCode.LOG_FORMAT_UNSUPPORTED));
+        responses.add(error(ErrorCode.TOO_MANY_ATTEMPTS));
         return responses;
     }
 

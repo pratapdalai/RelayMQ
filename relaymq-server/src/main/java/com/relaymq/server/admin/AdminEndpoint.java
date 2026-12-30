@@ -414,6 +414,10 @@ public final class AdminEndpoint implements AutoCloseable {
      */
     private static void refuse(HttpExchange exchange, AdminAuthentication.Outcome.Refused refused)
             throws IOException {
+        if (refused.retryAfterSeconds() > 0) {
+            exchange.getResponseHeaders().set("Retry-After",
+                    Long.toString(refused.retryAfterSeconds()));
+        }
         respond(exchange, refused.status(), error(refused.message()),
                 refused.challenge() && !isFromTheConsole(exchange));
     }
