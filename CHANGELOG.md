@@ -20,6 +20,14 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-30
+
+Take this one if anybody relies on the broker's log. In every release before it, somebody who knew no
+password could add lines to the log that look like the broker's own. Neither the log format (1) nor the
+wire protocol (13, and 12 as well) has changed since 0.2.0. Upgrading is replacing the release and
+starting it, and so is going back. A program that reads the audit log should be checked against the two
+changes below first.
+
 ### Fixed
 
 - **Nobody can write their own lines in the broker's log.** A user name was logged as it was sent, line
