@@ -233,6 +233,13 @@ class AmqpSecurityInteropTest {
             Session reading = receiving.createSession(Session.AUTO_ACKNOWLEDGE);
             MessageConsumer consumer = reading.createConsumer(reading.createQueue(ORDERS));
             assertNotNull(consumer.receive(5000));
+            // Its acknowledgement is sent and not waited for. One that arrives after the reload is
+            // refused with everything else, and the message goes back to the queue.
+            long giveUp = System.nanoTime() + Duration.ofSeconds(10).toNanos();
+            while (manager.queueStats(ORDERS).orElseThrow().inFlight() > 0) {
+                assertTrue(System.nanoTime() < giveUp, "the first message was never acknowledged");
+                Thread.sleep(5);
+            }
 
             Files.write(policyFile, List.of("producer:ORDERS.LATER:put", "consumer:ORDERS.LATER:consume"));
             security.reload();
