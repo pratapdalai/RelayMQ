@@ -2303,6 +2303,9 @@ means its client was never told it committed. A prepared one is not. It is rebui
 was — its puts back in the transaction, unenqueued and pinned, its acknowledged messages reserved
 again — registered under its original transaction id, and put back in doubt under its branch name.
 
+That is what a *leader* does when it reaches the end of its log. For a follower the end of its log is only
+where the leader's had got to, and [it decides nothing](#a-follower-decides-nothing).
+
 The broker says so on the way up, because it is something an operator has to act on:
 
 ```
@@ -2324,7 +2327,8 @@ are easy to get wrong here and each has a test of its own:
 
 Failover inherits the doubt too. A replica buffers a prepare like any other transactional record, and
 a promotion — which drops every *open* transaction the previous leader left behind — leaves the
-prepared ones exactly where they are. Whoever leads next owes the same answers.
+prepared ones exactly where they are. Whoever leads next owes the same answers. A replica lists the
+branches it holds, and sends whoever tries to end one to the leader.
 
 ### Resolving one
 
@@ -3659,6 +3663,22 @@ broadest read the broker grants — the log holds every message that has passed 
 who can fetch records can read every queue whatever queue permissions they hold. A wildcard never
 matches a name beginning with `$`, so no pattern can grant it by accident.
 
+#### A follower decides nothing
+
+One thing recovery does is not for a replica. At the end of a leader's log, a transaction with no commit
+record never will have one, and what was in it is thrown away. At the end of a follower's log it means
+that the leader has not committed it *yet*. Until 0.3.2 a follower that restarted threw it away all the
+same. The commit then arrived, found nothing to apply, and was counted as done: the messages were in the
+replica's log and on none of its queues, and it reported itself level with its leader. Had it been elected
+they would have been missing until the next restart, which replayed the log from the start and found them,
+unless a prune had been there first. A comment in `recover` said that this did not happen. It was found by
+reading that comment and writing the test for it.
+
+A follower now keeps what is open or prepared, through a restart and through the repair of a log that had
+diverged, until the leader's record says how it ended or a promotion makes the question its own. A broker
+that prepared a branch while it led, and has stepped down since, holds that one as a leader does, with its
+messages reserved. The next leader's record ends that too.
+
 ### The follower asks
 
 The follower fetches; the leader never pushes. `fromSequence` in a fetch is both the request and the
@@ -4441,7 +4461,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,859 tests
+mvn test        # 1,865 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4665,7 +4685,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,859 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,865 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -4875,6 +4895,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `LeaseOwnershipTest` | whose a delivery is once its lease has run out: every way of settling, returning, holding or resuming a message tried with the number of a delivery that is over, while somebody else has the message; a late one that counts in a transaction because nobody had been given it; and a transaction that cannot be prepared because somebody had |
 | `AmqpLeaseTest` | the same as an AMQP client sees it, two of them on one queue: told `released` for what was too late and `accepted` for the rest of the range, a handle used again by another link, a commit refused because of one message in it, and a consumer slower than its prefetch that still gets through its queue |
 | `WaitingGetsTest` | a get that stops waiting in the instant its message has been taken: back on the queue at once, with neither count moved |
+| `ReplicaTransactionTest` | a replica with a transaction it has seen only part of: restarted, made to repair its log, and stepped down after preparing it, each followed by the leader's commit or rollback and then by a failover, to see what it really had |
 | `AmqpClaimOwnershipTest` | whose a claimed delivery is, with two signed-in users who give the same container id, link name and tags: neither one's message swallowed, listed or given up by the other, on one queue or two; a user and queue, or a container id, chosen to read as somebody else's claim; one link name on two queues; a publication never taken for a resend; claims filed as 0.3.2 filed them still answered for, released, and kept to their queue; the claims nobody would give up — sent as settled, or at the disk as the link closes, or as the connection goes — not kept; and a message in several frames keeping the tag of its first and the settlement of any |
 | `AmqpConsumerRecoveryTest` | link recovery in the **consuming** direction, frame by frame for the same reason: a dropped consumer's deliveries kept rather than requeued, a reattach handed the same messages under the same tags with `resume` set and new ids, nothing held under the default expiry policy or any of the other three, a closing detach releasing what a suspending one keeps — including a suspension another connection left under the same link name — the granted hold echoed back and capped, `durable: 2` clamped to 1, resumed deliveries pumped before new ones, a tag never reused while the delivery holding it is open, a hold that ran out not reported and redelivered as new, links kept apart by name and by container, and a pre-settled link having nothing to hold. Plus the hold ending by running out rather than by being detached: in the order production sees it, where the core has already reclaimed the leases and the sweep has only its own record left to clear and nothing to write; in the order it must survive, where the core has not swept yet and the sweep hands twenty deliveries back for one force; and a hold half way through its sixty seconds left exactly where it is |
 | `AmqpLinkRegistryTest` | the two ways a suspension ends badly: the hold running out, and a thousand links holding at once. Every method hands back what it dropped, because a delivery this class forgets is a message nobody would ever put back |

@@ -38,6 +38,13 @@ leader last, as always.
   nothing. A native client is told `LEASE_LAPSED`, as before when its message was gone, and an AMQP client
   `released` in place of what it said. A transaction that acknowledged such a message cannot be prepared,
   and over AMQP it is rolled back at its commit.
+- **A replica restarted in the middle of a transaction lost what was in it.** It dropped what it had of
+  a transaction that was still open, or prepared, as only a leader may, so when the leader committed it
+  the messages were in the replica's log and not on its queues. Were it elected they would not be
+  delivered until it was next restarted, and by then the log might have been pruned of them. The same
+  went for a replica that had to repair its log, and for a transaction prepared by a broker that has
+  since stepped down. Restarting each replica under this release, which upgrading does, puts right what
+  its log still has.
 - **A message could be accepted over AMQP and stored nowhere.** Only from a producer that settles in two
   steps. The broker remembered its open deliveries by container id, link name and tag alone, which any
   client may choose. Another user giving the same three, on any queue, had the broker take the

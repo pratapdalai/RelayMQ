@@ -654,8 +654,10 @@ public final class QueueManager implements AutoCloseable {
 
         // Anything still buffered belonged to a transaction that was open when the broker stopped,
         // and is discarded: no commit record means the client was never told it committed. A
-        // follower keeps its buffer instead, because its leader may yet commit.
-        int abandoned = settleBufferedTransactions();
+        // follower keeps its buffer instead, because its leader may yet commit. The record saying so
+        // would find nothing here to apply it to, and what it committed would be on this broker's
+        // disk and on none of its queues. Taking over as leader is what settles them.
+        int abandoned = role.isLeader() ? settleBufferedTransactions() : 0;
 
         // The log may have carried the membership further than the file did -- the file is written
         // after the record, so a crash between the two leaves the record as the only copy.
@@ -664,7 +666,7 @@ public final class QueueManager implements AutoCloseable {
         nextMessageId = Math.max(nextMessageId, counters[2] + 1);
         transactions.resumeAfter(highestTxnId);
         recoveryReport = new RecoveryReport(records, queues.size(), counters[0],
-                abandoned, preparedByXid.size(), counters[1], counters[2]);
+                abandoned, preparedByXid.size() + preparedRecords.size(), counters[1], counters[2]);
     }
 
     /**
@@ -768,9 +770,15 @@ public final class QueueManager implements AutoCloseable {
                         applyRecovered(buffer.location(), buffer.record(), counters);
                     }
                     fileClaimsOf(commit.txnId());
+                } else if (isInDoubtHere(commit.txnId())) {
+                    applyCommitted(commit.txnId());
                 }
             }
             case LogRecord.TxnRollback rollback -> {
+                if (isInDoubtHere(rollback.txnId())) {
+                    returnReserved(transactions.require(rollback.txnId()));
+                    applyRolledBack(new PendingRollback(rollback.txnId(), -1, List.of()));
+                }
                 uncommitted.remove(rollback.txnId());
                 preparedRecords.remove(rollback.txnId());
                 unsettledInTransaction.remove(rollback.txnId());
@@ -791,6 +799,30 @@ public final class QueueManager implements AutoCloseable {
         }
     }
 
+    /**
+     * Whether a transaction somebody else has just resolved was prepared here, while this broker led.
+     *
+     * <p>Stepping down leaves it as it is, in doubt, rather than among the buffered ones. The leader
+     * that came after has it as well, and its word is what ends it.
+     */
+    private boolean isInDoubtHere(long txnId) {
+        return transactions.find(txnId).filter(Transaction::isPrepared).isPresent();
+    }
+
+    /**
+     * Puts back what a transaction had acknowledged, as it was. What the rollback makes of each
+     * message, a count or a move to the dead letter queue, is in the leader's next records.
+     */
+    private void returnReserved(Transaction transaction) {
+        for (Transaction.PendingAck ack : transaction.pendingAcks()) {
+            MessageQueue queue = queues.get(ack.queue());
+            if (queue != null) {
+                queue.takeBack(ack.messageId(), MessageQueue.Holder.transaction(transaction.id()))
+                        .ifPresent(queue::requeue);
+            }
+        }
+    }
+
     /** A record together with where it was found, which is what pruning needs to know. */
     private record Logged(WriteAheadLog.Location location, LogRecord record) {
     }
@@ -799,8 +831,7 @@ public final class QueueManager implements AutoCloseable {
      * Decides the fate of every transaction left buffered by replay.
      *
      * <p>Called wherever a buffer of transactional records stops waiting and has to become state:
-     * at the end of recovery, on promotion to leader, and after a divergent tail is repaired. The
-     * two kinds part company here, and the difference is the whole of what preparing buys.
+     * at the end of a leader's recovery, and on promotion to leader. The two kinds part company here, and the difference is the whole of what preparing buys.
      *
      * <p>An open transaction is dropped. No commit record means its client was never told it
      * committed, so there is nobody to disappoint and nothing to resolve.
@@ -3964,6 +3995,7 @@ public final class QueueManager implements AutoCloseable {
             if (xid == null) {
                 throw new IllegalArgumentException("a branch identifier is required");
             }
+            requireLeader(what + " a prepared transaction");
             Long txnId = preparedByXid.get(xid);
             if (txnId == null) {
                 // Deliberately the same answer for "never prepared" and "already resolved". A
@@ -3983,17 +4015,22 @@ public final class QueueManager implements AutoCloseable {
      * <p>What a transaction manager asks for after its own crash, to find the work it left behind.
      * Sorted by the order they were prepared in, which is the order they are easiest to read in and
      * costs nothing to maintain.
+     *
+     * <p>A follower names them too, although it can end none of them: they are what it will have to
+     * answer for if it is promoted.
      */
     public List<Xid> preparedTransactions() {
         synchronized (lock) {
-            return List.copyOf(preparedByXid.keySet());
+            List<Xid> branches = new ArrayList<>(preparedByXid.keySet());
+            preparedRecords.keySet().forEach(txnId -> branches.add(recoveredBranches.get(txnId)));
+            return List.copyOf(branches);
         }
     }
 
     /** How many transactions are in doubt, for the metrics endpoint and the broker info. */
     public int preparedTransactionCount() {
         synchronized (lock) {
-            return preparedByXid.size();
+            return preparedByXid.size() + preparedRecords.size();
         }
     }
 
@@ -5309,10 +5346,10 @@ public final class QueueManager implements AutoCloseable {
             // both. This also gets the oldest sequence right for free on a pruned log, which
             // numbering a batch from zero did not.
             long replayed = log.replayAll(this::applyLogRecord);
-            // Whatever the surviving log still says was prepared, and nothing else. A branch whose
-            // prepare record was among the discarded ones is gone, which is correct: those records
-            // existed on no other replica, so nobody was ever told that branch was prepared.
-            settleBufferedTransactions();
+            // What the surviving log leaves open stays buffered, as it does on any follower: whoever
+            // leads now has those records too, and says how it ended. A branch whose prepare record
+            // was among the discarded ones is gone, which is correct: those records existed on no
+            // other replica, so nobody was ever told that branch was prepared.
             nextMessageId = Math.max(nextMessageId, counters[2] + 1);
             transactions.resumeAfter(highestTxnId);
             long finalReplayed = replayed;
