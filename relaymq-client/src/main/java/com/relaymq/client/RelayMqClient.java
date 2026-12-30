@@ -10,6 +10,7 @@ import com.relaymq.client.internal.PendingRequests;
 import com.relaymq.client.internal.ResponseFrameDecoder;
 import com.relaymq.api.txn.Xid;
 import com.relaymq.protocol.Command;
+import com.relaymq.protocol.ErrorCode;
 import com.relaymq.protocol.FrameCodec;
 import com.relaymq.protocol.Response;
 import com.relaymq.protocol.VersionRange;
@@ -105,6 +106,9 @@ public final class RelayMqClient implements AutoCloseable {
 
     /** Why the last attempt to reconnect failed, until one succeeds. Guarded by connectionLock. */
     private RuntimeException lastFailure;
+
+    /** The refusal last put in the log as a warning, until there is another. Guarded by connectionLock. */
+    private BrokerException reported;
 
     /** The protocol versions offered to the broker. */
     private final VersionRange offered;
@@ -232,6 +236,7 @@ public final class RelayMqClient implements AutoCloseable {
             sessionId = connected.sessionId();
             protocolVersion = OptionalInt.of(connected.protocolVersion());
             lastFailure = null;
+            reported = null;
             sessionEpoch.incrementAndGet();
             reconnecting = false;
             connectionLock.notifyAll();
@@ -273,8 +278,11 @@ public final class RelayMqClient implements AutoCloseable {
             } catch (RuntimeException e) {
                 boolean news;
                 synchronized (connectionLock) {
-                    news = lastFailure == null
-                            || !Objects.equals(lastFailure.getMessage(), e.getMessage());
+                    BrokerException refused = e instanceof BrokerException b ? b : null;
+                    news = refused != null && !saysAgain(reported, refused);
+                    if (news || refused == null) {
+                        reported = refused;
+                    }
                     lastFailure = e;
                 }
                 if (config.reconnectPolicy().shouldRetry(attempt)) {
@@ -283,7 +291,7 @@ public final class RelayMqClient implements AutoCloseable {
                     // until somebody does something, so it is said where they will see it, once.
                     // Still retried: what refuses today may have been upgraded, or put back, by the
                     // next attempt.
-                    LOG.log(news && e instanceof BrokerException ? Level.WARNING : Level.FINE,
+                    LOG.log(news ? Level.WARNING : Level.FINE,
                             () -> "reconnect attempt " + attempt + " to " + config.host() + ":"
                                     + config.port() + " failed: " + e.getMessage());
                     scheduleReconnect(attempt + 1);
@@ -296,6 +304,23 @@ public final class RelayMqClient implements AutoCloseable {
                 }
             }
         }, backoff.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Whether a refusal tells whoever reads the log nothing they have not been told.
+     *
+     * <p>A client whose password has been changed is told so, and then from one attempt to the next
+     * either that again or that it has been wrong too often, with the seconds left. Those are different
+     * every time and are not news.
+     */
+    private static boolean saysAgain(BrokerException before, BrokerException now) {
+        if (before == null) {
+            return false;
+        }
+        return Objects.equals(before.getMessage(), now.getMessage())
+                || now.errorCode() == ErrorCode.TOO_MANY_ATTEMPTS
+                && (before.errorCode() == ErrorCode.TOO_MANY_ATTEMPTS
+                || before.errorCode() == ErrorCode.AUTHENTICATION_FAILED);
     }
 
     /**

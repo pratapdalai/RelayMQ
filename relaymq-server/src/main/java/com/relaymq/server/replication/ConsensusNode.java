@@ -437,8 +437,8 @@ final class ConsensusNode implements AutoCloseable {
             fetchUntilLost(link, target);
         } catch (IOException e) {
             lastError = target + ": " + e.getMessage();
-            if (e instanceof HandshakeRefusedException) {
-                noteRefusal(target, e.getMessage());
+            if (e instanceof HandshakeRefusedException refused) {
+                noteRefusal(target, refused.reason(refusals.of(target.id())), e.getMessage());
             } else {
                 LOG.log(Level.FINE, () -> "could not fetch from " + target + ": " + e.getMessage());
             }
@@ -628,7 +628,12 @@ final class ConsensusNode implements AutoCloseable {
 
     /** Logs that a peer will not have this broker: as a warning when it is news, or quietly. */
     private void noteRefusal(ReplicationConfig.Peer target, String why) {
-        LOG.log(refusals.isNews(target.id(), why) ? Level.WARNING : Level.FINE,
+        noteRefusal(target, why, why);
+    }
+
+    /** @param reason what makes it the same refusal as the last one, whatever {@code why} says */
+    private void noteRefusal(ReplicationConfig.Peer target, String reason, String why) {
+        LOG.log(refusals.isNews(target.id(), reason) ? Level.WARNING : Level.FINE,
                 () -> target + " " + why);
     }
 

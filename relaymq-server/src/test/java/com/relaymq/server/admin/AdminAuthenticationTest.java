@@ -155,6 +155,30 @@ class AdminAuthenticationTest {
         allowed(auth.authenticate(basic("alice", ALICE_PASSWORD), session()));
     }
 
+    @Test
+    @DisplayName("a page that goes on asking does not give a guesser beside it a fresh start each time")
+    void whatIsRememberedForgivesNothing() {
+        TestClock still = TestClock.startingAt(1_000_000);
+        AdminAuthentication auth = new AdminAuthentication(
+                enforcing(new CountingAuthenticator()).withLoginLimit(new LoginLimit(5, still)), true,
+                AdminAuthentication.DEFAULT_CACHE_DURATION, still);
+        allowed(auth.authenticate(basic("alice", ALICE_PASSWORD), session()));
+
+        for (int i = 0; i < 5; i++) {
+            assertEquals(401, refused(auth.authenticate(basic("alice", "guess-" + i), session())).status());
+            if (i < 4) {
+                allowed(auth.authenticate(basic("alice", ALICE_PASSWORD), session()));
+            }
+        }
+
+        assertEquals(429, refused(auth.authenticate(basic("alice", "guess"), session())).status());
+
+        // Nor does it hold up the page's own next request, once the wait is over.
+        still.advance(Duration.ofSeconds(1));
+        allowed(auth.authenticate(basic("alice", ALICE_PASSWORD), session()));
+        allowed(auth.authenticate(basic("alice", ALICE_PASSWORD), session()));
+    }
+
     private static Principal allowed(AdminAuthentication.Outcome outcome) {
         return assertInstanceOf(AdminAuthentication.Outcome.Allowed.class, outcome).principal();
     }

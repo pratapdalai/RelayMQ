@@ -23,7 +23,21 @@ final class HandshakeRefusedException extends IOException {
         this.code = code;
     }
 
-    ErrorCode code() {
-        return code;
+    /**
+     * What to go by in telling whether this has been said before, which its text is not always.
+     *
+     * <p>A wrong password is refused as one, and between times for having been wrong too often, with
+     * the seconds counting down. To somebody reading a log that is one thing going wrong. The other
+     * way round it is not: told only to wait, they have yet to hear that the password is wrong.
+     *
+     * @param before the reason there was last time, or null
+     */
+    String reason(String before) {
+        return switch (code) {
+            case AUTHENTICATION_FAILED -> code.name();
+            case TOO_MANY_ATTEMPTS -> ErrorCode.AUTHENTICATION_FAILED.name().equals(before)
+                    ? before : code.name();
+            default -> getMessage();
+        };
     }
 }

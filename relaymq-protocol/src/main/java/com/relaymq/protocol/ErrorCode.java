@@ -174,8 +174,8 @@ public enum ErrorCode {
      * There have been too many failed attempts to log in, and this one was not looked at.
      *
      * <p>Says nothing about the credentials, which may be the right ones. Its own code because
-     * {@link #AUTHENTICATION_FAILED} is an answer to stop at -- a replica that is given it does -- and
-     * this one is to be waited out; the text says for how long.
+     * {@link #AUTHENTICATION_FAILED} is for a person to put right, and this one only has to be waited
+     * out. The text says for how long, so it is a different text every second.
      */
     TOO_MANY_ATTEMPTS(23);
 

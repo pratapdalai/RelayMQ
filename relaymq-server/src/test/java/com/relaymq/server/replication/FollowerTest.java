@@ -462,7 +462,10 @@ class FollowerTest {
 
         // A broker promoted by hand is in an epoch nobody voted for, and so is whoever followed it
         // there. Whether it turns the pre-vote down or not, it says where it is.
-        follow(follower, command -> switch (command) {
+        //
+        // An answer that takes longer than an election timeout is asked for again, and rightly. So
+        // the timeout is one that a machine busy with something else will not run out.
+        follow(follower, Duration.ofSeconds(1), command -> switch (command) {
             case Command.Connect c -> CONNECTED;
             case Command.FetchRecords f -> new Response.Error(
                     ErrorCode.LOG_FORMAT_UNSUPPORTED, "a format this replica cannot read");
@@ -598,6 +601,24 @@ class FollowerTest {
                     "refused five times and said once: " + log);
             assertEquals(1, log.with("INFO fetching from").size(),
                     "said when it is served and not each time it connects: " + log);
+        }
+    }
+
+    @Test
+    @DisplayName("a follower with the wrong password goes on asking, and does not say so every second")
+    void aWrongPasswordIsOneThingGoingWrong() throws Exception {
+        AtomicInteger asked = new AtomicInteger();
+        try (LogLines log = log()) {
+            follow(emptyFollower(), command -> new ScriptedBroker.AndHangUp(
+                    command instanceof Command.Connect && asked.incrementAndGet() % 5 == 3
+                            ? new Response.Error(ErrorCode.AUTHENTICATION_FAILED, "not accepted")
+                            : new Response.Error(ErrorCode.TOO_MANY_ATTEMPTS,
+                                    "too many; try again in " + (1000 - asked.get()) + " seconds")));
+            await("a dozen refusals", () -> asked.get() >= 12);
+
+            // Told twice to wait without having been told why, then why. After that, nothing new.
+            assertEquals(2, log.with("WARNING", "refused the handshake").size(), log.toString());
+            assertEquals(1, log.with("WARNING", "AUTHENTICATION_FAILED").size(), log.toString());
         }
     }
 

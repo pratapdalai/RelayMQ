@@ -194,6 +194,32 @@ class ClientVersionTest {
     }
 
     @Test
+    @DisplayName("a client whose password was changed says so once, and not each time it is told to wait")
+    void aWrongPasswordIsReportedOnce() throws Exception {
+        AtomicInteger connects = new AtomicInteger();
+        try (LogLines log = new LogLines(RelayMqClient.class.getName());
+             ScriptedBroker broker = new ScriptedBroker(port, command -> {
+                 if (!(command instanceof Command.Connect)) {
+                     return new ScriptedBroker.AndHangUp(new Response.Pong());
+                 }
+                 int turn = connects.incrementAndGet();
+                 return turn == 1 ? new Response.Connected(Protocol.VERSION, "scripted")
+                         : turn == 2 ? new Response.Error(ErrorCode.TOO_MANY_CONNECTIONS, "full")
+                         : turn % 5 == 0 ? new Response.Error(ErrorCode.AUTHENTICATION_FAILED, "no")
+                         : new Response.Error(ErrorCode.TOO_MANY_ATTEMPTS,
+                                 "too many; try again in " + (1000 - turn) + " seconds");
+             });
+             RelayMqClient client = RelayMqClient.connect(config())) {
+            client.ping();
+            await("a dozen refusals", () -> connects.get() >= 14);
+
+            // Full, then told twice to wait without having been told why, then why. After that, nothing new.
+            assertEquals(3, log.with("WARNING").size(), log.toString());
+            assertEquals(1, log.with("WARNING", "AUTHENTICATION_FAILED").size(), log.toString());
+        }
+    }
+
+    @Test
     @DisplayName("a broker that goes away as it lets the client back in does not strand the client")
     void survivesABrokerThatLeavesAtOnce() throws Exception {
         AtomicInteger connects = new AtomicInteger();

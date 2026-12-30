@@ -24,11 +24,12 @@ broker that reads one release's bytes as another's.
 
 - **A limit on wrong passwords.** After five for one user from one address, each further try has to wait:
   a second, then twice as long every time, up to five minutes. Until then no password is looked at, not
-  even the right one. It is one count across the native port, AMQP and the admin port, it is on by
-  default, and `--max-login-failures` changes the number or switches it off. Do one of those if your
-  clients reach the broker through something that makes them all come from one address. Clients are told
-  `TOO_MANY_ATTEMPTS` (an older one shows `INTERNAL_ERROR` and the same sentence), and the admin port
-  answers `429`.
+  even the right one. An address has a limit as well: after fifty different wrong passwords from it in an
+  hour, everybody signing in from there waits. It is one count across the native port, AMQP and the
+  admin port, it is on by default, and `--max-login-failures` changes the five, and the fifty with it,
+  or switches it off. Do one of those if your clients reach the broker through something that makes them
+  all come from one address. Clients are told `TOO_MANY_ATTEMPTS` (an older one shows `INTERNAL_ERROR`
+  and the same sentence), AMQP clients the SASL outcome `sys-temp`, and the admin port answers `429`.
 
 ### Changed
 

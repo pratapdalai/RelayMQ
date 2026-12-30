@@ -4,19 +4,13 @@ import com.relaymq.protocol.Credentials;
 import com.relaymq.server.Session;
 import com.relaymq.server.security.Audit;
 import com.relaymq.server.security.AuthenticationException;
+import com.relaymq.server.security.CredentialDigest;
 import com.relaymq.server.security.Principal;
 import com.relaymq.server.security.SecurityConfig;
 import com.relaymq.server.security.TooManyAttemptsException;
 
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
-import java.security.GeneralSecurityException;
-import java.security.SecureRandom;
-import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
-import java.util.Arrays;
-import java.util.Base64;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -114,14 +108,13 @@ public final class AdminAuthentication {
     private static final int MAX_REMEMBERED = 1024;
 
     private static final String CLIENT_ID = "admin-api";
-    private static final String HMAC = "HmacSHA256";
 
     private final SecurityConfig security;
     private final boolean encrypted;
     private final Duration cacheDuration;
     private final Clock clock;
 
-    private final SecretKeySpec cacheKey;
+    private final CredentialDigest digest = new CredentialDigest();
     private final Map<String, Verified> remembered = new ConcurrentHashMap<>();
 
     private record Verified(Principal principal, long generation, long expiresAtMillis) {
@@ -171,10 +164,6 @@ public final class AdminAuthentication {
         if (cacheDuration.isNegative()) {
             throw new IllegalArgumentException("cacheDuration must not be negative");
         }
-        byte[] key = new byte[32];
-        new SecureRandom().nextBytes(key);
-        this.cacheKey = new SecretKeySpec(key, HMAC);
-        Arrays.fill(key, (byte) 0);
     }
 
     /**
@@ -233,26 +222,13 @@ public final class AdminAuthentication {
                                 + "if the network in front of it is already protected", false);
             }
 
-            // Before what is remembered is looked at. A password somebody else proved a moment ago is
-            // in there, and answering for it now would tell a guesser which of their guesses it was.
-            security.logins().check(session.remoteAddress(), offered.username());
-
             long generation = security.authenticator().generation();
-            String key = fingerprint(offered);
-            Verified hit = remembered.get(key);
-            if (hit != null) {
-                if (hit.generation() == generation
-                        && clock.millis() < hit.expiresAtMillis()) {
-                    return allow(hit.principal(), session);
-                }
-                // Read once and dropped, so a credential that stopped being valid does not sit in
-                // the table being re-examined and re-rejected for the rest of the process's life.
-                remembered.remove(key, hit);
-            }
-
+            String key = digest.of(offered);
+            Principal[] known = new Principal[1];
             Principal principal;
             try {
-                principal = security.authenticate(offered, session.remoteAddress());
+                principal = security.authenticate(offered, session.remoteAddress(),
+                        () -> known[0] = recall(key, generation));
             } catch (TooManyAttemptsException e) {
                 throw e;
             } catch (AuthenticationException e) {
@@ -264,6 +240,9 @@ public final class AdminAuthentication {
                 return new Outcome.Refused(401, e.clientMessage(), true);
             }
 
+            if (known[0] != null) {
+                return allow(principal, session);
+            }
             remember(key, principal, generation);
             Audit.authenticated(session.sessionId(), session.remoteAddress(), principal, encrypted);
             return allow(principal, session);
@@ -290,6 +269,21 @@ public final class AdminAuthentication {
         return new Outcome.Allowed(principal);
     }
 
+    /** Whose password this was found to be a moment ago, or null if it has to be looked at. */
+    private Principal recall(String key, long generation) {
+        Verified hit = remembered.get(key);
+        if (hit == null) {
+            return null;
+        }
+        if (hit.generation() == generation && clock.millis() < hit.expiresAtMillis()) {
+            return hit.principal();
+        }
+        // Read once and dropped, so a credential that stopped being valid does not sit in the table
+        // being re-examined and re-rejected for the rest of the process's life.
+        remembered.remove(key, hit);
+        return null;
+    }
+
     private void remember(String key, Principal principal, long generation) {
         if (cacheDuration.isZero()) {
             return;
@@ -299,38 +293,6 @@ public final class AdminAuthentication {
         }
         remembered.put(key, new Verified(principal, generation,
                 clock.millis() + cacheDuration.toMillis()));
-    }
-
-    /**
-     * A key for one credential that cannot be turned back into it.
-     *
-     * <p>The user name is length-prefixed rather than joined to the password with a separator. As
-     * things stand {@link BasicCredentials} will not produce a user name containing a colon, so a
-     * separator would in fact be unambiguous -- but it would be unambiguous because of a rule in
-     * another class, written for another reason, and a key that let two credentials collide would
-     * let one user's verification answer for another user's request. It is not a property to hold
-     * by coincidence.
-     */
-    private String fingerprint(Credentials.Password offered) {
-        byte[] passwordBytes = offered.passwordBytes();
-        try {
-            Mac mac = Mac.getInstance(HMAC);
-            mac.init(cacheKey);
-            byte[] name = offered.username().getBytes(StandardCharsets.UTF_8);
-            mac.update(new byte[] {
-                    (byte) (name.length >>> 24), (byte) (name.length >>> 16),
-                    (byte) (name.length >>> 8), (byte) name.length});
-            mac.update(name);
-            mac.update(passwordBytes);
-            return Base64.getEncoder().encodeToString(mac.doFinal());
-        } catch (GeneralSecurityException e) {
-            // HmacSHA256 is required of every Java platform, so this cannot happen on a working JVM;
-            // it is not downgraded to "no caching" because a security primitive that has gone missing
-            // is not a condition to carry on quietly through.
-            throw new IllegalStateException("this JVM cannot compute " + HMAC, e);
-        } finally {
-            Arrays.fill(passwordBytes, (byte) 0);
-        }
     }
 
     /** How many verifications are currently remembered. For the tests and for a metric later. */

@@ -312,8 +312,9 @@ public final class CommandHandler {
      *
      * <p>Five refusals, in this order: no protocol version in common, a password on an unencrypted
      * connection, too many wrong ones before it, credentials that do not check out, and a broker that
-     * is full. The second comes before the passwords are looked at on purpose — verifying a password that has already crossed the network in the
-     * clear would confirm to anyone listening that the one they just read is the right one.
+     * is full. The second comes before any password is looked at on purpose — verifying one that has
+     * already crossed the network in the clear would confirm to anyone listening that the one they
+     * just read is the right one.
      *
      * <p>Each of them ends the connection; {@link BrokerChannelHandler} sees to that. A second
      * {@code Connect} on a session that is already open is a mistake and not a handshake: it is

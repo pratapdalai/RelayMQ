@@ -735,7 +735,8 @@ Three things follow and are kept by tests:
 A client and a broker with no version in common get `UNSUPPORTED_VERSION` and a sentence naming both
 ranges and which end to upgrade, and the connection ends. A client that was connected before goes on
 trying, because what refuses it today may be put back or upgraded by the next attempt. It logs the
-reason once, and every call that gives up waiting for a connection carries it.
+reason once, and every call that gives up waiting for a connection carries it. "Once" goes by what is
+wrong and not by the words, since [being told to wait](#guessing-a-password) has the seconds left in it.
 
 There is no setting that holds a broker to an older version. One would be set during an upgrade and
 found still set some years later.
@@ -970,15 +971,17 @@ result in practice is a great deal of code that catches and swallows.
 
 A security refusal arrives as a `BrokerException` carrying `AUTHENTICATION_FAILED`, `NOT_AUTHORIZED`
 or `TLS_REQUIRED`, or `TOO_MANY_ATTEMPTS` if the password was [not looked
-at](#guessing-a-password) and is worth offering again later. A reconnection re-authenticates: the credentials are sent again and checked again,
-rather than the old session being resumed on trust, which is why `ClientConfig` keeps them for the
-life of the client rather than for one handshake.
+at](#guessing-a-password). A reconnection re-authenticates: the credentials are sent again and
+checked again, rather than the old session being resumed on trust, which is why `ClientConfig` keeps
+them for the life of the client rather than for one handshake.
 
 A [limit](#limits) arrives as a `BrokerException` too, carrying `QUEUE_FULL`, `STORAGE_LOW` or
-`TOO_MANY_CONNECTIONS`, and `isResourceLimit()` asks about all three at once. It is the one refusal
-where sending the same request again later is the right thing to do — nothing was wrong with it —
-so it is the one worth a predicate. A client with a reconnection policy that is refused for
-`TOO_MANY_CONNECTIONS` backs off and tries again like any other failed attempt.
+`TOO_MANY_CONNECTIONS`, and `isResourceLimit()` asks about all three at once. Nothing was wrong with
+the request, and sending the same one again later is the right thing to do, which is what the
+predicate is for. `TOO_MANY_ATTEMPTS` is worth another try too, after the time it names, and is not
+one of the three: what ran out was not room, and the password may still be the wrong one. A client
+with a reconnection policy that is refused for `TOO_MANY_CONNECTIONS` backs off and tries again like
+any other failed attempt.
 
 ## Using JMS
 
@@ -2361,19 +2364,28 @@ password right should not have to wait to see it work. `--max-login-failures` se
 - **It counts a user from an address, and not a user.** Counting by user alone is what most login pages
   do, and here it would hand anybody who can reach the port a way to keep an administrator, or the
   application a business runs on, out of its own broker: be wrong on its behalf, every few minutes.
-- **An address has a limit of its own, ten times as high**, for somebody who tries one common password
-  against every name there is. Only the failures a name was allowed for nothing go on it. So a service
-  left running with an old password never uses up the tries of the others on its machine, however
-  long that goes on. An IPv6 address counts as the network it is in, since whoever has one has them all.
+- **An address has a limit of its own**, ten times as high and never under thirty, for somebody who
+  tries one common password against every name there is, or guesses at a user whose own logins from
+  there keep wiping the slate. It is of *different* wrong passwords in the last hour, and past it
+  everybody at that address waits. So a service left running with an old password counts once, however
+  long it goes on, and never uses up the tries of the others on its machine. An IPv6 address counts as
+  the network it is in, since whoever has one has them all.
+- **Counting failures there, and not different ones, was wrong in both directions.** Kept through a good
+  login, they let a service with an old password, beside one that had the new one for the same user, put
+  five more on the address each time the other got in, and in under half an hour the whole machine was
+  waiting. Taken off again by a good login, they let a guesser beside a user who signs in every ten
+  seconds have tens of thousands of guesses a day. What tells the two apart is that the service says
+  the same thing every time.
 - **When a wait ends, one try is let through and not everybody who was waiting.** The rest are told to
   wait until that one is settled. A burst of good logins is not affected, because nothing is held back
   until the free failures are gone.
-- **It has a code of its own, and says "later" and not "no".** A replica told `AUTHENTICATION_FAILED`
-  stops for good, which is right for a wrong password and would be a lasting outage for one that was
-  only never looked at. An older client reads the new code as `INTERNAL_ERROR`, with the sentence.
-- **The admin port asks before it looks at what it remembers.** Passwords proved in the last thirty
-  seconds are answered from memory. Asked in the other order, a guesser who had run out would have been
-  told `429` for every wrong password and `200` for the right one.
+- **It has a code of its own, and says "later" and not "no".** `AUTHENTICATION_FAILED` is for a person
+  to put right, and an application may well stop at it. This one only has to be waited out. The Java
+  client and a replica go on trying either way, and log the two as one thing going wrong. An older
+  client reads the new code as `INTERNAL_ERROR`, with the sentence.
+- **The admin port looks at what it remembers inside the attempt and not before it.** Passwords proved
+  in the last thirty seconds are answered from memory. Looked at first, they would have a guesser who
+  had run out told `429` for every wrong password and `200` for the right one.
 - **Whoever is already in stays in**, on a connection or in the console.
 
 The audit log has one line for each wait and none for each refusal in it, because refusing costs
@@ -3059,8 +3071,8 @@ heap full of digests of real credentials is a wordlist attack waiting for a core
 **A revocation does not wait for that.** What is remembered includes the user file's generation,
 which a reload increments, so every remembered verification stops counting the moment an account is
 taken away — whichever path ran the reload, because the counter lives in the user store rather than
-in the HTTP layer. Refusals are never remembered: the cost of a wrong password is the only defence a
-password file has.
+in the HTTP layer. Refusals are never remembered: a wrong password costs a derivation every time, and
+counts towards [the limit](#guessing-a-password).
 
 ### The console
 
@@ -4250,7 +4262,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,689 tests
+mvn test        # 1,704 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4474,7 +4486,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,689 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,704 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -5260,10 +5272,6 @@ Availability, specifically:
 
 Security, specifically:
 
-- **No rate limiting and no account lockout.** One connection gets one guess, so each guess costs a
-  TCP connection and a TLS handshake, and each verification costs the broker a PBKDF2 derivation. But
-  nothing stops an attacker making many attempts, and nothing stops those attempts from being the
-  broker's whole workload. Put it behind something that counts.
 - **A client certificate authenticates the channel, not the user.** With `--tls-client-certificates
   required` a client must hold a certificate from the configured authority, but the certificate does
   not map to a principal: a password is still needed for that. Deriving the principal from the
@@ -5275,11 +5283,16 @@ Security, specifically:
   added beside it without invalidating what is already written.
 - **Guesses at one password from many addresses are each counted where they came from.** Every address
   gets its own five and then its own dozen an hour, so somebody with a thousand machines has a thousand
-  times as many. Counting them together would let that same somebody lock the user out. A password that
+  times as many. Counting them together would let that same somebody lock the user out. At an address
+  the user signs in from as well it is fifty-odd an hour, which is the address's limit. A password that
   is long and used nowhere else is what stands up to this; the limit is for the ones that are not.
+- **A burst of guesses gets in more than the limit says.** A guess is counted once it has been looked
+  at, so whoever sends hundreds at the same moment, on as many connections, has as many looked at beyond
+  the limit as the broker has threads for logins: a few dozen on a small machine and up to 132 on a
+  large one, once an hour.
 - **Clients that all come from one address are limited as one.** Behind a proxy or a load balancer that
   hides where a connection came from, somebody guessing at a user keeps that user waiting for everybody
-  who arrives the same way. Forwarded addresses are not believed, because anybody can send one. Raise
+  who arrives the same way, and past fifty different guesses in an hour keeps everybody waiting. Forwarded addresses are not believed, because anybody can send one. Raise
   `--max-login-failures` there, or limit logins in the proxy and switch this off.
 - **Successful data operations are not audited.** Authentications, denials and administrative
   operations are recorded — purging a queue is exactly the kind of act that has to be attributable

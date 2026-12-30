@@ -2,8 +2,10 @@ package com.relaymq.server.security;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -22,16 +24,25 @@ import java.util.Objects;
  * its own broker by being wrong on its behalf. By address alone would let one misconfigured service
  * shut out every other on the same machine.
  *
- * <p>Then there is somebody at one address who tries a common password on every name there is. So an
- * address has a count of its own, {@link #NAMES_EACH} times as high, and what goes on it is the
- * failures each name was allowed before it had to wait. A service that is wrong for a week puts
- * no more on it than that, and does not in the end use up the allowance of its neighbours.
+ * <p>Then there is somebody at one address who tries a common password on every name there is, and
+ * somebody guessing at a user who signs in from there all day, which clears that user's failures as
+ * fast as they are made. So an address has a count of its own, {@link #NAMES_EACH} times as high. It
+ * is of the <em>different</em> wrong ones tried in the last hour, and that is what tells a guesser
+ * from a service with an old password: the service says the same thing every time. However long it
+ * goes on it is one, and does not use up the allowance of its neighbours.
+ *
+ * <p>Every different one is put on the address, a guess at a user who has to wait already as well.
+ * One guess after another at one user does not come to that many in an hour. Left off, they would be free to
+ * whoever first repeats an old guess until the user has to wait.
  *
  * <h2>What this does not do</h2>
  *
  * <p>Guesses at one user from a great many addresses are each counted where they came from. Counting
  * them together is the lock described above. And clients that all arrive from one address, because
  * something in front of the broker forwards them, are one address here.
+ *
+ * <p>Nor is a guess counted before it has been looked at. As many as the broker has threads to look
+ * with can be under way when the last free one fails, and those are had on top.
  *
  * <p>Held in memory and nowhere else, so a restart forgets it, and so does re-reading the user file:
  * an operator who has just put a password right should not have to wait to see it work.
@@ -47,12 +58,15 @@ public final class LoginLimit {
     /** How many names one address may use up the free failures of. */
     static final int NAMES_EACH = 10;
 
+    /** What an address is allowed at the least: more than one user can be guessed at in an hour. */
+    static final int LEAST_FOR_AN_ADDRESS = 30;
+
     static final Duration FIRST_WAIT = Duration.ofSeconds(1);
 
     /** Long enough for a dozen guesses an hour, short enough to sit out once the cause is fixed. */
     static final Duration LONGEST_WAIT = Duration.ofMinutes(5);
 
-    /** How long after the last failure they are all forgotten. */
+    /** How long after the last failure a user's are forgotten, and how long an address's each last. */
     static final Duration FORGOTTEN_AFTER = Duration.ofHours(1);
 
     /** The most counts kept. Past it the one longest without a failure is dropped. */
@@ -60,6 +74,9 @@ public final class LoginLimit {
 
     /** A name may be as long as a frame. Past this, names that begin alike are counted as one. */
     private static final int LONGEST_NAME = 255;
+
+    /** What an attempt holds when there was nobody to be let in ahead of. */
+    private static final long NO_TURN = Long.MIN_VALUE;
 
     /** @param user null for everything the address has done */
     private record Who(String address, String user) {
@@ -70,10 +87,15 @@ public final class LoginLimit {
         private long failedAt;
         private long waitUntil;
         private int turnedAway;
+
+        /** Of an address, what was tried there and when. Null for a user. */
+        private Map<String, Long> tried;
     }
 
     private final int allowed;
+    private final long allowedAnAddress;
     private final Clock clock;
+    private final CredentialDigest digest = new CredentialDigest();
     private final Map<Who, Count> counts = new HashMap<>();
 
     /** @param allowed how many failures cost nothing, or {@link #UNLIMITED} */
@@ -87,19 +109,22 @@ public final class LoginLimit {
                     + allowed + "; " + UNLIMITED + " means no limit");
         }
         this.allowed = allowed;
+        this.allowedAnAddress = Math.max(LEAST_FOR_AN_ADDRESS, allowed * (long) NAMES_EACH);
         this.clock = Objects.requireNonNull(clock, "clock");
     }
 
-    /** One password about to be looked at. Exactly one of its two endings must be reported. */
+    /** One password about to be looked at. Exactly one of its three endings must be reported. */
     final class Attempt {
         private final Who who;
-        private final boolean waitedAsUser;
-        private final boolean waitedAsAddress;
+        private final Who address;
+        private final long userTurn;
+        private final long addressTurn;
 
-        private Attempt(Who who, boolean waitedAsUser, boolean waitedAsAddress) {
+        private Attempt(Who who, Who address, long userTurn, long addressTurn) {
             this.who = who;
-            this.waitedAsUser = waitedAsUser;
-            this.waitedAsAddress = waitedAsAddress;
+            this.address = address;
+            this.userTurn = userTurn;
+            this.addressTurn = addressTurn;
         }
 
         /**
@@ -111,27 +136,40 @@ public final class LoginLimit {
         void succeeded() {
             synchronized (LoginLimit.this) {
                 counts.remove(who);
-                release(new Who(who.address(), null), waitedAsAddress);
+                release(address, addressTurn);
             }
         }
 
-        /** The broker could not tell. Nothing is counted, and whoever is next need not wait. */
+        /** Nothing was found out. Nothing is counted, and whoever is next need not wait. */
         void abandoned() {
             synchronized (LoginLimit.this) {
-                release(who, waitedAsUser);
-                release(new Who(who.address(), null), waitedAsAddress);
+                release(who, userTurn);
+                release(address, addressTurn);
             }
         }
 
-        /** The password was wrong, or there is no such user, which are counted alike. */
-        void failed() {
-            synchronized (LoginLimit.this) {
-                Count user = countOf(who);
-                if (user.failures < allowed) {
-                    fail(new Who(who.address(), null), allowed * (long) NAMES_EACH);
-                }
-                fail(who, allowed);
+        /**
+         * The password was wrong, or there is no such user, which are counted alike.
+         *
+         * @param offered stands for the name and the password, the same for the same two
+         */
+        void failed(String offered) {
+            if (allowed == UNLIMITED) {
+                return;
             }
+            List<Runnable> lines = new ArrayList<>(2);
+            synchronized (LoginLimit.this) {
+                // First, because this may not be put on the address, or the address may have come
+                // back under its limit meanwhile. Nobody else there is to wait for it then.
+                release(address, addressTurn);
+                if (countOf(address).tried.putIfAbsent(offered, clock.millis()) == null) {
+                    fail(address, allowedAnAddress, lines);
+                }
+                fail(who, allowed, lines);
+            }
+            // Not while holding the lock. A log that somebody has stopped reading blocks whoever
+            // writes to it, and every login there is comes through here.
+            lines.forEach(Runnable::run);
         }
     }
 
@@ -146,20 +184,21 @@ public final class LoginLimit {
      * @throws TooManyAttemptsException if there have been too many failures to look at another yet
      */
     synchronized Attempt begin(String remote, String user) throws TooManyAttemptsException {
-        Who who = who(remote, user);
-        refuseIfWaiting(who);
-        return new Attempt(who, takeTurn(who, allowed),
-                takeTurn(new Who(who.address(), null), allowed * (long) NAMES_EACH));
+        Who who = new Who(addressOf(remote),
+                user.length() <= LONGEST_NAME ? user : user.substring(0, LONGEST_NAME));
+        Who address = new Who(who.address(), null);
+        if (allowed == UNLIMITED) {
+            return new Attempt(who, address, NO_TURN, NO_TURN);
+        }
+        refuse(who, "too many failed attempts to sign in as this user from this address");
+        refuse(address, "too many failed attempts to sign in from this address");
+        return new Attempt(who, address, takeTurn(who, allowed),
+                takeTurn(address, allowedAnAddress));
     }
 
-    /**
-     * Refuses exactly when {@link #begin} would, and takes no turn.
-     *
-     * <p>For something that remembers passwords already proved. It has to ask before looking, or the
-     * difference between "not yet" and "welcome" would tell a guesser they had the right one.
-     */
-    public synchronized void check(String remote, String user) throws TooManyAttemptsException {
-        refuseIfWaiting(who(remote, user));
+    /** What makes the name an {@linkplain Attempt#failed attempt that failed} is told by. */
+    CredentialDigest digest() {
+        return digest;
     }
 
     /** Forgets every failure. */
@@ -169,14 +208,6 @@ public final class LoginLimit {
 
     synchronized int size() {
         return counts.size();
-    }
-
-    private void refuseIfWaiting(Who who) throws TooManyAttemptsException {
-        if (allowed == UNLIMITED) {
-            return;
-        }
-        refuse(who, "too many failed attempts to sign in as this user from this address");
-        refuse(new Who(who.address(), null), "too many failed attempts to sign in from this address");
     }
 
     private void refuse(Who who, String why) throws TooManyAttemptsException {
@@ -189,37 +220,38 @@ public final class LoginLimit {
         }
     }
 
-    private boolean takeTurn(Who who, long free) {
+    /** @return what the wait was set to, which is what the turn is known by, or {@link #NO_TURN} */
+    private long takeTurn(Who who, long free) {
         Count count = live(who);
         if (count == null || count.failures < free) {
-            return false;
+            return NO_TURN;
         }
         count.waitUntil = clock.millis() + waitAfter(count.failures, free);
-        return true;
+        return count.waitUntil;
     }
 
-    private void release(Who who, boolean held) {
+    /** Gives a turn back, unless there has been a failure since and the wait is no longer the turn's. */
+    private void release(Who who, long turn) {
         Count count = counts.get(who);
-        if (held && count != null) {
+        if (turn != NO_TURN && count != null && count.waitUntil == turn) {
             count.waitUntil = 0;
         }
     }
 
-    private void fail(Who who, long free) {
-        if (allowed == UNLIMITED) {
-            return;
-        }
+    private void fail(Who who, long free, List<Runnable> lines) {
         Count count = countOf(who);
         long now = clock.millis();
-        count.failures++;
+        count.failures = count.tried == null ? count.failures + 1 : count.tried.size();
         count.failedAt = now;
         if (count.failures >= free) {
             long wait = waitAfter(count.failures, free);
             count.waitUntil = now + wait;
             // Once for each wait and not for each refusal: being refused is cheap, and a log that
             // took a line for every one would be something to fill.
-            Audit.loginLimited(who.address(), who.user(), count.failures, wait / 1000,
-                    count.turnedAway);
+            int failures = count.failures;
+            int refused = count.turnedAway;
+            lines.add(() -> Audit.loginLimited(who.address(), who.user(), failures, wait / 1000,
+                    refused));
             count.turnedAway = 0;
         }
     }
@@ -236,6 +268,14 @@ public final class LoginLimit {
             counts.remove(who);
             return null;
         }
+        if (count != null && count.tried != null) {
+            long now = clock.millis();
+            // Later than now is from before the clock was put back, and would be kept until it had
+            // caught up.
+            count.tried.replaceAll((offered, at) -> Math.min(at, now));
+            count.tried.values().removeIf(at -> now - at >= FORGOTTEN_AFTER.toMillis());
+            count.failures = count.tried.size();
+        }
         return count;
     }
 
@@ -245,6 +285,7 @@ public final class LoginLimit {
             makeRoom();
             count = new Count();
             count.failedAt = clock.millis();
+            count.tried = who.user() == null ? new HashMap<>() : null;
             counts.put(who, count);
         }
         return count;
@@ -266,11 +307,6 @@ public final class LoginLimit {
 
     private boolean isForgotten(Count count) {
         return clock.millis() - count.failedAt >= FORGOTTEN_AFTER.toMillis();
-    }
-
-    private static Who who(String remote, String user) {
-        return new Who(addressOf(remote),
-                user.length() <= LONGEST_NAME ? user : user.substring(0, LONGEST_NAME));
     }
 
     /**

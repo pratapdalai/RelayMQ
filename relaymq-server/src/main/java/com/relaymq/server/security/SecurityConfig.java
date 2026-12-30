@@ -4,6 +4,7 @@ import com.relaymq.protocol.Credentials;
 
 import java.io.IOException;
 import java.util.Objects;
+import java.util.function.Supplier;
 
 /**
  * How the broker decides who may connect and what they may do.
@@ -95,17 +96,39 @@ public record SecurityConfig(
      */
     public Principal authenticate(Credentials credentials, String remote)
             throws AuthenticationException {
+        return authenticate(credentials, remote, () -> null);
+    }
+
+    /**
+     * The same, for a caller that remembers passwords it has already had proved.
+     *
+     * <p>It is asked what it remembers as part of the attempt and not before one. A guesser who has to
+     * wait would otherwise learn the right password by being let in with it, or have as many guesses at
+     * the end of a wait as there are threads to put them to the memory.
+     *
+     * @param remembered whose password this is known to be, or null to have it looked at
+     */
+    public Principal authenticate(Credentials credentials, String remote,
+                                  Supplier<Principal> remembered) throws AuthenticationException {
         if (!(credentials instanceof Credentials.Password password)
                 || !authenticator.requiresCredentials()) {
-            return authenticator.authenticate(credentials);
+            Principal known = remembered.get();
+            return known != null ? known : authenticator.authenticate(credentials);
         }
         LoginLimit.Attempt attempt = logins.begin(remote, password.username());
         try {
+            Principal known = remembered.get();
+            if (known != null) {
+                // Not a success: nothing was proved that was not before. A page asking every second
+                // would otherwise give a guesser beside it five free guesses in each of them.
+                attempt.abandoned();
+                return known;
+            }
             Principal principal = authenticator.authenticate(credentials);
             attempt.succeeded();
             return principal;
         } catch (AuthenticationException e) {
-            attempt.failed();
+            attempt.failed(logins.digest().of(password));
             throw e;
         } catch (RuntimeException | Error e) {
             attempt.abandoned();
