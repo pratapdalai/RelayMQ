@@ -38,6 +38,11 @@ leader last, as always.
   nothing. A native client is told `LEASE_LAPSED`, as before when its message was gone, and an AMQP client
   `released` in place of what it said. A transaction that acknowledged such a message cannot be prepared,
   and over AMQP it is rolled back at its commit.
+- **A right that was taken away could still be used over AMQP.** `reload-security` reached native clients
+  at their next request, and an AMQP client only when it next attached a link, which can be never. A
+  link is now checked at every message and settlement, and closed with `amqp:unauthorized-access` once
+  the right is gone. The rest of its connection stays. If somebody was removed from the policy file
+  under an earlier release while connected over AMQP, upgrading or restarting the broker is what ends it.
 - **A replica restarted in the middle of a transaction lost what was in it.** It dropped what it had of
   a transaction that was still open, or prepared, as only a leader may, so when the leader committed it
   the messages were in the replica's log and not on its queues. Were it elected they would not be
@@ -78,6 +83,8 @@ leader last, as always.
   dead letter queue. Both are kept.
 - A broker that stopped leading while a purge, a delete, a commit or a rollback was waiting for its disk
   could write to a log that was no longer its own, or leave a message where nobody would deliver it.
+- An AMQP client whose link the broker had closed, because its queue was deleted or for a pre-settled
+  message to a coordinator, lost its whole connection when it answered. It no longer does.
 - `Message.acknowledge()` in a `CLIENT_ACKNOWLEDGE` session stopped at the first message whose lease had
   run out and left the rest to be delivered again. It acknowledges the rest and then throws.
 - A message past its redelivery limit whose body could not be read stopped the return of expired

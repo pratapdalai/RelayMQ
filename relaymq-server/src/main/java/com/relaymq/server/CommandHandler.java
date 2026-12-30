@@ -1196,8 +1196,10 @@ public final class CommandHandler {
      * Re-reads the user and policy files.
      *
      * <p>Sessions already open keep the principal they authenticated as; the new policy applies to
-     * every request from now on, theirs included. Re-authenticating live connections would mean
-     * disconnecting the clients of a broker whose operator was trying to change one line of a file.
+     * every request from now on, theirs included. An AMQP client makes no requests, only messages
+     * down a link that was attached once, so that listener asks again at each of those. To
+     * re-authenticate live connections would mean disconnecting the clients of a broker whose
+     * operator was trying to change one line of a file.
      */
     private Response reloadSecurity(Session session) {
         requirePermission(session, Permission.ADMIN, Protocol.BROKER_TARGET);

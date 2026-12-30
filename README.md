@@ -1445,7 +1445,8 @@ What it does with the awkward cases, each chosen so a client is never left waiti
   message stranded in a lease; ending the session hands every held message straight back.
 - **A commit that fails** is rejected with `amqp:transaction:rollback`, which is AMQP's way of
   saying the transaction is gone and was not applied.
-- **A message accepted too late**, after it has gone to another consumer, spoils the transaction. Its commit is refused the same way and the rest is rolled back.
+- **A message accepted too late**, after it has gone to another consumer, or on a link whose right to it
+  was withdrawn, spoils the transaction. Its commit is refused the same way and the rest is rolled back.
   The acceptance is often sent settled, so the commit is the first place there is to say so, and to commit
   the rest would be half of what the client asked for.
 - **A transactional disposition whose inner outcome is not `accepted`** is applied *immediately* and
@@ -1802,8 +1803,15 @@ gate — so every rule in [Security](#security) has an AMQP test of its own.
   AMQP header and then refusing every attach would be the same refusal with no explanation.
 - A wrong password and an unknown user get **the same** `sasl-outcome`, and the real reason goes to
   the audit log only. A client that can tell them apart can enumerate accounts.
-- `attach` is the authorization point: a source needs `consume` on the queue, a target needs `put`.
-  A refusal is an `attach` with a null terminus followed by a `detach` carrying
+- **`attach` is where a link is authorized, and not the last time.** A source needs `consume` on the
+  queue, a target needs `put`, and the same is asked again before each message in either direction and
+  before each settlement. Up to 0.3.2 it was asked once, so a policy that had been changed and reloaded
+  did nothing about a link that was open. A link whose right has gone is closed at its next use with
+  `amqp:unauthorized-access`, what it was sent goes back on the queue, and the rest of the connection
+  carries on. The producer's message is rejected first, since the link is the only answer one that sends
+  settled can be given. Asking at each use, and not going through the open links when the policy is
+  reloaded, leaves no moment in which a link could be missed; it costs the few rules a native client
+  pays for at every command. A refusal is an `attach` with a null terminus followed by a `detach` carrying
   `amqp:unauthorized-access` and the reason — the AMQP way of saying no to one link without
   destroying the connection. The permission is looked at before the queue is, so a name somebody may
   not use is refused the same whether or not there is a queue behind it. Up to 0.3.1 it was the other
@@ -3384,8 +3392,12 @@ down with it. A file that no longer parses is refused with its name and line num
 says that what was in force still is.
 
 Sessions already open keep the identity they authenticated as; the new policy governs their next
-request. Re-authenticating live connections would mean disconnecting the clients of a broker whose
-operator was trying to change one line of a file.
+request. An AMQP client makes no requests, only messages down a link it attached once, so there it
+governs the next message or settlement, and [closes the link](#security-is-the-same-gate) if that is no
+longer allowed. Re-authenticating live connections would mean disconnecting the clients of a broker whose
+operator was trying to change one line of a file. So a user who has been taken out of the *user* file
+stays connected until they disconnect, with the roles they signed in with: to stop somebody at once, take
+the rights away from their role.
 
 ### Upgrading
 
@@ -4461,7 +4473,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,865 tests
+mvn test        # 1,884 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4685,7 +4697,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,865 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,884 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -4896,12 +4908,13 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `AmqpLeaseTest` | the same as an AMQP client sees it, two of them on one queue: told `released` for what was too late and `accepted` for the rest of the range, a handle used again by another link, a commit refused because of one message in it, and a consumer slower than its prefetch that still gets through its queue |
 | `WaitingGetsTest` | a get that stops waiting in the instant its message has been taken: back on the queue at once, with neither count moved |
 | `ReplicaTransactionTest` | a replica with a transaction it has seen only part of: restarted, made to repair its log, and stepped down after preparing it, each followed by the leader's commit or rollback and then by a failover, to see what it really had |
+| `AmqpReloadTest` | a right taken away in use: a consumer, a producer, a publisher and a subscriber each stopped at the next thing they do, one link closed and the connection left, a settlement refused and its message back on the queue, inside a transaction as well; a subscription judged by the topic it has now; and a reload that changes nothing changing nothing |
 | `AmqpClaimOwnershipTest` | whose a claimed delivery is, with two signed-in users who give the same container id, link name and tags: neither one's message swallowed, listed or given up by the other, on one queue or two; a user and queue, or a container id, chosen to read as somebody else's claim; one link name on two queues; a publication never taken for a resend; claims filed as 0.3.2 filed them still answered for, released, and kept to their queue; the claims nobody would give up — sent as settled, or at the disk as the link closes, or as the connection goes — not kept; and a message in several frames keeping the tag of its first and the settlement of any |
 | `AmqpConsumerRecoveryTest` | link recovery in the **consuming** direction, frame by frame for the same reason: a dropped consumer's deliveries kept rather than requeued, a reattach handed the same messages under the same tags with `resume` set and new ids, nothing held under the default expiry policy or any of the other three, a closing detach releasing what a suspending one keeps — including a suspension another connection left under the same link name — the granted hold echoed back and capped, `durable: 2` clamped to 1, resumed deliveries pumped before new ones, a tag never reused while the delivery holding it is open, a hold that ran out not reported and redelivered as new, links kept apart by name and by container, and a pre-settled link having nothing to hold. Plus the hold ending by running out rather than by being detached: in the order production sees it, where the core has already reclaimed the leases and the sweep has only its own record left to clear and nothing to write; in the order it must survive, where the core has not swept yet and the sweep hands twenty deliveries back for one force; and a hold half way through its sixty seconds left exactly where it is |
 | `AmqpLinkRegistryTest` | the two ways a suspension ends badly: the hold running out, and a thousand links holding at once. Every method hands back what it dropped, because a delivery this class forgets is a message nobody would ever put back |
 | `AmqpBackoutCountTest` | what a returned delivery counts: a dropped connection blaming nobody, a twenty-message prefetch coming back as twenty untouched messages rather than twenty failures, eight reconnections not dead-lettering a message no consumer ever looked at — and, the other half of the bargain, a consumer that never succeeds still bounded. Plus each outcome counting what it says it does: `rejected` a backout, `released` nothing at all, `modified` whichever its `delivery-failed` flag claims |
 | `AmqpUnsettledMapInteropTest` | the attach's unsettled map handed to **Qpid Proton's own encoder and decoder**, both directions. The one new structure on the wire, checked against a codec written by people who have never seen this broker — because milestone 10 twice shipped a frame this one round-tripped perfectly and no real peer accepted |
-| `AmqpSecurityInteropTest` | the same client against an authenticating TLS broker: a correct password putting where its role allows, a wrong password and an unknown user refused in **identical** words, a producer refused a consumer link and vice versa, a queue outside the policy refused, and no credential reachable through a frame's `toString` |
+| `AmqpSecurityInteropTest` | the same client against an authenticating TLS broker: a correct password putting where its role allows, a wrong password and an unknown user refused in **identical** words, a producer refused a consumer link and vice versa, a queue outside the policy refused, a client told why when a right it is using is taken away, and no credential reachable through a frame's `toString` |
 
 The TLS tests use real certificates, generated per run by `TestCertificates` rather than committed:
 a checked-in certificate means a checked-in private key, which then lives in every clone, CI cache

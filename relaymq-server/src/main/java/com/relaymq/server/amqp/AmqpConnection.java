@@ -988,7 +988,7 @@ public final class AmqpConnection {
         private final Map<Long, LinkState> links = new LinkedHashMap<>();
 
         /**
-         * Handles whose attach this broker refused.
+         * Handles of links this broker closed: ones it refused, and ones it detached later.
          *
          * <p>A refusal is an attach followed by a detach, and a well-behaved client answers with a
          * detach of its own -- for a handle this broker never attached. Treating that as a protocol
@@ -996,6 +996,7 @@ public final class AmqpConnection {
          * would see "not-allowed: handle 0 is not attached" instead of the reason its queue was
          * actually refused. Remembered rather than simply tolerating any unknown handle, because a
          * detach for a handle that was never mentioned is still a client that has lost its place.
+         * What the client sent on the link before it heard is dropped for the same reason.
          */
         private final Set<Long> refused = new LinkedHashSet<>();
 
@@ -1035,6 +1036,7 @@ public final class AmqpConnection {
                         "handle " + handle + " is already attached on this session"));
                 return;
             }
+            refused.remove(handle);
             boolean clientIsReceiver = attach.isReceiver();
             Terminus terminus = clientIsReceiver ? attach.source() : attach.target();
             Terminus other = clientIsReceiver ? attach.target() : attach.source();
@@ -1099,15 +1101,10 @@ public final class AmqpConnection {
             // rule for the name alone would open every subscription there is, and one for the topic
             // alone would let a publisher write to a single subscriber, past its selector. The client
             // is told about the name it sent and the audit log about whichever was missing.
+            //
+            // Asked again each time the link is used: see refusalNow.
             Permission needed = clientIsReceiver ? Permission.CONSUME : Permission.PUT;
-            String subject = address;
-            boolean allowed = security.policy().isAllowed(principal, needed, subject);
-            if (allowed && !isTopic) {
-                subject = CommandHandler.authorizationSubject(manager, address);
-                allowed = security.policy().isAllowed(principal, needed, subject);
-            }
-            if (!allowed) {
-                Audit.denied(connectionId, principal, needed, subject);
+            if (!mayUse(needed, address, isTopic)) {
                 refuseAttach(attach, AmqpError.of(AmqpError.UNAUTHORIZED_ACCESS,
                         "not authorized to " + needed.name().toLowerCase(java.util.Locale.ROOT)
                                 + " on '" + address + "'"));
@@ -1255,6 +1252,51 @@ public final class AmqpConnection {
             }
         }
 
+        /** Whether this connection has a right to what an address names. A refusal is audited. */
+        private boolean mayUse(Permission needed, String address, boolean isTopic) {
+            String subject = address;
+            boolean allowed = security.policy().isAllowed(principal, needed, subject);
+            if (allowed && !isTopic) {
+                subject = CommandHandler.authorizationSubject(manager, address);
+                allowed = security.policy().isAllowed(principal, needed, subject);
+            }
+            if (!allowed) {
+                Audit.denied(connectionId, principal, needed, subject);
+            }
+            return allowed;
+        }
+
+        /**
+         * Why a link that is attached may not be used any longer, or null if it may.
+         *
+         * <p>Asked before every message in either direction and before every settlement, and not only
+         * when the link was attached. A link can stay up for months, and an operator who takes a
+         * right away and reloads the policy expects it to be gone. Asking here rather than looking
+         * for the links a reload has touched leaves no moment in which one could be missed.
+         *
+         * <p>A subscription is looked up afresh, because one that has been removed and made again on
+         * another topic has the same name and the same queue.
+         */
+        private AmqpError refusalNow(LinkState link) {
+            if (link.isCoordinator) {
+                return null;
+            }
+            boolean allowed;
+            if (link.subscription != null) {
+                Subscription there = manager.subscription(link.subscription).orElse(null);
+                if (there == null) {
+                    return AmqpError.of(AmqpError.NOT_FOUND,
+                            "the subscription this link reads has been removed");
+                }
+                allowed = mayConsume(there);
+            } else {
+                allowed = mayUse(link.clientIsReceiver ? Permission.CONSUME : Permission.PUT,
+                        link.queue, link.publishTo != null);
+            }
+            return allowed ? null : AmqpError.of(AmqpError.UNAUTHORIZED_ACCESS, "the right to "
+                    + (link.clientIsReceiver ? "consume" : "put") + " on this link was withdrawn");
+        }
+
         /**
          * Whether this connection may read a subscription that was already there.
          *
@@ -1276,8 +1318,8 @@ public final class AmqpConnection {
          *
          * <p>No permission is checked, and that is a decision rather than an omission. A transaction
          * by itself touches no queue: it is the puts and acknowledgements inside it that do, and
-         * each of those arrives on a link that was authorized when it was attached. A permission on
-         * the coordinator would grant nothing and could only be forgotten.
+         * each of those is authorized on the link it arrives on. A permission on the coordinator would
+         * grant nothing and could only be forgotten.
          */
         private void attachCoordinator(Performative.Attach attach, long handle) {
             if (attach.isReceiver()) {
@@ -1636,14 +1678,22 @@ public final class AmqpConnection {
             // The client attached a link to this subscription with no source and has now closed it,
             // which is how JMS's unsubscribe reaches a broker over AMQP. Everything waiting on the
             // subscription goes with it, which is what unsubscribe means.
+            //
+            // If it still may. The right was there when the link was attached, which can be long ago.
             String durableToRemove =
                     link.deleteOnClose != null && closedForGood ? link.deleteOnClose : null;
+            AmqpError refusal = null;
+            if (durableToRemove != null
+                    && !manager.subscription(durableToRemove).map(this::mayConsume).orElse(true)) {
+                durableToRemove = null;
+                refusal = AmqpError.of(AmqpError.UNAUTHORIZED_ACCESS,
+                        "the right to remove this subscription was withdrawn");
+            }
             // A non-durable subscription exists for this link and nothing else. Removed on any
             // detach, closing or not: a suspended link keeps its deliveries, but a subscription that
             // is not durable has nothing to come back to -- that is what the client said when it did
             // not ask for a durable one.
-            String transientToRemove = link.subscription != null && !link.durableSubscription
-                    ? link.subscription : null;
+            String transientToRemove = transientSubscriptionOf(link);
             if (closedForGood && link.clientIsReceiver) {
                 // Nothing of this link survives, so nothing may be kept for it. AMQP's own rule,
                 // and the one that bounds the holding: a client that says it will never resume
@@ -1651,9 +1701,20 @@ public final class AmqpConnection {
                 releaseHeld(manager, suspendedLinks.forget(linkId(link)));
             }
             link.releaseEverything(!closedForGood);
+            detachOnceRemoved(durableToRemove, transientToRemove,
+                    new Performative.Detach(detach.handle(), detach.closed(), refusal));
+        }
 
+        /** The subscription that goes when this link does, or null. */
+        private String transientSubscriptionOf(LinkState link) {
+            return link.subscription != null && !link.durableSubscription ? link.subscription : null;
+        }
+
+        /** Sends a detach, after removing the subscriptions that go with the link if there are any. */
+        private void detachOnceRemoved(String durableToRemove, String transientToRemove,
+                                       Performative.Detach detach) {
             if (durableToRemove == null && transientToRemove == null) {
-                send(channel, new Performative.Detach(detach.handle(), detach.closed(), null));
+                send(channel, detach);
                 out.flush();
                 return;
             }
@@ -1672,8 +1733,7 @@ public final class AmqpConnection {
             // application unsubscribe and immediately re-subscribe under the same name and be given
             // the subscription it had just removed.
             noteWriteInFlight();
-            Runnable answer = () -> continueOnOwnThread(() ->
-                    send(channel, new Performative.Detach(detach.handle(), detach.closed(), null)));
+            Runnable answer = () -> continueOnOwnThread(() -> send(channel, detach));
             try {
                 blocking.execute(() -> {
                     remove(durableToRemove, Level.WARNING, "a client closed a link asking to remove "
@@ -1793,6 +1853,11 @@ public final class AmqpConnection {
 
         private void pumpLink(LinkState link) {
             while (link.credit > 0 && remoteIncomingWindow > 0 && !closed && !closing) {
+                AmqpError refusal = refusalNow(link);
+                if (refusal != null) {
+                    detachWithError(link, refusal);
+                    return;
+                }
                 if (!link.toResume.isEmpty()) {
                     // Before anything new. These are deliveries this consumer already has open, and
                     // handing it fresh work while its own unfinished deliveries wait would be a poor
@@ -1809,9 +1874,7 @@ public final class AmqpConnection {
                     return;
                 } catch (IllegalArgumentException e) {
                     // The queue was deleted out from under the link.
-                    send(channel, new Performative.Detach(UInt.of(link.handle), Boolean.TRUE,
-                            AmqpError.of(AmqpError.NOT_FOUND, e.getMessage())));
-                    links.remove(link.handle);
+                    detachWithError(link, AmqpError.of(AmqpError.NOT_FOUND, e.getMessage()));
                     return;
                 } catch (IllegalStateException e) {
                     // Leadership was lost. Nothing more goes out on this connection.
@@ -1980,6 +2043,11 @@ public final class AmqpConnection {
             long handle = transfer.handle() == null ? 0 : transfer.handle().longValue();
             LinkState link = links.get(handle);
             if (link == null) {
+                if (refused.contains(handle)) {
+                    // Sent before the sender heard that this link was closed. Nothing is said about
+                    // it, and the sender knows from the detach that nothing will be.
+                    return;
+                }
                 closeWithError(AmqpError.of(AmqpError.NOT_ALLOWED,
                         "a transfer arrived for handle " + handle + ", which is not attached"));
                 return;
@@ -2044,7 +2112,13 @@ public final class AmqpConnection {
             link.partialTag = null;
             link.partialResume = false;
             try {
-                if (link.isCoordinator) {
+                AmqpError refusal = refusalNow(link);
+                if (refusal != null) {
+                    // The delivery and then the link. A sender that settled this one itself is told
+                    // nothing about it, so the link is the only way it can find out.
+                    reject(deliveryId, presettled, refusal);
+                    detachWithError(link, refusal);
+                } else if (link.isCoordinator) {
                     coordinate(link, assembled, deliveryId, presettled);
                 } else {
                     store(link, assembled, deliveryId, presettled, state, tag, resume);
@@ -2350,15 +2424,15 @@ public final class AmqpConnection {
                 return;
             }
             long open = declared.txnId;
-            if (discharge.isFail() || declared.lostADelivery) {
+            if (discharge.isFail() || declared.spoiled != null) {
                 // A client that asked for the commit is told it was rolled back. One of the messages
-                // it accepted had gone to another consumer, so committing the rest would be half of
-                // what it asked for, and the half it was not told about.
+                // it accepted was not its to accept, so committing the rest would be half of what it
+                // asked for, and the half it was not told about.
                 Runnable answer = discharge.isFail()
                         ? () -> settle(deliveryId, false, DeliveryState.ACCEPTED)
                         : () -> reject(deliveryId, false, AmqpError.of(Transactions.ROLLBACK,
-                                "a message accepted in this transaction was no longer this link's:"
-                                        + " it was held for too long, and has gone for redelivery"));
+                                "a message accepted in this transaction was no longer this link's: "
+                                        + declared.spoiled));
                 CompletableFuture<Void> rolledBack;
                 try {
                     rolledBack = manager.rollbackAsync(open, self);
@@ -2476,21 +2550,31 @@ public final class AmqpConnection {
         /**
          * Closes one link with a reason, leaving the connection and its other links alone.
          *
-         * <p>For a client that has misused a link rather than the protocol. Taking the connection
-         * down would also take down every other session and link on it, which for one bad attach on
-         * one session is a punishment the other work did nothing to earn.
+         * <p>For a client that has misused a link rather than the protocol, and for one that may not
+         * use it any longer. Taking the connection down would also take down every other session and
+         * link on it, which for one bad attach on one session is a punishment the other work did
+         * nothing to earn.
+         *
+         * <p>What is claimed by a sender that settles in two phases stays claimed, as when its
+         * connection drops: if the link comes back, so may the deliveries.
          */
         private void detachWithError(LinkState link, AmqpError error) {
-            links.remove(link.handle);
+            if (!links.remove(link.handle, link)) {
+                return; // Closed already, and the handle may be another link's by now.
+            }
+            refused.add(link.handle);
             if (link.isCoordinator) {
                 rollbackEverything("its coordinator was detached: " + error.description());
             }
             link.releaseEverything();
-            send(channel, new Performative.Detach(UInt.of(link.handle), Boolean.TRUE, error));
-            out.flush();
+            detachOnceRemoved(null, transientSubscriptionOf(link),
+                    new Performative.Detach(UInt.of(link.handle), Boolean.TRUE, error));
         }
 
         private void replenish(LinkState link) {
+            if (links.get(link.handle) != link) {
+                return; // Closed over what it just sent.
+            }
             link.deliveryCount++;
             link.credit--;
             if (link.credit <= PRODUCER_CREDIT / 2) {
@@ -2537,13 +2621,22 @@ public final class AmqpConnection {
                 List<Long> tooLate = new ArrayList<>();
                 // The deliveries there are, not every number in the range: that is the client's to
                 // choose, and four thousand million of them fit in one frame.
-                for (long id : idsWithin(unsettled, first, last)) {
+                List<Long> named = idsWithin(unsettled, first, last);
+                Set<LinkState> barred = closeWhatMayNotBeSettled(named);
+                for (long id : named) {
                     Outgoing delivery = unsettled.remove(id);
                     if (delivery == null) {
                         continue; // Settled with an earlier delivery of the same message, above.
                     }
                     Settlement settlement;
-                    if (transaction != null && outcome.isAccepted()) {
+                    if (barred.contains(delivery.link())) {
+                        // As on the native port, a consumer that may not read a queue may not say
+                        // what becomes of what is on it.
+                        settlement = new Settlement(false, COMPLETED);
+                        if (transaction != null && outcome.isAccepted()) {
+                            transaction.spoiled = "the right to consume it was withdrawn";
+                        }
+                    } else if (transaction != null && outcome.isAccepted()) {
                         settlement = acknowledgeInTransaction(delivery, transaction);
                     } else {
                         // Not accepted, so not transactional work however it was labelled. A
@@ -2559,8 +2652,7 @@ public final class AmqpConnection {
                 }
                 if (!tooLate.isEmpty()) {
                     LOG.fine(() -> "container '" + containerId + "' settled " + tooLate.size()
-                            + " delivery/deliveries whose lease had run out; the messages have gone"
-                            + " for redelivery");
+                            + " delivery/deliveries that were no longer its own");
                 }
 
                 Runnable answer = () -> {
@@ -2623,6 +2715,26 @@ public final class AmqpConnection {
                 LOG.fine(() -> "container '" + containerId + "' settled " + count
                         + " claimed delivery/deliveries");
             }
+        }
+
+        /**
+         * Closes the links of these deliveries that may not be used any longer, which hands back what
+         * they were sent. One that has been detached already may be here too, and is only named.
+         */
+        private Set<LinkState> closeWhatMayNotBeSettled(List<Long> deliveryIds) {
+            Set<LinkState> asked = new LinkedHashSet<>();
+            deliveryIds.forEach(id -> asked.add(unsettled.get(id).link()));
+            Set<LinkState> barred = new LinkedHashSet<>();
+            for (LinkState link : asked) {
+                AmqpError refusal = refusalNow(link);
+                // A subscription that is gone is not a matter of rights, and took its queue with it.
+                if (refusal != null
+                        && AmqpError.UNAUTHORIZED_ACCESS.equals(refusal.condition())) {
+                    barred.add(link);
+                    detachWithError(link, refusal);
+                }
+            }
+            return barred;
         }
 
         /** The delivery ids a map has between two that a client named. A copy, to settle from. */
@@ -2752,7 +2864,7 @@ public final class AmqpConnection {
             QueueManager.Acknowledgement ack = manager.acknowledgeAsync(
                     takeLatest(delivery).lease(), transaction.txnId, self);
             if (!ack.accepted()) {
-                transaction.lostADelivery = true;
+                transaction.spoiled = "it was held for too long, and has gone for redelivery";
             }
             return new Settlement(ack.accepted(), ack.durable());
         }
@@ -3028,8 +3140,8 @@ public final class AmqpConnection {
 
         private final long txnId;
 
-        /** Set when a message accepted in it had already gone to somebody else. */
-        private boolean lostADelivery;
+        /** Why it can only be rolled back: what was wrong with a message accepted in it, or null. */
+        private String spoiled;
 
         Declared(long txnId) {
             this.txnId = txnId;

@@ -12,7 +12,6 @@ import com.relaymq.server.security.AccessPolicy;
 import com.relaymq.server.security.Audit;
 import com.relaymq.server.security.PasswordFileAuthenticator;
 import com.relaymq.server.security.PasswordHash;
-import com.relaymq.server.security.Permission;
 import com.relaymq.server.security.SecurityConfig;
 import com.relaymq.server.security.TestCertificates;
 import com.relaymq.server.security.TlsConfig;
@@ -20,6 +19,7 @@ import jakarta.jms.Connection;
 import jakarta.jms.ConnectionFactory;
 import jakarta.jms.JMSException;
 import jakarta.jms.JMSSecurityException;
+import jakarta.jms.MessageConsumer;
 import jakarta.jms.MessageProducer;
 import jakarta.jms.Session;
 import org.apache.qpid.jms.JmsConnectionFactory;
@@ -38,6 +38,7 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -69,6 +70,7 @@ class AmqpSecurityInteropTest {
     private QueueManager manager;
     private RelayMqServer server;
     private SecurityConfig security;
+    private Path policyFile;
 
     @BeforeEach
     void startBroker() throws Exception {
@@ -80,14 +82,15 @@ class AmqpSecurityInteropTest {
                 "payroll:" + PasswordHash.hash("payroll-password".toCharArray(), FAST) + ":payroll",
                 ""));
 
-        AccessPolicy policy = AccessPolicy.of(List.of(
-                AccessPolicy.rule("producer", "ORDERS.*", Permission.PUT),
-                AccessPolicy.rule("consumer", "ORDERS.*", Permission.CONSUME),
-                AccessPolicy.rule("payroll", "PAYROLL.*", Permission.CONSUME),
-                AccessPolicy.rule("payroll", "RelayMQ.*", Permission.CONSUME),
-                AccessPolicy.rule("operator", com.relaymq.protocol.Protocol.BROKER_TARGET,
-                        Permission.ADMIN),
-                AccessPolicy.rule("operator", "RelayMQ.*", Permission.CONSUME, Permission.PUT)));
+        policyFile = tempDir.resolve("policy");
+        Files.write(policyFile, List.of(
+                "producer:ORDERS.*:put",
+                "consumer:ORDERS.*:consume",
+                "payroll:PAYROLL.*:consume",
+                "payroll:RelayMQ.*:consume",
+                "operator:" + com.relaymq.protocol.Protocol.BROKER_TARGET + ":admin",
+                "operator:RelayMQ.*:consume,put"));
+        AccessPolicy policy = AccessPolicy.load(policyFile);
 
         TestCertificates.Issued issued = TestCertificates.issue(tempDir);
         TlsConfig tls = TlsConfig.of(issued.serverCertificate(), issued.serverKey());
@@ -216,6 +219,42 @@ class AmqpSecurityInteropTest {
         // Whoever may use the name is still told what is wrong with it.
         String missing = refusalOf("producer", false, "ORDERS.NO.SUCH");
         assertTrue(missing.contains("there is no queue named"), missing);
+    }
+
+    @Test
+    @DisplayName("a client that is using a right when it is taken away is told so, on that link only")
+    void aRightTakenAwayInUse() throws Exception {
+        try (Connection sending = factory("producer", "producer-password").createConnection();
+             Connection receiving = factory("consumer", "consumer-password").createConnection()) {
+            receiving.start();
+            Session session = sending.createSession(Session.AUTO_ACKNOWLEDGE);
+            MessageProducer producer = session.createProducer(session.createQueue(ORDERS));
+            producer.send(session.createTextMessage("before"));
+            Session reading = receiving.createSession(Session.AUTO_ACKNOWLEDGE);
+            MessageConsumer consumer = reading.createConsumer(reading.createQueue(ORDERS));
+            assertNotNull(consumer.receive(5000));
+
+            Files.write(policyFile, List.of("producer:ORDERS.LATER:put", "consumer:ORDERS.LATER:consume"));
+            security.reload();
+            JMSException refused = assertThrows(JMSException.class,
+                    () -> producer.send(session.createTextMessage("after")));
+            assertTrue(refused.getMessage().contains("withdrawn"), refused.getMessage());
+            manager.put(ORDERS, new byte[] {1});
+            JMSException closed = assertThrows(JMSException.class, () -> {
+                jakarta.jms.Message read = consumer.receive(5000);
+                assertNull(read, "was given a message it may not have");
+                consumer.receive(1000);
+            });
+            assertTrue(String.valueOf(closed.getCause()).contains("withdrawn"),
+                    "it can find out why: " + closed.getCause());
+            assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth());
+
+            // The connections are as they were.
+            manager.defineQueue(QueueConfig.persistent("ORDERS.LATER"));
+            session.createProducer(session.createQueue("ORDERS.LATER"))
+                    .send(session.createTextMessage("later"));
+            assertNotNull(reading.createConsumer(reading.createQueue("ORDERS.LATER")).receive(5000));
+        }
     }
 
     /** Leaves a durable subscription behind with one message waiting on it. */

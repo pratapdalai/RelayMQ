@@ -445,6 +445,9 @@ class AmqpTransactionTest {
         assertEquals(0, manager.openTransactionCount(),
                 "no transaction may be declared that nobody could ever discharge");
         assertFalse(driver.closed);
+        // The client answers with a detach of its own. The broker knows which link that is about.
+        perform(new Performative.Detach(UInt.of(COORDINATOR_HANDLE), Boolean.TRUE, null));
+        assertFalse(driver.closed);
     }
 
     @Test
