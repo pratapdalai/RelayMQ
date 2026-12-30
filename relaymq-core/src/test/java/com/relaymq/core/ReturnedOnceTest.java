@@ -1,6 +1,7 @@
 package com.relaymq.core;
 
 import com.relaymq.api.PropertyValue;
+import com.relaymq.api.selector.Selector;
 import com.relaymq.api.topic.TopicFilter;
 import com.relaymq.api.txn.Xid;
 import com.relaymq.core.queue.Message;
@@ -193,6 +194,69 @@ class ReturnedOnceTest {
             manager.stopAbruptly();
         }
         assertOneDeadCopyAfterRestart();
+    }
+
+    @Test
+    @DisplayName("given back to be tried again: the delivery that is over has no more say in it")
+    void givenBackAndThenSettled() throws Exception {
+        for (String how : List.of("rejected", "rolled back", "rolled back, and not persistent")) {
+            boolean byRollback = !how.equals("rejected");
+            QueueManager manager = QueueManager.open(tempDir.resolve(how),
+                    WriteAheadLog.Config.durable(), clock);
+            try {
+                manager.defineQueue(new QueueConfig(ORDERS, !how.contains("not"), 5, null, LEASE));
+                manager.defineQueue(QueueConfig.persistent(CHURN));
+                manager.put(ORDERS, bytes("order"));
+                QueueManager.Leased delivery =
+                        manager.take(ORDERS, Selector.ALL).orElseThrow().leased();
+                if (byRollback) {
+                    long first = manager.beginTransaction();
+                    assertTrue(manager.acknowledge(delivery, first));
+                    manager.put(CHURN, bytes("shipment"),
+                            QueueManager.PutOptions.defaults().inTransaction(first));
+                    manager.rollbackAsync(first, gate);
+                } else {
+                    manager.negativeAcknowledgeAsync(delivery, gate);
+                }
+
+                // Not in a transaction, which it would be taken out of again; not again, which would
+                // count one attempt twice; and not back as if it had not been tried.
+                long txn = manager.beginTransaction();
+                assertFalse(manager.acknowledge(delivery, txn));
+                long end = manager.nextSequence();
+                assertFalse(manager.negativeAcknowledge(delivery));
+                assertFalse(manager.release(delivery));
+                assertEquals(end, manager.nextSequence());
+                gate.runExactly(1);
+
+                Message again = manager.get(ORDERS).orElseThrow();
+                assertEquals(1, again.redeliveryCount());
+                manager.commit(txn);
+                assertEquals(1, manager.queueStats(ORDERS).orElseThrow().inFlight(),
+                        "with whoever has it now, whatever that transaction comes to");
+            } finally {
+                manager.stopAbruptly();
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("given back, and its lease runs out before that has taken effect: back all the same")
+    void givenBackAsTheLeaseRunsOut() throws Exception {
+        QueueManager manager = open();
+        try {
+            manager.defineQueue(new QueueConfig(ORDERS, true, 5, null, LEASE));
+            manager.put(ORDERS, bytes("order"));
+            manager.negativeAcknowledgeAsync(
+                    manager.take(ORDERS, Selector.ALL).orElseThrow().leased(), gate);
+            clock.advance(PAST_THE_LEASE);
+            assertEquals(1, manager.runHousekeeping());
+            assertEquals(1, depth(manager, ORDERS));
+            gate.runExactly(1);
+            assertEquals(1, depth(manager, ORDERS));
+        } finally {
+            manager.stopAbruptly();
+        }
     }
 
     @Test

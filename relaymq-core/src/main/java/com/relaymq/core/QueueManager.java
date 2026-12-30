@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -238,6 +239,16 @@ public final class QueueManager implements AutoCloseable {
     @FunctionalInterface
     public interface ActivityListener {
         void onQueueActivity(String queue);
+
+        /**
+         * Told when this broker, which has stopped leading, has dropped all it had and read its log
+         * again.
+         *
+         * <p>Whatever was remembered of it from before is of no use: message ids may be other
+         * messages' now, and a subscription that was not durable is not there.
+         */
+        default void onForgotten() {
+        }
     }
 
     private final List<ActivityListener> activityListeners = new CopyOnWriteArrayList<>();
@@ -252,13 +263,17 @@ public final class QueueManager implements AutoCloseable {
     }
 
     private void fireActivity(String queue) {
+        tellListeners(listener -> listener.onQueueActivity(queue), queue);
+    }
+
+    private void tellListeners(Consumer<ActivityListener> news, String about) {
         for (ActivityListener listener : activityListeners) {
             try {
-                listener.onQueueActivity(queue);
+                news.accept(listener);
             } catch (RuntimeException e) {
                 // A broken listener must not fail the put that triggered it: the message is already
                 // durable and the caller is entitled to be told it succeeded.
-                LOG.log(Level.WARNING, "a queue activity listener failed for " + queue, e);
+                LOG.log(Level.WARNING, "a queue activity listener failed for " + about, e);
             }
         }
     }
@@ -368,6 +383,14 @@ public final class QueueManager implements AutoCloseable {
     private final Map<Long, Map<DeliveryKey, Unsettled>> unsettledInTransaction = new HashMap<>();
 
     /**
+     * Transactions whose commit is in the log and not yet applied, and the position of its record.
+     *
+     * <p>What they put here is a message this broker has as soon as that record is on the disk. A
+     * sender asking again for one meanwhile is asking about that message and not sending another.
+     */
+    private final Map<Long, Long> committing = new HashMap<>();
+
+    /**
      * What the broker remembers about one claimed delivery.
      *
      * <p>{@code sequence} is the log position of the put, pinned so pruning cannot delete the
@@ -398,6 +421,15 @@ public final class QueueManager implements AutoCloseable {
      * that cannot tolerate an apply landing after it; see {@link #awaitAppliedLog()}.
      */
     private int logWritesInFlight;
+
+    /**
+     * Whether this broker has things in memory that are not in its log, or has only read part of it,
+     * and must read it again before it follows anybody. See {@link #rebuildFromLog()}.
+     */
+    private boolean rebuildFirst;
+
+    /** Whether the last reading of the log stopped part of the way, and left part of the queues. */
+    private boolean partlyRebuilt;
 
     /**
      * Where each open transaction's first record sits in the log.
@@ -455,8 +487,27 @@ public final class QueueManager implements AutoCloseable {
      */
     private final Map<Long, List<Logged>> preparedRecords = new TreeMap<>();
 
-    /** The branch name each recovered prepared transaction was prepared under. */
-    private final Map<Long, Xid> recoveredBranches = new HashMap<>();
+    /**
+     * The transactions that were open when the last epoch began, which its leader will not commit.
+     *
+     * <p>Let go of when one more begins and not before, for the sake of one kind of log. A broker of
+     * release 0.3.2 or earlier, once in a cluster and then started by itself, could restate an epoch
+     * as it pruned that its log had never said began. That reads as a leadership beginning and was not
+     * one, and a transaction open across it went on and was committed.
+     *
+     * <p>Soon enough all the same. No id is given out twice, because a prune writes down how far they
+     * have got; see {@link #pruneLog()}. Releases up to 0.3.2 did not, and a leader of theirs could
+     * use an id again once its log had been pruned of it and it had started again, which is with
+     * another epoch if it is still one of a cluster.
+     */
+    private final Set<Long> superseded = new HashSet<>();
+
+    /** What each recovered prepared transaction was prepared as. */
+    private final Map<Long, Branch> recoveredBranches = new HashMap<>();
+
+    /** The name a transaction was prepared under, and the position of the record that says so. */
+    private record Branch(Xid xid, long sequence) {
+    }
 
     /** Messages applied, dangling acks, highest message id; shared by recovery and replication. */
     private final long[] counters = new long[3];
@@ -700,6 +751,19 @@ public final class QueueManager implements AutoCloseable {
                     epoch = begin.epoch();
                     leaderId = begin.leaderId();
                 }
+                // A leader drops the transactions that were open before its time, and writes nothing
+                // about them. Kept here they would wait for an outcome that is never coming, and if
+                // their ids were given out again would be committed with somebody else's. One that is
+                // prepared goes on. Compared with the epoch before this record, because pruning says
+                // the current one over again. Where there is none before it, what is open is from
+                // when this log's broker was by itself, and is over as well.
+                var before = epochStarts.lowerEntry(sequence);
+                if (before == null || begin.epoch() > before.getValue()) {
+                    superseded.forEach(uncommitted::remove);
+                    superseded.forEach(unsettledInTransaction::remove);
+                    superseded.clear();
+                    superseded.addAll(uncommitted.keySet());
+                }
                 // The boundary goes in whatever the comparison above decided. A record's epoch is a
                 // fact about the log at that position, not about what this broker currently
                 // believes, and the agreement check reads it as such.
@@ -755,7 +819,7 @@ public final class QueueManager implements AutoCloseable {
                     // is refused, but replay is where a log this broker did not write is read.
                     held.addAll(buffered);
                 }
-                recoveredBranches.put(prepare.txnId(), prepare.xid());
+                recoveredBranches.put(prepare.txnId(), new Branch(prepare.xid(), sequence));
             }
             case LogRecord.TxnCommit commit -> {
                 // Either buffer: a commit may follow a prepare, in which case the records are in
@@ -770,15 +834,9 @@ public final class QueueManager implements AutoCloseable {
                         applyRecovered(buffer.location(), buffer.record(), counters);
                     }
                     fileClaimsOf(commit.txnId());
-                } else if (isInDoubtHere(commit.txnId())) {
-                    applyCommitted(commit.txnId());
                 }
             }
             case LogRecord.TxnRollback rollback -> {
-                if (isInDoubtHere(rollback.txnId())) {
-                    returnReserved(transactions.require(rollback.txnId()));
-                    applyRolledBack(new PendingRollback(rollback.txnId(), -1, List.of()));
-                }
                 uncommitted.remove(rollback.txnId());
                 preparedRecords.remove(rollback.txnId());
                 unsettledInTransaction.remove(rollback.txnId());
@@ -799,30 +857,6 @@ public final class QueueManager implements AutoCloseable {
         }
     }
 
-    /**
-     * Whether a transaction somebody else has just resolved was prepared here, while this broker led.
-     *
-     * <p>Stepping down leaves it as it is, in doubt, rather than among the buffered ones. The leader
-     * that came after has it as well, and its word is what ends it.
-     */
-    private boolean isInDoubtHere(long txnId) {
-        return transactions.find(txnId).filter(Transaction::isPrepared).isPresent();
-    }
-
-    /**
-     * Puts back what a transaction had acknowledged, as it was. What the rollback makes of each
-     * message, a count or a move to the dead letter queue, is in the leader's next records.
-     */
-    private void returnReserved(Transaction transaction) {
-        for (Transaction.PendingAck ack : transaction.pendingAcks()) {
-            MessageQueue queue = queues.get(ack.queue());
-            if (queue != null) {
-                queue.takeBack(ack.messageId(), MessageQueue.Holder.transaction(transaction.id()))
-                        .ifPresent(queue::requeue);
-            }
-        }
-    }
-
     /** A record together with where it was found, which is what pruning needs to know. */
     private record Logged(WriteAheadLog.Location location, LogRecord record) {
     }
@@ -831,7 +865,8 @@ public final class QueueManager implements AutoCloseable {
      * Decides the fate of every transaction left buffered by replay.
      *
      * <p>Called wherever a buffer of transactional records stops waiting and has to become state:
-     * at the end of a leader's recovery, and on promotion to leader. The two kinds part company here, and the difference is the whole of what preparing buys.
+     * at the end of a leader's recovery, and on promotion to leader. The two kinds part company here,
+     * and the difference is the whole of what preparing buys.
      *
      * <p>An open transaction is dropped. No commit record means its client was never told it
      * committed, so there is nobody to disappoint and nothing to resolve.
@@ -841,30 +876,88 @@ public final class QueueManager implements AutoCloseable {
      *
      * @return how many open transactions were dropped
      */
-    private int settleBufferedTransactions() {
-        int abandoned = uncommitted.size();
-        unsettledInTransaction.keySet().removeAll(uncommitted.keySet());
-        uncommitted.clear();
+    private int settleBufferedTransactions() throws IOException {
+        if (partlyRebuilt) {
+            rebuildFromLog(); // Or it would lead with half of its messages missing.
+        }
+        int abandoned = dropOpenTransactions();
         restorePreparedTransactions();
         return abandoned;
     }
 
-    /**
-     * Forgets every buffered and in-doubt transaction, for a replica about to rebuild from its log.
-     *
-     * <p>Not a resolution: nothing is committed and nothing is rolled back. The caller is about to
-     * replay a log it has just altered, and everything here is about to be rebuilt from it or shown
-     * never to have been in it. Leaving a prepared transaction behind would mean a branch this
-     * broker claims to hold with no record of it anywhere.
-     */
-    private void forgetBufferedTransactions() {
+    /** Lets go of the buffered records that nothing will ever commit, and of the claims in them. */
+    private int dropOpenTransactions() {
+        int abandoned = uncommitted.size();
+        unsettledInTransaction.keySet().removeAll(uncommitted.keySet());
         uncommitted.clear();
+        superseded.clear();
+        return abandoned;
+    }
+
+    /**
+     * Forgets everything that is, or ought to be, in the log, for a replica about to read it again.
+     *
+     * <p>With it goes what is in no log. Messages on a queue that is not persistent, subscriptions
+     * that are not durable and leases were this broker's own while it led, and nobody else has them.
+     * Their ids and numbers it did not get from the log either, so the leader that follows hands out
+     * the same ones again, and they would be taken for its.
+     *
+     * <p>Not a resolution of any transaction: nothing is committed and nothing is rolled back.
+     * Leaving a prepared one behind would mean a branch this broker claims to hold with no record of
+     * it anywhere.
+     */
+    private void forgetAll() {
+        queues.clear();
+        subscriptions.clear();
+        bodies.clear();
+        leaseFloor = nextLease;
+        putSequence.clear();
+        unsettled.clear();
+        unsettledInTransaction.clear();
+        transactionFirstSequence.clear();
+        uncommitted.clear();
+        superseded.clear();
         preparedRecords.clear();
         recoveredBranches.clear();
-        for (long txnId : preparedByXid.values()) {
-            transactions.release(txnId);
+        for (Transaction transaction : transactions.unresolved()) {
+            transactions.release(transaction.id());
         }
         preparedByXid.clear();
+        counters[0] = 0;
+        counters[1] = 0;
+        counters[2] = 0;
+        highestTxnId = 0;
+        nextMessageId = 1;
+        tellListeners(ActivityListener::onForgotten, "what this broker no longer has");
+    }
+
+    /**
+     * Makes this follower what its log says it is.
+     *
+     * <p>Replayed through the log rather than read back in batches, so that every rebuilt message
+     * learns where its body actually sits. Reading encoded records by sequence says what they are but
+     * not where they are, and a message whose body stays in the log needs both. This also gets the
+     * oldest sequence right for free on a pruned log, which numbering a batch from zero did not.
+     *
+     * @return the number of records replayed
+     */
+    private long rebuildFromLog() throws IOException {
+        // Both until it is done, for whoever comes next if the log cannot be read.
+        rebuildFirst = true;
+        partlyRebuilt = true;
+        forgetAll();
+        String leads = leaderId;
+        long replayed = log.replayAll(this::applyLogRecord);
+        // Who this broker follows, and not who had the last epoch that is left in its log. That may be
+        // itself, and it is what clients are told.
+        leaderId = leads;
+        // What the log leaves open stays buffered, as it does on any follower: whoever leads now has
+        // those records too, and says how it ended.
+        nextMessageId = Math.max(nextMessageId, counters[2] + 1);
+        transactions.resumeAfter(highestTxnId);
+        rebuildFirst = false;
+        partlyRebuilt = false;
+        return replayed;
     }
 
     /**
@@ -888,7 +981,7 @@ public final class QueueManager implements AutoCloseable {
     private void restorePreparedTransactions() {
         for (Map.Entry<Long, List<Logged>> entry : preparedRecords.entrySet()) {
             long txnId = entry.getKey();
-            Xid xid = recoveredBranches.get(txnId);
+            Branch branch = recoveredBranches.get(txnId);
             Transaction transaction = transactions.adopt(txnId);
             // It logged a prepare, so by definition it has records in the log and its resolution
             // has to be written down too.
@@ -896,8 +989,11 @@ public final class QueueManager implements AutoCloseable {
             for (Logged logged : entry.getValue()) {
                 restorePreparedRecord(transaction, logged);
             }
-            transaction.markPrepared(xid);
-            preparedByXid.put(xid, txnId);
+            // After its records, which are earlier. One that has none left is held in the log by this
+            // alone, and a prune would otherwise take the promise with it.
+            noteTransactionRecord(txnId, branch.sequence());
+            transaction.markPrepared(branch.xid());
+            preparedByXid.put(branch.xid(), txnId);
         }
         preparedRecords.clear();
         recoveredBranches.clear();
@@ -1529,8 +1625,8 @@ public final class QueueManager implements AutoCloseable {
                             + "message " + already.messageId() + "; not storing it again");
                     return PendingPut.settled(already.messageId());
                 }
-                Unsettled arriving = unsettledInFlight.get(options.deliveryKey());
-                if (arriving != null && arriving.queue().equals(queueName)) {
+                Unsettled arriving = arriving(options.deliveryKey(), queueName);
+                if (arriving != null) {
                     // The same question, asked while the first answer is still at the disk: a sender
                     // that lost its connection and was back before the force was done. The same
                     // answer too, once that record is safe, and until then there is none to give.
@@ -1730,6 +1826,27 @@ public final class QueueManager implements AutoCloseable {
     }
 
     /**
+     * The claim on a delivery whose message is safe once a record already written is on the disk, or
+     * null if there is none.
+     *
+     * @return the claim, with the position of the record to wait for: the put's own, or that of the
+     *         commit for one made in a transaction
+     */
+    private Unsettled arriving(DeliveryKey key, String queueName) {
+        Unsettled claim = unsettledInFlight.get(key);
+        if (claim != null && claim.queue().equals(queueName)) {
+            return claim;
+        }
+        for (Map.Entry<Long, Long> commit : committing.entrySet()) {
+            claim = unsettledInTransaction.getOrDefault(commit.getKey(), Map.of()).get(key);
+            if (claim != null && claim.queue().equals(queueName)) {
+                return new Unsettled(claim.messageId(), queueName, commit.getValue());
+            }
+        }
+        return null;
+    }
+
+    /**
      * Refuses a put to a queue that is holding as much as a queue may.
      *
      * <p>Measured against {@link MessageQueue#occupancy()}, which counts what consumers are holding
@@ -1889,6 +2006,23 @@ public final class QueueManager implements AutoCloseable {
         awaitAppliedLog();
         requireOpen();
         requireLeader(operation);
+    }
+
+    /**
+     * The same, for a follower about to change its log on a leader's word.
+     *
+     * <p>What it wrote while it led may still be at the disk when it steps down. Such a write is about
+     * the queues as they were: applied after the leader's next records, or to queues rebuilt from a
+     * log that has been cut back, it puts a message on one that the log does not say is there, or
+     * takes away one that it does. A follower writes nothing of its own, so the wait has an end.
+     *
+     * <p>To be called first, because the lock is not held while it lasts, and the broker may be the
+     * leader when it is over.
+     */
+    private void awaitWhatItWroteAsLeader() {
+        requireOpen();
+        awaitAppliedLog();
+        requireOpen();
     }
 
     /** Marks one of the writes counted by {@link #logWritesInFlight} as applied. Holds {@code lock}. */
@@ -2071,7 +2205,12 @@ public final class QueueManager implements AutoCloseable {
                     + " is not the record that stored message " + message.id() + " but " + record);
         }
         synchronized (lock) {
-            bodies.offer(message.id(), body);
+            // Only while the message is still the one that record stored. It may have gone while the
+            // lock was not held, and its id may be another's if the log was cut back meanwhile.
+            Long pinned = putSequence.get(message.id());
+            if (pinned != null && pinned == message.bodyLocation().sequence()) {
+                bodies.offer(message.id(), body);
+            }
         }
         return message.withBody(body);
     }
@@ -3514,7 +3653,7 @@ public final class QueueManager implements AutoCloseable {
             try {
                 log.syncThrough(pending.sequence());
             } catch (IOException | RuntimeException e) {
-                abortLoggedWrite();
+                abortCommit(pending);
                 throw e;
             }
         }
@@ -3549,7 +3688,7 @@ public final class QueueManager implements AutoCloseable {
         return settleWhenDurable(pending.sequence(), () -> {
             completeCommit(pending);
             return (Void) null;
-        }, failure -> abortLoggedWrite(), applyOn);
+        }, failure -> abortCommit(pending), applyOn);
     }
 
     /**
@@ -3588,8 +3727,17 @@ public final class QueueManager implements AutoCloseable {
                     queue.markEnding(ack.messageId());
                 }
             }
+            committing.put(txnId, sequence);
             logWritesInFlight++;
             return new PendingCommit(txnId, sequence);
+        }
+    }
+
+    /** Undoes a commit whose record could not be confirmed: nobody is told that it has a message. */
+    private void abortCommit(PendingCommit pending) {
+        synchronized (lock) {
+            committing.remove(pending.txnId());
+            finishLogWrite();
         }
     }
 
@@ -3636,6 +3784,7 @@ public final class QueueManager implements AutoCloseable {
     /** Applies a committed transaction in memory. Holds {@code lock}; the commit record is forced. */
     private void applyCommitted(long txnId) {
         Transaction transaction = transactions.require(txnId);
+        committing.remove(txnId);
         fileClaimsOf(txnId);
         for (Message message : transaction.pendingPuts()) {
             MessageQueue queue = queues.get(message.queue());
@@ -3690,8 +3839,8 @@ public final class QueueManager implements AutoCloseable {
      * <p>The last of the writes to be split at the disk, and the one whose force is paying for the
      * least. The abort record itself needs no force at all: replay buffers an uncommitted
      * transaction and drops it at the end of the log, so a crash that loses the record reaches the
-     * same state the record would have produced, and transaction ids are never reused, so no later
-     * commit can claim the buffer. What the force is really for is the <em>other</em> records a
+     * same state the record would have produced, and an id is not given out again while there is a
+     * record of it, so no later commit can claim the buffer. What the force is really for is the <em>other</em> records a
      * rollback writes -- one per message it hands back, advancing the backout count that decides
      * when a message is poison. Lose those and a message gets one more attempt than its limit
      * allows.
@@ -4022,7 +4171,7 @@ public final class QueueManager implements AutoCloseable {
     public List<Xid> preparedTransactions() {
         synchronized (lock) {
             List<Xid> branches = new ArrayList<>(preparedByXid.keySet());
-            preparedRecords.keySet().forEach(txnId -> branches.add(recoveredBranches.get(txnId)));
+            preparedRecords.keySet().forEach(txnId -> branches.add(recoveredBranches.get(txnId).xid()));
             return List.copyOf(branches);
         }
     }
@@ -4099,7 +4248,8 @@ public final class QueueManager implements AutoCloseable {
      *
      * <p>Queue settings are logged once, when the queue is created, so they sit at the very front of
      * the log — exactly the region pruning wants to drop. Each prune therefore writes every
-     * persistent queue's definition again, above the horizon, before deleting anything. The cost is
+     * persistent queue's definition again, above the horizon, before deleting anything, and with them
+     * whatever else only the oldest records may say, such as how far ids have got. The cost is
      * a handful of small records per prune; the alternative is a broker that forgets its dead letter
      * targets the first time it tidies up.
      *
@@ -4130,7 +4280,15 @@ public final class QueueManager implements AutoCloseable {
                 // The epoch is re-stated along with the definitions, and for the same reason: the
                 // record that said which epoch is in force may be in a segment about to be deleted,
                 // and a log whose records cannot be dated is a log no replica can be checked against.
-                log.append(new LogRecord.EpochBegin(epoch, leaderId));
+                //
+                // The one its last record was written in, where that is known. A broker that voted
+                // in a later epoch and was then started by itself is in that one, without a record
+                // to say that it began. Said here, it would be one that begins, and what is open
+                // across this prune would be dropped by the next replay as its leader's before it.
+                long last = log.nextSequence() - 1;
+                long inForce = epochAt(last);
+                log.append(inForce == 0 || inForce == epoch ? new LogRecord.EpochBegin(epoch, leaderId)
+                        : new LogRecord.EpochBegin(inForce, leaderAt(last)));
                 restated = true;
             }
             if (!membership.isEmpty()) {
@@ -4160,6 +4318,23 @@ public final class QueueManager implements AutoCloseable {
                             entry.subscription().filter().text(), entry.subscription().selector()));
                     restated = true;
                 }
+            }
+            if (transactions.anyBegun()) {
+                // And how far transaction ids have got, or a log with none left in it would have the
+                // next start give them out again from the first. A replica may still be holding the
+                // records of one that this broker never ended, and would commit them with the new
+                // one's. As the end of a transaction that has no records, which changes nothing
+                // wherever it is read. Not of one that has been given out: that may still be open.
+                log.append(new LogRecord.TxnRollback(transactions.nextInternalId()));
+                restated = true;
+            }
+            if (nextMessageId > 1) {
+                // And message ids, which a consumer may keep so as to know a message that it is sent
+                // twice. Given out again after a restart, one would have it take a new message for an
+                // old one and drop it. As the acknowledgement of a message there never was, on no
+                // queue at all, which finds nothing to do.
+                log.append(new LogRecord.Ack(LogRecord.AUTOCOMMIT, "", nextMessageId++));
+                restated = true;
             }
             if (restated) {
                 log.sync();
@@ -4379,9 +4554,10 @@ public final class QueueManager implements AutoCloseable {
      * are appended in one pass and forced once, together with the abort record, and the in-memory
      * half runs afterwards with nothing left to wait for.
      *
-     * <p>Nothing here touches memory. That is the point: a force that fails must leave the broker
-     * exactly as it found it, and the only way to be sure of that is for the deciding half to decide
-     * and write and no more. The pins move in {@link #applyReturn} with the queues, late, even
+     * <p>Nothing here moves a message. That is the point: a force that fails must leave the broker
+     * as it found it, and the only way to be sure of that is for the deciding half to decide and write
+     * and no more. All that changes is the number of the lease, which is what stops the consumer that
+     * gave the message back from settling it again meanwhile. The pins move in {@link #applyReturn} with the queues, late, even
      * though they are bookkeeping about records already written.
      *
      * @param sequence the last record appended for this return, or -1 if it was not logged at all --
@@ -4447,6 +4623,12 @@ public final class QueueManager implements AutoCloseable {
         if (queue.config().persistent()) {
             sequence = log.append(new LogRecord.Redeliver(queue.name(), retried.id(),
                     retried.redeliveryCount(), retried.abandonedCount()));
+        }
+        if (!holder.transaction()) {
+            // On a queue that is not persistent as well: a rollback that has something else to write
+            // gives those messages back when that is on the disk, with the rest.
+            queue.markReturning(messageId, holder.number(), nextLease);
+            holder = MessageQueue.Holder.lease(nextLease++);
         }
         return new PendingReturn.Requeue(queue, messageId, holder, retried, sequence);
     }
@@ -5064,6 +5246,9 @@ public final class QueueManager implements AutoCloseable {
      * rather than left invisible. Their rollback records are written to a log that is about to be
      * the follower's, which is why {@link #repairDivergence} is what runs next. Prepared ones stay,
      * because stepping down is not an outcome either -- whoever leads next inherits the doubt.
+     *
+     * <p>What it has in memory and not in its log stays too, until there is another leader's record to
+     * apply. A broker that stands down for want of a majority may well be the next to lead.
      */
     public void demote(String leaderId) throws IOException {
         synchronized (lock) {
@@ -5073,6 +5258,7 @@ public final class QueueManager implements AutoCloseable {
             }
             rollbackOpenTransactions();
             role = ReplicationRole.FOLLOWER;
+            rebuildFirst = true;
             this.leaderId = leaderId;
             LOG.log(Level.WARNING, () -> "stepped down from epoch " + epoch
                     + (leaderId == null || leaderId.isBlank()
@@ -5102,7 +5288,7 @@ public final class QueueManager implements AutoCloseable {
     public long applyReplicated(long epoch, long fromSequence, List<byte[]> records)
             throws IOException {
         synchronized (lock) {
-            requireOpen();
+            awaitWhatItWroteAsLeader();
             if (role.isLeader()) {
                 throw new IllegalStateException(
                         "this broker is the leader of epoch " + this.epoch
@@ -5130,6 +5316,11 @@ public final class QueueManager implements AutoCloseable {
             }
             if (records.isEmpty()) {
                 return expected;
+            }
+            if (rebuildFirst) {
+                long replayed = rebuildFromLog();
+                LOG.log(Level.INFO, () -> "rebuilt from " + replayed + " record(s) of this log, to "
+                        + "follow with nothing that is not in it");
             }
 
             // Decoded first, so a batch with an unreadable record in it is refused before any of it
@@ -5311,7 +5502,7 @@ public final class QueueManager implements AutoCloseable {
 
     private long discardFrom(long epoch, long sequence) throws IOException {
         synchronized (lock) {
-            requireOpen();
+            awaitWhatItWroteAsLeader();
             if (role.isLeader()) {
                 throw new IllegalStateException(
                         "a leader does not truncate its own log; demote it first");
@@ -5327,34 +5518,12 @@ public final class QueueManager implements AutoCloseable {
             // The discarded records included whatever epochs began among them.
             epochStarts.tailMap(sequence, true).clear();
             epochLeaders.tailMap(sequence, true).clear();
-            queues.clear();
-            leaseFloor = nextLease;
-            putSequence.clear();
-            unsettled.clear();
-            unsettledInTransaction.clear();
-            transactionFirstSequence.clear();
-            forgetBufferedTransactions();
-            counters[0] = 0;
-            counters[1] = 0;
-            counters[2] = 0;
-            highestTxnId = 0;
-            nextMessageId = 1;
-
-            // Replayed through the log rather than read back in batches, so that every rebuilt
-            // message learns where its body actually sits. Reading encoded records by sequence says
-            // what they are but not where they are, and a message whose body stays in the log needs
-            // both. This also gets the oldest sequence right for free on a pruned log, which
-            // numbering a batch from zero did not.
-            long replayed = log.replayAll(this::applyLogRecord);
-            // What the surviving log leaves open stays buffered, as it does on any follower: whoever
-            // leads now has those records too, and says how it ended. A branch whose prepare record
-            // was among the discarded ones is gone, which is correct: those records existed on no
-            // other replica, so nobody was ever told that branch was prepared.
-            nextMessageId = Math.max(nextMessageId, counters[2] + 1);
-            transactions.resumeAfter(highestTxnId);
-            long finalReplayed = replayed;
+            // A branch whose prepare record was among the discarded ones is gone after this, which is
+            // correct: those records existed on no other replica, so nobody was ever told that branch
+            // was prepared.
+            long replayed = rebuildFromLog();
             LOG.log(Level.WARNING, () -> "repaired divergence: discarded " + removed
-                    + " record(s) and rebuilt from the remaining " + finalReplayed);
+                    + " record(s) and rebuilt from the remaining " + replayed);
             return removed;
         }
     }
@@ -5415,7 +5584,7 @@ public final class QueueManager implements AutoCloseable {
      */
     public long reseedFrom(long epoch, long baseSequence, long baseEpoch) throws IOException {
         synchronized (lock) {
-            requireOpen();
+            awaitWhatItWroteAsLeader();
             if (role.isLeader()) {
                 throw new IllegalStateException(
                         "this broker is the leader of epoch " + this.epoch
@@ -5463,19 +5632,9 @@ public final class QueueManager implements AutoCloseable {
             epochStarts.clear();
             epochLeaders.clear();
             epochStarts.put(baseSequence, baseEpoch);
-            queues.clear();
-            leaseFloor = nextLease;
-            putSequence.clear();
-            unsettled.clear();
-            unsettledInTransaction.clear();
-            transactionFirstSequence.clear();
-            forgetBufferedTransactions();
-            counters[0] = 0;
-            counters[1] = 0;
-            counters[2] = 0;
-            highestTxnId = 0;
-            nextMessageId = 1;
-            transactions.resumeAfter(0);
+            forgetAll();
+            rebuildFirst = false; // There is nothing in the log now, and nothing here.
+            partlyRebuilt = false;
 
             LOG.log(Level.WARNING, () -> "reseeded from epoch " + epoch + ": discarded " + discarded
                     + " record(s) and renumbered this log to begin at " + baseSequence

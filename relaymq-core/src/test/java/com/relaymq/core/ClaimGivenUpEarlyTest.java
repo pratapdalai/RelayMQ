@@ -280,6 +280,74 @@ class ClaimGivenUpEarlyTest {
     }
 
     @Test
+    @DisplayName("a delivery sent again while its transaction commits is stored once, and answered then")
+    void sentAgainDuringTheCommit() throws Exception {
+        QueueManager manager = open();
+        manager.defineQueue(QueueConfig.persistent("ELSEWHERE"));
+        Gate gate = new Gate();
+        HeldCommitter held = new HeldCommitter(gate);
+        CompletableFuture<Long> other = manager.putAsync(ORDERS, bytes("other"),
+                PutOptions.defaults(), held);
+        held.awaitHeld();
+        long txn = manager.beginTransaction();
+        long first = manager.put(ORDERS, bytes("one"), claimed(T1).inTransaction(txn));
+        CompletableFuture<Void> commit = manager.commitAsync(txn, gate);
+        CompletableFuture<Long> again = manager.putAsync(ORDERS, bytes("one"), claimed(T1), gate);
+        CompletableFuture<Long> elsewhere =
+                manager.putAsync("ELSEWHERE", bytes("two"), claimed(T1), gate);
+
+        assertFalse(again.isDone(), "nobody knows yet that it was committed");
+        held.release();
+        finish(gate, other);
+        assertEquals(first, finish(gate, again));
+        assertNotEquals(first, finish(gate, elsewhere));
+        assertTrue(commit.isDone());
+        assertEquals(2, depth(manager));
+        assertEquals(1, manager.queueStats("ELSEWHERE").orElseThrow().depth());
+
+        try (QueueManager reopened = afterAKill(manager)) {
+            assertEquals(2, depth(reopened));
+        }
+    }
+
+    @Test
+    @DisplayName("and one settled while its transaction commits leaves its tag to the next message")
+    void settledDuringTheCommit() throws Exception {
+        QueueManager manager = open();
+        Gate gate = new Gate();
+        long txn = manager.beginTransaction();
+        manager.put(ORDERS, bytes("one"), claimed(T1).inTransaction(txn));
+        manager.commitAsync(txn, gate);
+        assertTrue(manager.settleDelivery(T1));
+        CompletableFuture<Long> second = manager.putAsync(ORDERS, bytes("two"), claimed(T1), gate);
+        long two = finish(gate, second);
+        assertEquals(2, depth(manager));
+        assertStoredAs(two, manager);
+        try (QueueManager reopened = afterAKill(manager)) {
+            assertEquals(2, depth(reopened));
+            assertStoredAs(two, reopened);
+        }
+    }
+
+    @Test
+    @DisplayName("a commit that could not be confirmed is no answer for a delivery sent again")
+    void committedAndNeverConfirmed() throws Exception {
+        QueueManager manager = open();
+        try {
+            long txn = manager.beginTransaction();
+            manager.put(ORDERS, bytes("one"), claimed(T1).inTransaction(txn));
+            CompletableFuture<Void> commit = manager.commitAsync(txn, task -> {
+                throw new RejectedExecutionException("shutting down");
+            });
+            assertThrows(Exception.class, commit::join);
+            manager.put(ORDERS, bytes("one"), claimed(T1));
+            assertEquals(1, depth(manager), "it was accepted this time, so it has to be here");
+        } finally {
+            manager.stopAbruptly();
+        }
+    }
+
+    @Test
     @DisplayName("nor by one whose link was closed first")
     void forgottenBeforeTheCommit() throws IOException {
         QueueManager manager = open();

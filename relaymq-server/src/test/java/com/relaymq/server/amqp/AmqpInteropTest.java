@@ -26,6 +26,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -855,4 +857,42 @@ class AmqpInteropTest {
         }
     }
 
+    @Test
+    @DisplayName("a subscriber that only waits is told when another broker leads and its place is gone")
+    void whenAnotherLeads(@TempDir Path elsewhere) throws Exception {
+        try (Connection connection = factory.createConnection();
+             Connection notYetUsed = factory.createConnection();
+             QueueManager other = QueueManager.open(elsewhere)) {
+            CompletableFuture<JMSException> told = new CompletableFuture<>();
+            connection.setExceptionListener(told::complete);
+            CompletableFuture<JMSException> toldLater = new CompletableFuture<>();
+            notYetUsed.setExceptionListener(toldLater::complete);
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            session.createConsumer(session.createTopic("prices")).setMessageListener(message -> { });
+            assertEquals(1, manager.subscriptions().size());
+
+            while (other.epoch() <= manager.epoch()) {
+                other.beginEpoch("other");
+            }
+            manager.demote("other");
+            manager.applyReplicated(other.epoch(), manager.nextSequence(),
+                    other.readReplicationRecords(other.nextSequence() - 1, 1, 1 << 20));
+            String reason = told.get(10, TimeUnit.SECONDS).getMessage();
+            assertTrue(reason.contains("the leader is 'other'"), reason);
+            assertEquals(0, manager.subscriptions().size());
+
+            // This one has signed in and no more, and there is nothing it could be wrong about.
+            assertFalse(toldLater.isDone());
+            notYetUsed.start();
+            Session later = notYetUsed.createSession(Session.AUTO_ACKNOWLEDGE);
+            try {
+                later.createConsumer(later.createQueue(QUEUE)).receive(5_000);
+            } catch (JMSException e) {
+                toldLater.complete(e); // Whichever of the two has it first.
+            }
+            reason = toldLater.get(10, TimeUnit.SECONDS).getMessage();
+            assertTrue(reason.contains("the leader is 'other'"), reason);
+        }
+    }
 }

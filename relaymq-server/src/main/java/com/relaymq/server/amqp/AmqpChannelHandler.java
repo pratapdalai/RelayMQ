@@ -19,6 +19,7 @@ import io.netty.util.concurrent.ScheduledFuture;
 import java.util.Objects;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -120,14 +121,26 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
                 blocking);
         connection.limitConnections(connections);
 
-        activityListener = queue -> {
-            // On the putting thread, with the queue manager's lock held. Hand it over and return.
-            if (ctx.channel().isActive()) {
-                ctx.executor().execute(() -> {
-                    if (connection != null && !connection.isClosed()) {
-                        connection.onQueueActivity(queue);
-                    }
-                });
+        activityListener = new QueueManager.ActivityListener() {
+            // On whichever thread has the queue manager's lock. Handed over at once.
+            @Override
+            public void onQueueActivity(String queue) {
+                tell(there -> there.onQueueActivity(queue));
+            }
+
+            @Override
+            public void onForgotten() {
+                tell(AmqpConnection::onForgotten);
+            }
+
+            private void tell(Consumer<AmqpConnection> news) {
+                if (ctx.channel().isActive()) {
+                    ctx.executor().execute(() -> {
+                        if (connection != null && !connection.isClosed()) {
+                            news.accept(connection);
+                        }
+                    });
+                }
             }
         };
         manager.addActivityListener(activityListener);

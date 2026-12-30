@@ -50,6 +50,43 @@ leader last, as always.
   went for a replica that had to repair its log, and for a transaction prepared by a broker that has
   since stepped down. Restarting each replica under this release, which upgrading does, puts right what
   its log still has.
+- **After a failover a message could be delivered with the body of another.** In a cluster, a broker that
+  stopped leading while it held messages nobody else had gave those up, as it must, and kept their
+  bodies in its cache under ids that the next leader then gave to other messages. If it was elected
+  again before one of those was consumed, and its body was still in the cache, the consumer got the old
+  one. Every release up to 0.3.2 has this. Restarting a broker empties its cache.
+- **A broker that led, followed and led again could lose a message, or refuse to lead.** It kept what it
+  had in memory and in no log, under ids and numbers the next leader was giving out again. Consuming a
+  message from a non-persistent queue could then let a prune delete a persistent one that nobody had
+  received. Publications that matched a subscription it should have forgotten failed. A transaction it
+  had prepared with nothing in it stopped it from taking over. It now forgets all that when it first hears
+  from another leader, by reading its own log again: **messages on non-persistent queues, and subscriptions
+  that are not durable, do not survive another broker leading**, as they do not survive a restart. A broker
+  that is elected again with nobody in between keeps them. On a large log the reading takes as long as it
+  does at startup. AMQP connections still open to such a broker are closed, with the leader's name in the
+  reason. An AMQP consumer that was only waiting used not to be told that it was waiting in the wrong place.
+- **Message ids started again from 1** when a broker was restarted after a prune that found its queues empty.
+  A consumer that keeps the ids it has seen, to recognise a message that is delivered twice, could take a
+  new one for one it had already dealt with. A prune now keeps how far they have got. If a broker has been
+  through this already, its next ids may still be ones that it gave out before.
+- **A message on its way back to a queue could be accepted in a transaction that then lost it.** A client
+  that rolled a transaction back, or rejected a message, and without waiting for the answer accepted the same
+  delivery in another transaction, was told that it had it. Somebody else was given it as well, and the
+  transaction committed. It is now too late from the moment it is given back.
+- **A broker that stopped leading could finish a write on queues it had rebuilt since.** A commit, an
+  acknowledgement or a publication that was at its disk when it stepped down was applied after its log had
+  been cut back to the new leader's. A message could be missing from its queues that was in its log, or
+  the other way round, until it was restarted. It now finishes what it has before it follows anybody.
+- **A replica never let go of a transaction whose leader had stopped without ending it.** What was in it
+  stayed in memory, bodies as well, and if the leader's log had been pruned the next leadership could
+  give its number to another transaction, whose commit then put both on the replica's queues. A prune now
+  keeps how far the numbers have got.
+- **A message sent again while its transaction was committing was stored twice.** Only from an AMQP
+  producer that settles in two steps, lost its connection in that moment, and was back before the
+  commit had reached the disk.
+- **An AMQP transaction could be committed without a message that was refused.** Only if the message was
+  sent as already settled, so that its sender could not be told: to a queue that was full, say. The
+  commit is now rejected with `amqp:transaction:rollback`.
 - **A message could be accepted over AMQP and stored nowhere.** Only from a producer that settles in two
   steps. The broker remembered its open deliveries by container id, link name and tag alone, which any
   client may choose. Another user giving the same three, on any queue, had the broker take the
@@ -83,6 +120,15 @@ leader last, as always.
   dead letter queue. Both are kept.
 - A broker that stopped leading while a purge, a delete, a commit or a rollback was waiting for its disk
   could write to a log that was no longer its own, or leave a message where nobody would deliver it.
+- An AMQP client that closed its link to a subscription that was not durable, and then settled something it
+  had been sent on it, lost its whole connection. It is told `released`.
+- An AMQP client whose session the broker had ended, for naming a transaction that was not open, lost its
+  whole connection when it answered. It no longer does.
+- An answer that was waiting for the disk when an AMQP client ended its session could be sent on the next
+  session to use that channel, about a message of its own with the same number. It is not sent at all.
+- An AMQP session that opened and closed consumers for a long time kept everything it knew of every message
+  they had been sent and had not settled. Past the latest 4,096 it keeps the numbers only,
+  and an older one accepted in a transaction is too late.
 - An AMQP client whose link the broker had closed, because its queue was deleted or for a pre-settled
   message to a coordinator, lost its whole connection when it answered. It no longer does.
 - `Message.acknowledge()` in a `CLIENT_ACKNOWLEDGE` session stopped at the first message whose lease had

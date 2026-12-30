@@ -129,12 +129,20 @@ class PutContinuationTest {
         try (QueueManager manager = open()) {
             manager.defineQueue(QueueConfig.persistent(ORDERS));
             Gate gate = new Gate();
+            HeldCommitter committer = new HeldCommitter(gate);
             int messages = 2_000;
             List<CompletableFuture<Long>> accepted = new ArrayList<>(messages);
+            // The committer is held on the first, or a put whose record another's force had already
+            // covered would be applied here and now, and never be handed over to be counted.
             for (int i = 0; i < messages; i++) {
                 accepted.add(manager.putAsync(ORDERS, bytes("m" + i),
-                        QueueManager.PutOptions.defaults(), gate));
+                        QueueManager.PutOptions.defaults(), committer));
+                if (i == 0) {
+                    committer.awaitHeld();
+                }
             }
+            assertEquals(1, gate.queued(), "the rest are in flight, and this thread is free");
+            committer.release();
 
             gate.runExactly(messages);
 

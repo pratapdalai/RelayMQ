@@ -17,6 +17,7 @@ import com.relaymq.server.security.AccessPolicy;
 import com.relaymq.server.security.Audit;
 import com.relaymq.server.security.Principal;
 import com.relaymq.server.security.SecurityConfig;
+import io.netty.buffer.Unpooled;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -185,6 +186,68 @@ class AmqpReloadTest {
     }
 
     @Test
+    @DisplayName("a message sent and refused does not let the rest of its transaction be committed")
+    void aRefusalInATransaction() throws IOException {
+        for (Boolean settled : new Boolean[] {Boolean.TRUE, null}) {
+            allowOnly(EVERYTHING);
+            app.forget();
+            Binary txn = app.begin(0);
+            Object within = Transactions.transactionalState(txn, null);
+            app.sendOn(1, "out", FramePeer.to(ORDERS), false);
+            app.sendOn(2, "out-other", FramePeer.to(OTHER), false);
+            app.send(2, "invoice", within, settled);
+            allowOnly("app:OTHER:put,consume");
+            app.send(1, "order", within, settled);
+
+            assertEquals("rejected amqp:transaction:rollback", FramePeer.name(app.commit(0, txn)));
+            assertEquals(0, depth(OTHER), "half of what was asked for is not what was asked for");
+            app.detach(1, true);
+            app.detach(2, true);
+            app.detach(0, true);
+        }
+    }
+
+    @Test
+    @DisplayName("nor does one sent down the link before its sender heard that it was closed")
+    void aTransactionAfterTheRefusal() throws IOException {
+        app.sendOn(1, "out", FramePeer.to(ORDERS), false);
+        app.sendOn(2, "out-other", FramePeer.to(OTHER), false);
+        allowOnly("app:OTHER:put,consume");
+        app.send(1, "refused");
+        Binary txn = app.begin(0);
+        Object within = Transactions.transactionalState(txn, null);
+        app.send(2, "invoice", within, null);
+        app.send(1, "order", within, null);
+        assertEquals("rejected amqp:transaction:rollback", FramePeer.name(app.commit(0, txn)));
+        assertEquals(0, depth(OTHER));
+
+        Binary another = app.begin(3);
+        app.send(2, "invoice", Transactions.transactionalState(another, null), null);
+        assertEquals("accepted", FramePeer.name(app.commit(3, another)));
+        assertEquals(1, depth(OTHER), "a transaction it was no part of is not touched by it");
+    }
+
+    @Test
+    @DisplayName("a message refused for another reason spoils its transaction if its sender is not told")
+    void aFullQueueInATransaction() throws IOException {
+        manager.limitQueueDepth(1);
+        manager.put(ORDERS, new byte[] {1});
+        app.sendOn(1, "out", FramePeer.to(ORDERS), false);
+        app.sendOn(2, "out-other", FramePeer.to(OTHER), false);
+        Binary txn = app.begin(0);
+        app.send(2, "invoice", Transactions.transactionalState(txn, null), Boolean.TRUE);
+        app.send(1, "order", Transactions.transactionalState(txn, null), Boolean.TRUE);
+        assertEquals("rejected amqp:transaction:rollback", FramePeer.name(app.commit(0, txn)));
+        assertEquals(0, depth(OTHER));
+
+        Binary told = app.begin(3);
+        app.send(2, "invoice", Transactions.transactionalState(told, null), null);
+        app.send(1, "order", Transactions.transactionalState(told, null), null);
+        assertEquals("accepted", FramePeer.name(app.commit(3, told)), "it knows, and may go on");
+        assertEquals(1, depth(OTHER));
+    }
+
+    @Test
     @DisplayName("a delivery kept for a suspended link is not settled by its client either")
     void aSettlementAfterSuspending() throws IOException {
         manager.put(ORDERS, new byte[] {1});
@@ -320,6 +383,144 @@ class AmqpReloadTest {
         assertEquals(1, depth(ORDERS));
     }
 
+    @Test
+    @DisplayName("and what it says it is finished with, before it has heard, is not")
+    void whatWasGivenUp() throws IOException {
+        app.sendOn(0, "out", FramePeer.to(ORDERS), true);
+        long kept = app.send(0, "t0");
+        long finished = app.send(0, "t1");
+        assertEquals(kept + 1, finished);
+        allowOnly("app:OTHER:put,consume");
+        app.send(0, "t2");
+        app.giveUp(finished, finished);
+        app.detach(0, true);
+        allowOnly(EVERYTHING);
+
+        app.sendOn(0, "out", FramePeer.to(ORDERS), true);
+        assertEquals(Set.of(FramePeer.binary("t0")),
+                app.last(Performative.Attach.class).unsettled().keySet());
+        app.send(0, "t1");
+        assertEquals(3, depth(ORDERS), "the next message with that tag is a message");
+    }
+
+    @Test
+    @DisplayName("a producer hears what became of what is at the disk before it hears of the link")
+    void whatIsAtTheDisk() throws IOException {
+        app.sendOn(0, "out", FramePeer.to(ORDERS), false);
+        app.forget();
+        app.sendAhead(0, "t1");
+        app.sendAhead(0, "t2");
+        allowOnly("app:OTHER:put,consume");
+        app.sendAhead(0, "t3");
+        assertEquals(List.of(), app.all(Performative.Detach.class));
+        app.thread.settle(app.connection);
+
+        assertEquals(List.of("rejected " + UNAUTHORIZED, "accepted", "accepted"),
+                app.all(Performative.Disposition.class).stream()
+                        .map(said -> FramePeer.name(said.state())).toList());
+        assertDetached(app, 0, UNAUTHORIZED);
+        assertEquals(Performative.Detach.class, app.last(Performative.class).getClass());
+        assertEquals(2, depth(ORDERS));
+    }
+
+    @Test
+    @DisplayName("one that closes the link itself hears of it before it uses the handle again")
+    void closedFromBothEnds() throws IOException {
+        app.sendOn(0, "out", FramePeer.to(ORDERS), false);
+        app.sendAhead(0, "t1");
+        allowOnly("app:OTHER:put,consume");
+        app.sendAhead(0, "t2");
+        app.forget();
+        app.connection.onPerformative(0, new Performative.Detach(UInt.ZERO, true, null),
+                Unpooled.EMPTY_BUFFER);
+        app.sendOn(0, "out-other", FramePeer.to(OTHER), false); // Which waits for the disk.
+
+        assertDetached(app, 0, UNAUTHORIZED);
+        assertEquals(List.of("Detach", "Attach"), app.all(Performative.class).stream()
+                .map(said -> said.getClass().getSimpleName())
+                .filter(said -> said.endsWith("tach")).toList());
+        app.send(0, "t3");
+        assertEquals(1, depth(OTHER));
+        assertEquals(1, depth(ORDERS));
+    }
+
+    @Test
+    @DisplayName("and hears nothing of the link once it has ended the session")
+    void aSessionThatEndsFirst() throws IOException {
+        app.sendOn(0, "out", FramePeer.to(ORDERS), false);
+        app.sendAhead(0, "t1");
+        allowOnly("app:OTHER:put,consume");
+        app.sendAhead(0, "t2");
+        app.connection.onPerformative(0, new Performative.End(null),
+                Unpooled.EMPTY_BUFFER);
+        app.thread.settle(app.connection);
+        assertEquals(List.of(), app.all(Performative.Detach.class));
+        assertEquals(1, depth(ORDERS));
+    }
+
+    // -- what comes after a session or a link has gone ---------------------------------------
+
+    @Test
+    @DisplayName("an answer that comes after its session is not given to the next one on the channel")
+    void anAnswerThatIsTooLate() throws IOException {
+        app.sendOn(0, "out", FramePeer.to(ORDERS), false);
+        app.sendAhead(0, "t1");
+        app.forget();
+        app.performAhead(new Performative.End(null));
+        app.performAhead(new Performative.Begin(null, UInt.ZERO, UInt.of(1024), UInt.of(1024),
+                UInt.of(16), null, null, null));
+        app.thread.settle(app.connection);
+        assertEquals(List.of("End", "Begin"), app.all(Performative.class).stream()
+                .map(said -> said.getClass().getSimpleName()).toList());
+        assertEquals(1, depth(ORDERS));
+    }
+
+    @Test
+    @DisplayName("a link that is closed over a verdict may have more unsettled than is remembered")
+    void closedOverAnOldDelivery() throws IOException {
+        allowOnly(EVERYTHING);
+        manager.defineQueue(QueueConfig.nonPersistent("BUSY"));
+        for (int i = 0; i < 5_120; i++) {
+            manager.put("BUSY", new byte[] {1});
+        }
+        app.receive(0, "in", FramePeer.from("BUSY"), 1_024);
+        for (int sent = 1_024; sent < 5_120; sent += 1_024) {
+            app.credit(0, sent, 1_024);
+        }
+        assertEquals(5_120, app.received());
+        allowOnly("app:OTHER:put,consume");
+        app.answer(0, 5, DeliveryState.ACCEPTED);
+        assertEquals(List.of("0-5 released"), app.settled());
+        assertDetached(app, 0, UNAUTHORIZED);
+        assertFalse(app.isClosed());
+        assertEquals(5_120, depth("BUSY"));
+    }
+
+    @Test
+    @DisplayName("a session this broker ended takes nothing else with it when the client answers")
+    void aSessionTheBrokerEnded() throws IOException {
+        app.receive(0, "in", FramePeer.from(ORDERS), 1);
+        manager.put(ORDERS, new byte[] {1});
+        app.wake(ORDERS);
+        app.answer(0, 0, Transactions.transactionalState(Transactions.txnId(77),
+                DeliveryState.ACCEPTED));
+        assertEquals(Transactions.UNKNOWN_ID,
+                app.last(Performative.End.class).error().condition());
+
+        app.credit(0, 1, 5); // Before it had heard.
+        app.perform(new Performative.End(null));
+        assertEquals(1, app.all(Performative.End.class).size(), "ours was the first");
+        assertFalse(app.isClosed());
+        app.perform(new Performative.Begin(null, UInt.ZERO, UInt.of(1024), UInt.of(1024),
+                UInt.of(16), null, null, null));
+        app.receive(0, "in", FramePeer.from(ORDERS), 1);
+        assertEquals(2, app.received(), "the channel carries another session, and the message is back");
+
+        app.perform(new Performative.End(null));
+        app.perform(new Performative.End(null));
+        assertTrue(app.isClosed(), "there is no session to end now, whoever ended the last one");
+    }
+
     // -- topics ------------------------------------------------------------------------------
 
     @Test
@@ -347,6 +548,34 @@ class AmqpReloadTest {
         assertDetached(app, 0, UNAUTHORIZED);
         assertEquals(0, manager.subscriptions().size(), "or it would collect what nobody will read");
         assertEquals(1, audit.with("denied", "permission=consume", "queue=prices").size());
+    }
+
+    @Test
+    @DisplayName("what else that link had been sent can still be answered, to no effect")
+    void aSubscribersOtherDeliveries() throws IOException {
+        Object[] verdicts = {DeliveryState.ACCEPTED, DeliveryState.RELEASED,
+                DeliveryState.rejected(null)};
+        for (int i = 0; i <= verdicts.length; i++) {
+            allowOnly(EVERYTHING);
+            FramePeer peer = connect();
+            Binary txn = peer.begin(1);
+            peer.receive(0, "in", FramePeer.topic(true, "prices", false), 10);
+            manager.publish("prices", new byte[] {1}, QueueManager.PutOptions.defaults());
+            manager.publish("prices", new byte[] {2}, QueueManager.PutOptions.defaults());
+            peer.wake(manager.subscriptions().iterator().next().queueName());
+            assertEquals(2, peer.received());
+            allowOnly("app:OTHER:put,consume");
+
+            peer.answer(0, 0, DeliveryState.ACCEPTED);
+            assertDetached(peer, 0, UNAUTHORIZED);
+            assertEquals(0, manager.subscriptions().size());
+            peer.answer(1, 1, i < verdicts.length ? verdicts[i]
+                    : Transactions.transactionalState(txn, DeliveryState.ACCEPTED));
+            assertEquals(List.of("0-0 released", "1-1 released"), peer.settled());
+            assertFalse(peer.isClosed(), "one link, and not the connection");
+            assertEquals(i < verdicts.length ? "accepted" : "rejected amqp:transaction:rollback",
+                    FramePeer.name(peer.commit(1, txn)));
+        }
     }
 
     @Test

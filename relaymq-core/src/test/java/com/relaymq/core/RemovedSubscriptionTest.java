@@ -135,6 +135,25 @@ class RemovedSubscriptionTest {
     }
 
     @Test
+    @DisplayName("a branch with nothing left in it is still in doubt after a prune and a restart")
+    void inDoubtWithNothingLeft() throws IOException {
+        QueueManager manager = open();
+        manager.createSubscription(NEWS);
+        long txn = manager.beginTransaction();
+        publish(manager, txn);
+        manager.prepare(txn, BRANCH);
+        manager.deleteSubscription("news");
+
+        manager = afterAKill(manager);
+        manager.pruneLog();
+        manager = afterAKill(manager);
+        assertEquals(List.of(BRANCH), manager.preparedTransactions());
+        manager.commitPrepared(BRANCH);
+        assertNothingPinned(manager);
+        manager.close();
+    }
+
+    @Test
     @DisplayName("a subscription stays removed when the record that made it has been pruned away")
     void withoutTheRecordThatMadeIt() throws IOException {
         QueueManager manager = open();

@@ -5,6 +5,7 @@ import com.relaymq.core.QueueManager.PutOptions;
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.core.wal.DeliveryKey;
+import com.relaymq.core.wal.LogRecord;
 import com.relaymq.core.wal.WriteAheadLog;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -13,7 +14,9 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -136,6 +139,182 @@ class ReplicaTransactionTest {
             assertEquals(0, depth(next));
             assertEquals(List.of(BRANCH), next.preparedTransactions(), "and this is still in doubt");
             next.commitPrepared(BRANCH);
+            assertEquals(1, depth(next));
+        }
+    }
+
+    private void restartLeader() throws IOException {
+        leader.stopAbruptly();
+        leader = open(here, ReplicationRole.LEADER);
+        leader.beginEpoch("first");
+    }
+
+    @Test
+    @DisplayName("what a leader left open when it stopped is not committed under another's number")
+    void abandonedByALeaderThatStopped() throws IOException {
+        long abandoned = leader.beginTransaction();
+        leader.put(ORDERS, new byte[] {1},
+                PutOptions.defaults().inTransaction(abandoned).forDelivery(T1));
+        replicate();
+        // Nothing of it is left in the leader's own log after this, and so nothing to number from.
+        restartLeader();
+        replicate();
+        leader.pruneLog();
+        restartLeader();
+        long txn = leader.beginTransaction();
+        assertTrue(txn > abandoned, "the prune kept how far they had got: " + txn);
+        leader.put(ORDERS, new byte[] {2}, PutOptions.defaults().inTransaction(txn));
+        leader.commit(txn);
+        replicate();
+
+        try (QueueManager next = failOver()) {
+            assertEquals(1, depth(next));
+            assertEquals(2, next.get(ORDERS).orElseThrow().body()[0]);
+            assertEquals(0, next.unsettledDeliveryCount());
+        }
+    }
+
+    private static LogRecord.Put putIn(long txn, int message) {
+        return new LogRecord.Put(txn, message, ORDERS, (byte) 4, 1_700_000_000_000L,
+                Message.NEVER_EXPIRES, 0, Map.of(), new byte[] {(byte) message},
+                message == 1 ? T1 : null);
+    }
+
+    private static final LogRecord FIRST = new LogRecord.EpochBegin(1, "itself");
+
+    /** Has a leader of its own read this log, and a replica that is sent it. */
+    private void assertLeft(String name, List<Integer> messages, int claims, LogRecord... records)
+            throws IOException {
+        List<LogRecord> all = new ArrayList<>(List.of(FIRST));
+        all.addAll(List.of(records));
+        assertLeft(name, messages, claims, all);
+    }
+
+    private void assertLeft(String name, List<Integer> messages, int claims, List<LogRecord> records)
+            throws IOException {
+        Path made = here.resolve(name);
+        try (WriteAheadLog log = WriteAheadLog.open(made.resolve("wal"),
+                WriteAheadLog.Config.durable())) {
+            log.recover((location, record) -> {
+            });
+            log.append(new LogRecord.QueueDefine(ORDERS, 5, 100, "", 30_000));
+            for (LogRecord record : records) {
+                log.append(record);
+            }
+            log.sync();
+        }
+        try (QueueManager itself = open(made, ReplicationRole.LEADER);
+             QueueManager replica = open(there.resolve(name), ReplicationRole.FOLLOWER)) {
+            replica.applyReplicated(itself.epoch(), 0,
+                    itself.readReplicationRecords(0, 64, 1 << 20));
+            replica.promote("replica");
+            for (QueueManager manager : List.of(itself, replica)) {
+                List<Integer> found = new ArrayList<>();
+                for (var next = manager.get(ORDERS); next.isPresent(); next = manager.get(ORDERS)) {
+                    found.add((int) next.get().body()[0]);
+                }
+                assertEquals(messages, found);
+                assertEquals(claims, manager.unsettledDeliveryCount());
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("an epoch that an earlier release restated as it pruned ends no transaction either")
+    void anEpochNobodyBegan() throws IOException {
+        // 0.3.2 said the epoch it had last voted in, which this log had never heard of.
+        LogRecord said = new LogRecord.EpochBegin(4, "itself");
+        assertLeft("committed", List.of(1), 1, putIn(9, 1), said, new LogRecord.TxnCommit(9));
+        assertLeft("prepared", List.of(1), 1, putIn(9, 1), said,
+                new LogRecord.TxnPrepare(9, BRANCH), new LogRecord.TxnCommit(9));
+        assertLeft("rolled-back", List.of(), 0, putIn(9, 1), said, new LogRecord.TxnRollback(9),
+                new LogRecord.TxnCommit(9));
+        assertLeft("went-on", List.of(1, 2), 1, putIn(9, 1), said, putIn(9, 2),
+                new LogRecord.TxnCommit(9));
+        assertLeft("said-twice", List.of(1), 1, putIn(9, 1), said, said, new LogRecord.TxnCommit(9));
+    }
+
+    @Test
+    @DisplayName("one that a second epoch began after is over, and its number may be used again")
+    void anEpochThatDidBegin() throws IOException {
+        LogRecord began = new LogRecord.EpochBegin(4, "itself");
+        LogRecord next = new LogRecord.EpochBegin(6, "itself");
+        assertLeft("used-again", List.of(2), 0, putIn(9, 1), began, next, putIn(9, 2),
+                new LogRecord.TxnCommit(9));
+        assertLeft("two-epochs", List.of(), 0, putIn(9, 1), began, next, new LogRecord.TxnCommit(9));
+        assertLeft("never-ended", List.of(), 0, putIn(9, 1), began);
+        assertLeft("of-the-second", List.of(2), 0, putIn(9, 1), began, putIn(10, 2), next,
+                new LogRecord.TxnCommit(10));
+    }
+
+    @Test
+    @DisplayName("and so is what a broker by itself left open, before there was any epoch")
+    void beforeAnyEpoch() throws IOException {
+        LogRecord next = new LogRecord.EpochBegin(2, "itself");
+        assertLeft("alone-then-two", List.of(2), 0, List.of(putIn(9, 1), FIRST, next, putIn(9, 2),
+                new LogRecord.TxnCommit(9)));
+        // Or this log is from one that had voted, and said so in the middle of its transaction.
+        assertLeft("alone-and-pruned", List.of(1), 1, List.of(putIn(9, 1), next,
+                new LogRecord.TxnCommit(9)));
+        assertLeft("alone-pruned-twice", List.of(1, 2), 1, List.of(putIn(9, 1), next, next,
+                putIn(9, 2), new LogRecord.TxnCommit(9)));
+    }
+
+    @Test
+    @DisplayName("nor when the broker that left it has been by itself since")
+    void abandonedAndThenAlone() throws IOException {
+        long abandoned = leader.beginTransaction();
+        leader.put(ORDERS, new byte[] {1},
+                PutOptions.defaults().inTransaction(abandoned).forDelivery(T1));
+        replicate();
+        restartLeader();
+        replicate();
+        leader.pruneLog();
+        replicate();
+        // Started without a word about a cluster, and so without an epoch of its own.
+        leader.stopAbruptly();
+        leader = open(here, ReplicationRole.LEADER);
+        long txn = leader.beginTransaction();
+        assertTrue(txn > abandoned, txn + " after " + abandoned);
+        leader.put(ORDERS, new byte[] {2}, PutOptions.defaults().inTransaction(txn));
+        leader.commit(txn);
+        restartLeader();
+        replicate();
+
+        try (QueueManager next = failOver()) {
+            assertEquals(1, depth(next));
+            assertEquals(2, next.get(ORDERS).orElseThrow().body()[0]);
+            assertEquals(0, next.unsettledDeliveryCount());
+        }
+    }
+
+    @Test
+    @DisplayName("what it had prepared is, when it says so")
+    void preparedByALeaderThatStopped() throws IOException {
+        long txn = leader.beginTransaction();
+        leader.put(ORDERS, new byte[] {1}, PutOptions.defaults().inTransaction(txn));
+        leader.prepare(txn, BRANCH);
+        replicate();
+        restartLeader();
+        replicate();
+        leader.commitPrepared(BRANCH);
+        replicate();
+        try (QueueManager next = failOver()) {
+            assertEquals(1, depth(next));
+        }
+    }
+
+    @Test
+    @DisplayName("a prune says again which epoch it is, and ends no transaction by that")
+    void openThroughAPrune() throws IOException {
+        long txn = leader.beginTransaction();
+        leader.put(ORDERS, new byte[] {1}, PutOptions.defaults().inTransaction(txn));
+        leader.pruneLog();
+        replicate();
+        leader.commit(txn);
+        replicate();
+        restartFollower();
+        try (QueueManager next = failOver()) {
             assertEquals(1, depth(next));
         }
     }

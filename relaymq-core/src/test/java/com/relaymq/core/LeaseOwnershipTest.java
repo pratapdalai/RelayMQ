@@ -216,6 +216,23 @@ class LeaseOwnershipTest {
     }
 
     @Test
+    @DisplayName("but not from the consumer that has been given it since")
+    void lateAndRolledBackTooLate() throws IOException {
+        manager.put(ORDERS, new byte[] {1});
+        Leased a = take();
+        lapse();
+        manager.runHousekeeping();
+        long txn = manager.beginTransaction();
+        assertTrue(manager.acknowledge(a, txn));
+        lapse();
+        Leased b = take();
+        manager.rollback(txn);
+        assertEquals(1, inFlight());
+        assertTrue(manager.release(b));
+        assertEquals(1, left());
+    }
+
+    @Test
     @DisplayName("acknowledged by the second delivery in a transaction that had the first")
     void acknowledgedAgainUnderANewLease() throws IOException {
         manager.put(ORDERS, new byte[] {1});

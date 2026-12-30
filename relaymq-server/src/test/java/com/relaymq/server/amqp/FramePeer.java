@@ -88,6 +88,11 @@ final class FramePeer implements AmqpConnection.Output {
         thread.settle(connection);
     }
 
+    /** Says it without waiting for what it is owed, which stays with {@link #thread}. */
+    void performAhead(Performative performative) {
+        connection.onPerformative(0, performative, Unpooled.EMPTY_BUFFER);
+    }
+
     void receive(long handle, String name, Terminus source, int credit) {
         perform(new Performative.Attach(name, UInt.of(handle), Boolean.TRUE,
                 UByte.of(0), UByte.of(0), source, Terminus.of(false, null),
@@ -117,7 +122,26 @@ final class FramePeer implements AmqpConnection.Output {
         return transfer(handle, tag, state, settled, payload);
     }
 
+    /** Sends without waiting for the disk: what it is owed stays with {@link #thread}. */
+    long sendAhead(long handle, String tag) {
+        ByteBuf payload = Unpooled.buffer();
+        AmqpMessage.ofData(tag.getBytes(StandardCharsets.UTF_8)).encode(payload);
+        return hand(handle, tag, null, null, payload);
+    }
+
+    /** What a sender that settles in two phases says when it is finished with these. */
+    void giveUp(long first, long last) {
+        perform(new Performative.Disposition(Boolean.FALSE, UInt.of(first), UInt.of(last),
+                Boolean.TRUE, null, null));
+    }
+
     private long transfer(long handle, String tag, Object state, Boolean settled, ByteBuf payload) {
+        long deliveryId = hand(handle, tag, state, settled, payload);
+        thread.settle(connection);
+        return deliveryId;
+    }
+
+    private long hand(long handle, String tag, Object state, Boolean settled, ByteBuf payload) {
         long deliveryId = nextDeliveryId++;
         try {
             connection.onPerformative(0, new Performative.Transfer(UInt.of(handle),
@@ -126,7 +150,6 @@ final class FramePeer implements AmqpConnection.Output {
         } finally {
             payload.release();
         }
-        thread.settle(connection);
         return deliveryId;
     }
 
@@ -147,15 +170,26 @@ final class FramePeer implements AmqpConnection.Output {
                 Terminus.coordinator(List.of(Transactions.LOCAL_TRANSACTIONS)),
                 null, null, UInt.ZERO, null, null, null, null));
         coordinate(handle, new Described(ULong.of(Transactions.DECLARE_CODE), List.of()));
+        thread.settle(connection);
         Described state = (Described) last(Performative.Disposition.class).state();
         return (Binary) ((List<?>) state.value()).get(0);
     }
 
     /** Commits, and returns what the broker said to that. */
     Object commit(long handle, Binary txnId) {
-        coordinate(handle, new Described(ULong.of(Transactions.DISCHARGE_CODE),
-                List.of(txnId, false)));
+        return discharge(handle, txnId, false);
+    }
+
+    Object discharge(long handle, Binary txnId, boolean fail) {
+        dischargeAhead(handle, txnId, fail);
+        thread.settle(connection);
         return last(Performative.Disposition.class).state();
+    }
+
+    /** Ends the transaction without waiting to hear what came of it. */
+    void dischargeAhead(long handle, Binary txnId, boolean fail) {
+        coordinate(handle, new Described(ULong.of(Transactions.DISCHARGE_CODE),
+                List.of(txnId, fail)));
     }
 
     private void coordinate(long handle, Described request) {
@@ -163,7 +197,7 @@ final class FramePeer implements AmqpConnection.Output {
         new AmqpMessage(null, null, null, null, null,
                 List.of(new Described(ULong.of(AmqpMessage.AMQP_VALUE_CODE), request)), null)
                 .encode(payload);
-        transfer(handle, "coordinate-" + nextDeliveryId, null, null, payload);
+        hand(handle, "coordinate-" + nextDeliveryId, null, null, payload);
     }
 
     /** What the broker does by itself when a queue has something for this connection. */

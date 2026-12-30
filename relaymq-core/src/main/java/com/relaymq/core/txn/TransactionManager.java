@@ -71,6 +71,11 @@ public final class TransactionManager {
         return nextId++;
     }
 
+    /** Whether any id has been given out, here or by whoever wrote the log this resumed after. */
+    public boolean anyBegun() {
+        return nextId > 1;
+    }
+
     public Optional<Transaction> find(long txnId) {
         return Optional.ofNullable(open.get(txnId));
     }

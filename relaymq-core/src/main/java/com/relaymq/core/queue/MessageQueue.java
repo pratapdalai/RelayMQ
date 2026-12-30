@@ -397,9 +397,9 @@ public final class MessageQueue {
      * runs out, and whatever asks whether it may be taken back or settled is told that it may not.
      * Only {@link #remove(long)}, {@link #discard(long)} and {@link #clear()} reach it.
      *
-     * <p>For a message that goes for good: acknowledged, committed, moved or thrown away. Not for one
-     * on its way back to be tried again. Two of those write the same thing twice, and the lease has to
-     * go on running in case the first is never applied.
+     * <p>For a message that goes for good: acknowledged, committed, moved or thrown away. For one on
+     * its way back to be tried again there is {@link #markReturning}, because the lease of that has to
+     * go on running in case it is never applied.
      */
     public void markEnding(long messageId) {
         Lease lease = inFlight.get(messageId);
@@ -408,6 +408,23 @@ public final class MessageQueue {
             ending.add(messageId);
         } else if (reserved.containsKey(messageId)) {
             ending.add(messageId);
+        }
+    }
+
+    /**
+     * Says that this message is on its way back to be tried again, so that the delivery which is over
+     * settles nothing more.
+     *
+     * <p>Without it the consumer that gave the message back still has it until that is applied, and
+     * could put it in a transaction out of which it is then taken. The deadline stays what it was.
+     *
+     * @param number the lease it was out under, which has been checked
+     * @param fresh  what it is out under now, and nobody has been given
+     */
+    public void markReturning(long messageId, long number, long fresh) {
+        if (isLeasedUnder(messageId, number)) {
+            Lease lease = unlease(messageId);
+            lease(new Lease(lease.message(), lease.expiresAt(), lease.suspended(), fresh));
         }
     }
 

@@ -1,5 +1,6 @@
 package com.relaymq.core;
 
+import com.relaymq.core.QueueManager.PutOptions;
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.core.wal.SyncPolicy;
@@ -232,6 +233,82 @@ class LogPruningTest {
     }
 
     @Test
+    @DisplayName("a transaction's number is not given out again, though nothing is left of it")
+    void transactionNumbersSurviveAPrune() throws IOException {
+        QueueManager manager = open();
+        manager.defineQueue(QueueConfig.persistent(ORDERS));
+        manager.defineQueue(QueueConfig.persistent(CHURN));
+        long last = 0;
+        for (int i = 0; i < 3; i++) {
+            last = manager.beginTransaction();
+            manager.put(CHURN, bytes("filler"), PutOptions.defaults().inTransaction(last));
+            manager.commit(last);
+            assertTrue(manager.acknowledge(CHURN, manager.get(CHURN).orElseThrow().id()));
+        }
+        churn(manager, 20);
+        // Open across the prune, and with the highest number there is.
+        long open = manager.beginTransaction();
+        manager.put(ORDERS, bytes("in it"), PutOptions.defaults().inTransaction(open));
+        assertTrue(manager.pruneLog().segmentsRemoved() > 0);
+        manager.commit(open);
+        manager.stopAbruptly();
+
+        try (QueueManager reopened = open()) {
+            assertEquals(List.of("in it"), drain(reopened, ORDERS));
+            assertTrue(reopened.beginTransaction() > open);
+        }
+        // And again, with a prune that leaves none of them in the log.
+        manager = open();
+        assertTrue(manager.acknowledge(ORDERS, manager.get(ORDERS).orElseThrow().id()));
+        manager.pruneLog();
+        manager.stopAbruptly();
+        try (QueueManager reopened = open()) {
+            assertTrue(reopened.beginTransaction() > open);
+        }
+    }
+
+    @Test
+    @DisplayName("nor is a message's, which a consumer may be telling them apart by")
+    void messageNumbersSurviveAPrune() throws IOException {
+        QueueManager manager = open();
+        manager.defineQueue(QueueConfig.persistent(ORDERS));
+        manager.defineQueue(QueueConfig.persistent(CHURN));
+        churn(manager, 20);
+        long last = manager.put(ORDERS, bytes("still here"));
+        assertTrue(manager.pruneLog().segmentsRemoved() > 0);
+        manager.stopAbruptly();
+
+        manager = open();
+        Message kept = manager.get(ORDERS).orElseThrow();
+        assertEquals("still here", text(kept), "the prune ended no message by it");
+        assertEquals(last, kept.id());
+        assertTrue(manager.acknowledge(ORDERS, last));
+        manager.pruneLog(); // With nothing left that has a number of its own.
+        manager.stopAbruptly();
+
+        try (QueueManager reopened = open()) {
+            long next = reopened.put(ORDERS, bytes("new"));
+            assertTrue(next > last, next + " after " + last);
+            assertEquals(List.of("new"), drain(reopened, ORDERS));
+        }
+    }
+
+    @Test
+    @DisplayName("and a broker that has had none has nothing to say of them")
+    void noTransactionsToNumber() throws IOException {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(QueueConfig.persistent(ORDERS));
+            long before = manager.nextSequence();
+            manager.pruneLog();
+            assertEquals(before + 1, manager.nextSequence(), "the queue's definition");
+            manager.commit(manager.beginTransaction());
+            before = manager.nextSequence();
+            manager.pruneLog();
+            assertEquals(before + 2, manager.nextSequence(), "and how far they have got");
+        }
+    }
+
+    @Test
     @DisplayName("a rolled back transaction stops holding the log")
     void rolledBackTransactionsReleaseTheLog() throws IOException {
         try (QueueManager manager = open()) {
@@ -362,6 +439,27 @@ class LogPruningTest {
             assertEquals(expectedNextSequence, stats.nextSequence());
 
             manager.rollback(txn);
+        }
+    }
+
+    @Test
+    @DisplayName("a prune begins no epoch, so a transaction open across it is there after a restart")
+    void inALaterEpochThanItsLog(@TempDir Path directory) throws IOException {
+        // It voted in an epoch whose leader it never heard from, and was then started by itself.
+        try (QueueManager member = QueueManager.open(directory, WriteAheadLog.Config.durable(), clock)) {
+            member.beginEpoch("itself");
+            member.defineQueue(QueueConfig.persistent(ORDERS));
+            member.recordVote(member.epoch() + 1, "another");
+        }
+        QueueManager alone = QueueManager.open(directory, WriteAheadLog.Config.durable(), clock);
+        long txn = alone.beginTransaction();
+        alone.put(ORDERS, new byte[] {1}, QueueManager.PutOptions.defaults().inTransaction(txn));
+        alone.pruneLog();
+        alone.commit(txn);
+        assertEquals("itself", alone.lastLeader());
+        alone.stopAbruptly();
+        try (QueueManager again = QueueManager.open(directory, WriteAheadLog.Config.durable(), clock)) {
+            assertEquals(1, again.queueStats(ORDERS).orElseThrow().depth());
         }
     }
 }
