@@ -20,6 +20,18 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
+The release for whoever looks after a broker: a console you sign in to and out of, a limit on guessing
+passwords, and a broker that says what is wrong with its TLS files. Neither the log format (1) nor the
+wire protocol (13, and 12 as well) has changed since 0.2.0. Upgrading is replacing the release and
+starting it, and so is going back.
+
+Two things may surprise somebody upgrading. The limit on wrong passwords is on, so a service left with an
+old one is now told to wait, and so is anything else that signs in as the same user from the same
+address (of IPv6, the same /64 network) until the old one is put right. And a broker whose TLS key does
+not belong to its certificate, which used to start and serve nobody, does not start.
+
 ### Added
 
 - **A limit on wrong passwords.** After five for one user from one address, each further try has to wait:
