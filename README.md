@@ -3014,10 +3014,12 @@ relaymq --data ./relaymq-data --admin-port on
 # then open https://localhost:9900/
 ```
 
-A page that shows the queues, the subscriptions, the broker and — when there is one — the cluster or
-a distributed transaction left in doubt, refreshing every five seconds, with a button to purge or
-delete a queue, unsubscribe, prune the log, reload security, promote a follower, and commit or roll
-back a prepared transaction.
+A page that shows the broker's totals, the queues, the subscriptions and — when there is one — the
+cluster or a distributed transaction left in doubt, refreshing every five seconds, with a button to
+purge or delete a queue, unsubscribe, prune the log, reload security, promote a follower, and commit
+or roll back a prepared transaction. The bar across the top stays in view and says which release this
+is, whether it uses TLS and asks for a password, and whether the numbers below are still being
+updated. It follows the browser's light or dark setting.
 
 Two of those panels are hidden until they have something in them, and for the same reason: a broker
 that is not replicating and a broker with nothing in doubt are both the normal state, and a
@@ -3073,12 +3075,14 @@ all come from whoever connected, and a broker whose console runs a queue name as
 the browser to anybody who can create a queue. Everything goes in through `textContent`, and the page
 is served under a content security policy that forbids everything it does not need — which it can
 afford, because it was written to need nothing: no inline script, no inline style, no fonts, no
-images, and no host but the one it came from.
+images, and no host but the one it came from. The mark beside its name is drawn in the page.
 
 It never shows a number without saying when it was true. A refresh that fails puts a banner at the
-top and changes the footer from "as of" to "last reached", leaving the previous numbers on screen
+top and changes the bar from "Live, as of" to "Not updating, last reached", leaving the previous numbers on screen
 rather than blanking them: figures that stopped being true ten minutes ago are worse than none, but
-only if nothing says so.
+only if nothing says so. A broker that has stopped answering without closing its connections counts as
+a failure after ten seconds. A write has no such limit, since one that was given up on may still have
+happened.
 
 It never lets a refusal be wiped by the clock. A refusal of something you asked for stays on screen
 until you act again — another button, or Refresh — because the page reloads itself every five
@@ -3087,7 +3091,13 @@ Purge, being told no, and being left looking at a page that resembles one where 
 through.
 
 It never asks "are you sure?" without saying how much. A confirmation names the queue and the number
-of messages that will be deleted, because the number is the entire reason to ask.
+of messages that will be deleted, because the number is the entire reason to ask. The question is the
+page's own rather than the browser's, so its button can say "Purge queue" where the browser's says
+"OK", and Cancel is what Enter presses until somebody chooses otherwise. It cannot be agreed to in its
+first half second, because in a narrow window the second press of a double click on Purge lands on it.
+
+It never cuts a name short. A long one wraps, and a table too wide for its window scrolls by itself:
+two branches of one distributed transaction can differ in their last few characters alone.
 
 ### Reloading security
 

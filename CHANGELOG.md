@@ -25,6 +25,9 @@ broker that reads one release's bytes as another's.
 - **The broker refuses to start with a TLS key that belongs to another certificate.** It used to
   start, say that it was listening, and fail every client's handshake. It now names the two files and
   exits with status 2.
+- **The console has a new look.** The broker's totals come first, transactions in doubt stand out, and
+  a bar that stays in view says whether the page is still being updated. It asks before anything
+  destructive in a window of its own, with a button that says what it will do. The API is unchanged.
 
 ### Fixed
 

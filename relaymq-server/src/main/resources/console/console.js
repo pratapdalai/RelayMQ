@@ -15,7 +15,7 @@
  *      here goes in through textContent.
  *   2. Never let a failed refresh look like a successful one. Numbers on screen that stopped being
  *      true ten minutes ago are worse than no numbers, so a failure says so in a banner and the
- *      footer stops claiming a time it did not reach.
+ *      bar stops claiming a time it did not reach.
  *   3. Never guess at permission. What the API offers is read from the API, and what the policy
  *      refuses is shown as the refusal the broker wrote, not as a button that silently does
  *      nothing.
@@ -37,6 +37,18 @@
      */
     let writesAllowed = false;
 
+    /**
+     * How long a question may go unanswered before the page stops calling itself live.
+     *
+     * <p>A broker that is gone refuses the connection, and one that is suspended, or behind a
+     * firewall that drops what it does not like, never answers at all. Only questions have a limit:
+     * a write given up on may still have happened, and saying it failed would be a guess.
+     */
+    const ANSWER_MILLIS = 10000;
+
+    /** How long a question is on screen before it can be agreed to. See {@code ask}. */
+    const READ_MILLIS = 500;
+
     /** The last replication answer, so the promote button knows whether this broker is a follower. */
     let replicationState = null;
 
@@ -57,6 +69,16 @@
     let refused = null;
 
     let timer = null;
+
+    /** Whether the last refresh worked, in the bar, where it can be seen from anywhere on the page. */
+    function showStatus(kind, text) {
+        const status = el('status');
+        status.className = 'status ' + kind;
+        status.textContent = text;
+    }
+
+    /** When the question on screen was put there. */
+    let askedAt = 0;
 
     /** Set while a write is in flight, so a second click cannot race the first. */
     let writing = false;
@@ -80,14 +102,20 @@
                 method: method,
                 headers: {'Accept': 'application/json'},
                 cache: 'no-store',
-                credentials: 'same-origin'
+                credentials: 'same-origin',
+                signal: method === 'GET' ? AbortSignal.timeout(ANSWER_MILLIS) : undefined
             });
         } catch (cause) {
+            if (cause.name === 'TimeoutError') {
+                throw new ApiError(0, 'the broker has not answered');
+            }
             // fetch rejects only when the request never got an answer: the broker is down, the
             // name does not resolve, or the certificate was refused. None of those are statuses.
             throw new ApiError(0, 'could not reach the broker');
         }
-        const text = await response.text();
+        const text = await response.text().catch(() => {
+            throw new ApiError(0, 'the broker stopped part way through its answer');
+        });
         let body = null;
         if (text.length > 0) {
             try {
@@ -179,6 +207,11 @@
         return typeof fraction === 'number' ? (fraction * 100).toFixed(1) + '%' : '--';
     }
 
+    /** A number in a table, stepping back when it is nought so that the others can be found. */
+    function numberCell(row, value) {
+        return cell(row, count(value), value === 0 ? 'n zero' : 'n');
+    }
+
     function cell(row, text, className) {
         const td = document.createElement('td');
         td.textContent = text;
@@ -196,9 +229,9 @@
         return span;
     }
 
-    function card(parent, label, value, note) {
+    function tile(parent, label, value, note) {
         const div = document.createElement('div');
-        div.className = 'card';
+        div.className = 'tile';
         const labelled = document.createElement('div');
         labelled.className = 'label';
         labelled.textContent = label;
@@ -213,7 +246,7 @@
         div.appendChild(valued);
         if (note) {
             const noted = document.createElement('div');
-            noted.className = 'muted';
+            noted.className = 'note';
             noted.textContent = note;
             div.appendChild(noted);
         }
@@ -226,7 +259,7 @@
         const row = document.createElement('tr');
         const td = document.createElement('td');
         td.colSpan = columns;
-        td.className = 'muted';
+        td.className = 'empty';
         td.textContent = text;
         row.appendChild(td);
         body.replaceChildren(row);
@@ -237,6 +270,10 @@
         // facts, and dropping either leaves the person guessing at the other.
         const text = [refused, trouble].filter(Boolean).join(' \u00b7 ');
         const banner = el('problem');
+        if (banner.textContent === text) {
+            // Every refresh comes through here, and a banner written again is read out again.
+            return;
+        }
         banner.textContent = text;
         banner.hidden = text.length === 0;
     }
@@ -297,6 +334,41 @@
         return button;
     }
 
+    /**
+     * Puts a question over the page and answers whether it was agreed to.
+     *
+     * <p>Cancel has the focus, and Escape is a Cancel: whoever presses Enter without reading has
+     * lost nothing. The button that goes ahead says what it does, since "OK" is an answer to
+     * whatever somebody thought they were asked.
+     *
+     * <p>It cannot be agreed to in its first half second. The second press of a double click on Purge
+     * lands on whatever has appeared under the pointer, and in a narrow window that is this button.
+     *
+     * <p>The page goes on refreshing underneath, which a browser's own dialog would have stopped.
+     */
+    function ask(question, paragraphs, verb) {
+        const dialog = el('ask');
+        if (dialog.open) {
+            return Promise.resolve(false);
+        }
+        el('askTitle').textContent = question;
+        el('askBody').replaceChildren(...paragraphs.map((text) => {
+            const paragraph = document.createElement('p');
+            paragraph.textContent = text;
+            return paragraph;
+        }));
+        el('askYes').textContent = verb;
+        // Kept from one question to the next, so an Escape now would repeat the last answer.
+        dialog.returnValue = '';
+        askedAt = performance.now();
+        dialog.showModal();
+        el('askNo').focus();
+        return new Promise((answered) => {
+            dialog.addEventListener('close', () => answered(dialog.returnValue === 'yes'),
+                    {once: true});
+        });
+    }
+
     // ------------------------------------------------------------ rendering
 
     function renderQueues(queues, subscriptions) {
@@ -309,14 +381,16 @@
         const shown = queues.filter((queue) => !claimed.has(queue.queue));
         const folded = queues.length - shown.length;
 
-        el('queueCount').textContent = folded > 0
-            ? count(queues.length) + ' \u00b7 ' + count(folded) + ' shown under Subscriptions'
-            : count(queues.length);
+        el('queueCount').textContent = count(shown.length);
+        el('queueNote').textContent = folded > 0
+            ? plural(folded, 'more queue') + (folded === 1 ? ' backs a subscription and is'
+                    : ' back subscriptions and are') + ' listed there.'
+            : '';
 
         if (shown.length === 0) {
             placeholder(body, 9, queues.length === 0
-                ? 'this broker has no queues'
-                : 'every queue on this broker backs a subscription');
+                ? 'This broker has no queues yet.'
+                : 'Every queue on this broker backs a subscription.');
             return;
         }
         shown.sort((left, right) => left.queue.localeCompare(right.queue));
@@ -325,28 +399,30 @@
 
     function queueRow(queue) {
         const row = document.createElement('tr');
-        cell(row, queue.queue, 'mono');
-        cell(row, count(queue.depth), 'n');
-        cell(row, count(queue.inFlight), 'n');
-        cell(row, count(queue.held), 'n');
-        cell(row, count(queue.inDoubt), 'n');
-        cell(row, count(queue.totalEnqueued), 'n');
-        cell(row, count(queue.totalAcknowledged), 'n');
-        cell(row, queue.persistent ? 'persistent' : 'in memory');
+        cell(row, queue.queue, 'mono name');
+        cell(row, '').appendChild(badge(queue.persistent ? 'Persistent' : 'In memory'));
+        numberCell(row, queue.depth);
+        numberCell(row, queue.inFlight);
+        numberCell(row, queue.held);
+        numberCell(row, queue.inDoubt);
+        numberCell(row, queue.totalEnqueued);
+        numberCell(row, queue.totalAcknowledged);
 
         const actions = cell(row, '', 'actions');
         if (!writesAllowed) {
             return row;
         }
-        actions.appendChild(action('Purge', 'Delete every message on this queue', true, () => {
-            if (confirmLoss('Purge ' + queue.queue + '?', queue.depth,
-                    'Messages that have not been acknowledged yet are deleted too.')) {
+        actions.appendChild(action('Purge', 'Delete every message on this queue', true, async () => {
+            if (await confirmLoss('Purge ' + queue.queue + '?', queue.depth,
+                    'Messages that have not been acknowledged yet are deleted too.',
+                    'Purge queue')) {
                 write('POST', 'queues/' + encodeURIComponent(queue.queue) + '/purge');
             }
         }));
-        actions.appendChild(action('Delete', 'Remove this queue and everything on it', true, () => {
-            if (confirmLoss('Delete ' + queue.queue + '?', queue.depth,
-                    'The queue is removed; producers that write to it will be refused.')) {
+        actions.appendChild(action('Delete', 'Remove this queue and everything on it', true, async () => {
+            if (await confirmLoss('Delete ' + queue.queue + '?', queue.depth,
+                    'The queue is removed; producers that write to it will be refused.',
+                    'Delete queue')) {
                 write('DELETE', 'queues/' + encodeURIComponent(queue.queue));
             }
         }));
@@ -359,18 +435,18 @@
      * <p>"Are you sure?" is not a question anybody can answer. "Purge orders? 41,902 messages will
      * be deleted" is, and the number is the whole reason to ask.
      */
-    function confirmLoss(question, depth, consequence) {
+    function confirmLoss(question, depth, consequence, verb) {
         const loss = typeof depth === 'number' && depth > 0
             ? count(depth) + (depth === 1 ? ' message' : ' messages') + ' will be deleted.'
             : 'There are no messages on it right now.';
-        return window.confirm(question + '\n\n' + loss + '\n' + consequence);
+        return ask(question, [loss, consequence], verb);
     }
 
     function renderSubscriptions(subscriptions) {
         const body = el('subscriptions').tBodies[0];
         el('subscriptionCount').textContent = count(subscriptions.length);
         if (subscriptions.length === 0) {
-            placeholder(body, 7, 'nobody has subscribed to a topic');
+            placeholder(body, 7, 'Nobody has subscribed to a topic yet.');
             return;
         }
         const sorted = subscriptions.slice()
@@ -380,25 +456,22 @@
 
     function subscriptionRow(subscription) {
         const row = document.createElement('tr');
-        cell(row, subscription.name, 'mono');
+        cell(row, subscription.name, 'mono name');
         cell(row, subscription.topicFilter, 'mono');
         // The API leaves the selector out when there is none, rather than sending an empty string,
         // so that this cell can say so instead of being blank.
-        const selector = cell(row, subscription.selector || 'none', 'mono');
-        if (!subscription.selector) {
-            selector.className = 'muted';
-        }
-        cell(row, count(subscription.depth), 'n');
-        cell(row, count(subscription.inFlight), 'n');
-        cell(row, subscription.durable ? 'durable' : 'non-durable');
+        cell(row, subscription.selector || 'None', subscription.selector ? 'mono' : 'muted');
+        cell(row, '').appendChild(badge(subscription.durable ? 'Durable' : 'Non-durable'));
+        numberCell(row, subscription.depth);
+        numberCell(row, subscription.inFlight);
 
         const actions = cell(row, '', 'actions');
         if (writesAllowed) {
             actions.appendChild(action('Unsubscribe',
-                    'Remove this subscription and the queue behind it', true, () => {
-                if (confirmLoss('Unsubscribe ' + subscription.name + '?', subscription.depth,
+                    'Remove this subscription and the queue behind it', true, async () => {
+                if (await confirmLoss('Unsubscribe ' + subscription.name + '?', subscription.depth,
                         'New publications to ' + subscription.topicFilter
-                                + ' will no longer be kept for it.')) {
+                                + ' will no longer be kept for it.', 'Unsubscribe')) {
                     write('DELETE', 'subscriptions/' + encodeURIComponent(subscription.name));
                 }
             }));
@@ -413,7 +486,7 @@
      * does for a principal without rights over the whole broker, since the list names distributed
      * transactions that are somebody else's business.
      *
-     * <p>Shown above Replication rather than below the queues, because when this panel has anything
+     * <p>Shown above everything but the totals, because when this panel has anything
      * in it, it is the most important thing on the page: every row is a message nobody will ever be
      * offered until a human or a transaction manager decides something.
      */
@@ -444,17 +517,19 @@
         if (!writesAllowed) {
             return row;
         }
-        actions.appendChild(action('Commit', 'Apply this transaction\u2019s work', true, () => {
-            if (window.confirm('Commit ' + branch.xid + '?\n\nIts messages are delivered and its '
-                    + 'acknowledgements take effect. Commit only if the transaction manager says '
-                    + 'this transaction committed.')) {
+        actions.appendChild(action('Commit', 'Apply this transaction\u2019s work', true, async () => {
+            if (await ask('Commit ' + branch.xid + '?', [
+                'Its messages are delivered and its acknowledgements take effect.',
+                'Commit only if the transaction manager says this transaction committed.'
+            ], 'Commit transaction')) {
                 write('POST', 'transactions/' + encodeURIComponent(branch.xid) + '/commit');
             }
         }));
-        actions.appendChild(action('Roll back', 'Abandon this transaction\u2019s work', true, () => {
-            if (window.confirm('Roll back ' + branch.xid + '?\n\nIts messages go back for '
-                    + 'redelivery and its puts are discarded. Roll back only if the transaction '
-                    + 'manager says this transaction did not commit.')) {
+        actions.appendChild(action('Roll back', 'Abandon this transaction\u2019s work', true, async () => {
+            if (await ask('Roll back ' + branch.xid + '?', [
+                'Its messages go back for redelivery and its puts are discarded.',
+                'Roll back only if the transaction manager says this transaction did not commit.'
+            ], 'Roll back transaction')) {
                 write('POST', 'transactions/' + encodeURIComponent(branch.xid) + '/rollback');
             }
         }));
@@ -464,69 +539,77 @@
     function renderBroker(broker) {
         const cards = el('brokerCards');
         cards.replaceChildren();
-        card(cards, 'Uptime', duration(broker.uptimeMillis));
-        card(cards, 'Queues', count(broker.queues));
-        card(cards, 'Depth', count(broker.totalDepth), count(broker.totalInFlight) + ' in flight');
-        card(cards, 'Live messages', count(broker.liveMessages),
+        tile(cards, 'Depth', count(broker.totalDepth), count(broker.totalInFlight) + ' in flight');
+        tile(cards, 'Queues', count(broker.queues), 'subscriptions included');
+        tile(cards, 'Live messages', count(broker.liveMessages),
                 count(broker.unsettledDeliveries) + ' unsettled');
-        card(cards, 'Open transactions', count(broker.openTransactions),
-                count(broker.parkedRequests) + ' parked requests');
-        card(cards, 'Log', bytes(broker.logBytes),
+        tile(cards, 'Open transactions', count(broker.openTransactions),
+                plural(broker.parkedRequests, 'parked request'));
+        tile(cards, 'Log', bytes(broker.logBytes),
                 plural(broker.logSegments, 'segment') + ', next '
                         + count(broker.nextLogSequence));
         if (broker.bodyCache) {
             // The API sends no hit rate at all on a broker that has not read a body yet, rather
             // than a zero that would read as a cache which is missing everything.
-            card(cards, 'Body cache',
+            tile(cards, 'Body cache hits',
                     typeof broker.bodyCache.hitRate === 'number'
                             ? percent(broker.bodyCache.hitRate) : 'no reads yet',
                     bytes(broker.bodyCache.bytes) + ' of ' + bytes(broker.bodyCache.maxBytes));
         }
+        tile(cards, 'Uptime', duration(broker.uptimeMillis));
 
         const header = el('broker');
         header.replaceChildren();
-        const version = document.createElement('span');
         // A v belongs on a number. An unreleased build calls itself "development", and "vdevelopment"
         // is not a thing.
-        version.textContent = /^[0-9]/.test(broker.version)
-                ? 'v' + broker.version : broker.version;
-        header.appendChild(version);
-        header.appendChild(badge(broker.encrypted ? 'TLS' : 'plaintext',
-                broker.encrypted ? 'leader' : 'follower'));
+        header.appendChild(badge(/^[0-9]/.test(broker.version)
+                ? 'v' + broker.version : broker.version));
+        header.appendChild(badge(broker.encrypted ? 'TLS on' : 'No TLS'));
         header.appendChild(badge(
-                broker.authenticationRequired ? 'authenticated' : 'open',
-                broker.authenticationRequired ? 'leader' : 'follower'));
+                broker.authenticationRequired ? 'Sign-in required' : 'No sign-in'));
         if (!writesAllowed) {
-            header.appendChild(badge('read-only', 'follower'));
+            header.appendChild(badge('Read-only'));
         }
 
         renderBrokerActions();
     }
 
     function renderBrokerActions() {
-        const row = el('brokerActions');
-        row.replaceChildren();
+        const tasks = el('brokerActions');
+        tasks.replaceChildren();
+        el('maintenanceSection').hidden = !writesAllowed;
         if (!writesAllowed) {
             return;
         }
-        row.appendChild(action('Prune log',
-                'Discard log segments nothing still needs', false,
-                () => write('POST', 'log/prune')));
-        row.appendChild(action('Reload security',
-                'Re-read the user file and the access policy', false,
-                () => write('POST', 'security/reload')));
+        task(tasks, 'Prune log', 'Discard log segments nothing still needs.', false,
+                () => write('POST', 'log/prune'));
+        task(tasks, 'Reload security', 'Re-read the user file and the access policy.', false,
+                () => write('POST', 'security/reload'));
         // Offered only where it can do something: promoting the broker that already leads is a
         // no-op, and on a standalone broker there is nothing to promote away from.
         if (replicationState && replicationState.role !== 'leader'
                 && replicationState.state !== 'standalone') {
-            row.appendChild(action('Promote', 'Make this broker the leader', true, () => {
-                if (window.confirm('Promote this broker to leader?\n\n'
-                        + 'Do this only when the current leader is gone. Promoting a broker that is '
-                        + 'behind loses whatever it has not received.')) {
+            task(tasks, 'Promote', 'Make this broker the leader.', true, async () => {
+                if (await ask('Promote this broker to leader?', [
+                    'Do this only when the current leader is gone.',
+                    'Promoting a broker that is behind loses whatever it has not received.'
+                ], 'Promote broker')) {
                     write('POST', 'replication/promote');
                 }
-            }));
+            });
         }
+    }
+
+    /** One thing that can be done to the broker, with what it does written beside it. */
+    function task(parent, label, does, danger, run) {
+        const div = document.createElement('div');
+        div.className = 'task';
+        const text = document.createElement('span');
+        text.className = 'muted';
+        text.textContent = does;
+        div.appendChild(text);
+        div.appendChild(action(label, does, danger, run));
+        parent.appendChild(div);
     }
 
     function renderReplication(replication) {
@@ -539,17 +622,17 @@
         section.hidden = false;
         const cards = el('cluster');
         cards.replaceChildren();
-        card(cards, 'Role', badge(replication.role,
-                replication.role === 'leader' ? 'leader' : 'follower'), 'state: ' + replication.state);
-        card(cards, 'Leader', replication.leaderId || 'none known',
+        tile(cards, 'Role', badge(replication.role,
+                replication.role === 'leader' ? 'leader' : ''), 'state: ' + replication.state);
+        tile(cards, 'Leader', replication.leaderId || 'none known',
                 'voted for ' + (replication.votedFor || 'nobody'));
-        card(cards, 'Epoch', count(replication.epoch), 'last ' + count(replication.lastEpoch));
-        card(cards, 'Next sequence', count(replication.nextSequence),
+        tile(cards, 'Epoch', count(replication.epoch), 'last ' + count(replication.lastEpoch));
+        tile(cards, 'Next sequence', count(replication.nextSequence),
                 replication.acceptingWrites ? 'accepting writes' : 'not accepting writes');
-        card(cards, 'Quorum', count(replication.quorum) + ' of ' + count(replication.clusterSize),
+        tile(cards, 'Quorum', count(replication.quorum) + ' of ' + count(replication.clusterSize),
                 plural(replication.minimumReplicas, 'replica') + ' required to commit');
         (replication.replicas || []).forEach((replica) => {
-            card(cards, replica.replicaId, count(replica.acknowledgedSequence),
+            tile(cards, 'Replica ' + replica.replicaId, count(replica.acknowledgedSequence),
                     (replica.caughtUp ? 'caught up' : 'behind') + ', heard from '
                             + duration(replica.millisSinceContact) + ' ago');
         });
@@ -590,12 +673,14 @@
 
             trouble = null;
             showProblem();
+            showStatus('live', 'Live');
             el('refreshed').textContent = 'as of ' + new Date().toLocaleTimeString();
         } catch (failed) {
             trouble = failed.message;
             showProblem();
+            showStatus('stale', 'Not updating');
             // Deliberately not cleared: the numbers above are still the last ones the broker gave,
-            // and the footer saying when that was is what makes them readable as old rather than
+            // and the bar saying when that was is what makes them readable as old rather than
             // current.
             const refreshed = el('refreshed');
             if (refreshed.textContent) {
@@ -628,6 +713,13 @@
             refresh();
         }
         schedule();
+    });
+
+    el('askNo').addEventListener('click', () => el('ask').close(''));
+    el('askYes').addEventListener('click', () => {
+        if (performance.now() - askedAt >= READ_MILLIS) {
+            el('ask').close('yes');
+        }
     });
 
     el('refresh').addEventListener('click', () => {
