@@ -15,8 +15,8 @@
 set -u
 
 # The release to be compatible with: the last one published. README, "Releasing", says when to move it.
-released_version=0.3.1
-released_sha256=a75cb7e6eb9c2c5a97087835b8beafd108ac4e8c1313bddb67123c441376dc6d
+released_version=0.3.2
+released_sha256=1cede28327dfc361aa447b60a0b7afa8c6951f7ccd4392c553580f08b1c6fa95
 released_protocol=13
 released_url="https://github.com/pratapdalai/RelayMQ/releases/download/v$released_version/relaymq-$released_version.tar.gz"
 
