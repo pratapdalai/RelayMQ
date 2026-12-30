@@ -437,7 +437,7 @@
         // Not through count(). A format identifier is a name written as a number, not a quantity,
         // and grouping its digits -- 131077 shown as 1,31,077 under some locales -- makes it look
         // like something it is not and stops it matching the identifier beside it.
-        cell(row, String(branch.formatId), 'mono');
+        cell(row, String(branch.formatId), 'mono n');
         cell(row, branch.globalTransactionId, 'mono');
 
         const actions = cell(row, '', 'actions');

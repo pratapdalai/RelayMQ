@@ -34,6 +34,8 @@ broker that reads one release's bytes as another's.
   status 1. The broker now names the file, says what is wrong with it, and exits with status 2 like
   any other start it refuses. To a program that embeds the broker, `RelayMqServer.start` throws
   `IllegalArgumentException` for these in place of `IllegalStateException`.
+- **The console no longer runs things together.** The version touched the badge beside it, the buttons
+  in a table row touched each other, and a transaction's format did not line up with its heading.
 
 ## [0.2.1] - 2026-12-29
 

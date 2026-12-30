@@ -50,6 +50,13 @@ header {
     border-bottom: 1px solid var(--line);
 }
 
+.broker {
+    display: flex;
+    align-items: baseline;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+}
+
 h1 {
     margin: 0;
     font-size: 1.1rem;
@@ -104,6 +111,7 @@ th {
 /* Numbers right-aligned, so a column of depths can be read down rather than across. */
 th.n, td.n { text-align: right; }
 th.actions, td.actions { text-align: right; width: 1%; white-space: nowrap; }
+td.actions button + button { margin-left: 0.5rem; }
 
 tbody tr:hover { background: var(--panel); }
 
