@@ -7,120 +7,181 @@
 <link rel="stylesheet" href="console.css">
 </head>
 <body>
-<header class="bar">
-  <div class="brand">
-    <!-- Drawn here rather than fetched: the page is served under a policy that allows no images. -->
-    <svg class="mark" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-      <rect class="mark-tile" width="32" height="32" rx="8"/>
-      <path class="mark-line" d="M7 11h8l4 5-4 5H7"/>
-      <path class="mark-line" d="M19 16h6"/>
-      <circle class="mark-dot" cx="25" cy="16" r="2.5"/>
-    </svg>
-    <h1>RelayMQ</h1>
-    <span class="product">Broker console</span>
-  </div>
-  <div id="broker" class="facts"></div>
-  <div class="freshness">
-    <span id="status" class="status waiting">Connecting</span>
-    <span id="refreshed" class="when"></span>
-    <button id="refresh" type="button">Refresh</button>
-  </div>
-</header>
 
-<main>
-  <!--
-    One banner, at the top, for whatever went wrong last. A console that shows stale numbers and no
-    sign that refreshing has been failing for ten minutes is worse than one that shows nothing.
-  -->
-  <div id="problem" class="problem" role="alert" hidden></div>
+<!-- Drawn here rather than fetched: the page is served under a policy that allows no images. -->
+<svg class="drawings" aria-hidden="true" focusable="false">
+  <symbol id="mark" viewBox="0 0 32 32">
+    <rect class="mark-tile" width="32" height="32" rx="8"/>
+    <path class="mark-line" d="M7 11h8l4 5-4 5H7M19 16h6"/>
+    <circle class="mark-dot" cx="25" cy="16" r="2.5"/>
+  </symbol>
+  <symbol id="i-overview" viewBox="0 0 20 20"><path d="M3 3h6v7H3zM11 3h6v4h-6zM11 10h6v7h-6zM3 13h6v4H3z"/></symbol>
+  <symbol id="i-queues" viewBox="0 0 20 20"><path d="M3 4h14v3.5H3zM3 8.5h14V12H3zM3 13h14v3.5H3z"/></symbol>
+  <symbol id="i-subscriptions" viewBox="0 0 20 20"><path d="M4 10h4M8 10l5-5h3M8 10l5 5h3M8 10h8"/></symbol>
+  <symbol id="i-transactions" viewBox="0 0 20 20"><path d="M10 3l8 14H2zM10 8.5v4M10 14.6v.2"/></symbol>
+  <symbol id="i-replication" viewBox="0 0 20 20"><path d="M7 3h6v4H7zM2 13h6v4H2zM12 13h6v4h-6zM10 7v3M5 13v-3h10v3"/></symbol>
+  <symbol id="i-maintenance" viewBox="0 0 20 20"><path d="M3 5h9M16 5h1M3 10h2M9 10h8M3 15h7M14 15h3M12 3.2v3.6M7 8.2v3.6M12 13.2v3.6"/></symbol>
+</svg>
 
-  <section aria-label="At a glance">
-    <div id="brokerCards" class="tiles"></div>
-  </section>
-
-  <!--
-    Hidden unless there is something in it. A broker with nothing in doubt is the normal state, and a
-    permanently empty panel is one an operator learns to stop looking at -- which is the opposite of
-    what this one is for. It is also hidden for a principal without rights over the broker, because
-    the list is refused rather than empty for them.
-  -->
-  <section id="transactionsSection" class="panel attention" hidden>
-    <div class="head">
-      <h2>In-doubt transactions <span id="transactionCount" class="count"></span></h2>
-      <p>Prepared here and waiting for a decision. Their messages are delivered to nobody until then.</p>
+<!-- One of these two is shown once the broker has said whether it wants to know who is asking. -->
+<main id="signIn" class="signin" hidden>
+  <form id="signInForm" class="card">
+    <div class="brand">
+      <svg class="mark" aria-hidden="true"><use href="#mark"/></svg>
+      <span class="name">RelayMQ</span>
     </div>
-    <div class="scroll">
-      <table id="transactions">
-        <thead>
-          <tr>
-            <th>Branch</th>
-            <th class="n">Format</th>
-            <th>Global transaction</th>
-            <th class="actions"><span class="unseen">Actions</span></th>
-          </tr>
-        </thead>
-        <tbody></tbody>
-      </table>
-    </div>
-  </section>
-
-  <section id="clusterSection" class="panel" hidden>
-    <div class="head"><h2>Replication</h2></div>
-    <div id="cluster" class="tiles inset"></div>
-  </section>
-
-  <section class="panel">
-    <div class="head">
-      <h2>Queues <span id="queueCount" class="count"></span></h2>
-      <p id="queueNote"></p>
-    </div>
-    <div class="scroll">
-      <table id="queues">
-        <thead>
-          <tr>
-            <th>Name</th>
-            <th>Storage</th>
-            <th class="n">Depth</th>
-            <th class="n">In flight</th>
-            <th class="n">Held</th>
-            <th class="n">In doubt</th>
-            <th class="n">Enqueued</th>
-            <th class="n">Acknowledged</th>
-            <th class="actions"><span class="unseen">Actions</span></th>
-          </tr>
-        </thead>
-        <tbody><tr><td colspan="9" class="empty">Loading…</td></tr></tbody>
-      </table>
-    </div>
-  </section>
-
-  <section class="panel">
-    <div class="head">
-      <h2>Topic subscriptions <span id="subscriptionCount" class="count"></span></h2>
-    </div>
-    <div class="scroll">
-      <table id="subscriptions">
-        <thead>
-          <tr>
-            <th>Name</th>
-            <th>Topic filter</th>
-            <th>Selector</th>
-            <th>Durability</th>
-            <th class="n">Depth</th>
-            <th class="n">In flight</th>
-            <th class="actions"><span class="unseen">Actions</span></th>
-          </tr>
-        </thead>
-        <tbody><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
-      </table>
-    </div>
-  </section>
-
-  <section id="maintenanceSection" class="panel" hidden>
-    <div class="head"><h2>Maintenance</h2></div>
-    <div id="brokerActions" class="tasks"></div>
-  </section>
+    <h1>Sign in to the broker console</h1>
+    <p id="signInHost" class="muted"></p>
+    <p id="signInProblem" class="problem" role="alert" hidden></p>
+    <label for="user">User name</label>
+    <input id="user" name="username" type="text" autocomplete="username" autocapitalize="none"
+           spellcheck="false" required>
+    <label for="password">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" required>
+    <button id="signInButton" type="submit" class="primary">Sign in</button>
+  </form>
 </main>
+
+<div id="app" class="app" hidden>
+  <aside class="side">
+    <div class="brand">
+      <svg class="mark" aria-hidden="true"><use href="#mark"/></svg>
+      <span class="name">RelayMQ</span>
+    </div>
+    <nav aria-label="Console">
+      <a href="#overview" data-title="Overview"><svg aria-hidden="true"><use href="#i-overview"/></svg>Overview</a>
+      <a href="#queues" data-title="Queues"><svg aria-hidden="true"><use href="#i-queues"/></svg>Queues
+        <span id="queueCount" class="count"></span></a>
+      <a href="#subscriptions" data-title="Topic subscriptions"><svg aria-hidden="true"><use href="#i-subscriptions"/></svg>Subscriptions
+        <span id="subscriptionCount" class="count"></span></a>
+      <!--
+        These three come and go. A broker with nothing in doubt, or on its own, is the normal state,
+        and a permanently empty page is one an operator learns to stop looking at.
+      -->
+      <a href="#transactions" data-title="Transactions in doubt" hidden><svg aria-hidden="true"><use href="#i-transactions"/></svg>In doubt
+        <span id="transactionCount" class="count warn"></span></a>
+      <a href="#replication" data-title="Replication" hidden><svg aria-hidden="true"><use href="#i-replication"/></svg>Replication</a>
+      <a href="#maintenance" data-title="Maintenance" hidden><svg aria-hidden="true"><use href="#i-maintenance"/></svg>Maintenance</a>
+    </nav>
+    <div id="account" class="account" hidden>
+      <span id="initial" class="initial" aria-hidden="true"></span>
+      <span class="who"><span class="muted">Signed in as</span><span id="who"></span></span>
+      <button id="signOut" type="button">Sign out</button>
+    </div>
+  </aside>
+
+  <div class="page">
+    <header class="bar">
+      <h1 id="title" tabindex="-1">Overview</h1>
+      <div id="broker" class="facts"></div>
+      <div class="freshness">
+        <span id="status" class="status waiting">Connecting</span>
+        <span id="refreshed" class="when"></span>
+        <button id="refresh" type="button">Refresh</button>
+      </div>
+    </header>
+
+    <main>
+      <!--
+        One banner, at the top, for whatever went wrong last. A console that shows stale numbers and
+        no sign that refreshing has been failing for ten minutes is worse than one that shows
+        nothing.
+      -->
+      <div id="problem" class="problem" role="alert" hidden></div>
+
+      <section data-view="overview">
+        <a id="doubtNotice" class="notice" href="#transactions" hidden></a>
+        <div id="brokerCards" class="tiles"></div>
+        <div class="charts">
+          <section class="panel">
+            <div class="head"><h2>Messages per second</h2><div id="rateKey" class="key"></div></div>
+            <div id="rateChart" class="chart"></div>
+          </section>
+          <section class="panel">
+            <div class="head"><h2>Messages on the broker</h2><div id="depthKey" class="key"></div></div>
+            <div id="depthChart" class="chart"></div>
+          </section>
+        </div>
+        <section class="panel">
+          <div class="head"><h2>Deepest queues</h2><a href="#queues">All queues</a></div>
+          <ol id="deepest" class="ranks"></ol>
+        </section>
+      </section>
+
+      <section data-view="queues" hidden>
+        <div class="tools">
+          <label class="unseen" for="queueFilter">Find a queue</label>
+          <input id="queueFilter" type="search" placeholder="Find a queue" autocomplete="off"
+                 spellcheck="false">
+          <p id="queueNote" class="muted"></p>
+        </div>
+        <div class="panel scroll">
+          <table id="queues">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Storage</th>
+                <th class="n">Depth</th>
+                <th class="n">In flight</th>
+                <th class="n">Held</th>
+                <th class="n">In doubt</th>
+                <th class="n">Enqueued</th>
+                <th class="n">Acknowledged</th>
+                <th class="actions"><span class="unseen">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody><tr><td colspan="9" class="empty">Loading…</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section data-view="subscriptions" hidden>
+        <div class="panel scroll">
+          <table id="subscriptions">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Topic filter</th>
+                <th>Selector</th>
+                <th>Durability</th>
+                <th class="n">Depth</th>
+                <th class="n">In flight</th>
+                <th class="actions"><span class="unseen">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section data-view="transactions" hidden>
+        <p class="lead">Prepared here and waiting for a decision. Their messages are delivered to
+          nobody until a transaction manager, or a person, says how each one ended.</p>
+        <div class="panel scroll">
+          <table id="transactions">
+            <thead>
+              <tr>
+                <th>Branch</th>
+                <th class="n">Format</th>
+                <th>Global transaction</th>
+                <th class="actions"><span class="unseen">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section data-view="replication" hidden>
+        <div id="cluster" class="tiles"></div>
+      </section>
+
+      <section data-view="maintenance" hidden>
+        <div id="brokerActions" class="panel"></div>
+      </section>
+    </main>
+  </div>
+</div>
 
 <!-- Asked before anything that cannot be undone. console.js fills it in. -->
 <dialog id="ask" aria-labelledby="askTitle" aria-describedby="askBody">
@@ -132,6 +193,8 @@
   </div>
 </dialog>
 
+<noscript><p class="problem">The console needs JavaScript. Everything it shows is also in
+  <code>relaymq-admin</code> and in the API.</p></noscript>
 <script src="console.js"></script>
 </body>
 </html>

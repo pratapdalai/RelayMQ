@@ -13,6 +13,7 @@
     --surface: #ffffff;
     --raised: #f8fafc;
     --line: #dde3ea;
+    --field: #858f9e;
     --text: #131a26;
     --muted: #566173;
     --faint: #677181;
@@ -22,11 +23,13 @@
     --warn-line: #e0a63b;
     --ok: #17723a;
     --shadow: 0 1px 2px rgb(16 24 40 / 6%);
-    /* The bar is dark in both schemes, so its colours do not change with them. */
-    --bar: #111a2c;
-    --bar-line: #33405a;
-    --bar-text: #f3f6fb;
-    --bar-muted: #aab6ca;
+    --series-1: #257de0;
+    --series-2: #f47230;
+    /* The side is dark in both schemes, so its colours do not change with them. */
+    --side: #111a2c;
+    --side-line: #2b3750;
+    --side-text: #f3f6fb;
+    --side-muted: #aab6ca;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -35,6 +38,7 @@
         --surface: #141b26;
         --raised: #1a2330;
         --line: #283343;
+        --field: #66748a;
         --text: #e7ecf4;
         --muted: #a1adbf;
         --faint: #8592a6;
@@ -44,6 +48,8 @@
         --warn-line: #b98122;
         --ok: #5fd08a;
         --shadow: none;
+        --series-1: #338ced;
+        --series-2: #e76624;
     }
 }
 
@@ -54,6 +60,8 @@
 /* Tabbing to a button that is under the bar has to bring it out from under it. */
 html { scroll-padding-top: 5rem; }
 
+.drawings { position: absolute; width: 0; height: 0; }
+
 body {
     margin: 0;
     background: var(--page);
@@ -62,6 +70,189 @@ body {
 }
 
 h1, h2, p { margin: 0; }
+
+a { color: var(--accent); }
+
+/* ------------------------------------------------------------ signing in */
+
+.brand { display: flex; align-items: center; gap: 0.65rem; }
+.name { font-size: 1.1rem; font-weight: 650; }
+
+.mark { width: 30px; height: 30px; flex: none; }
+.mark-tile { fill: #2f6fe4; }
+.mark-line { fill: none; stroke: #ffffff; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
+.mark-dot { fill: #ffffff; }
+
+.signin {
+    display: grid;
+    place-items: center;
+    min-height: 100vh;
+    padding: 1.5rem;
+    border-top: 6px solid #2f6fe4;
+}
+
+.card {
+    display: grid;
+    gap: 0.4rem;
+    width: min(24rem, 100%);
+    padding: 2rem;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--surface);
+    box-shadow: 0 12px 32px rgb(16 24 40 / 8%);
+}
+
+.card h1 { margin-top: 1.1rem; font-size: 1.25rem; font-weight: 650; }
+.card label { margin-top: 0.8rem; font-weight: 600; }
+.card .problem { margin-top: 0.8rem; }
+.card .primary { margin-top: 1.3rem; padding: 0.6rem; }
+
+input {
+    width: 100%;
+    padding: 0.5rem 0.7rem;
+    border: 1px solid var(--field);
+    border-radius: 7px;
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+}
+input:disabled { opacity: 0.6; cursor: not-allowed; }
+
+/* -------------------------------------------------------------- the frame */
+
+.app { display: grid; grid-template-columns: 232px minmax(0, 1fr); min-height: 100vh; }
+
+.side {
+    position: sticky;
+    top: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1.4rem;
+    height: 100vh;
+    padding: 1.1rem 0.8rem;
+    overflow-y: auto;
+    background: var(--side);
+    color: var(--side-text);
+}
+
+.side .brand { padding: 0 0.5rem; }
+.side .muted { color: var(--side-muted); }
+
+nav { display: grid; gap: 0.2rem; }
+
+nav a {
+    display: flex;
+    align-items: center;
+    gap: 0.7rem;
+    padding: 0.5rem 0.65rem;
+    border-radius: 7px;
+    color: var(--side-muted);
+    font-weight: 500;
+    text-decoration: none;
+    white-space: nowrap;
+}
+nav a:hover { background: rgb(255 255 255 / 6%); color: var(--side-text); }
+nav a[aria-current] { background: rgb(255 255 255 / 11%); color: var(--side-text); }
+
+nav svg {
+    width: 18px;
+    height: 18px;
+    flex: none;
+    fill: none;
+    stroke: currentcolor;
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+nav .count { margin-left: auto; color: inherit; font-size: 0.85rem; }
+nav .count.warn {
+    padding: 0 0.45rem;
+    border-radius: 999px;
+    background: #f0b44a;
+    color: #2a1c00;
+    font-weight: 650;
+}
+
+.account {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    margin-top: auto;
+    padding: 0.9rem 0.4rem 0;
+    border-top: 1px solid var(--side-line);
+}
+.initial {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    flex: none;
+    border-radius: 50%;
+    background: #2f6fe4;
+    font-weight: 650;
+}
+.who { min-width: 0; flex: 1; line-height: 1.3; }
+.who span { display: block; overflow-wrap: anywhere; }
+.who .muted { font-size: 0.78rem; }
+.who #who { font-weight: 600; }
+
+.side button { border-color: var(--side-line); background: transparent; color: var(--side-text); font-size: 0.85rem; padding: 0.25rem 0.55rem; white-space: nowrap; }
+.side button:hover:not(:disabled) { border-color: var(--side-muted); color: var(--side-text); background: rgb(255 255 255 / 8%); }
+.side :focus-visible { outline-color: #ffffff; outline-offset: -2px; }
+
+.bar {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem 1rem;
+    flex-wrap: wrap;
+    padding: 0.8rem 1.5rem;
+    border-bottom: 1px solid var(--line);
+    background: var(--surface);
+}
+.bar h1 { font-size: 1.2rem; font-weight: 650; }
+.bar h1:focus { outline: none; }
+
+.facts { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
+.freshness { display: flex; align-items: center; gap: 0.9rem; margin-left: auto; }
+.when { color: var(--muted); font-variant-numeric: tabular-nums; }
+
+/* The word says it; the dot only makes it quick to find. */
+.status { display: inline-flex; align-items: center; gap: 0.45rem; font-weight: 600; }
+.status::before {
+    content: "";
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--faint);
+}
+.status.live::before { background: var(--ok); }
+.status.stale { color: var(--danger); }
+.status.stale::before { background: var(--danger); }
+
+/* --------------------------------------------------------------- the page */
+
+.page main { max-width: 1440px; padding: 1.5rem; }
+.page main > *, [data-view] > * { margin-bottom: 1.25rem; }
+
+.lead { max-width: 46rem; color: var(--muted); }
+
+.notice {
+    display: block;
+    padding: 0.7rem 0.9rem;
+    border: 1px solid var(--warn-line);
+    border-left-width: 4px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--warn-line) 12%, var(--surface));
+    color: var(--warn);
+    font-weight: 600;
+}
+
+.tools { display: flex; align-items: center; gap: 0.6rem 1rem; flex-wrap: wrap; }
+.tools input { width: min(20rem, 100%); }
 
 /* For somebody listening to the page rather than looking at it. */
 .unseen {
@@ -74,72 +265,6 @@ h1, h2, p { margin: 0; }
 }
 
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-
-/* ---------------------------------------------------------------- the bar */
-
-.bar {
-    position: sticky;
-    top: 0;
-    z-index: 1;
-    display: flex;
-    align-items: center;
-    gap: 0.6rem 1.25rem;
-    flex-wrap: wrap;
-    padding: 0.7rem max(1.5rem, calc((100% - 1360px) / 2));
-    background: var(--bar);
-    color: var(--bar-text);
-}
-
-.brand { display: flex; align-items: center; gap: 0.65rem; }
-
-.mark { width: 28px; height: 28px; flex: none; }
-.mark-tile { fill: #2f6fe4; }
-.mark-line { fill: none; stroke: #ffffff; stroke-width: 2.5; stroke-linecap: round; stroke-linejoin: round; }
-.mark-dot { fill: #ffffff; }
-
-h1 { font-size: 1.05rem; font-weight: 650; }
-
-.product {
-    padding-left: 0.65rem;
-    border-left: 1px solid var(--bar-line);
-    color: var(--bar-muted);
-}
-
-.facts { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
-
-.bar .badge { border-color: var(--bar-line); background: transparent; color: var(--bar-muted); }
-
-.freshness { display: flex; align-items: center; gap: 0.9rem; margin-left: auto; }
-
-.when { color: var(--bar-muted); font-variant-numeric: tabular-nums; }
-
-/* The word says it; the dot only makes it quick to find. */
-.status { display: inline-flex; align-items: center; gap: 0.45rem; font-weight: 600; }
-.status::before {
-    content: "";
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--bar-muted);
-}
-.status.live::before { background: #4fd483; }
-.status.stale { color: #ffb4ab; }
-.status.stale::before { background: #ff7a6e; }
-
-.bar button { border-color: var(--bar-line); background: transparent; color: var(--bar-text); }
-.bar button:hover:not(:disabled) { border-color: var(--bar-muted); color: var(--bar-text); background: rgb(255 255 255 / 8%); }
-.bar :focus-visible { outline-color: #ffffff; }
-
-/* --------------------------------------------------------------- the page */
-
-main {
-    display: grid;
-    gap: 1.25rem;
-    grid-template-columns: minmax(0, 1fr);
-    max-width: calc(1360px + 3rem);
-    margin: 0 auto;
-    padding: 1.5rem;
-}
 
 /* The failure banner. Red, at the top, and it stays until a refresh succeeds. */
 .problem {
@@ -161,21 +286,14 @@ main {
     overflow: hidden;
 }
 
-/* The one panel that is only ever there because somebody has to do something. */
-.panel.attention { border-color: var(--warn-line); }
-.panel.attention .head { background: color-mix(in srgb, var(--warn-line) 12%, var(--surface)); }
-.panel.attention h2 { color: var(--warn); }
-
 .head {
     display: flex;
-    align-items: baseline;
+    align-items: center;
     gap: 0.25rem 1rem;
     flex-wrap: wrap;
     padding: 0.85rem 1.1rem;
     border-bottom: 1px solid var(--line);
 }
-
-.head p { color: var(--muted); font-size: 0.9rem; }
 
 h2 { font-size: 0.98rem; font-weight: 650; }
 
@@ -196,8 +314,6 @@ h2 { font-size: 0.98rem; font-weight: 650; }
     gap: 0.85rem;
 }
 
-.tiles.inset { padding: 1.1rem; }
-
 .tile {
     min-width: 0;
     padding: 0.85rem 1rem;
@@ -207,18 +323,65 @@ h2 { font-size: 0.98rem; font-weight: 650; }
     box-shadow: var(--shadow);
 }
 
-.inset .tile { background: var(--raised); box-shadow: none; }
-
 .tile .label { color: var(--muted); font-size: 0.85rem; overflow-wrap: anywhere; }
 .tile .value { font-size: 1.5rem; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
 .tile .note { color: var(--muted); font-size: 0.85rem; }
-.inset .tile .value { font-size: 1.2rem; }
 
 /* -------------------------------------------------------------- the tables */
 
 /* A narrow window scrolls the table, never the page. Positioned, so that the headings nobody sees
    scroll with it instead of widening the page. */
 .scroll { position: relative; overflow-x: auto; }
+
+/* -------------------------------------------------------------- the charts */
+
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 1.25rem; }
+
+.key { display: flex; gap: 0.2rem 1.1rem; flex-wrap: wrap; margin-left: auto; color: var(--muted); }
+.key span { display: inline-flex; align-items: center; gap: 0.4rem; }
+.key b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.key i { width: 14px; height: 3px; border-radius: 2px; }
+.key .s1 { background: var(--series-1); }
+.key .s2 { background: var(--series-2); }
+
+.chart { position: relative; height: 210px; padding: 0.6rem 0.9rem 0.5rem; }
+.chart svg { display: block; width: 100%; height: 100%; }
+.chart .grid { stroke: var(--line); stroke-width: 1; }
+.chart .cross { stroke: var(--faint); stroke-width: 1; }
+.chart text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.chart .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart .line.s1 { stroke: var(--series-1); }
+.chart .line.s2 { stroke: var(--series-2); }
+.chart .dot { stroke: var(--surface); stroke-width: 2; }
+.chart .dot.s1 { fill: var(--series-1); }
+.chart .dot.s2 { fill: var(--series-2); }
+.chart .waiting { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); }
+
+.tip {
+    position: absolute;
+    top: 0.6rem;
+    padding: 0.4rem 0.6rem;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--raised);
+    box-shadow: 0 4px 14px rgb(16 24 40 / 14%);
+    font-size: 0.85rem;
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+    white-space: nowrap;
+}
+.tip div:first-child { color: var(--muted); }
+
+/* One hue, because these are all the same kind of thing and only their lengths differ. */
+.ranks { margin: 0; padding: 0.5rem 1.1rem 0.9rem; list-style: none; }
+.ranks li { display: grid; grid-template-columns: minmax(8rem, 18rem) 1fr 6rem; align-items: center; gap: 0.4rem 1rem; padding: 0.35rem 0; }
+.ranks .mono { font-weight: 600; overflow-wrap: anywhere; }
+.ranks .n { text-align: right; font-variant-numeric: tabular-nums; }
+.ranks progress { width: 100%; height: 8px; border: 0; border-radius: 4px; background: var(--page); appearance: none; overflow: hidden; }
+.ranks progress::-webkit-progress-bar { background: var(--page); }
+.ranks progress::-webkit-progress-value { background: var(--series-1); border-radius: 4px; }
+.ranks progress::-moz-progress-bar { background: var(--series-1); border-radius: 4px; }
+.ranks .muted { font: 0.85rem system-ui, sans-serif; }
 
 table {
     width: 100%;
@@ -295,6 +458,8 @@ button {
 
 button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 button:disabled { opacity: 0.45; cursor: not-allowed; }
+button.primary { border-color: transparent; background: #1d5fd1; color: #ffffff; font-weight: 600; }
+button.primary:hover:not(:disabled) { border-color: transparent; background: #174fb0; color: #ffffff; }
 button.danger:hover:not(:disabled) { border-color: var(--danger); color: var(--danger); }
 
 /* What each one does is written beside it, because a button says only what it is called. */
@@ -335,17 +500,30 @@ button.solid, button.solid:hover:not(:disabled) {
 }
 button.solid:hover:not(:disabled) { background: #96201a; }
 
-/* Where the bar would be most of the window, it scrolls away with everything else. */
-@media (max-width: 700px), (max-height: 480px) {
+/* In a narrow window the side becomes a strip along the top, and nothing stays put: what little
+   height there is belongs to the numbers. */
+@media (max-width: 900px) {
+    html { scroll-padding-top: 0; }
+    .app { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+    .side { position: static; height: auto; flex-flow: row wrap; align-items: center; gap: 0.7rem; }
+    nav { order: 3; display: flex; width: 100%; overflow-x: auto; }
+    .account { margin: 0 0 0 auto; padding: 0; border: 0; }
+    .bar { position: static; padding: 0.8rem 1rem; }
+    .page main { padding: 1rem; }
+}
+
+@media (max-height: 480px) {
     html { scroll-padding-top: 0; }
     .bar { position: static; }
 }
 
 @media (max-width: 700px) {
-    main { padding: 1rem; }
-    .bar { padding: 0.7rem 1rem; }
+    .freshness { margin-left: 0; }
+    .initial, .who .muted { display: none; }
     .tile .value { font-size: 1.2rem; }
     td.empty { text-align: left; }
-    .freshness { margin-left: 0; }
+    .key { margin-left: 0; }
     .task { align-items: flex-start; flex-direction: column; gap: 0.5rem; }
+    .ranks li { grid-template-columns: 1fr auto; }
+    .ranks progress { grid-column: 1 / -1; grid-row: 2; }
 }

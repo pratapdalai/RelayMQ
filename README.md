@@ -2881,6 +2881,7 @@ Everything the administration CLI can do, as JSON over HTTP, on a port of its ow
 | `/api/v1/transactions/{xid}/rollback` | `POST` | roll one of them back |
 | `/api/v1/log/prune` | `POST` | discard log segments nothing still needs |
 | `/api/v1/security/reload` | `POST` | re-read the user file and the policy |
+| `/api/v1/session` | `GET`, `POST`, `DELETE` | the console's own: who is signed in, sign in, sign out |
 
 `PUT /api/v1/queues/{name}` answers `501`. Defining a queue takes more arguments than the others —
 a depth limit, a dead-letter queue, a lease duration — and how they should arrive is not settled;
@@ -2915,8 +2916,8 @@ and the audit log records both the same way.
 
 `--admin-read-only` serves the reading half and refuses everything else with `403` — before
 authenticating, because the answer does not depend on who is asking: the operator withheld writes
-from everybody. Refusing first also means a read-only endpoint cannot be made to spend a PBKDF2
-derivation by anyone who can reach the port.
+from everybody. Signing in to the console and out of it are the exception, since a console that may
+only be looked at is still one somebody has to sign in to.
 
 `GET` and `HEAD` read; everything else writes. That is a rule of one line, and it cannot fall out of
 step with the routing table the way a hand-maintained list of read-only paths would — the first time
@@ -2932,13 +2933,13 @@ Finding out whether purging is permitted by purging something is not a question 
 and password that work on the wire work in a browser, the roles behind them are the same roles, and
 an action taken from the console appears in the audit log beside one taken from the CLI.
 
-There is no token, no cookie and no login form. Each of those is a second credential with its own
-lifetime, its own revocation story and its own ways of being wrong, and the broker would then have
-two answers to "who is this" that could disagree.
+For a script that is all there is: the password goes with every request, and there is nothing to
+issue, expire or revoke. A person at the console signs in once instead; see
+[Signing in to the console](#signing-in-to-the-console).
 
 | Answer | When |
 |---|---|
-| `401` with `WWW-Authenticate: Basic` | no credentials, or they were not accepted |
+| `401` with `WWW-Authenticate: Basic` | no credentials, or they were not accepted; the console is told the same without the header |
 | `400` | the `Authorization` header could not be read at all |
 | `403` | a password was offered to an **unencrypted** admin endpoint, or the principal is not allowed the operation |
 
@@ -2968,9 +2969,9 @@ believe it is encrypted.
 #### A write may not be set going by another site
 
 Basic credentials are cached by the browser and attached to every later request to the same origin,
-including one that a page on an unrelated site caused. So an operator who has signed into the console
-at all today can be made to purge a queue by visiting a page containing nothing but a form pointed at
-this port: their browser supplies the credential, and the broker sees an authenticated, authorised
+including one that a page on an unrelated site caused. So an operator who has opened an API address in
+a browser today, and answered the dialog, can be made to purge a queue by visiting a page containing
+nothing but a form pointed at this port: their browser supplies the credential, and the broker sees an authenticated, authorised
 request from an administrator — because that is precisely what it is. Nothing in the authentication
 can tell the difference. The credential is genuine and the person really does hold the permission.
 
@@ -2989,6 +2990,10 @@ non-browser client is in that position — `curl`, a script, the CLI, a monitori
 them would make the API usable only from a browser, which is the opposite of what it is for. Reads
 are not checked either: a browser will not hand the answer to the page that asked for it without CORS
 headers this broker does not send.
+
+The console has a second defence that does not rest on the browser saying so, which matters because a
+browser sends `Sec-Fetch-Site` only to an address it considers secure: its cookie counts only beside
+a header no other site can add.
 
 Like the read-only split, this is decided before authenticating. The answer does not depend on who is
 asking, so finding it out should not cost a key derivation.
@@ -3014,17 +3019,24 @@ relaymq --data ./relaymq-data --admin-port on
 # then open https://localhost:9900/
 ```
 
-A page that shows the broker's totals, the queues, the subscriptions and — when there is one — the
-cluster or a distributed transaction left in doubt, refreshing every five seconds, with a button to
-purge or delete a queue, unsubscribe, prune the log, reload security, promote a follower, and commit
-or roll back a prepared transaction. The bar across the top stays in view and says which release this
-is, whether it uses TLS and asks for a password, and whether the numbers below are still being
-updated. It follows the browser's light or dark setting.
+An overview with the broker's totals, two charts and the deepest queues; then a page each for the
+queues, the subscriptions and — when there is one — the cluster or a distributed transaction left in
+doubt, refreshing every five seconds, with a button to purge or delete a queue, unsubscribe, prune the
+log, reload security, promote a follower, and commit or roll back a prepared transaction. The bar
+across the top stays in view and says which release this is, whether it uses TLS and asks for a
+password, and whether the numbers below are still being updated. It follows the browser's light or
+dark setting.
 
-Two of those panels are hidden until they have something in them, and for the same reason: a broker
-that is not replicating and a broker with nothing in doubt are both the normal state, and a
-permanently empty panel is one an operator learns to stop looking at. See
+Two of those pages are not offered until they have something in them, and for the same reason: a
+broker that is not replicating and a broker with nothing in doubt are both the normal state, and a
+permanently empty page is one an operator learns to stop looking at. See
 [Distributed transactions](#distributed-transactions).
+
+The charts are drawn from what the page has seen since it was opened, fifteen minutes of it at most.
+The broker keeps no history, and a graph of last week is what the [metrics](#metrics) are for. The
+rates are the movement of each queue's lifetime totals between two refreshes. Those totals count a
+purge as acknowledging, so one made from this page is left out of the chart, and one made anywhere
+else is drawn as a spike.
 
 It ships inside the broker's jar: three files, no framework, no npm, no build step, and `mvn
 package` stays self-contained. Every kilobyte of it is a kilobyte in every deployment, served by a
@@ -3040,8 +3052,46 @@ buttons and is refused by the policy when they press one — which is the right 
 whether the policy permits something is the policy's answer to give, not the page's to guess.
 
 That is the point of serving it from the broker rather than giving it a back door. The alternative —
-a console with its own session, its own notion of an administrator, its own path to the queue
-manager — is the second gate the previous section is about.
+a console with its own notion of an administrator and its own path to the queue manager — is the
+second gate the previous section is about.
+
+#### Signing in to the console
+
+The console used to have no form. It was served behind Basic like everything else, so that the
+browser's own dialog would ask and then attach the password to whatever the page went on to request.
+That was one thing fewer to get wrong, and it had a fault nobody could work around: a browser goes on
+attaching it until it is closed, so **there was no way to sign out**, on a page with a button that
+deletes a queue. It also showed anybody who had not signed in a blank page behind a grey box.
+
+Now the page's three files are given to anybody, since one of the things they draw is the form, and
+they are the same in every copy of a release. `POST /api/v1/session` takes the `Authorization` header
+a script would send, through the same check, and answers with a cookie:
+
+| | |
+|---|---|
+| What it stands for | A verification that happened. The session holds the principal and its roles, and each request is still put to the policy. |
+| What it is | 256 random bits. The broker keeps a digest of them, so a heap dump signs nobody in. |
+| Who can have it | `HttpOnly`, so no script; `SameSite=Strict`; and over TLS `Secure`, under a `__Host-` name. Its name is new at each start, because a browser does not keep the cookies of two ports apart, and two brokers behind one host name would sign each other's people out. |
+| How many | Twenty for each person. The one of theirs longest unused gives way, and never somebody else's: any account can open them, and one that may only look must not be able to sign an administrator out. |
+| When it ends | Signing out; thirty minutes unused; twelve hours however busy; the broker stopping; the user file being re-read. |
+
+**A reload of the user file ends every session, the one that asked for it included.** The file does
+not say what changed in it, and an account that was taken away has to stop working then, and not
+whenever its owner next closes a browser.
+
+**A request is the page's or a script's, never something of both.** The page puts
+`X-RelayMQ-Console` on everything it asks, holding the id of the session it was opened with. With it,
+only the cookie says who is asking, and only if it is that session's; without it, only
+`Authorization` does. The first half is what makes signing out work in a browser that was once
+asked by its own dialog, and still attaches the answer. The second is what makes the cookie no use to
+another site, which can have a browser send a cookie and cannot have it add a header. And the id is
+for two tabs, which share one cookie: without it, a page opened as a watcher went on under that name
+with an administrator's rights as soon as one signed in beside it. The same id is the `session=` of
+every line the audit log has about what was done there.
+
+The page never offers a password to a broker that would refuse it for how it arrived. An unencrypted
+port says so before anybody types, because a password that is refused has crossed the network all the
+same.
 
 #### Four paths, served from a list
 
@@ -3061,12 +3111,6 @@ an `ETag` taken from their bytes — not their timestamp, which differs between 
 changed". Letting a browser hold them for an hour instead would mean an operator who has just
 upgraded a broker reading last version's console against this version's API, which is the sort of
 problem that gets diagnosed as a broker fault.
-
-The page is behind the same password as the API, and not because three static files are secret. A
-browser raises its sign-in dialog on a navigation and not on a `fetch`, so the page being
-authenticated is what gets the credentials cached for the requests the page then makes. A console
-served anonymously in front of an authenticated API would load, look fine, and show nothing but
-refusals.
 
 #### What it will not do
 
@@ -4156,7 +4200,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,635 tests
+mvn test        # 1,666 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4380,7 +4424,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,635 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,666 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -5187,10 +5231,12 @@ Security, specifically:
   themselves anything by editing the policy file and reloading it. That is inherent in letting the
   files be reloaded at all, and is why the operation is audited and why `$broker` has to be granted
   by name.
-- **A browser too old to send `Sec-Fetch-Site` is not protected from a cross-site write to the admin
-  API.** The header is what distinguishes a request the console made from one another site caused, and
-  a client that omits it is let through so that `curl`, the CLI and every script keep working. The
-  alternative — a token in the page — is the second credential the Basic-only design exists to avoid.
+- **A browser that does not send `Sec-Fetch-Site` is not protected from a cross-site write, once a
+  password has been typed into its own dialog.** That takes opening an API address in it directly: a
+  sign-in to the console is not exposed, because its cookie is worth nothing without a header another
+  site cannot add. An old browser never sends `Sec-Fetch-Site`, and a new one does not over plain HTTP
+  to another machine. A request without it is let through so that `curl`, the CLI and every script
+  keep working.
 - **The console shows buttons the policy may refuse.** The API's index reports whether the
   *deployment* offers writes, which is why a read-only endpoint serves the console without any
   buttons at all; it does not report what the *principal* may do. A user holding `browse` and not

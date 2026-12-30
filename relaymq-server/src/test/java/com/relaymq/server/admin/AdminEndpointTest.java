@@ -3,14 +3,17 @@ package com.relaymq.server.admin;
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.core.wal.WriteAheadLog;
+import com.relaymq.protocol.Credentials;
 import com.relaymq.protocol.Protocol;
 import com.relaymq.server.RelayMqServer;
 import com.relaymq.server.ServerConfig;
 import com.relaymq.server.security.AccessPolicy;
 import com.relaymq.server.security.Audit;
+import com.relaymq.server.security.Authenticator;
 import com.relaymq.server.security.PasswordFileAuthenticator;
 import com.relaymq.server.security.PasswordHash;
 import com.relaymq.server.security.Permission;
+import com.relaymq.server.security.Principal;
 import com.relaymq.server.security.SecurityConfig;
 import com.relaymq.server.security.TestCertificates;
 import com.relaymq.server.security.TlsConfig;
@@ -38,6 +41,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
@@ -302,7 +307,7 @@ class AdminEndpointTest {
         HttpResponse<String> response = get("/api/v1/queues", null);
 
         assertEquals(401, response.statusCode());
-        // Without this header a browser never prompts, and the console could not be used at all.
+        // What tells a client that is not the console which kind of credential to send.
         assertTrue(response.headers().firstValue("WWW-Authenticate").orElse("")
                 .startsWith("Basic "), response.headers().map().toString());
         assertEquals("application/json; charset=utf-8",
@@ -750,19 +755,345 @@ class AdminEndpointTest {
     }
 
     @Test
-    @DisplayName("the console is behind the same password as the API")
-    void theConsoleIsBehindTheSameGate() throws Exception {
+    @DisplayName("the console is given to anybody, since it is what they sign in with")
+    void theConsoleNeedsNoPassword() throws Exception {
         startBroker();
 
         HttpResponse<String> response = get("/", null);
 
-        // Not because three static files are secret. A browser raises its sign-in dialog on a
-        // navigation and not on a fetch, so the page being authenticated is what gets the
-        // credentials cached for the requests the page then makes; a console served anonymously in
-        // front of an authenticated API would load, look fine, and show nothing but refusals.
+        // The same three files are in every copy of this release, and none of them says anything
+        // about this broker. What does is one request further on, and behind the password.
+        assertEquals(200, response.statusCode());
+        assertFalse(response.body().contains(ORDERS), response.body());
+        assertEquals(401, get("/api/v1/broker", null).statusCode());
+    }
+
+    // ---------------------------------------------------------------- signing in to it
+
+    private static final String SESSION = "/api/v1/session";
+
+    /** What the page asks, as the page asks it. */
+    private HttpResponse<String> fromTheConsole(String method, String path, String credentials,
+                                                SignedIn who) throws Exception {
+        return who == null
+                ? send(method, path, credentials, HttpClient.newHttpClient(), url(path),
+                        "X-RelayMQ-Console", "")
+                : send(method, path, credentials, HttpClient.newHttpClient(), url(path),
+                        "X-RelayMQ-Console", who.id(), "Cookie", who.cookie());
+    }
+
+    /** What the browser holds, and what the page was told to call it. */
+    private record SignedIn(String cookie, String id) {
+    }
+
+    private SignedIn signIn(String credentials) throws Exception {
+        HttpResponse<String> response = fromTheConsole("POST", SESSION, credentials, null);
+        assertEquals(200, response.statusCode(), response.body());
+        String body = response.body();
+        return new SignedIn(response.headers().firstValue("Set-Cookie").orElseThrow().split(";")[0],
+                body.substring(body.indexOf("\"session\":\"") + 11, body.length() - 2));
+    }
+
+    @Test
+    @DisplayName("a page opened as one person does not go on as another who signed in beside it")
+    void aPageIsOnePersons() throws Exception {
+        startBroker();
+        manager.put(ORDERS, "a message".getBytes(StandardCharsets.UTF_8));
+        SignedIn watcher = signIn("watcher:watcher-password");
+        SignedIn admin = signIn("admin:admin-password");
+        String purge = "/api/v1/queues/" + ORDERS + "/purge";
+
+        // Two tabs, one browser. The cookie is the one signed in with last, whichever tab asks.
+        SignedIn stale = new SignedIn(admin.cookie(), watcher.id());
+
+        assertEquals(401, fromTheConsole("GET", "/api/v1/queues", null, stale).statusCode());
+        assertEquals(401, fromTheConsole("POST", purge, null, stale).statusCode());
+        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth());
+        assertEquals(200, fromTheConsole("POST", purge, null, admin).statusCode());
+    }
+
+    @Test
+    @DisplayName("a reload that lands while a password is being checked ends the session it opens")
+    void aReloadDuringSigningInIsNotMissed() throws Exception {
+        AtomicLong generation = new AtomicLong();
+        Authenticator slow = new Authenticator() {
+            @Override
+            public Principal authenticate(Credentials credentials) {
+                generation.incrementAndGet();
+                return new Principal("leaver", Set.of("admin"));
+            }
+
+            @Override
+            public long generation() {
+                return generation.get();
+            }
+        };
+        manager = QueueManager.open(tempDir.resolve("data"), WriteAheadLog.Config.durable(),
+                Clock.systemUTC());
+        server = RelayMqServer.start(manager, ServerConfig.ephemeral()
+                .withSecurity(new SecurityConfig(slow, security(null).policy(), null, true))
+                .withAdmin(AdminConfig.on(0).withTransport(AdminConfig.Transport.PLAINTEXT)));
+
+        SignedIn leaver = signIn("leaver:accepted a moment before the account went");
+
+        assertEquals(401, fromTheConsole("GET", "/api/v1/queues", null, leaver).statusCode());
+    }
+
+    @Test
+    @DisplayName("two brokers behind one name do not take each other's cookies for their own")
+    void eachBrokerNamesItsOwnCookie() throws Exception {
+        startBroker();
+        String first = signIn("admin:admin-password").cookie();
+        server.close();
+        server = RelayMqServer.start(manager, ServerConfig.ephemeral()
+                .withSecurity(security(null))
+                .withAdmin(AdminConfig.on(0).withTransport(AdminConfig.Transport.PLAINTEXT)));
+        String second = signIn("admin:admin-password").cookie();
+
+        assertFalse(first.split("=")[0].equals(second.split("=")[0]), first + " " + second);
+    }
+
+    @Test
+    @DisplayName("signing in once is enough for everything the page then asks")
+    void aSessionStandsForThePassword() throws Exception {
+        startBroker();
+        manager.put(ORDERS, "a message".getBytes(StandardCharsets.UTF_8));
+
+        SignedIn me = signIn("admin:admin-password");
+
+        assertEquals(200, fromTheConsole("GET", "/api/v1/queues", null, me).statusCode());
+        assertEquals(200, fromTheConsole("POST", "/api/v1/queues/" + ORDERS + "/purge", null, me)
+                .statusCode());
+        assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("somebody signed in may do what their roles allow and no more")
+    void aSessionIsStillHeldToThePolicy() throws Exception {
+        startBroker();
+        manager.put(ORDERS, "a message".getBytes(StandardCharsets.UTF_8));
+        SignedIn me = signIn("watcher:watcher-password");
+
+        assertEquals(200, fromTheConsole("GET", "/api/v1/queues", null, me).statusCode());
+        assertEquals(403, fromTheConsole("POST", "/api/v1/queues/" + ORDERS + "/purge", null, me)
+                .statusCode());
+        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("the page is told whether to ask for a password, and who has given one")
+    void thePageIsToldWhoIsSignedIn() throws Exception {
+        startBroker();
+
+        HttpResponse<String> before = fromTheConsole("GET", SESSION, null, null);
+        SignedIn me = signIn("admin:admin-password");
+        // A page just loaded has the cookie and has yet to be told what its session is called.
+        HttpResponse<String> after = fromTheConsole("GET", SESSION, null,
+                new SignedIn(me.cookie(), ""));
+
+        assertEquals("{\"signInRequired\":true,\"passwordsAccepted\":true,\"user\":null,"
+                + "\"session\":null}", before.body());
+        assertEquals("{\"signInRequired\":true,\"passwordsAccepted\":true,\"user\":\"admin\","
+                + "\"session\":\"" + me.id() + "\"}", after.body());
+    }
+
+    @Test
+    @DisplayName("a wrong password signs nobody in, and the browser is not asked to try")
+    void aWrongPasswordOpensNothing() throws Exception {
+        startBroker();
+
+        HttpResponse<String> response =
+                fromTheConsole("POST", SESSION, "admin:not-the-password", null);
+
         assertEquals(401, response.statusCode());
-        assertTrue(response.headers().firstValue("WWW-Authenticate").orElse("")
-                .startsWith("Basic "), response.headers().map().toString());
+        assertTrue(response.headers().firstValue("Set-Cookie").isEmpty());
+        // A browser answers a challenge with its own dialog, over the page's form.
+        assertTrue(response.headers().firstValue("WWW-Authenticate").isEmpty());
+        assertEquals(response.body(),
+                fromTheConsole("POST", SESSION, "nobody:not-the-password", null).body());
+        assertEquals(401, fromTheConsole("POST", SESSION, null, null).statusCode());
+    }
+
+    @Test
+    @DisplayName("no script can read the cookie, and no other site can have it sent")
+    void theCookieIsKeptFromEverybodyElse() throws Exception {
+        startBroker();
+
+        String plain = fromTheConsole("POST", SESSION, "admin:admin-password", null)
+                .headers().firstValue("Set-Cookie").orElseThrow();
+
+        assertTrue(plain.startsWith("relaymq-"), plain);
+        assertTrue(plain.endsWith("; Path=/; HttpOnly; SameSite=Strict"), plain);
+    }
+
+    @Test
+    @DisplayName("behind TLS the cookie never travels without it")
+    void theCookieIsSecureOverTls() throws Exception {
+        TestCertificates.Issued issued = TestCertificates.issue(tempDir.resolve("pki"));
+        TlsConfig tls = TlsConfig.of(issued.serverCertificate(), issued.serverKey());
+        startBroker(AdminConfig.on(0)
+                .withTransport(AdminConfig.Transport.TLS_TERMINATED_BY_A_PROXY), tls);
+
+        String cookie = fromTheConsole("POST", SESSION, "admin:admin-password", null)
+                .headers().firstValue("Set-Cookie").orElseThrow();
+
+        assertTrue(cookie.startsWith("__Host-relaymq-"), cookie);
+        assertTrue(cookie.endsWith("; Secure"), cookie);
+    }
+
+    @Test
+    @DisplayName("a cookie is worth nothing on a request the page did not make")
+    void aCookieAloneIsNobody() throws Exception {
+        startBroker();
+        manager.put(ORDERS, "a message".getBytes(StandardCharsets.UTF_8));
+        SignedIn me = signIn("admin:admin-password");
+        String purge = "/api/v1/queues/" + ORDERS + "/purge";
+
+        HttpResponse<String> response = send("POST", purge, null, HttpClient.newHttpClient(),
+                url(purge), "Cookie", me.cookie());
+
+        // What a form on another site can bring about, in a browser that sends no Sec-Fetch-Site
+        // because the console is plain HTTP: the cookie, and never a header of the site's choosing.
+        assertEquals(401, response.statusCode());
+        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("a password the browser remembered from its own dialog signs nobody in to the page")
+    void aRememberedPasswordIsNotASession() throws Exception {
+        startBroker();
+
+        HttpResponse<String> response =
+                fromTheConsole("GET", "/api/v1/queues", "admin:admin-password", null);
+
+        // Otherwise signing out would do nothing in a browser that had ever been asked by the API
+        // itself, since it goes on attaching what it was told until it is closed.
+        assertEquals(401, response.statusCode());
+        assertTrue(response.headers().firstValue("WWW-Authenticate").isEmpty());
+    }
+
+    @Test
+    @DisplayName("signing out ends the session, at the broker and not only in the browser")
+    void signingOutIsFinal() throws Exception {
+        startBroker();
+        SignedIn me = signIn("admin:admin-password");
+
+        HttpResponse<String> response = fromTheConsole("DELETE", SESSION, null, me);
+
+        assertEquals(200, response.statusCode());
+        assertTrue(response.headers().firstValue("Set-Cookie").orElseThrow()
+                .endsWith("; Max-Age=0"), response.headers().map().toString());
+        assertEquals(401, fromTheConsole("GET", "/api/v1/queues", null, me).statusCode());
+        assertEquals(200, fromTheConsole("DELETE", SESSION, null, me).statusCode());
+    }
+
+    @Test
+    @DisplayName("signing in again ends the session that was there")
+    void signingInReplaces() throws Exception {
+        List<String> audit = captureAudit();
+        startBroker();
+        SignedIn first = signIn("admin:admin-password");
+
+        fromTheConsole("POST", SESSION, "watcher:watcher-password", first);
+
+        assertEquals(401, fromTheConsole("GET", "/api/v1/queues", null, first).statusCode());
+        assertTrue(audit.stream().anyMatch(line -> line.startsWith("console signed out session="
+                + first.id())), audit.toString());
+    }
+
+    @Test
+    @DisplayName("re-reading the user file signs everybody out")
+    void aReloadSignsEverybodyOut() throws Exception {
+        startBroker();
+        SignedIn me = signIn("admin:admin-password");
+
+        assertEquals(200, fromTheConsole("POST", "/api/v1/security/reload", null, me)
+                .statusCode());
+
+        // Even the one who asked for it. The file does not say what changed, and an account that
+        // was taken away has to stop working now and not when its owner closes a browser.
+        assertEquals(401, fromTheConsole("GET", "/api/v1/queues", null, me).statusCode());
+    }
+
+    @Test
+    @DisplayName("a read-only console can be signed in to, and is still read-only")
+    void aReadOnlyConsoleCanBeSignedInTo() throws Exception {
+        startBroker(AdminConfig.on(0)
+                .withTransport(AdminConfig.Transport.PLAINTEXT).readOnly(), null);
+
+        SignedIn me = signIn("admin:admin-password");
+
+        assertEquals(200, fromTheConsole("GET", "/api/v1/queues", null, me).statusCode());
+        assertEquals(403, fromTheConsole("POST", "/api/v1/queues/" + ORDERS + "/purge", null, me)
+                .statusCode());
+        assertEquals(200, fromTheConsole("DELETE", SESSION, null, me).statusCode());
+    }
+
+    @Test
+    @DisplayName("another site cannot sign anybody in")
+    void anotherSiteCannotSignAnybodyIn() throws Exception {
+        startBroker();
+
+        // Into an account of its own choosing, say, for the operator to go on working in.
+        assertEquals(403, send("POST", SESSION, "admin:admin-password", HttpClient.newHttpClient(),
+                url(SESSION), "X-RelayMQ-Console", "", "Sec-Fetch-Site", "cross-site").statusCode());
+        assertEquals(400, send("POST", SESSION, "admin:admin-password", HttpClient.newHttpClient(),
+                url(SESSION)).statusCode());
+    }
+
+    @Test
+    @DisplayName("over an unencrypted port the page is told not to ask, and a password is refused")
+    void noSigningInWithoutEncryption() throws Exception {
+        TestCertificates.Issued issued = TestCertificates.issue(tempDir.resolve("pki"));
+        TlsConfig tls = TlsConfig.of(issued.serverCertificate(), issued.serverKey());
+        startBroker(AdminConfig.on(0).withTransport(AdminConfig.Transport.PLAINTEXT), tls);
+
+        assertTrue(fromTheConsole("GET", SESSION, null, null).body()
+                .contains("\"passwordsAccepted\":false"));
+        HttpResponse<String> response =
+                fromTheConsole("POST", SESSION, "admin:admin-password", null);
+        assertEquals(403, response.statusCode());
+        assertTrue(response.headers().firstValue("Set-Cookie").isEmpty());
+    }
+
+    @Test
+    @DisplayName("a broker with no user file has nobody sign in")
+    void anOpenBrokerAsksNobody() throws Exception {
+        manager = QueueManager.open(tempDir.resolve("data"), WriteAheadLog.Config.durable(),
+                Clock.systemUTC());
+        server = RelayMqServer.start(manager, ServerConfig.ephemeral()
+                .withAdmin(AdminConfig.on(0).withTransport(AdminConfig.Transport.PLAINTEXT)));
+
+        assertTrue(fromTheConsole("GET", SESSION, null, null).body()
+                .contains("\"signInRequired\":false"));
+        assertEquals(200, fromTheConsole("GET", "/api/v1/queues", null, null).statusCode());
+    }
+
+    @Test
+    @DisplayName("the session route answers three methods, and nothing underneath it")
+    void theSessionRouteIsItself() throws Exception {
+        startBroker();
+
+        assertEquals(405, fromTheConsole("PUT", SESSION, null, null).statusCode());
+        assertEquals(404, get(SESSION + "/admin", "admin:admin-password").statusCode());
+    }
+
+    @Test
+    @DisplayName("what somebody did while signed in is one session in the audit log, without the token")
+    void signingInIsAudited() throws Exception {
+        List<String> audit = captureAudit();
+        startBroker();
+
+        SignedIn me = signIn("admin:admin-password");
+        fromTheConsole("POST", "/api/v1/log/prune", null, me);
+        fromTheConsole("DELETE", SESSION, null, me);
+
+        for (String what : List.of("console signed in", "admin", "console signed out")) {
+            assertTrue(audit.stream().anyMatch(line -> line.startsWith(what + " session=" + me.id())
+                    && line.contains("principal=admin")), what + " in " + audit);
+        }
+        String token = me.cookie().substring(me.cookie().indexOf('=') + 1);
+        assertTrue(audit.stream().noneMatch(line -> line.contains(token)), audit.toString());
     }
 
     @Test

@@ -7,7 +7,7 @@
  * rather than giving it a back door -- there is exactly one gate, and the browser queues behind it
  * like everybody else.
  *
- * Three rules this file keeps throughout:
+ * Four rules this file keeps throughout:
  *
  *   1. Never innerHTML with anything a client supplied. Queue names, subscription names, topic
  *      filters and selectors all come from whoever connected, and a broker whose console runs a
@@ -16,7 +16,9 @@
  *   2. Never let a failed refresh look like a successful one. Numbers on screen that stopped being
  *      true ten minutes ago are worse than no numbers, so a failure says so in a banner and the
  *      bar stops claiming a time it did not reach.
- *   3. Never guess at permission. What the API offers is read from the API, and what the policy
+ *   3. Never keep a password. It is sent once, to sign in, and what the page holds afterwards is a
+ *      cookie it cannot read. Signing out reloads the page, so nothing that was on it stays.
+ *   4. Never guess at permission. What the API offers is read from the API, and what the policy
  *      refuses is shown as the refusal the broker wrote, not as a button that silently does
  *      nothing.
  */
@@ -38,11 +40,26 @@
     let writesAllowed = false;
 
     /**
+     * The id of the session this page was opened with, or empty when nobody has to sign in.
+     *
+     * <p>Sent with everything, and the broker answers 401 if the cookie has since become somebody
+     * else's: tabs share one, and a page that says one name must not act under another.
+     */
+    let openedAs = '';
+
+    /** Whether this broker asks who is asking. One with no user file does not. */
+    let signInRequired = false;
+
+    /** The last queues and subscriptions, so that typing in the filter need not ask again. */
+    let listed = {queues: [], subscriptions: []};
+
+    /**
      * How long a question may go unanswered before the page stops calling itself live.
      *
      * <p>A broker that is gone refuses the connection, and one that is suspended, or behind a
-     * firewall that drops what it does not like, never answers at all. Only questions have a limit:
-     * a write given up on may still have happened, and saying it failed would be a guess.
+     * firewall that drops what it does not like, never answers at all. A write has no such limit: one
+     * given up on may still have happened, and saying it failed would be a guess. Signing in and out
+     * do have it, being harmless to do twice.
      */
     const ANSWER_MILLIS = 10000;
 
@@ -67,6 +84,9 @@
      */
     let trouble = null;
     let refused = null;
+
+    /** How the last write came out, if not well, for the form to say should the session have ended. */
+    let outcome = '';
 
     let timer = null;
 
@@ -95,15 +115,24 @@
         }
     }
 
-    async function request(method, path) {
+    /**
+     * Asks the broker something.
+     *
+     * <p>{@code X-RelayMQ-Console} is what has the broker look at the cookie rather than for a
+     * password, and answer with a plain refusal rather than one that brings up the browser's own
+     * dialog.
+     */
+    async function request(method, path, authorization) {
         let response;
         try {
             response = await fetch(API + path, {
                 method: method,
-                headers: {'Accept': 'application/json'},
+                headers: Object.assign({'Accept': 'application/json', 'X-RelayMQ-Console': openedAs},
+                        authorization ? {'Authorization': authorization} : {}),
                 cache: 'no-store',
                 credentials: 'same-origin',
-                signal: method === 'GET' ? AbortSignal.timeout(ANSWER_MILLIS) : undefined
+                signal: method === 'GET' || path === 'session'
+                        ? AbortSignal.timeout(ANSWER_MILLIS) : undefined
             });
         } catch (cause) {
             if (cause.name === 'TimeoutError') {
@@ -140,9 +169,7 @@
     function refusal(status, body) {
         const message = body && typeof body.message === 'string' ? body.message : null;
         if (status === 401) {
-            // A fetch does not raise the browser's sign-in dialog; a navigation does. So the only
-            // useful instruction is the one that turns this into a navigation.
-            return 'the broker did not accept the credentials -- reload the page to sign in again';
+            return message || 'the broker did not accept that';
         }
         if (status === 403 && !message) {
             return 'this deployment does not allow that';
@@ -286,8 +313,10 @@
      * <p>The refresh is not optional and is not skipped when the write fails: a write that was
      * refused may still have been preceded by somebody else's that was not, and the numbers a
      * person decides from should be the broker's, not this page's memory of them.
+     *
+     * @param done what to do once the broker has done it, before the page is refreshed
      */
-    async function write(method, path, button) {
+    async function write(method, path, done) {
         if (writing) {
             return;
         }
@@ -295,12 +324,21 @@
         disableActions(true);
         // Whatever was refused before is not what is happening now.
         refused = null;
+        outcome = '';
         showProblem();
         try {
             await request(method, path);
+            if (done) {
+                done();
+            }
         } catch (failed) {
             refused = failed.message;
+            outcome = failed.status === 0
+                ? 'There was no answer to the last thing you asked for, which may have been done. '
+                : failed.status === 401 ? 'The last thing you asked for was not done. '
+                : 'The last thing you asked for was refused: ' + failed.message + '. ';
         } finally {
+            // Which is also what finds out that the session is over, when that is why.
             writing = false;
             await refresh();
             showProblem();
@@ -371,30 +409,262 @@
 
     // ------------------------------------------------------------ rendering
 
-    function renderQueues(queues, subscriptions) {
+    function renderQueues() {
+        const {queues, subscriptions} = listed;
         const body = el('queues').tBodies[0];
         // A subscription's queue is shown under Subscriptions, with its filter and selector beside
         // it, so listing it here as well would be the same row twice. Only the ones a live
         // subscription claims are folded away: a queue left behind by a subscription that is gone
         // stays visible here, which is the one case an operator actually has to act on.
         const claimed = new Set(subscriptions.map((subscription) => subscription.queue));
-        const shown = queues.filter((queue) => !claimed.has(queue.queue));
-        const folded = queues.length - shown.length;
+        const own = queues.filter((queue) => !claimed.has(queue.queue));
+        const folded = queues.length - own.length;
+        const wanted = el('queueFilter').value.trim().toLowerCase();
+        const shown = own.filter((queue) => queue.queue.toLowerCase().includes(wanted));
 
-        el('queueCount').textContent = count(shown.length);
-        el('queueNote').textContent = folded > 0
-            ? plural(folded, 'more queue') + (folded === 1 ? ' backs a subscription and is'
-                    : ' back subscriptions and are') + ' listed there.'
-            : '';
+        el('queueCount').textContent = count(own.length);
+        // Said whenever the table is not all there is, so that a filter somebody forgot, or a queue
+        // listed on another page, is never taken for a queue that has gone.
+        el('queueNote').textContent = [
+            wanted ? count(shown.length) + ' of ' + plural(own.length, 'queue') + ' shown.' : '',
+            folded > 0 ? plural(folded, 'more queue') + (folded === 1 ? ' backs a subscription and is'
+                    : ' back subscriptions and are') + ' listed there.' : ''
+        ].filter(Boolean).join(' ');
 
+        renderDeepest();
         if (shown.length === 0) {
-            placeholder(body, 9, queues.length === 0
-                ? 'This broker has no queues yet.'
-                : 'Every queue on this broker backs a subscription.');
+            placeholder(body, 9, queues.length === 0 ? 'This broker has no queues yet.'
+                : own.length === 0 ? 'Every queue on this broker backs a subscription.'
+                : 'No queue has that in its name.');
             return;
         }
         shown.sort((left, right) => left.queue.localeCompare(right.queue));
         body.replaceChildren(...shown.map(queueRow));
+    }
+
+    /**
+     * The five with most waiting, which is the first thing anybody opens a console to find out.
+     *
+     * <p>A subscription's among them, under its own name: one whose consumer has gone is the usual
+     * reason for a deep queue that nobody remembers making.
+     */
+    function renderDeepest() {
+        const names = new Map(listed.subscriptions.map((subscription) =>
+            [subscription.queue, subscription.name]));
+        const deepest = listed.queues.filter((queue) => queue.depth > 0)
+            .sort((left, right) => right.depth - left.depth).slice(0, 5);
+        el('deepest').replaceChildren(...deepest.map((queue) => {
+            const item = document.createElement('li');
+            const name = document.createElement('span');
+            name.className = 'mono';
+            name.textContent = names.get(queue.queue) || queue.queue;
+            if (names.has(queue.queue)) {
+                const kind = document.createElement('span');
+                kind.className = 'muted';
+                kind.textContent = 'subscription';
+                name.append(' ', kind);
+            }
+            const bar = document.createElement('progress');
+            bar.max = deepest[0].depth;
+            bar.value = queue.depth;
+            bar.setAttribute('aria-hidden', 'true');
+            const depth = document.createElement('span');
+            depth.className = 'n';
+            depth.textContent = count(queue.depth);
+            item.append(name, bar, depth);
+            return item;
+        }));
+        if (deepest.length === 0) {
+            const item = document.createElement('li');
+            const text = document.createElement('span');
+            text.className = 'muted';
+            text.textContent = 'Nothing is waiting on any queue.';
+            item.append(text);
+            el('deepest').append(item);
+        }
+    }
+
+    // --------------------------------------------------------------- charts
+
+    /** Longer than this without a refresh is a gap in the line, not a line drawn across it. */
+    const GAP_MILLIS = 4 * REFRESH_MILLIS;
+
+    /**
+     * The least time between two entries. The broker counts at some moment between being asked and
+     * answering, and over a short enough while that uncertainty is most of what a rate would be.
+     */
+    const APART_MILLIS = 2000;
+
+    /** How far back the charts go. The broker keeps no history, so this is what the page has seen. */
+    const HISTORY_MILLIS = 15 * 60 * 1000;
+
+    /** One entry for each refresh: when, what was there, and how fast it was moving. */
+    const history = [];
+
+    /** The last totals of each queue, which the next refresh is measured against. */
+    let totals = null;
+
+    /** The last refresh asked for before each queue was purged from here. */
+    const purged = new Map();
+
+    /**
+     * Adds what a refresh found to what the charts draw.
+     *
+     * <p>The rates come from each queue's lifetime totals and not from the broker's: a queue deleted
+     * since takes its totals with it, and a sum over all of them would fall and be drawn as traffic
+     * running backwards. One that is new since has nothing to be measured against until next time.
+     *
+     * <p>Nor has one purged from here, since the totals count that as acknowledging and the chart is
+     * not of that. A refresh asked for before the purge may be answered after it, and is no measure
+     * either.
+     */
+    function remember(turn, broker, queues) {
+        const now = performance.now();
+        if (totals !== null && now - totals.at < APART_MILLIS) {
+            return;
+        }
+        const next = new Map(queues.filter((queue) => !(turn <= purged.get(queue.queue)))
+            .map((queue) => [queue.queue, [queue.totalEnqueued, queue.totalAcknowledged]]));
+        let rates = [null, null];
+        if (totals !== null) {
+            const seconds = (now - totals.at) / 1000;
+            rates = [0, 1].map((which) => {
+                let moved = 0;
+                next.forEach((value, queue) => {
+                    const before = totals.queues.get(queue);
+                    if (before) {
+                        moved += Math.max(0, value[which] - before[which]);
+                    }
+                });
+                return moved / seconds;
+            });
+        }
+        totals = {at: now, queues: next};
+        history.push({at: now, clock: new Date(), rates: rates,
+            depths: [broker.totalDepth, broker.totalInFlight]});
+        while (history.length > 0 && now - history[0].at > HISTORY_MILLIS) {
+            history.shift();
+        }
+    }
+
+    function rate(value) {
+        return value >= 100 || value === 0 ? count(Math.round(value)) : value.toFixed(1);
+    }
+
+    function renderCharts() {
+        drawChart(el('rateChart'), el('rateKey'), ['Enqueued', 'Acknowledged'],
+            (entry) => entry.rates, rate);
+        drawChart(el('depthChart'), el('depthKey'), ['Waiting', 'In flight'],
+            (entry) => entry.depths, count);
+    }
+
+    function drawn(name, attributes, text) {
+        const node = document.createElementNS('http://www.w3.org/2000/svg', name);
+        Object.entries(attributes).forEach(([key, value]) => node.setAttribute(key, value));
+        if (text !== undefined) {
+            node.textContent = text;
+        }
+        return node;
+    }
+
+    /** The next round number up, so that the lines across the chart are worth reading. */
+    function roundUp(value) {
+        if (value <= 4) {
+            return 4;
+        }
+        const unit = Math.pow(10, Math.floor(Math.log10(value)));
+        return [1, 2, 4, 5, 8, 10].map((step) => step * unit).find((step) => step >= value);
+    }
+
+    /**
+     * Two lines over the time this page has been open.
+     *
+     * <p>The key above each says what the lines are and what they stand at now, so neither colour nor
+     * pointing at anything is needed to read them.
+     */
+    function drawChart(host, key, names, values, format) {
+        const entries = history.filter((entry) => values(entry)[0] !== null);
+        const last = entries[entries.length - 1];
+        key.replaceChildren(...names.map((name, which) => {
+            const span = document.createElement('span');
+            const line = document.createElement('i');
+            line.className = 's' + (which + 1);
+            const now = document.createElement('b');
+            now.textContent = last ? format(values(last)[which]) : '--';
+            span.append(line, name, now);
+            return span;
+        }));
+        if (entries.length < 2) {
+            const waiting = document.createElement('p');
+            waiting.className = 'waiting';
+            waiting.textContent = 'Drawn from what this page sees while it is open.';
+            host.replaceChildren(waiting);
+            return;
+        }
+        if (host.clientWidth === 0) {
+            return;
+        }
+        const style = getComputedStyle(host);
+        const width = host.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        const height = host.clientHeight - parseFloat(style.paddingTop)
+            - parseFloat(style.paddingBottom);
+        const top = 8;
+        const bottom = height - 20;
+        const most = roundUp(Math.max(...entries.flatMap(values)));
+        const left = 12 + 6.5 * Math.max(...[most, most / 2].map((value) => count(value).length));
+        const right = width - 8;
+        const first = entries[0].at;
+        const x = (entry) => left + (right - left) * (entry.at - first) / (last.at - first);
+        const y = (value) => bottom - (bottom - top) * value / most;
+
+        const svg = drawn('svg', {viewBox: '0 0 ' + width + ' ' + height, role: 'img',
+            'aria-label': names.map((name, which) => name + ' ' + format(values(last)[which]))
+                .join(', ')});
+        [0, most / 2, most].forEach((value) => {
+            svg.append(drawn('line', {class: 'grid', x1: left, x2: right, y1: y(value), y2: y(value)}),
+                drawn('text', {x: left - 8, y: y(value) + 4, 'text-anchor': 'end'}, count(value)));
+        });
+        svg.append(drawn('text', {x: left, y: height - 3}, entries[0].clock.toLocaleTimeString()),
+            drawn('text', {x: right, y: height - 3, 'text-anchor': 'end'},
+                last.clock.toLocaleTimeString()));
+        names.forEach((name, which) => {
+            const path = entries.map((entry, index) =>
+                (index === 0 || entry.at - entries[index - 1].at > GAP_MILLIS ? 'M' : 'L')
+                    + x(entry).toFixed(1) + ' ' + y(values(entry)[which]).toFixed(1)).join('');
+            svg.append(drawn('path', {class: 'line s' + (which + 1), d: path}));
+        });
+
+        const marks = drawn('g', {});
+        svg.append(marks);
+        const tip = document.createElement('div');
+        tip.className = 'tip';
+        tip.hidden = true;
+        const point = (event) => {
+            const at = event.clientX - svg.getBoundingClientRect().left;
+            const entry = entries.reduce((near, one) =>
+                Math.abs(x(one) - at) < Math.abs(x(near) - at) ? one : near);
+            marks.replaceChildren(
+                drawn('line', {class: 'cross', x1: x(entry), x2: x(entry), y1: top, y2: bottom}),
+                ...names.map((name, which) => drawn('circle', {class: 'dot s' + (which + 1),
+                    cx: x(entry), cy: y(values(entry)[which]), r: 4.5})));
+            tip.replaceChildren(...[entry.clock.toLocaleTimeString()].concat(names.map(
+                (name, which) => name + ' ' + format(values(entry)[which]))).map((text) => {
+                const line = document.createElement('div');
+                line.textContent = text;
+                return line;
+            }));
+            tip.hidden = false;
+            const beside = x(entry) + 28;
+            tip.style.left = (beside + tip.offsetWidth > width ? x(entry) - tip.offsetWidth : beside)
+                + 'px';
+        };
+        svg.addEventListener('pointermove', point);
+        svg.addEventListener('pointerdown', point);
+        svg.addEventListener('pointerleave', () => {
+            tip.hidden = true;
+            marks.replaceChildren();
+        });
+        host.replaceChildren(svg, tip);
     }
 
     function queueRow(queue) {
@@ -416,7 +686,12 @@
             if (await confirmLoss('Purge ' + queue.queue + '?', queue.depth,
                     'Messages that have not been acknowledged yet are deleted too.',
                     'Purge queue')) {
-                write('POST', 'queues/' + encodeURIComponent(queue.queue) + '/purge');
+                write('POST', 'queues/' + encodeURIComponent(queue.queue) + '/purge', () => {
+                    purged.set(queue.queue, asked);
+                    if (totals !== null) {
+                        totals.queues.delete(queue.queue);
+                    }
+                });
             }
         }));
         actions.appendChild(action('Delete', 'Remove this queue and everything on it', true, async () => {
@@ -442,7 +717,8 @@
         return ask(question, [loss, consequence], verb);
     }
 
-    function renderSubscriptions(subscriptions) {
+    function renderSubscriptions() {
+        const subscriptions = listed.subscriptions;
         const body = el('subscriptions').tBodies[0];
         el('subscriptionCount').textContent = count(subscriptions.length);
         if (subscriptions.length === 0) {
@@ -486,18 +762,20 @@
      * does for a principal without rights over the whole broker, since the list names distributed
      * transactions that are somebody else's business.
      *
-     * <p>Shown above everything but the totals, because when this panel has anything
-     * in it, it is the most important thing on the page: every row is a message nobody will ever be
-     * offered until a human or a transaction manager decides something.
+     * <p>And while there are any, the first page says so above its own totals: every one is a message
+     * nobody will ever be offered until a human or a transaction manager decides something.
      */
     function renderTransactions(transactions) {
-        const section = el('transactionsSection');
         const branches = transactions === null ? [] : (transactions.transactions || []);
-        section.hidden = branches.length === 0;
+        offer('transactions', branches.length > 0);
+        const notice = el('doubtNotice');
+        notice.hidden = branches.length === 0;
+        notice.textContent = plural(branches.length, 'transaction') + ' in doubt, waiting for a decision';
+        el('transactionCount').textContent = count(branches.length);
         if (branches.length === 0) {
+            placeholder(el('transactions').tBodies[0], 4, 'Nothing is in doubt.');
             return;
         }
-        el('transactionCount').textContent = count(branches.length);
         el('transactions').tBodies[0].replaceChildren(...branches.map(branchRow));
     }
 
@@ -577,13 +855,15 @@
     function renderBrokerActions() {
         const tasks = el('brokerActions');
         tasks.replaceChildren();
-        el('maintenanceSection').hidden = !writesAllowed;
+        offer('maintenance', writesAllowed);
         if (!writesAllowed) {
             return;
         }
         task(tasks, 'Prune log', 'Discard log segments nothing still needs.', false,
                 () => write('POST', 'log/prune'));
-        task(tasks, 'Reload security', 'Re-read the user file and the access policy.', false,
+        task(tasks, 'Reload security', 'Re-read the user file and the access policy.'
+                + (signInRequired ? ' Everybody using this console, you included, signs in again.' : ''),
+                false,
                 () => write('POST', 'security/reload'));
         // Offered only where it can do something: promoting the broker that already leads is a
         // no-op, and on a standalone broker there is nothing to promote away from.
@@ -614,12 +894,11 @@
 
     function renderReplication(replication) {
         replicationState = replication;
-        const section = el('clusterSection');
-        if (!replication || replication.state === 'standalone') {
-            section.hidden = true;
+        const alone = !replication || replication.state === 'standalone';
+        offer('replication', !alone);
+        if (alone) {
             return;
         }
-        section.hidden = false;
         const cards = el('cluster');
         cards.replaceChildren();
         tile(cards, 'Role', badge(replication.role,
@@ -646,11 +925,16 @@
      * <p>The requests go out together rather than one after another: they are independent, and a
      * console that walks them in order shows a page assembled from as many different moments.
      *
-     * <p>Replication and the in-doubt list are each allowed to fail on their own without taking the
-     * refresh down with them. A broker that is not replicating is not a broker with a problem, and a
-     * principal who may browse queues but not administer the broker is not either.
+     * <p>Replication and the in-doubt list may each be refused without taking the refresh down with
+     * them: a principal who may browse queues but not administer the broker is not a problem. Not
+     * being answered is, and must not be shown as there being nothing in doubt.
+     *
+     * <p>Two of these can overlap, when somebody presses Refresh or a write has finished. The answer
+     * to the later question is the one that stays.
      */
     async function refresh() {
+        const turn = ++asked;
+        waiting++;
         try {
             const [index, broker, queues, subscriptions, replication, transactions]
                     = await Promise.all([
@@ -658,24 +942,42 @@
                 request('GET', 'broker'),
                 request('GET', 'queues'),
                 request('GET', 'subscriptions'),
-                request('GET', 'replication').catch(() => null),
+                request('GET', 'replication').catch(unlessRefused),
                 // Refused for a principal without rights over the broker, which is not a fault and
                 // must not take the rest of the page down with it.
-                request('GET', 'transactions').catch(() => null)
+                request('GET', 'transactions').catch(unlessRefused)
             ]);
+            if (turn < shown) {
+                return;
+            }
+            shown = turn;
 
             writesAllowed = index.writesAllowed === true;
             renderReplication(replication);
             renderTransactions(transactions);
-            renderQueues(queues.queues || [], subscriptions.subscriptions || []);
-            renderSubscriptions(subscriptions.subscriptions || []);
+            listed = {queues: queues.queues || [],
+                subscriptions: subscriptions.subscriptions || []};
+            renderQueues();
+            renderSubscriptions();
             renderBroker(broker);
+            remember(turn, broker, listed.queues);
+            // First, because a chart cannot be drawn on a page that is not showing yet.
+            showView();
+            renderCharts();
 
             trouble = null;
             showProblem();
             showStatus('live', 'Live');
             el('refreshed').textContent = 'as of ' + new Date().toLocaleTimeString();
         } catch (failed) {
+            if (failed.status === 401) {
+                showStatus('stale', 'Not updating');
+                sessionEnded();
+                return;
+            }
+            if (turn < shown) {
+                return;
+            }
             trouble = failed.message;
             showProblem();
             showStatus('stale', 'Not updating');
@@ -687,8 +989,22 @@
                 refreshed.textContent = refreshed.textContent.replace(/^as of/, 'last reached');
             }
         } finally {
-            disableActions(false);
+            waiting--;
+            disableActions(writing);
         }
+    }
+
+    /** Which refresh was asked for last, which is on the page, and how many are not answered yet. */
+    let asked = 0;
+    let shown = 0;
+    let waiting = 0;
+
+    /** Nothing, for what this principal may not see; anything else that went wrong still did. */
+    function unlessRefused(failed) {
+        if (failed.status >= 400 && failed.status < 500 && failed.status !== 401) {
+            return null;
+        }
+        throw failed;
     }
 
     /**
@@ -704,16 +1020,234 @@
             timer = null;
         }
         if (!document.hidden) {
-            timer = setInterval(refresh, REFRESH_MILLIS);
+            timer = setInterval(() => {
+                if (waiting === 0) {
+                    refresh();
+                }
+            }, REFRESH_MILLIS);
         }
     }
 
     document.addEventListener('visibilitychange', () => {
+        if (!opened) {
+            return;
+        }
         if (!document.hidden) {
             refresh();
         }
         schedule();
     });
+
+    // --------------------------------------------------------------- pages
+
+    /** Shows or takes away the way to a page that is not always worth having. */
+    function offer(view, there) {
+        document.querySelector('nav a[href="#' + view + '"]').hidden = !there;
+    }
+
+    /** The page the address names, or the first one if it names none, or one not on offer. */
+    function showView() {
+        const links = Array.from(document.querySelectorAll('nav a'));
+        let link = links.find((one) => one.hash === location.hash && !one.hidden);
+        if (!link) {
+            link = links[0];
+            // Put right in the address too. Left there, a page that came back on offer would take
+            // over from whatever somebody had gone on to read.
+            window.history.replaceState(null, '', link.hash);
+        }
+        const view = link.hash.slice(1);
+        links.forEach((one) => {
+            if (one === link) {
+                one.setAttribute('aria-current', 'page');
+            } else {
+                one.removeAttribute('aria-current');
+            }
+        });
+        document.querySelectorAll('[data-view]').forEach((section) => {
+            section.hidden = section.dataset.view !== view;
+        });
+        const changed = el('title').textContent !== link.dataset.title;
+        el('title').textContent = link.dataset.title;
+        return changed;
+    }
+
+    window.addEventListener('hashchange', () => {
+        if (showView()) {
+            // Where a page load would have put it, for whoever is not looking at the screen.
+            el('title').focus({preventScroll: true});
+            window.scrollTo(0, 0);
+            renderCharts();
+        }
+    });
+
+    window.addEventListener('resize', renderCharts);
+
+    el('queueFilter').addEventListener('input', renderQueues);
+
+    // ------------------------------------------------------------ signing in
+
+    /** What the page leaves for its own next load, which could not otherwise say what happened. */
+    const NOTE = 'relaymq-note';
+
+    /** A browser told to keep nothing for this site throws at being asked, and that is no reason to
+        have nobody sign in. */
+    function leaveNote(text) {
+        try {
+            sessionStorage.setItem(NOTE, text);
+        } catch (cause) {
+            // Then the form comes up without saying why.
+        }
+    }
+
+    function takeNote() {
+        try {
+            const text = sessionStorage.getItem(NOTE);
+            sessionStorage.removeItem(NOTE);
+            return text;
+        } catch (cause) {
+            return null;
+        }
+    }
+
+    let ending = false;
+
+    /**
+     * Goes back to the form, by way of a new page.
+     *
+     * <p>Reloading is what empties this one: whoever signs in next may be somebody else, with less
+     * to see, and there is no list of what to clear that somebody would not one day forget to add to.
+     *
+     * <p>How the last write came out goes with it. Reloading security re-reads the users before the
+     * policy, so one with a mistake in the policy ends this session and changes nothing about who may
+     * do what, which is the last thing that should look like it worked. And a write still waiting for
+     * its answer is waited for: the refresh that follows it comes back here.
+     */
+    function sessionEnded() {
+        if (!ending && !writing) {
+            ending = true;
+            leaveNote(outcome);
+            location.reload();
+        }
+    }
+
+    function showSignInProblem(text) {
+        if (el('signInProblem').textContent === text) {
+            // Said again every few seconds while the broker is away, and read out each time.
+            return;
+        }
+        el('signInProblem').textContent = text;
+        el('signInProblem').hidden = text.length === 0;
+    }
+
+    /** The Basic credential for a name and a password, which are UTF-8 and may be anything at all. */
+    function basic(user, password) {
+        const encoded = new TextEncoder().encode(user + ':' + password);
+        return 'Basic ' + btoa(Array.from(encoded, (byte) => String.fromCharCode(byte)).join(''));
+    }
+
+    function showForm(usable) {
+        el('signInHost').textContent = location.host;
+        el('signIn').hidden = false;
+        document.querySelectorAll('#signInForm input, #signInButton').forEach((field) => {
+            field.disabled = !usable;
+        });
+    }
+
+    function showSignIn(session) {
+        showForm(session.passwordsAccepted);
+        showSignInProblem('');
+        if (!session.passwordsAccepted) {
+            // Said before anybody types one: refused or not, it would have crossed the network.
+            showSignInProblem('This page is not encrypted, so the broker will not accept a password '
+                + 'here. Serve the console over TLS to sign in.');
+            return;
+        }
+        const note = takeNote();
+        if (note !== null) {
+            showSignInProblem(note + 'Your session has ended. Sign in again to carry on.');
+        }
+        el('user').focus();
+    }
+
+    el('signInForm').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const button = el('signInButton');
+        if (button.disabled) {
+            return;
+        }
+        button.disabled = true;
+        button.textContent = 'Signing in\u2026';
+        showSignInProblem('');
+        try {
+            await request('POST', 'session', basic(el('user').value, el('password').value));
+            const session = await request('GET', 'session');
+            if (session.user === null) {
+                throw new ApiError(0, 'the password was right, and this browser did not keep the '
+                    + 'sign-in; the console has to be reached over HTTPS, with cookies allowed');
+            }
+            el('password').value = '';
+            open(session);
+        } catch (failed) {
+            el('password').value = '';
+            showSignInProblem(failed.status === 401
+                ? 'That user name and password were not accepted.' : failed.message);
+            el('password').focus();
+        } finally {
+            button.disabled = false;
+            button.textContent = 'Sign in';
+        }
+    });
+
+    el('signOut').addEventListener('click', async () => {
+        const button = el('signOut');
+        button.disabled = true;
+        // A refresh answered after this one would otherwise report the session as having run out.
+        ending = true;
+        try {
+            await request('DELETE', 'session');
+            location.reload();
+        } catch (failed) {
+            // Still signed in, and somebody about to walk away has to know it.
+            ending = false;
+            button.disabled = false;
+            refused = 'you are still signed in: ' + failed.message;
+            showProblem();
+        }
+    });
+
+    /** Puts the console itself on the screen, and starts asking. */
+    function open(session) {
+        el('signIn').hidden = true;
+        signInRequired = session.signInRequired;
+        openedAs = session.session || '';
+        // Somebody else signed in beside this page, so there is no form to say it on.
+        refused = takeNote() || null;
+        el('account').hidden = session.user === null;
+        el('who').textContent = session.user || '';
+        el('initial').textContent = (session.user || '').slice(0, 1).toUpperCase();
+        el('app').hidden = false;
+        opened = true;
+        refresh();
+        schedule();
+    }
+
+    let opened = false;
+
+    async function start() {
+        try {
+            const session = await request('GET', 'session');
+            if (session.signInRequired && session.user === null) {
+                showSignIn(session);
+            } else {
+                open(session);
+            }
+        } catch (failed) {
+            // No answer about signing in either way, so there is nothing to show but that.
+            showForm(false);
+            showSignInProblem(failed.message + '; trying again');
+            setTimeout(start, REFRESH_MILLIS);
+        }
+    }
 
     el('askNo').addEventListener('click', () => el('ask').close(''));
     el('askYes').addEventListener('click', () => {
@@ -728,6 +1262,5 @@
         refresh();
     });
 
-    refresh();
-    schedule();
+    start();
 })();

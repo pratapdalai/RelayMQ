@@ -40,6 +40,23 @@ public final class Audit {
                 sessionId, remote, reason);
     }
 
+    /**
+     * Somebody signed in to the console, and was given a session of it.
+     *
+     * <p>The session named here is the one named when it ends, and by everything administered from the
+     * console in between. The {@code auth ok} line beside it belongs to the one request, and is not
+     * written at all for a password proved a moment ago.
+     */
+    public static void signedIn(String sessionId, String remote, Principal principal) {
+        LOG.log(Level.INFO, "console signed in session={0} remote={1} principal={2}",
+                sessionId, remote, principal.name());
+    }
+
+    public static void signedOut(String sessionId, String remote, Principal principal) {
+        LOG.log(Level.INFO, "console signed out session={0} remote={1} principal={2}",
+                sessionId, remote, principal.name());
+    }
+
     public static void denied(String sessionId, Principal principal, Permission permission,
                               String queue) {
         LOG.log(Level.WARNING, "denied session={0} principal={1} permission={2} queue={3}",

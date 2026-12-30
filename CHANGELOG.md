@@ -25,9 +25,14 @@ broker that reads one release's bytes as another's.
 - **The broker refuses to start with a TLS key that belongs to another certificate.** It used to
   start, say that it was listening, and fail every client's handshake. It now names the two files and
   exits with status 2.
-- **The console has a new look.** The broker's totals come first, transactions in doubt stand out, and
-  a bar that stays in view says whether the page is still being updated. It asks before anything
-  destructive in a window of its own, with a button that says what it will do. The API is unchanged.
+- **The console has a new look.** An overview with live charts of the traffic and of what is waiting,
+  a page each for queues, subscriptions, replication and maintenance, a filter for finding a queue, and
+  a bar that says whether the numbers are still being updated. It asks before anything destructive in a
+  window of its own, with a button that says what it will do.
+- **The console has a sign-in page, and a way to sign out.** It replaces the browser's own password
+  dialog, which could not be signed out of. A session ends after thirty minutes unused, after twelve
+  hours, and when the user file is re-read. The console's page itself is now served without a password;
+  everything it shows still needs one. Scripts that send a password with each request are not affected.
 
 ### Fixed
 

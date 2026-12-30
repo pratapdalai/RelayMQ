@@ -8,6 +8,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
@@ -57,7 +58,7 @@ public final class Session {
      */
     private final Object lock = new Object();
 
-    private final String sessionId = UUID.randomUUID().toString();
+    private final String sessionId;
     private final Set<Long> openTransactions = new LinkedHashSet<>();
     private final Map<String, Set<Long>> leasedByQueue = new LinkedHashMap<>();
     private final Map<Long, List<Lease>> acknowledgedInTransaction = new LinkedHashMap<>();
@@ -84,6 +85,17 @@ public final class Session {
      * @param remoteAddress where the connection came from, for the audit log
      */
     public Session(boolean encrypted, String remoteAddress) {
+        this(UUID.randomUUID().toString(), encrypted, remoteAddress);
+    }
+
+    /**
+     * One request of somebody whose session outlives it, which over HTTP every one does.
+     *
+     * @param sessionId what the audit log calls that longer session, so that everything done in it
+     *                  can be found together
+     */
+    public Session(String sessionId, boolean encrypted, String remoteAddress) {
+        this.sessionId = Objects.requireNonNull(sessionId, "sessionId");
         this.encrypted = encrypted;
         this.remoteAddress = remoteAddress == null ? "(unknown)" : remoteAddress;
     }

@@ -32,11 +32,10 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <h2>Basic, and nothing cleverer</h2>
  *
- * <p>No tokens, no cookies, no login form, no session of its own. Every one of those is a second
- * credential with its own lifetime, its own revocation story and its own way of being wrong, and the
- * broker would then have two answers to "who is this" that could disagree. Basic has one real cost
- * -- the password is sent again on every request -- and that cost is paid below rather than
- * engineered around with a bearer token this broker would have to learn to issue, expire and revoke.
+ * <p>For a script, a password on every request is the whole of it: nothing to issue, expire or
+ * revoke. That has one real cost, the derivation, which is paid below. A person at the console sends
+ * theirs once, through here like everybody else's, and {@link ConsoleSessions} remembers that this
+ * class accepted it -- so there is still one answer to "who is this", and it is given here.
  *
  * <h2>A password still may not cross a network in the clear</h2>
  *
@@ -214,7 +213,7 @@ public final class AdminAuthentication {
 
     private Outcome withPassword(Credentials.Password offered, Session session) {
         try {
-            if (!encrypted && !security.allowPasswordsOverPlaintext()) {
+            if (!acceptsPasswords()) {
                 Audit.refused(session.sessionId(), session.remoteAddress(),
                         "a password was offered to an unencrypted admin endpoint");
                 // 403 and not 401: the credential is not being questioned, the channel is, and a
@@ -259,6 +258,16 @@ public final class AdminAuthentication {
             // The request is answered; this copy of the password has no further use.
             offered.clear();
         }
+    }
+
+    /** Lets in somebody whose password was accepted when they signed in to the console. */
+    Outcome alreadyKnown(Principal principal, Session session) {
+        return allow(principal, session);
+    }
+
+    /** Whether a password sent here would be looked at, or refused for how it arrived. */
+    boolean acceptsPasswords() {
+        return encrypted || security.allowPasswordsOverPlaintext();
     }
 
     private Outcome allow(Principal principal, Session session) {
