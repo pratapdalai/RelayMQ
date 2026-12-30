@@ -4,6 +4,7 @@ import com.relaymq.api.selector.Selector;
 import com.relaymq.api.selector.SelectorException;
 import jakarta.jms.InvalidSelectorException;
 
+import com.relaymq.client.BrokerException;
 import com.relaymq.client.ClientTransaction;
 import com.relaymq.client.RelayMqClient;
 import com.relaymq.client.RelayMqMessage;
@@ -34,6 +35,7 @@ import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
 /**
  * A JMS session over one RelayMQ connection.
@@ -261,8 +263,33 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
             pending = List.copyOf(delivered);
             delivered.clear();
         }
-        for (RelayMqMessage wire : pending) {
-            JmsSupport.translating(() -> client.acknowledge(wire));
+        settleEach(pending, client::acknowledge);
+    }
+
+    /**
+     * Settles each of these, and only then says that the lease of one had run out.
+     *
+     * <p>The application has finished with all of them, and this session has already forgotten them. To
+     * stop at the first that came too late would have the rest delivered again as well, for no fault of
+     * theirs. Any other failure is not about one message, and does stop.
+     */
+    private static void settleEach(List<RelayMqMessage> messages, Consumer<RelayMqMessage> settle)
+            throws JMSException {
+        BrokerException tooLate = null;
+        for (RelayMqMessage wire : messages) {
+            try {
+                JmsSupport.translating(() -> {
+                    settle.accept(wire);
+                });
+            } catch (JMSException e) {
+                if (!(e.getCause() instanceof BrokerException refused) || !refused.isLeaseLapsed()) {
+                    throw e;
+                }
+                tooLate = tooLate == null ? refused : tooLate;
+            }
+        }
+        if (tooLate != null) {
+            throw JmsSupport.toJmsException(tooLate);
         }
     }
 
@@ -279,9 +306,7 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
             delivered.clear();
         }
         // Handing each lease back makes the broker redeliver at once, rather than after it lapses.
-        for (RelayMqMessage wire : pending) {
-            JmsSupport.translating(() -> client.negativeAcknowledge(wire));
-        }
+        settleEach(pending, client::negativeAcknowledge);
     }
 
     // ----------------------------------------------------------------------------------------
@@ -472,9 +497,9 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
         //
         // A transacted session is left out, and that matters for more than tidiness. Its rollback
         // just above has already returned the same messages and has said why, so a release could
-        // only arrive after they are back on the queue -- by which time another consumer may hold
-        // one, and the broker checks that a message is in flight rather than whose flight it is in.
-        // Releasing then would take a message away from a consumer that is working on it.
+        // only arrive after they are back on the queue -- by which time another session of this
+        // connection may hold one, and to the broker they are all one consumer. Releasing then would
+        // take a message away from a session that is working on it.
         List<RelayMqMessage> toRelease;
         synchronized (lock) {
             toRelease = transacted ? List.of() : List.copyOf(delivered);

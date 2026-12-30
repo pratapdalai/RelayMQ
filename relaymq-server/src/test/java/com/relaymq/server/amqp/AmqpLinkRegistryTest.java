@@ -1,6 +1,7 @@
 package com.relaymq.server.amqp;
 
 import com.relaymq.amqp.codec.Binary;
+import com.relaymq.core.QueueManager.Leased;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -37,7 +38,7 @@ class AmqpLinkRegistryTest {
 
     private static AmqpLinkRegistry.HeldDelivery delivery(String tag, long messageId) {
         return new AmqpLinkRegistry.HeldDelivery(
-                new Binary(tag.getBytes(StandardCharsets.UTF_8)), ORDERS, messageId);
+                new Binary(tag.getBytes(StandardCharsets.UTF_8)), new Leased(ORDERS, messageId, 1));
     }
 
     @Test

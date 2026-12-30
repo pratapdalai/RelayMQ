@@ -8,10 +8,9 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 
 /**
  * A unit of work whose puts and acknowledgements take effect together, or not at all.
@@ -50,8 +49,17 @@ public final class Transaction {
         ROLLED_BACK
     }
 
-    /** An acknowledgement awaiting commit. */
-    public record PendingAck(String queue, long messageId) {
+    /**
+     * An acknowledgement awaiting commit.
+     *
+     * @param lease the lease the message was held under when it was acknowledged, which is what a
+     *              rollback may take it back from
+     */
+    public record PendingAck(String queue, long messageId, long lease) {
+    }
+
+    /** What makes two acknowledgements one. */
+    private record Acknowledged(String queue, long messageId) {
     }
 
     private final long id;
@@ -61,7 +69,7 @@ public final class Transaction {
      * In the order they were made, and each once. A client may acknowledge a message twice in one
      * transaction, and a rollback that returned it twice could move it to the dead letter queue twice.
      */
-    private final Set<PendingAck> pendingAcks = new LinkedHashSet<>();
+    private final Map<Acknowledged, PendingAck> pendingAcks = new LinkedHashMap<>();
 
     /**
      * How many of {@link #pendingPuts} are for each queue.
@@ -119,6 +127,7 @@ public final class Transaction {
         }
         this.xid = branch;
         state = State.PREPARED;
+        decided = false;
     }
 
     public void addPut(Message message) {
@@ -147,14 +156,17 @@ public final class Transaction {
         return pendingPutsByQueue.getOrDefault(queue, 0);
     }
 
-    public void addAck(String queue, long messageId) {
+    /** Notes an acknowledgement, or that one already made is now of a later delivery. */
+    public void addAck(String queue, long messageId, long lease) {
         requireOpen();
-        pendingAcks.add(new PendingAck(queue, messageId));
+        pendingAcks.put(new Acknowledged(queue, messageId),
+                new PendingAck(queue, messageId, lease));
     }
 
-    /** Whether this transaction has already acknowledged that message. */
-    public boolean hasAcknowledged(String queue, long messageId) {
-        return pendingAcks.contains(new PendingAck(queue, messageId));
+    /** The lease that message was acknowledged under in this transaction, or zero if it was not. */
+    public long acknowledgedUnder(String queue, long messageId) {
+        PendingAck ack = pendingAcks.get(new Acknowledged(queue, messageId));
+        return ack == null ? 0 : ack.lease();
     }
 
     /** Messages to enqueue on commit, in the order they were put. */
@@ -164,7 +176,7 @@ public final class Transaction {
 
     /** Acknowledgements to apply on commit. */
     public Collection<PendingAck> pendingAcks() {
-        return Collections.unmodifiableSet(pendingAcks);
+        return Collections.unmodifiableCollection(pendingAcks.values());
     }
 
     /** Whether this transaction has done anything at all. */
@@ -192,7 +204,10 @@ public final class Transaction {
      * Records that this transaction's outcome is written down and only has to be applied.
      *
      * <p>It stays open until then, because the apply needs what it holds. Nothing may give it another
-     * outcome meanwhile, a broker rolling back what is open as it stops leading included.
+     * outcome meanwhile, a broker rolling back what is open as it stops leading included, and nothing
+     * may add to it: a record after the one that decides it is one replay does not count as its.
+     *
+     * <p>Being prepared is decided in this sense, until {@link #markPrepared} says that it is done.
      */
     public void markDecided() {
         decided = true;
@@ -214,7 +229,7 @@ public final class Transaction {
     }
 
     /** Refuses work on anything that is not still being built: prepared counts as finished. */
-    private void requireOpen() {
+    public void requireOpen() {
         if (state != State.OPEN) {
             throw new IllegalStateException("transaction " + id + " is already " + state);
         }

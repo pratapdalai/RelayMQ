@@ -3,12 +3,15 @@ package com.relaymq.server;
 import com.relaymq.api.txn.Xid;
 import com.relaymq.server.security.Principal;
 
+import com.relaymq.core.QueueManager.Leased;
+
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -60,8 +63,10 @@ public final class Session {
 
     private final String sessionId;
     private final Set<Long> openTransactions = new LinkedHashSet<>();
-    private final Map<String, Set<Long>> leasedByQueue = new LinkedHashMap<>();
-    private final Map<Long, List<Lease>> acknowledgedInTransaction = new LinkedHashMap<>();
+
+    /** What this session holds: for each queue, the messages and the lease it has each under. */
+    private final Map<String, Map<Long, Long>> leasedByQueue = new LinkedHashMap<>();
+    private final Map<Long, List<Leased>> acknowledgedInTransaction = new LinkedHashMap<>();
     private final Set<Xid> preparedHere = new LinkedHashSet<>();
 
     private final boolean encrypted;
@@ -199,9 +204,9 @@ public final class Session {
     public void removeTransaction(long txnId) {
         synchronized (lock) {
             openTransactions.remove(txnId);
-            List<Lease> released = acknowledgedInTransaction.remove(txnId);
+            List<Leased> released = acknowledgedInTransaction.remove(txnId);
             if (released != null) {
-                released.forEach(lease -> removeLease(lease.queue(), lease.messageId()));
+                released.forEach(this::removeLease);
             }
         }
     }
@@ -241,11 +246,11 @@ public final class Session {
     }
 
     /** Records that a message was acknowledged inside a transaction, pending its outcome. */
-    public void addTransactionalAck(long txnId, String queue, long messageId) {
+    public void addTransactionalAck(long txnId, Leased delivery) {
         synchronized (lock) {
             acknowledgedInTransaction
                     .computeIfAbsent(txnId, id -> new ArrayList<>())
-                    .add(new Lease(queue, messageId));
+                    .add(delivery);
         }
     }
 
@@ -255,41 +260,54 @@ public final class Session {
         }
     }
 
-    public void addLease(String queue, long messageId) {
+    /**
+     * Notes a delivery to this session.
+     *
+     * <p>The later of two deliveries of one message is the one that counts, and they need not be noted
+     * in the order they were made: a get that waited is finished on another thread.
+     */
+    public void addLease(Leased delivery) {
         synchronized (lock) {
-            leasedByQueue.computeIfAbsent(queue, name -> new LinkedHashSet<>()).add(messageId);
+            leasedByQueue.computeIfAbsent(delivery.queue(), name -> new LinkedHashMap<>())
+                    .merge(delivery.messageId(), delivery.lease(), Math::max);
         }
     }
 
     /**
-     * Whether this session is the one holding that message.
+     * The last delivery of that message to this session, whether or not its lease has since run out.
      *
-     * <p>Asked before any command that settles a delivery. The queue manager knows only whether a
-     * message is in flight, not whose flight it is in -- it has no notion of a session, deliberately,
-     * being the layer underneath this one. So without this check a client with
-     * {@code CONSUME} on a queue could acknowledge, nack or release a message leased to a different
-     * consumer, by id: taking work away from a consumer that was doing it, or discarding work that
-     * consumer was about to confirm.
+     * <p>Asked before any command that settles a delivery, because a command names a queue and an id
+     * and nothing else. Without this a client with {@code CONSUME} on a queue could acknowledge, nack
+     * or release a message leased to a different consumer, by id: taking work away from a consumer
+     * that was doing it, or discarding work that consumer was about to confirm.
      *
-     * <p>A lease that has lapsed is also not held, and this returns false for a message this session
-     * never had just as it does for one the broker took back. That is deliberate: a caller gets the
-     * same answer either way, so no client learns from an error whether another consumer holds a
-     * message it has guessed the id of.
+     * <p>This session is not told when a lease runs out, so what it has here may be over, and the
+     * message with somebody else. That is for the queue manager to say, which is given the lease and
+     * not only the id. A caller gets the same answer to both, so no client learns from an error whether
+     * another consumer holds a message it has guessed the id of.
      */
-    public boolean holdsLease(String queue, long messageId) {
+    public Optional<Leased> leaseOn(String queue, long messageId) {
         synchronized (lock) {
-            Set<Long> leases = leasedByQueue.get(queue);
-            return leases != null && leases.contains(messageId);
+            Map<Long, Long> leases = leasedByQueue.get(queue);
+            Long lease = leases == null ? null : leases.get(messageId);
+            return lease == null
+                    ? Optional.empty() : Optional.of(new Leased(queue, messageId, lease));
         }
     }
 
-    public void removeLease(String queue, long messageId) {
+    /**
+     * Forgets a delivery that has been settled, unless the message has been delivered here again.
+     *
+     * <p>Which can happen before the settling of the first is noted, because a returned message goes
+     * at once to a get that is waiting.
+     */
+    public void removeLease(Leased delivery) {
         synchronized (lock) {
-            Set<Long> leases = leasedByQueue.get(queue);
+            Map<Long, Long> leases = leasedByQueue.get(delivery.queue());
             if (leases != null) {
-                leases.remove(messageId);
+                leases.remove(delivery.messageId(), delivery.lease());
                 if (leases.isEmpty()) {
-                    leasedByQueue.remove(queue);
+                    leasedByQueue.remove(delivery.queue());
                 }
             }
         }
@@ -308,24 +326,22 @@ public final class Session {
         }
     }
 
-    public List<Lease> leases() {
+    public List<Leased> leases() {
         synchronized (lock) {
             // A copy, not a view: the caller hands these back to the queue manager one at a time,
             // and iterating the session's own collections while doing so would be iterating them
             // while removeLease changed them.
-            List<Lease> all = new ArrayList<>();
-            leasedByQueue.forEach((queue, ids) -> ids.forEach(id -> all.add(new Lease(queue, id))));
+            List<Leased> all = new ArrayList<>();
+            leasedByQueue.forEach((queue, leases) -> leases.forEach(
+                    (id, lease) -> all.add(new Leased(queue, id, lease))));
             return all;
         }
     }
 
     public int leaseCount() {
         synchronized (lock) {
-            return leasedByQueue.values().stream().mapToInt(Set::size).sum();
+            return leasedByQueue.values().stream().mapToInt(Map::size).sum();
         }
-    }
-
-    public record Lease(String queue, long messageId) {
     }
 
     @Override

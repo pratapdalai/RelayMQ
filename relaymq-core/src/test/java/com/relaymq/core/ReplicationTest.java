@@ -234,7 +234,7 @@ class ReplicationTest {
             assertThrows(NotLeaderException.class, () -> follower.purgeQueue(ORDERS));
             assertThrows(NotLeaderException.class, follower::pruneLog);
             assertThrows(NotLeaderException.class,
-                    () -> follower.abandonAll(List.of(new QueueManager.Abandonment(ORDERS, 1))));
+                    () -> follower.abandonAll(List.of(new QueueManager.Leased(ORDERS, 1, 1))));
 
             // The one exception, and it is deliberate: handing back nothing is not a write. A
             // client disconnecting from a replica holds no leases -- it was never given any -- and

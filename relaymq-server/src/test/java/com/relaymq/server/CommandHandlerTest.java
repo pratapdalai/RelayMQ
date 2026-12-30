@@ -1,6 +1,7 @@
 package com.relaymq.server;
 
 import com.relaymq.api.PropertyValue;
+import com.relaymq.api.txn.Xid;
 
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.wal.WriteAheadLog;
@@ -21,6 +22,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -248,9 +250,9 @@ class CommandHandlerTest {
         // message back to this session and make the settlements below legitimate.
         manager.runHousekeeping();
 
-        // The session still remembers the lease -- nothing has told it otherwise -- so the
-        // ownership check passes and it is the broker's own answer that refuses these. Both gates
-        // are needed: one knows whose message it is, the other knows whether it is still in flight.
+        // The session still remembers the delivery -- nothing has told it otherwise -- so it is the
+        // queue manager that refuses these. Both are needed: the one knows which delivery this
+        // session was given, the other knows whether that one is still going on.
         assertEquals(ErrorCode.LEASE_LAPSED,
                 errorCodeOf(handler.handle(session, new Command.Nack(ORDERS, messageId))));
         handler.handle(session, Command.Get.immediate(ORDERS));
@@ -271,8 +273,7 @@ class CommandHandlerTest {
         Session other = new Session();
         handler.handle(other, Command.Connect.anonymous(Protocol.VERSION, "interloper"));
 
-        // Every way of settling a delivery, from a session that was never handed it. The queue
-        // manager knows only that the message is in flight; only the session knows whose it is.
+        // Every way of settling a delivery, from a session that was never handed it.
         assertEquals(ErrorCode.LEASE_LAPSED,
                 errorCodeOf(handler.handle(other, new Command.Ack(ORDERS, messageId, 0L))));
         assertEquals(ErrorCode.LEASE_LAPSED,
@@ -286,6 +287,79 @@ class CommandHandlerTest {
         assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth());
         assertInstanceOf(Response.Ok.class,
                 handler.handle(session, new Command.Ack(ORDERS, messageId, 0L)));
+    }
+
+    /** Puts one message, has the first session take it and lose it, and the second be given it. */
+    private long takenOverBy(Session other) throws IOException {
+        connectAndDefineOrders();
+        long messageId = ((Response.PutAccepted) handler.handle(session,
+                new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of(), bytes("slow")))).messageId();
+        handler.handle(session, Command.Get.immediate(ORDERS));
+        clock.advance(Duration.ofSeconds(31));
+        handler.handle(other, Command.Connect.anonymous(Protocol.VERSION, "next"));
+        assertEquals(messageId, assertInstanceOf(Response.Delivered.class,
+                handler.handle(other, Command.Get.immediate(ORDERS))).messageId());
+        return messageId;
+    }
+
+    @Test
+    @DisplayName("a consumer whose lease ran out cannot settle the delivery that came after its own")
+    void aLateSettlementIsNotTheNextConsumers() throws IOException {
+        Session other = new Session();
+        long messageId = takenOverBy(other);
+        long txn = ((Response.TransactionBegun) handler.handle(session,
+                new Command.BeginTransaction())).txnId();
+
+        String never = ((Response.Error) handler.handle(session, new Command.Ack(ORDERS, 999L, 0L)))
+                .message().replace("999", Long.toString(messageId));
+        for (Command late : List.of(new Command.Ack(ORDERS, messageId, 0L),
+                new Command.Ack(ORDERS, messageId, txn), new Command.Nack(ORDERS, messageId),
+                new Command.Release(ORDERS, messageId))) {
+            Response.Error refused =
+                    assertInstanceOf(Response.Error.class, handler.handle(session, late));
+            assertEquals(ErrorCode.LEASE_LAPSED, refused.errorCode());
+            assertEquals(never, refused.message(), "whoever has it now is nobody's business");
+        }
+
+        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().inFlight());
+        assertInstanceOf(Response.Ok.class,
+                handler.handle(other, new Command.Ack(ORDERS, messageId, 0L)));
+    }
+
+    @Test
+    @DisplayName("nor take it back by leaving")
+    void disconnectingLeavesTheNextConsumerAlone() throws IOException {
+        Session other = new Session();
+        long messageId = takenOverBy(other);
+        handler.onDisconnect(session);
+
+        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().inFlight());
+        assertInstanceOf(Response.Ok.class,
+                handler.handle(other, new Command.Ack(ORDERS, messageId, 0L)));
+    }
+
+    @Test
+    @DisplayName("a branch that cannot be prepared is rolled back, and its session let go of it")
+    void aRefusedPrepareLeavesNothingOpen() throws IOException {
+        connectAndDefineOrders();
+        long messageId = ((Response.PutAccepted) handler.handle(session,
+                new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of(), bytes("slow")))).messageId();
+        handler.handle(session, Command.Get.immediate(ORDERS));
+        long txn = ((Response.TransactionBegun) handler.handle(session,
+                new Command.BeginTransaction())).txnId();
+        handler.handle(session, new Command.Ack(ORDERS, messageId, txn));
+        clock.advance(Duration.ofSeconds(31));
+        Session other = new Session();
+        handler.handle(other, Command.Connect.anonymous(Protocol.VERSION, "next"));
+        handler.handle(other, Command.Get.immediate(ORDERS));
+
+        assertEquals(ErrorCode.LEASE_LAPSED, errorCodeOf(handler.handle(session,
+                new Command.PrepareTransaction(txn, new Xid(1, new byte[] {1}, new byte[] {1})))));
+        assertFalse(session.ownsTransaction(txn));
+        assertEquals(0, manager.openTransactionCount(), "one left open would block every delete");
+        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().inFlight());
+        assertInstanceOf(Response.Ok.class,
+                handler.handle(other, new Command.Ack(ORDERS, messageId, 0L)));
     }
 
     @Test

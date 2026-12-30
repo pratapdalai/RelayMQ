@@ -51,13 +51,39 @@ public final class MessageQueue {
      * meant, and it takes the same path: the message goes back on the queue with its backout count
      * advanced. A client that asked to be waited for and then was not there within its own stated
      * window has failed by its own definition.
+     *
+     * <p>{@code number} tells this delivery from every other one, of this message as well as of the
+     * rest. A lease that lapses is followed by another on the same message, held by somebody else,
+     * and the id alone would let the first holder settle what is now the second's.
      */
-    private record Lease(Message message, long expiresAt, boolean suspended) {
+    private record Lease(Message message, long expiresAt, boolean suspended, long number) {
+    }
 
-        Lease(Message message, long expiresAt) {
-            this(message, expiresAt, false);
+    /** A message kept for a prepared transaction, and which one. */
+    private record Reservation(Message message, long txnId) {
+    }
+
+    /**
+     * Who has a message that is out of the ready set: a consumer, by the number of its lease, or a
+     * prepared transaction, by its id.
+     *
+     * <p>Whoever takes a message back says who it takes it from. Between a return being logged and
+     * being applied the message can have lapsed and gone to somebody else, and taking it back by id
+     * alone would take it from them.
+     */
+    public record Holder(boolean transaction, long number) {
+
+        public static Holder lease(long number) {
+            return new Holder(false, number);
+        }
+
+        public static Holder transaction(long txnId) {
+            return new Holder(true, txnId);
         }
     }
+
+    /** The lease number of a message nobody has leased. No delivery is ever given it. */
+    public static final long NOT_LEASED = 0;
 
     private static final Comparator<Lease> LEASE_ORDER = Comparator
             .comparingLong(Lease::expiresAt)
@@ -84,7 +110,7 @@ public final class MessageQueue {
      * message this broker has promised away, and nothing would notice until a commit arrived for a
      * message somebody else had already consumed.
      */
-    private final Map<Long, Message> reserved = new HashMap<>();
+    private final Map<Long, Reservation> reserved = new HashMap<>();
     private final TreeSet<Lease> leasesByExpiry = new TreeSet<>(LEASE_ORDER);
 
     /**
@@ -198,10 +224,12 @@ public final class MessageQueue {
      *
      * @param nowMillis   current time
      * @param leaseMillis how long the consumer may hold it before it is offered to someone else
+     * @param number      what this delivery is known by; never used before, and not
+     *                    {@link #NOT_LEASED}
      * @return the message, or empty if nothing is ready
      */
-    public Optional<Message> poll(long nowMillis, long leaseMillis) {
-        return poll(nowMillis, leaseMillis, Selector.ALL);
+    public Optional<Message> poll(long nowMillis, long leaseMillis, long number) {
+        return poll(nowMillis, leaseMillis, Selector.ALL, number);
     }
 
     /**
@@ -235,15 +263,38 @@ public final class MessageQueue {
      * @param selector which messages this consumer will take; {@link Selector#ALL} for any
      * @return the message, or empty if nothing ready matches
      */
-    public Optional<Message> poll(long nowMillis, long leaseMillis, Selector selector) {
+    public Optional<Message> poll(long nowMillis, long leaseMillis, Selector selector,
+                                  long number) {
         Message next = firstMatch(selector);
         if (next == null) {
             return Optional.empty();
         }
-        ready.remove(next);
-        readyById.remove(next.id());
-        lease(new Lease(next, nowMillis + leaseMillis));
+        leaseReady(next, nowMillis + leaseMillis, number);
         return Optional.of(next);
+    }
+
+    /**
+     * Leases one particular ready message.
+     *
+     * <p>For a consumer whose lease ran out before it was done, when nobody else has been given the
+     * message since. What it did still counts, so it is given the message again rather than told that
+     * it was too late.
+     *
+     * @return false if the message is not ready: gone, or with somebody
+     */
+    public boolean leaseAgain(long messageId, long nowMillis, long leaseMillis, long number) {
+        Message waiting = readyById.get(messageId);
+        if (waiting == null) {
+            return false;
+        }
+        leaseReady(waiting, nowMillis + leaseMillis, number);
+        return true;
+    }
+
+    private void leaseReady(Message message, long expiresAt, long number) {
+        ready.remove(message);
+        readyById.remove(message.id());
+        lease(new Lease(message, expiresAt, false, number));
     }
 
     /** The first ready message this selector accepts, or null. Records the scan length. */
@@ -291,21 +342,51 @@ public final class MessageQueue {
     }
 
     /**
-     * Takes a message back from its consumer without acknowledging it, as on an explicit negative
-     * acknowledgement or a rolled back transaction. The caller decides where it goes next.
+     * The number of the lease this message is out under, or {@link #NOT_LEASED}.
      *
-     * @return the message as it was delivered, or empty if its lease had already lapsed or its end
-     *         is already decided
+     * <p>A message whose end is in the log is leased to nobody, though it has still to leave: its
+     * consumer has settled it, and there is nothing more for anybody to decide. Nor is one a prepared
+     * transaction has: that took the lease away.
      */
-    public Optional<Message> takeInFlight(long messageId) {
+    public long leaseNumber(long messageId) {
+        Lease lease = inFlight.get(messageId);
+        return lease == null || ending.contains(messageId) ? NOT_LEASED : lease.number();
+    }
+
+    /** Whether the message is out under that very lease, and its end is still to be decided. */
+    public boolean isLeasedUnder(long messageId, long number) {
+        return number != NOT_LEASED && leaseNumber(messageId) == number;
+    }
+
+    /** The message this holder has, or empty if it no longer has it or its end is decided. */
+    public Optional<Message> heldBy(long messageId, Holder holder) {
         if (ending.contains(messageId)) {
             return Optional.empty();
         }
-        Lease lease = unlease(messageId);
-        if (lease != null) {
-            return Optional.of(lease.message());
+        if (holder.transaction()) {
+            Reservation reservation = reserved.get(messageId);
+            return reservation == null || reservation.txnId() != holder.number()
+                    ? Optional.empty() : Optional.of(reservation.message());
         }
-        return Optional.ofNullable(reserved.remove(messageId));
+        Lease lease = inFlight.get(messageId);
+        return lease == null || lease.number() != holder.number()
+                ? Optional.empty() : Optional.of(lease.message());
+    }
+
+    /**
+     * Takes a message back from its holder without acknowledging it, as on an explicit negative
+     * acknowledgement or a rolled back transaction. The caller decides where it goes next.
+     *
+     * @return the message as it was delivered, or empty if that holder no longer has it or its end is
+     *         already decided
+     */
+    public Optional<Message> takeBack(long messageId, Holder holder) {
+        Optional<Message> held = heldBy(messageId, holder);
+        if (held.isPresent()) {
+            unlease(messageId);
+            reserved.remove(messageId);
+        }
+        return held;
     }
 
     /**
@@ -351,11 +432,15 @@ public final class MessageQueue {
      * with a visible outcome. Once prepared it is not tolerable at all, because the broker has
      * promised an outcome it can no longer take back.
      *
+     * <p>It does not ask who has the message. A transaction being prepared has to, first, with
+     * {@link #isHeldElsewhere}; one that is being committed, or was prepared before a restart, has its
+     * answer in the log already.
+     *
      * @return true if the message was found and reserved; false if it is no longer in this queue at
      *         all or is about to leave it, which means another consumer has already acknowledged it
      *         and the promise this reservation exists to keep has already been broken elsewhere
      */
-    public boolean reserve(long messageId) {
+    public boolean reserve(long messageId, long txnId) {
         if (ending.contains(messageId)) {
             return false;
         }
@@ -364,7 +449,7 @@ public final class MessageQueue {
         }
         Lease lease = unlease(messageId);
         if (lease != null) {
-            reserved.put(messageId, lease.message());
+            reserved.put(messageId, new Reservation(lease.message(), txnId));
             return true;
         }
         Message waiting = readyById.get(messageId);
@@ -373,17 +458,34 @@ public final class MessageQueue {
         }
         ready.remove(waiting);
         readyById.remove(messageId);
-        reserved.put(messageId, waiting);
+        reserved.put(messageId, new Reservation(waiting, txnId));
         return true;
+    }
+
+    /**
+     * Whether somebody has this message who is neither the consumer with that lease nor that
+     * transaction. A message that is ready is nobody's, and one that is gone or going is nobody's to
+     * give.
+     */
+    public boolean isHeldElsewhere(long messageId, long number, long txnId) {
+        if (ending.contains(messageId)) {
+            return false;
+        }
+        Lease lease = inFlight.get(messageId);
+        if (lease != null) {
+            return lease.number() != number;
+        }
+        Reservation reservation = reserved.get(messageId);
+        return reservation != null && reservation.txnId() != txnId;
     }
 
     /**
      * Whether a prepared transaction is holding this message.
      *
      * <p>There is deliberately no method to give a reservation back. A commit of the transaction
-     * that made it uses {@link #discard(long)} and a rollback uses {@link #takeInFlight(long)},
-     * both of which already reach reservations -- and both of which do the rest of the bookkeeping
-     * the outcome implies. A third way in would be a fourth place to get that bookkeeping wrong.
+     * that made it uses {@link #discard(long)} and a rollback uses {@link #takeBack}, both of which
+     * already reach reservations -- and both of which do the rest of the bookkeeping the outcome
+     * implies. A third way in would be a fourth place to get that bookkeeping wrong.
      */
     public boolean isReserved(long messageId) {
         return reserved.containsKey(messageId);
@@ -394,35 +496,37 @@ public final class MessageQueue {
      *
      * <p>The message stays exactly where it is -- out of the ready set, in flight, under the same
      * delivery -- so that the consumer which had it can be handed the very same delivery if it
-     * reattaches. Only the deadline changes, and what happens when it passes.
+     * reattaches. Only the deadline changes, and what happens when it passes. The number does not: an
+     * acknowledgement already on its way when the connection dropped is still that consumer's.
      *
-     * @return false if the message was not in flight, which means its lease had already lapsed and
-     *         it has gone to somebody else; there is then nothing to hold.
+     * @return false if the message is not out under that lease, which means it had already lapsed and
+     *         may have gone to somebody else; there is then nothing to hold.
      */
-    public boolean suspend(long messageId, long untilMillis) {
-        Lease lease = inFlight.get(messageId);
-        if (lease == null || ending.contains(messageId)) {
+    public boolean suspend(long messageId, long number, long untilMillis) {
+        if (!isLeasedUnder(messageId, number)) {
             return false;
         }
-        unlease(messageId);
-        lease(new Lease(lease.message(), untilMillis, true));
+        Lease lease = unlease(messageId);
+        lease(new Lease(lease.message(), untilMillis, true, number));
         return true;
     }
 
     /**
      * Hands a suspended message back to the link that had it, with a fresh lease.
      *
-     * @return the message as it was first delivered, or empty if it is not being held
+     * @param number      the lease it was suspended under
+     * @param freshNumber what this delivery is known by, so that what the old connection still has to
+     *                    say about the one before is not taken to be about this one
+     * @return the message as it was first delivered, or empty if it is not being held under that lease
      */
-    public Optional<Message> resumeSuspended(long messageId, long nowMillis, long leaseMillis) {
-        Lease lease = inFlight.get(messageId);
-        if (lease == null || !lease.suspended() || ending.contains(messageId)) {
+    public Optional<Message> resumeSuspended(long messageId, long number, long nowMillis,
+                                             long leaseMillis, long freshNumber) {
+        if (!isSuspended(messageId) || !isLeasedUnder(messageId, number)) {
             return Optional.empty();
         }
-        unlease(messageId);
-        Lease revived = new Lease(lease.message(), nowMillis + leaseMillis, false);
-        lease(revived);
-        return Optional.of(revived.message());
+        Lease lease = unlease(messageId);
+        lease(new Lease(lease.message(), nowMillis + leaseMillis, false, freshNumber));
+        return Optional.of(lease.message());
     }
 
     /** Whether this message is being held for a link rather than worked on by a consumer. */
@@ -597,40 +701,6 @@ public final class MessageQueue {
     /** The ready messages in delivery order. A copy, for monitoring and for tests. */
     public List<Message> snapshotReady() {
         return List.copyOf(ready);
-    }
-
-    /** Whether a consumer currently holds this message under a lease. */
-    /**
-     * Whether this message is out of the ready set and not yet settled, reservations included.
-     *
-     * <p>A reservation counts because a reservation <em>is</em> an in-flight message -- one with no
-     * deadline and no consumer. Everything that asks this question is asking "may I still take this
-     * back", and for a reserved message the answer is yes: a prepared transaction that rolls back
-     * has to be able to return the messages it acknowledged, and a rollback that could not see them
-     * would drop them instead. What a reservation is not visible to is {@link #poll}, because it is
-     * not in the ready set, and the lease sweeper, because it is in no expiry order.
-     *
-     * <p>One whose end is in the log does not count, for the same question: see
-     * {@link #markEnding(long)}.
-     */
-    public boolean isInFlight(long messageId) {
-        return !ending.contains(messageId)
-                && (inFlight.containsKey(messageId) || reserved.containsKey(messageId));
-    }
-
-    /**
-     * The message with this id if {@link #isInFlight(long)}, without taking it back from its
-     * consumer.
-     */
-    public Optional<Message> peekInFlight(long messageId) {
-        if (ending.contains(messageId)) {
-            return Optional.empty();
-        }
-        Lease lease = inFlight.get(messageId);
-        if (lease != null) {
-            return Optional.of(lease.message());
-        }
-        return Optional.ofNullable(reserved.get(messageId));
     }
 
     /** Whether this queue still holds the given message, wherever it currently sits. */

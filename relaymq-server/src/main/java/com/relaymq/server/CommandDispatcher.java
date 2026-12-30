@@ -6,6 +6,8 @@ import com.relaymq.protocol.ErrorCode;
 import com.relaymq.protocol.Response;
 import com.relaymq.server.replication.ReplicationService;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
@@ -239,28 +241,13 @@ final class CommandDispatcher implements AutoCloseable {
         commands.onDisconnect(session);
     }
 
-    private void returnMessage(String queue, long messageId) {
-        // Reached only when a message was taken for a waiter that timed out in the same instant.
-        // Going through the normal path means the broker's own bookkeeping stays consistent.
-        commands.handle(sessionlessReturn(), new Command.Nack(queue, messageId));
-    }
-
-    /**
-     * A session used only to hand a message back.
-     *
-     * <p>The message is in flight to nobody, and {@code Nack} identifies it by queue and id rather
-     * than by who holds it, so this needs no identity beyond being connected.
-     *
-     * <p>It connects as {@link com.relaymq.server.security.Principal#system()}, because the broker is
-     * finishing work it started: a consumer's timeout raced an arriving message, and the message has
-     * to go back whatever that consumer was permitted. Making this subject to the consumer's own
-     * permissions would mean a narrowly permitted client could drop a message by timing out.
-     */
-    private static Session sessionlessReturn() {
-        Session session = new Session();
-        session.markConnected("relaymq-internal-return",
-                com.relaymq.server.security.Principal.system());
-        return session;
+    /** Reached only when a message was taken for a waiter that timed out in the same instant. */
+    private void returnMessage(Session session, String queue, long messageId) {
+        try {
+            commands.takeBackUnsent(session, queue, messageId);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     int parkedRequests() {

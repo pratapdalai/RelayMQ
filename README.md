@@ -623,6 +623,42 @@ The cost is two thread hand-offs on the critical path of a single write, and at 
 that makes each of the three slower than it was. The measurements are in [Throughput](#throughput),
 including those rows.
 
+### Whose delivery it is
+
+A message is leased to a consumer, and if the lease runs out it goes to another. The first one may not
+have noticed. It finishes, and says so, and until 0.3.2 the broker looked for the message, found it in
+flight, and applied that to the delivery the *second* consumer had. An acknowledgement took away a
+message somebody was still working on, and if they then failed there was nothing left to try again. A
+rejection or a release put it back on the queue and gave it to a third.
+
+The queue manager knew that a message was in flight and not whose flight it was in, on purpose, since a
+session is not a thing it should know about. Each listener was left to remember what it had handed out.
+That memory was of message ids, and an id is the same in both deliveries.
+
+So a delivery now has a number (`QueueManager.Leased`), and whatever settles, returns or holds a message
+names the delivery it is about. The queue compares it with the one that is out. It still knows nothing
+of sessions. The numbers are in memory only, like leases: a restart ends every lease there is, and so
+does cutting the log back to what a new leader has.
+
+What a late answer is worth depends on what it would do:
+
+- **Outside a transaction, nothing.** The message is on its way to somebody else, or with them. The
+  consumer is told, because it believes that something is finished which is about to be done again.
+- **In a transaction, it counts if nobody has been given the message since.** What this consumer did is
+  then the only time it was done, and refusing it would undo everything else in the transaction to do
+  the same work twice. It is leased again until the commit.
+- **A transaction cannot be prepared** once a message it acknowledged is with somebody else. To prepare
+  is to promise that a commit will work, and that message is no longer there to promise.
+
+An AMQP client needs one thing more. A consumer slower than its prefetch has leases run out on messages
+it has not got to, and is sent them again down the same link, behind the first ones. What it then says
+about the first delivery is held good for the second (`takeLatest`). It has dealt with the message, and
+nobody else has it. Compared strictly, each answer would be late, and the queue would go round until
+every message in it was thrown out as abandoned. That is for an acceptance or a rejection. A release says
+it has *not* dealt with the message, so a copy further down is left for it.
+
+What is still not told apart is in [Known limits](#known-limits).
+
 ## Wire protocol
 
 A framed, versioned binary protocol of RelayMQ's own. Own protocol first so the format is ours to
@@ -1118,7 +1154,8 @@ failure the application already reported.
 
 In every mode the lease is the limit. An application that holds a message past the queue's
 visibility timeout will see it redelivered and its late acknowledgement refused; that is the
-broker's contract and this provider does not hide it.
+broker's contract and this provider does not hide it. When `Message.acknowledge()` covers several and
+one of them is too late, the others are still acknowledged before it throws.
 
 An indefinite `receive()` is made of bounded waits of five seconds, so that `close()` can bring a
 blocked receive back — the broker cannot cancel a request it has already parked. Closing therefore
@@ -1304,6 +1341,11 @@ Counting it is the closest true thing, and it at least stops a consumer looping 
 forever. An unrecognised state is read as `released` and never as `accepted`: guessing `accepted`
 would throw a message away on the strength of a frame nobody understood.
 
+A verdict on a delivery that is [no longer the client's](#whose-delivery-it-is) does none of this. If the
+client left the settling to the broker, which is how it asks for an answer, it is told `released` instead
+of what it said, for those deliveries out of the range and not for the others. A client that settled as it
+spoke has asked for no answer and gets none.
+
 ### What a returned delivery counts
 
 The last row of that table is the hard one, and getting it wrong cost this broker the same messages
@@ -1403,6 +1445,9 @@ What it does with the awkward cases, each chosen so a client is never left waiti
   message stranded in a lease; ending the session hands every held message straight back.
 - **A commit that fails** is rejected with `amqp:transaction:rollback`, which is AMQP's way of
   saying the transaction is gone and was not applied.
+- **A message accepted too late**, after it has gone to another consumer, spoils the transaction. Its commit is refused the same way and the rest is rolled back.
+  The acceptance is often sent settled, so the commit is the first place there is to say so, and to commit
+  the rest would be half of what the client asked for.
 - **A transactional disposition whose inner outcome is not `accepted`** is applied *immediately* and
   non-transactionally. A release or a rejection means the consumer is not taking the message, and
   holding that back until a commit would keep the message away from every other consumer for as
@@ -2517,10 +2562,11 @@ Two decisions worth stating:
   could point `ORDERS.ANYTHING` at `PAYROLL` and have the broker deliver into it on their behalf —
   an injection path that never required permission on the target.
 - **`consume` on a queue is not a claim on every message in it.** A settlement is refused unless the
-  session holding the lease is the one sending it. The permission says which queues a caller may
-  consume; it does not say which of that queue's in-flight messages are theirs, and the queue manager
-  cannot tell the difference — it knows a message is in flight, not whose flight it is in, having no
-  notion of a session by design. Without the check, any consumer of a queue could acknowledge,
+  session it comes from has that message leased now. The permission says which queues a caller may
+  consume; it does not say which of that queue's in-flight messages are theirs. The session remembers
+  which deliveries it was given, and the queue manager
+  [compares the delivery](#whose-delivery-it-is) with the one that is out, so having had the message
+  once is not enough. Without the check, any consumer of a queue could acknowledge,
   nack or release a message leased to a different consumer, by id: taking work away from someone
   doing it, or discarding work they were about to confirm. The refusal is `LEASE_LAPSED` and is
   identical for a message held elsewhere and a message that never existed, so nobody can probe for
@@ -4395,7 +4441,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,828 tests
+mvn test        # 1,859 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4619,7 +4665,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,828 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,859 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -4788,7 +4834,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `ClientReconnectionTest` | a broker killed mid-flight: session epoch, refused stale work, held messages returned |
 | `ReconnectPolicyTest` | backoff arithmetic, including the bounds |
 | `JmsMessagingTest` | round trips, the headers the provider owns, read-only received messages, the durability refusal, foreign messages, every refusal carrying a reason |
-| `JmsAcknowledgementTest` | *when* the acknowledgement actually reaches the broker, in each mode — the tests most likely to catch a provider that looks right — and what closing gives back: a held message released at once and unblamed, four restarts around a limit of one not dead-lettering anything, and a listener's failure left to its lease |
+| `JmsAcknowledgementTest` | *when* the acknowledgement actually reaches the broker, in each mode — the tests most likely to catch a provider that looks right — and what closing gives back: a held message released at once and unblamed, four restarts around a limit of one not dead-lettering anything, and a listener's failure left to its lease. Plus one message too late among several, which does not keep the others from being acknowledged |
 | `JmsListenerTest` | asynchronous delivery, a listener that throws, `start()`/`stop()` gating, closing a blocked receive |
 | `CredentialsTest` | credentials on the wire, an unknown mechanism, an absurd declared length — and that a password is never printed by a command's `toString` |
 | `PasswordHashTest` | salting, the stored cost being honoured after the default changes, a lowered cost refused, every shape of malformed entry failing closed |
@@ -4825,7 +4871,10 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `AmqpInteropTest` (topics) | somebody else's client doing pub/sub: a topic recognised by its `topic` capability rather than by its name, fan-out to two AMQP subscribers, a durable subscription that Qpid re-attaches to with no source address and finds again, `unsubscribe` arriving as an attach with no source at all followed by a closing detach, a non-durable subscription deleted when its receiver detaches, a wildcard producer refused at the *attach* — which is where Qpid surfaces it, from `createProducer` — and a subscription selector sent as an AMQP filter and applied at fan-out |
 | `AmqpLinkRecoveryTest` | link recovery in the **producing** direction, driven frame by frame because no JMS client can reach it: the default mode settling on the spot and claiming nothing, `second` holding the delivery open, a reattached link being told what arrived, a resend not stored twice, a resend with no body at all still resolved, a closing detach forgetting the claims where a dropped connection keeps them, `durable: 2` answered rather than refused on a source and honoured on a target, a filter this broker does not apply dropped from the attach echo rather than claimed, claims kept apart by link and by container and untouched by a consumer's link of the same name, the claim surviving the broker restarting, and a broker that has stopped leading writing nothing and sending the client elsewhere, whether it settles, closes, reattaches or resends. Plus the three frames that make up AMQP's **unsubscribe**, which no JMS client can be made to send out of order: an attach with no source element at all answered with the node the broker holds rather than with a null terminus — which would read as a refusal and leave the client waiting for the detach a refusal must carry — then a detach that does *not* close leaving the subscription alone, and one that does taking it away |
 | `ClaimGivenUpEarlyTest` | a claim given up before there is one to give up, each asked of the running broker and again after a kill: settled or closed while the message is at the disk, or before its transaction commits, or while a branch is in doubt; the tag used again at once and the second message known by it; the same message sent twice while the first is at the disk stored once and answered no sooner; one that never reached the disk no answer for the next |
-| `RemovedSubscriptionTest` | what a removed subscription takes with it: publications still in an open transaction or a branch in doubt, whether or not another subscription has the name by the commit; and one that stays removed after a prune has taken the record that made it |
+| `RemovedSubscriptionTest` | what a removed subscription takes with it: publications still in an open transaction or a branch in doubt, whether or not another subscription has the name by the commit; one that stays removed after a prune has taken the record that made it; and two who remove it at once |
+| `LeaseOwnershipTest` | whose a delivery is once its lease has run out: every way of settling, returning, holding or resuming a message tried with the number of a delivery that is over, while somebody else has the message; a late one that counts in a transaction because nobody had been given it; and a transaction that cannot be prepared because somebody had |
+| `AmqpLeaseTest` | the same as an AMQP client sees it, two of them on one queue: told `released` for what was too late and `accepted` for the rest of the range, a handle used again by another link, a commit refused because of one message in it, and a consumer slower than its prefetch that still gets through its queue |
+| `WaitingGetsTest` | a get that stops waiting in the instant its message has been taken: back on the queue at once, with neither count moved |
 | `AmqpClaimOwnershipTest` | whose a claimed delivery is, with two signed-in users who give the same container id, link name and tags: neither one's message swallowed, listed or given up by the other, on one queue or two; a user and queue, or a container id, chosen to read as somebody else's claim; one link name on two queues; a publication never taken for a resend; claims filed as 0.3.2 filed them still answered for, released, and kept to their queue; the claims nobody would give up — sent as settled, or at the disk as the link closes, or as the connection goes — not kept; and a message in several frames keeping the tag of its first and the settlement of any |
 | `AmqpConsumerRecoveryTest` | link recovery in the **consuming** direction, frame by frame for the same reason: a dropped consumer's deliveries kept rather than requeued, a reattach handed the same messages under the same tags with `resume` set and new ids, nothing held under the default expiry policy or any of the other three, a closing detach releasing what a suspending one keeps — including a suspension another connection left under the same link name — the granted hold echoed back and capped, `durable: 2` clamped to 1, resumed deliveries pumped before new ones, a tag never reused while the delivery holding it is open, a hold that ran out not reported and redelivered as new, links kept apart by name and by container, and a pre-settled link having nothing to hold. Plus the hold ending by running out rather than by being detached: in the order production sees it, where the core has already reclaimed the leases and the sweep has only its own record left to clear and nothing to write; in the order it must survive, where the core has not swept yet and the sweep hands twenty deliveries back for one force; and a hold half way through its sixty seconds left exactly where it is |
 | `AmqpLinkRegistryTest` | the two ways a suspension ends badly: the hold running out, and a thousand links holding at once. Every method hands back what it dropped, because a delivery this class forgets is a message nobody would ever put back |
@@ -5517,6 +5566,14 @@ Security, specifically:
 - A JMS queue must be defined before it can be used; the JMS API cannot create one.
 - A JMS consumer sees a message redelivered if it holds it past the queue's visibility timeout. The
   provider cannot extend a lease, because the protocol has no command to extend one.
+- **To the broker, one native session is one consumer, and so is one AMQP link.** A message that comes
+  back to the same one after its lease ran out is settled by whichever answer comes first. The JMS
+  sessions of one connection share a native session, so one of them can settle a message that has since
+  gone to another of them. A native settlement names a message and not a delivery, and telling them apart
+  would take a new protocol version.
+- **A lease can run out after the acknowledgement and before the commit.** If a message acknowledged in
+  time in a transaction has gone to another consumer by the time it commits, the commit still removes it,
+  and the work on it is done twice. Preparing the transaction is refused instead.
 - `Connection.stop()` does not wait for a listener already inside `onMessage` to return before it
   reports the connection stopped.
 - The provider has not been run against the Jakarta Messaging TCK; the suites here are our own.

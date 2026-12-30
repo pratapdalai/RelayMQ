@@ -1,5 +1,6 @@
 package com.relaymq.server;
 
+import com.relaymq.core.QueueManager.Leased;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -29,41 +30,67 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 @Timeout(60)
 class SessionTest {
 
+    private static Leased delivery(String queue, long messageId) {
+        return new Leased(queue, messageId, 1);
+    }
+
+    private static boolean holds(Session session, String queue, long messageId) {
+        return session.leaseOn(queue, messageId).isPresent();
+    }
+
     @Test
     @DisplayName("a lease is remembered against its queue, not against the broker at large")
     void aLeaseBelongsToItsQueue() {
         Session session = new Session();
-        session.addLease("ORDERS", 5L);
+        session.addLease(delivery("ORDERS", 5L));
 
-        assertTrue(session.holdsLease("ORDERS", 5L));
-        assertFalse(session.holdsLease("SHIPMENTS", 5L),
+        assertTrue(holds(session, "ORDERS", 5L));
+        assertFalse(holds(session, "SHIPMENTS", 5L),
                 "a lease on one queue must not vouch for the same id on another");
-        assertFalse(session.holdsLease("ORDERS", 6L));
+        assertFalse(holds(session, "ORDERS", 6L));
     }
 
     @Test
     @DisplayName("a session holds nothing it was never handed, and nothing it has given back")
     void holdsOnlyWhatItWasHanded() {
         Session session = new Session();
-        assertFalse(session.holdsLease("ORDERS", 1L), "a fresh session holds nothing");
+        assertFalse(holds(session, "ORDERS", 1L), "a fresh session holds nothing");
 
-        session.addLease("ORDERS", 1L);
-        session.removeLease("ORDERS", 1L);
-        assertFalse(session.holdsLease("ORDERS", 1L), "a settled message is no longer held");
+        session.addLease(delivery("ORDERS", 1L));
+        session.removeLease(delivery("ORDERS", 1L));
+        assertFalse(holds(session, "ORDERS", 1L), "a settled message is no longer held");
         assertEquals(0, session.leaseCount());
+    }
+
+    @Test
+    @DisplayName("of two deliveries of one message it is the later that is held")
+    void theLaterDeliveryIsTheOneHeld() {
+        Session session = new Session();
+        Leased first = new Leased("ORDERS", 1, 10);
+        Leased second = new Leased("ORDERS", 1, 11);
+        session.addLease(second);
+        session.addLease(first); // Noted late, by the thread that finished a waiting get.
+        assertEquals(second, session.leaseOn("ORDERS", 1).orElseThrow());
+        assertEquals(List.of(second), session.leases());
+
+        session.removeLease(first);
+        assertEquals(second, session.leaseOn("ORDERS", 1).orElseThrow(),
+                "settling the first says nothing about the second");
+        session.removeLease(second);
+        assertFalse(holds(session, "ORDERS", 1));
     }
 
     @Test
     @DisplayName("a purge or delete drops that queue's leases and leaves the others alone")
     void forgettingOneQueueLeavesTheRest() {
         Session session = new Session();
-        session.addLease("ORDERS", 1L);
-        session.addLease("SHIPMENTS", 2L);
+        session.addLease(delivery("ORDERS", 1L));
+        session.addLease(delivery("SHIPMENTS", 2L));
 
         session.forgetLeases("ORDERS");
 
-        assertFalse(session.holdsLease("ORDERS", 1L));
-        assertTrue(session.holdsLease("SHIPMENTS", 2L));
+        assertFalse(holds(session, "ORDERS", 1L));
+        assertTrue(holds(session, "SHIPMENTS", 2L));
         assertEquals(1, session.leaseCount());
     }
 
@@ -91,13 +118,13 @@ class SessionTest {
                     start.await(10, TimeUnit.SECONDS);
                     for (int i = 0; i < perThread; i++) {
                         long id = i;
-                        session.addLease(queue, id);
-                        assertTrue(session.holdsLease(queue, id),
+                        session.addLease(delivery(queue, id));
+                        assertTrue(holds(session, queue, id),
                                 "a lease must be visible to the thread that took it");
                         // Reads that walk the whole structure while the other threads change it.
                         session.leaseCount();
                         session.leases();
-                        session.removeLease(queue, id);
+                        session.removeLease(delivery(queue, id));
                     }
                     return null;
                 });
@@ -126,23 +153,23 @@ class SessionTest {
         try {
             Future<Void> other = pool.submit(() -> {
                 for (int i = 0; i < rounds; i++) {
-                    session.addLease("OTHER", i);
-                    session.holdsLease("OTHER", i);
-                    session.removeLease("OTHER", i);
+                    session.addLease(delivery("OTHER", i));
+                    holds(session, "OTHER", i);
+                    session.removeLease(delivery("OTHER", i));
                 }
                 return null;
             });
             for (int i = 0; i < rounds; i++) {
                 long txn = i;
                 session.addTransaction(txn);
-                session.addLease("ORDERS", txn);
-                session.addTransactionalAck(txn, "ORDERS", txn);
+                session.addLease(delivery("ORDERS", txn));
+                session.addTransactionalAck(txn, delivery("ORDERS", txn));
                 assertTrue(session.ownsTransaction(txn));
 
                 session.removeTransaction(txn);
 
                 assertFalse(session.ownsTransaction(txn), "the transaction is gone");
-                assertFalse(session.holdsLease("ORDERS", txn),
+                assertFalse(holds(session, "ORDERS", txn),
                         "and so is the lease it had acknowledged");
             }
             other.get(50, TimeUnit.SECONDS);

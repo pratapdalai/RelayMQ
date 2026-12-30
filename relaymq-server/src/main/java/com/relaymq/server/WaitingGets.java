@@ -64,7 +64,7 @@ final class WaitingGets implements QueueManager.ActivityListener, AutoCloseable 
     /** Hands a message back when nobody could be given it. */
     @FunctionalInterface
     interface Return {
-        void give(String queue, long messageId);
+        void give(Session session, String queue, long messageId);
     }
 
     // Queue entries are never removed, only emptied: there are few queues, and keeping the deque
@@ -198,17 +198,17 @@ final class WaitingGets implements QueueManager.ActivityListener, AutoCloseable 
                 // It timed out in the instant between the check above and now, so this message
                 // was taken for nobody. Hand it back rather than leave it leased to a request
                 // that no longer exists.
-                giveBack(queue, response);
+                giveBack(waiter.session(), queue, response);
             }
             return true;
         }
         return false;
     }
 
-    private void giveBack(String queue, Response response) {
+    private void giveBack(Session session, String queue, Response response) {
         if (response instanceof Response.Delivered delivered) {
             try {
-                returnMessage.give(queue, delivered.messageId());
+                returnMessage.give(session, queue, delivered.messageId());
             } catch (RuntimeException e) {
                 LOG.log(Level.WARNING, "could not return message " + delivered.messageId()
                         + " on " + queue + " after its waiter timed out; its lease will lapse", e);

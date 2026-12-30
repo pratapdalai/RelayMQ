@@ -1,8 +1,9 @@
 package com.relaymq.server;
 
 import com.relaymq.amqp.codec.Binary;
+import com.relaymq.api.selector.Selector;
 import com.relaymq.core.QueueManager;
-import com.relaymq.core.queue.Message;
+import com.relaymq.core.QueueManager.Leased;
 import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.server.amqp.AmqpLinkRegistry;
@@ -94,12 +95,11 @@ class SuspendedLinkSweepTest {
             manager.put(ORDERS, ("order-" + i).getBytes(StandardCharsets.UTF_8));
         }
         for (int i = 0; i < 5; i++) {
-            Message delivered = manager.get(ORDERS).orElseThrow();
-            assertTrue(manager.holdDelivery(ORDERS, delivered.id(), HOLD),
+            Leased delivered = manager.take(ORDERS, Selector.ALL).orElseThrow().leased();
+            assertTrue(manager.holdDelivery(delivered, HOLD),
                     "the core keeps the delivery for a consumer that asked to be waited for");
             held.add(new AmqpLinkRegistry.HeldDelivery(
-                    new Binary(("tag-" + i).getBytes(StandardCharsets.UTF_8)), ORDERS,
-                    delivered.id()));
+                    new Binary(("tag-" + i).getBytes(StandardCharsets.UTF_8)), delivered));
         }
         server.suspendedLinks().suspend(new AmqpLinkRegistry.LinkId("app", "fulfilment", "consumer", ORDERS),
                 held, HOLD, clock.millis());

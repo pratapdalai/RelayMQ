@@ -5,10 +5,12 @@ import com.relaymq.api.selector.SelectorException;
 import com.relaymq.api.topic.TopicException;
 import com.relaymq.api.topic.TopicFilter;
 
+import com.relaymq.core.LeaseLostException;
 import com.relaymq.core.MessageTooLargeException;
 import com.relaymq.core.NotLeaderException;
 import com.relaymq.core.Membership;
 import com.relaymq.core.QueueManager;
+import com.relaymq.core.QueueManager.Leased;
 import com.relaymq.core.ResourceLimitException;
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
@@ -658,12 +660,12 @@ public final class CommandHandler {
             // turns into InvalidSelectorException.
             return new Response.Error(ErrorCode.INVALID_SELECTOR, e.getMessage());
         }
-        Optional<Message> message = manager.get(c.queue(), selector);
-        if (message.isEmpty()) {
+        Optional<QueueManager.Delivery> taken = manager.take(c.queue(), selector);
+        if (taken.isEmpty()) {
             return new Response.NoMessage();
         }
-        Message delivered = message.get();
-        session.addLease(c.queue(), delivered.id());
+        Message delivered = taken.get().message();
+        session.addLease(new Leased(c.queue(), delivered.id(), taken.get().lease()));
         return new Response.Delivered(
                 delivered.id(),
                 delivered.queue(),
@@ -691,12 +693,30 @@ public final class CommandHandler {
     }
 
     private Response acknowledge(Session session, Command.Ack c) throws IOException {
-        Response refusal = refuseAck(session, c);
+        // Read once, here and everywhere a delivery is settled, and used for the check, the write and
+        // the record of it. A get that waited can add a later one from another thread meanwhile.
+        Optional<Leased> held = session.leaseOn(c.queue(), c.messageId());
+        Response refusal = refuseAck(session, c, held);
         if (refusal != null) {
             return refusal;
         }
-        boolean applied = manager.acknowledge(c.queue(), c.messageId(), c.txnId());
-        return recordAck(session, c, applied);
+        boolean applied = manager.acknowledge(held.orElseThrow(), c.txnId());
+        return recordAck(session, c, held.orElseThrow(), applied);
+    }
+
+    /**
+     * Returns a message that was taken for a get which had just stopped waiting.
+     *
+     * <p>Released, not refused or abandoned: it was never sent, so nobody has failed at it. On behalf
+     * of the session it was taken for, which is who holds it, and without asking what that session may
+     * do. The broker is finishing work it started.
+     */
+    void takeBackUnsent(Session session, String queue, long messageId) throws IOException {
+        Optional<Leased> held = session.leaseOn(queue, messageId);
+        if (held.isPresent()) {
+            session.removeLease(held.get());
+            manager.release(held.get());
+        }
     }
 
     /**
@@ -726,15 +746,16 @@ public final class CommandHandler {
                     "send Connect before any other command"));
         }
         try {
-            Response refusal = refuseAck(session, c);
+            Optional<Leased> held = session.leaseOn(c.queue(), c.messageId());
+            Response refusal = refuseAck(session, c, held);
             if (refusal != null) {
                 return CompletableFuture.completedFuture(refusal);
             }
             QueueManager.Acknowledgement ack =
-                    manager.acknowledgeAsync(c.queue(), c.messageId(), c.txnId(), applyOn);
+                    manager.acknowledgeAsync(held.orElseThrow(), c.txnId(), applyOn);
             // A refused acknowledgement wrote nothing, so its wait is already over and this returns
             // the refusal immediately; there is no second case to write here.
-            Response recorded = recordAck(session, c, ack.accepted());
+            Response recorded = recordAck(session, c, held.orElseThrow(), ack.accepted());
             return ack.durable().handle((ignored, failure) -> failure == null
                     ? recorded
                     : refusalFor(c, unwrap(failure)));
@@ -747,12 +768,12 @@ public final class CommandHandler {
      * Checks everything an acknowledgement must satisfy before anything is written, or returns null
      * if it may go ahead. Shared by the blocking and the continuation path so the two cannot drift.
      */
-    private Response refuseAck(Session session, Command.Ack c) {
+    private Response refuseAck(Session session, Command.Ack c, Optional<Leased> held) {
         requirePermission(session, Permission.CONSUME, c.queue());
         if (c.txnId() != Command.NO_TRANSACTION && !session.ownsTransaction(c.txnId())) {
             return notYourTransaction(c.txnId());
         }
-        if (!session.holdsLease(c.queue(), c.messageId())) {
+        if (held.isEmpty()) {
             return notYourLease(c.queue(), c.messageId());
         }
         return null;
@@ -762,29 +783,28 @@ public final class CommandHandler {
      * Moves the session's lease records to match what the acknowledgement decided, and gives the
      * answer that goes with it. Shared by both paths for the same reason {@link #refuseAck} is.
      */
-    private Response recordAck(Session session, Command.Ack c, boolean applied) {
+    private Response recordAck(Session session, Command.Ack c, Leased held, boolean applied) {
         if (!applied) {
-            session.removeLease(c.queue(), c.messageId());
-            return new Response.Error(ErrorCode.LEASE_LAPSED,
-                    "message " + c.messageId() + " on " + c.queue()
-                            + " is no longer leased to this session; it has gone for redelivery");
+            session.removeLease(held);
+            return notYourLease(c.queue(), c.messageId());
         }
         if (c.txnId() == Command.NO_TRANSACTION) {
-            session.removeLease(c.queue(), c.messageId());
+            session.removeLease(held);
         } else {
             // Still held until the transaction resolves, so the lease is remembered against it.
-            session.addTransactionalAck(c.txnId(), c.queue(), c.messageId());
+            session.addTransactionalAck(c.txnId(), held);
         }
         return new Response.Ok();
     }
 
     private Response negativeAcknowledge(Session session, Command.Nack c) throws IOException {
-        Response refusal = refuseNack(session, c);
+        Optional<Leased> held = session.leaseOn(c.queue(), c.messageId());
+        Response refusal = refuseNack(session, c, held);
         if (refusal != null) {
             return refusal;
         }
-        boolean applied = manager.negativeAcknowledge(c.queue(), c.messageId());
-        return recordNack(session, c, applied);
+        boolean applied = manager.negativeAcknowledge(held.orElseThrow());
+        return recordNack(session, c, held.orElseThrow(), applied);
     }
 
     /**
@@ -810,13 +830,14 @@ public final class CommandHandler {
                     "send Connect before any other command"));
         }
         try {
-            Response refusal = refuseNack(session, c);
+            Optional<Leased> held = session.leaseOn(c.queue(), c.messageId());
+            Response refusal = refuseNack(session, c, held);
             if (refusal != null) {
                 return CompletableFuture.completedFuture(refusal);
             }
             QueueManager.Returned returned =
-                    manager.negativeAcknowledgeAsync(c.queue(), c.messageId(), applyOn);
-            Response recorded = recordNack(session, c, returned.returned());
+                    manager.negativeAcknowledgeAsync(held.orElseThrow(), applyOn);
+            Response recorded = recordNack(session, c, held.orElseThrow(), returned.returned());
             return returned.durable().handle((ignored, failure) -> failure == null
                     ? recorded
                     : refusalFor(c, unwrap(failure)));
@@ -826,38 +847,26 @@ public final class CommandHandler {
     }
 
     /** What a nack must satisfy before anything is written, or null if it may go ahead. */
-    private Response refuseNack(Session session, Command.Nack c) {
+    private Response refuseNack(Session session, Command.Nack c, Optional<Leased> held) {
         requirePermission(session, Permission.CONSUME, c.queue());
-        if (!session.holdsLease(c.queue(), c.messageId())) {
-            return notYourLease(c.queue(), c.messageId());
-        }
-        return null;
+        return held.isEmpty() ? notYourLease(c.queue(), c.messageId()) : null;
     }
 
     /** Gives up the session's lease and says what the return decided. Shared by both paths. */
-    private Response recordNack(Session session, Command.Nack c, boolean applied) {
-        session.removeLease(c.queue(), c.messageId());
-        if (!applied) {
-            return new Response.Error(ErrorCode.LEASE_LAPSED,
-                    "message " + c.messageId() + " on " + c.queue()
-                            + " was no longer leased to this session");
-        }
-        return new Response.Ok();
+    private Response recordNack(Session session, Command.Nack c, Leased held, boolean applied) {
+        session.removeLease(held);
+        return applied ? new Response.Ok() : notYourLease(c.queue(), c.messageId());
     }
 
     private Response release(Session session, Command.Release c) throws IOException {
         requirePermission(session, Permission.CONSUME, c.queue());
-        if (!session.holdsLease(c.queue(), c.messageId())) {
+        Optional<Leased> held = session.leaseOn(c.queue(), c.messageId());
+        if (held.isEmpty()) {
             return notYourLease(c.queue(), c.messageId());
         }
-        boolean applied = manager.release(c.queue(), c.messageId());
-        session.removeLease(c.queue(), c.messageId());
-        if (!applied) {
-            return new Response.Error(ErrorCode.LEASE_LAPSED,
-                    "message " + c.messageId() + " on " + c.queue()
-                            + " was no longer leased to this session");
-        }
-        return new Response.Ok();
+        boolean applied = manager.release(held.get());
+        session.removeLease(held.get());
+        return applied ? new Response.Ok() : notYourLease(c.queue(), c.messageId());
     }
 
     private Response beginTransaction(Session session) {
@@ -946,6 +955,10 @@ public final class CommandHandler {
      * its client going away -- that is the whole promise. Its acknowledged messages leave the
      * session's lease set with it: the broker is holding them now, reserved, and the session has no
      * further claim on them.
+     *
+     * <p>If one of them has gone to another consumer the broker cannot promise anything, and rolls the
+     * transaction back as it says so. A client that asked to prepare has given the transaction up, and
+     * one left open here would last as long as its connection.
      */
     private Response prepare(Session session, Command.PrepareTransaction c) throws IOException {
         if (!session.ownsTransaction(c.txnId())) {
@@ -957,7 +970,14 @@ public final class CommandHandler {
         if (unreplicated != null) {
             return unreplicated;
         }
-        manager.prepare(c.txnId(), c.xid());
+        try {
+            manager.prepare(c.txnId(), c.xid());
+        } catch (LeaseLostException e) {
+            manager.rollback(c.txnId());
+            session.removeTransaction(c.txnId());
+            return new Response.Error(ErrorCode.LEASE_LAPSED,
+                    e.getMessage() + "; it has been rolled back");
+        }
         session.removeTransaction(c.txnId());
         session.addPreparedBranch(c.xid());
         Audit.administered(session.sessionId(), session.principal(), "prepare",
@@ -1536,9 +1556,7 @@ public final class CommandHandler {
         // went -- and the broker does not know whether it had even looked at them. All of them in
         // one call, because a session's prefetch decides how many there are: a consumer holding a
         // thousand used to make its own disconnect into a thousand serial forces.
-        List<QueueManager.Abandonment> held = session.leases().stream()
-                .map(lease -> new QueueManager.Abandonment(lease.queue(), lease.messageId()))
-                .toList();
+        List<Leased> held = session.leases();
         try {
             manager.abandonAll(held);
         } catch (IOException | RuntimeException e) {

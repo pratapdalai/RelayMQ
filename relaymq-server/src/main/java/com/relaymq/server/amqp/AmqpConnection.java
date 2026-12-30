@@ -27,9 +27,10 @@ import com.relaymq.amqp.transport.Terminus;
 import com.relaymq.core.MessageTooLargeException;
 import com.relaymq.core.NotLeaderException;
 import com.relaymq.core.QueueManager;
+import com.relaymq.core.QueueManager.Delivery;
+import com.relaymq.core.QueueManager.Leased;
 import com.relaymq.core.ResourceLimitException;
 import com.relaymq.core.wal.DeliveryKey;
-import com.relaymq.core.queue.Message;
 import com.relaymq.core.topic.Subscription;
 import com.relaymq.core.wal.LogRecord;
 import com.relaymq.protocol.Credentials;
@@ -52,10 +53,12 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.Optional;
 import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
@@ -1002,7 +1005,7 @@ public final class AmqpConnection {
         private long remoteIncomingWindow;
 
         /** Deliveries this broker has sent and the peer has not yet settled. */
-        private final Map<Long, Outgoing> unsettled = new LinkedHashMap<>();
+        private final NavigableMap<Long, Outgoing> unsettled = new TreeMap<>();
 
         /**
          * Transactions open on this session: the client's id against the queue manager's own.
@@ -1013,7 +1016,7 @@ public final class AmqpConnection {
          * declared here cannot be used from another session. Keyed by {@link Binary}, which has
          * value equality — an array would make every lookup miss.
          */
-        private final Map<Binary, Long> transactions = new LinkedHashMap<>();
+        private final Map<Binary, Declared> transactions = new LinkedHashMap<>();
 
         SessionState(int channel, Performative.Begin begin) {
             this.channel = channel;
@@ -1517,13 +1520,13 @@ public final class AmqpConnection {
             }
             Map<Object, Object> report = new LinkedHashMap<>();
             for (AmqpLinkRegistry.HeldDelivery held : kept) {
-                Optional<Message> message = manager.resumeDelivery(held.queue(), held.messageId());
-                if (message.isEmpty()) {
+                Optional<Delivery> delivery = manager.resumeDelivery(held.lease());
+                if (delivery.isEmpty()) {
                     LOG.fine(() -> "link '" + link.name + "' asked for delivery " + held.tag()
                             + " but its hold had run out; the message has gone back on the queue");
                     continue;
                 }
-                link.toResume.add(new Resumed(held.tag(), message.get()));
+                link.toResume.add(new Resumed(held.tag(), delivery.get()));
                 // Make room above it, so no delivery invented on this link from here on can be
                 // given the tag of one the client is already holding.
                 link.nextTag = Math.max(link.nextTag, tagNumber(held.tag()) + 1);
@@ -1795,12 +1798,12 @@ public final class AmqpConnection {
                     // handing it fresh work while its own unfinished deliveries wait would be a poor
                     // reading of what it asked for when it said the link could be resumed.
                     Resumed resumed = link.toResume.remove(0);
-                    deliver(link, resumed.message(), resumed.tag());
+                    deliver(link, resumed.delivery(), resumed.tag());
                     continue;
                 }
-                Optional<Message> next;
+                Optional<Delivery> next;
                 try {
-                    next = manager.get(link.queue, link.selector);
+                    next = manager.take(link.queue, link.selector);
                 } catch (IOException e) {
                     LOG.log(Level.WARNING, "could not read " + link.queue + " for AMQP delivery", e);
                     return;
@@ -1827,8 +1830,8 @@ public final class AmqpConnection {
             }
         }
 
-        private void deliver(LinkState link, Message message) {
-            deliver(link, message, null);
+        private void deliver(LinkState link, Delivery delivery) {
+            deliver(link, delivery, null);
         }
 
         /**
@@ -1840,18 +1843,18 @@ public final class AmqpConnection {
          *                    not a second copy of the message. The delivery <em>id</em> is new,
          *                    because ids are numbered within a session and the old session is gone.
          */
-        private void deliver(LinkState link, Message message, Binary existingTag) {
+        private void deliver(LinkState link, Delivery delivery, Binary existingTag) {
             long deliveryId = nextOutgoingId;
-            byte[] encoded = AmqpMessageMapping.toWire(message);
+            byte[] encoded = AmqpMessageMapping.toWire(delivery.message());
             boolean resume = existingTag != null;
             byte[] tag = resume ? existingTag.bytes() : deliveryTag(link.nextTag++);
 
             if (!link.senderSettled) {
                 // The message's queue and not the link's, which differ for a resumed delivery of a
                 // subscription that is not durable: that is still on the queue of the old connection.
-                unsettled.put(deliveryId,
-                        new Outgoing(link.handle, message.queue(), message.id(), new Binary(tag)));
-                link.inFlight.put(Long.valueOf(message.id()), new Binary(tag));
+                Outgoing sent = new Outgoing(link, deliveryId, delivery.leased(), new Binary(tag));
+                unsettled.put(deliveryId, sent);
+                link.inFlight.put(sent.lease().messageId(), sent);
             }
             sendTransfer(link, deliveryId, tag, encoded, link.senderSettled, resume);
             link.deliveryCount++;
@@ -1870,7 +1873,7 @@ public final class AmqpConnection {
                 // draining a queue this way would otherwise pay a force per message on it.
                 try {
                     CompletableFuture<Void> settled = manager.acknowledgeAsync(
-                            link.queue, message.id(), LogRecord.AUTOCOMMIT, self).durable();
+                            delivery.leased(), LogRecord.AUTOCOMMIT, self).durable();
                     noteWriteInFlight();
                     settled.whenComplete((ignored, failure) -> continueOnOwnThread(() -> {
                         if (failure != null) {
@@ -2103,14 +2106,14 @@ public final class AmqpConnection {
             Binary txnId = Transactions.txnIdOf(state);
             long txn = LogRecord.AUTOCOMMIT;
             if (txnId != null) {
-                Long open = transactions.get(txnId);
-                if (open == null) {
+                Declared declared = transactions.get(txnId);
+                if (declared == null) {
                     reject(deliveryId, presettled, AmqpError.of(Transactions.UNKNOWN_ID,
                             "this transfer names transaction " + txnId
                                     + ", which is not open on this session"));
                     return;
                 }
-                txn = open;
+                txn = declared.txnId;
             }
 
             AmqpMessageMapping.Stored stored = AmqpMessageMapping.toStored(encoded, decoded);
@@ -2331,22 +2334,31 @@ public final class AmqpConnection {
                 return;
             }
             Binary txnId = Transactions.txnId(open);
-            transactions.put(txnId, open);
+            transactions.put(txnId, new Declared(open));
             LOG.fine(() -> "AMQP container '" + containerId + "' declared transaction " + txnId);
             settle(deliveryId, false, Transactions.declared(txnId));
         }
 
         private void discharge(Transactions.Discharge discharge, long deliveryId)
                 throws IOException {
-            Long open = transactions.remove(discharge.txnId());
-            if (open == null) {
+            Declared declared = transactions.remove(discharge.txnId());
+            if (declared == null) {
                 // Removed before this, or never declared here. Named rather than ignored: a client
                 // that discharged twice has lost track of its own state and should be told.
                 reject(deliveryId, false, AmqpError.of(Transactions.UNKNOWN_ID,
                         "no transaction " + discharge.txnId() + " is open on this session"));
                 return;
             }
-            if (discharge.isFail()) {
+            long open = declared.txnId;
+            if (discharge.isFail() || declared.lostADelivery) {
+                // A client that asked for the commit is told it was rolled back. One of the messages
+                // it accepted had gone to another consumer, so committing the rest would be half of
+                // what it asked for, and the half it was not told about.
+                Runnable answer = discharge.isFail()
+                        ? () -> settle(deliveryId, false, DeliveryState.ACCEPTED)
+                        : () -> reject(deliveryId, false, AmqpError.of(Transactions.ROLLBACK,
+                                "a message accepted in this transaction was no longer this link's:"
+                                        + " it was held for too long, and has gone for redelivery"));
                 CompletableFuture<Void> rolledBack;
                 try {
                     rolledBack = manager.rollbackAsync(open, self);
@@ -2358,7 +2370,7 @@ public final class AmqpConnection {
                     // Nothing was written, so there is nothing to wait for: a transaction that only
                     // read, or only touched non-persistent queues. Answered on this thread, with the
                     // timing it always had.
-                    settle(deliveryId, false, DeliveryState.ACCEPTED);
+                    answer.run();
                     return;
                 }
                 noteWriteInFlight();
@@ -2373,7 +2385,7 @@ public final class AmqpConnection {
                                 + "transaction is still discarded, but a returned message may be "
                                 + "tried once more than its limit allows", failure);
                     }
-                    settle(deliveryId, false, DeliveryState.ACCEPTED);
+                    answer.run();
                 }));
                 return;
             }
@@ -2420,10 +2432,10 @@ public final class AmqpConnection {
             if (transactions.isEmpty()) {
                 return;
             }
-            transactions.forEach((txnId, open) -> {
+            transactions.forEach((txnId, declared) -> {
                 LOG.fine(() -> "rolling back AMQP transaction " + txnId + " because " + why);
                 try {
-                    manager.rollback(open);
+                    manager.rollback(declared.txnId);
                 } catch (IOException | RuntimeException e) {
                     LOG.log(Level.FINE, "could not roll back transaction " + txnId, e);
                 }
@@ -2505,7 +2517,7 @@ public final class AmqpConnection {
                 long last = disposition.last() == null ? first : disposition.last().longValue();
 
                 Binary txnId = Transactions.txnIdOf(disposition.state());
-                Long transaction = txnId == null ? null : transactions.get(txnId);
+                Declared transaction = txnId == null ? null : transactions.get(txnId);
                 if (txnId != null && transaction == null) {
                     // The client acknowledged into a transaction this session does not have. The
                     // session is ended rather than the disposition ignored: ignoring it would leave
@@ -2522,28 +2534,39 @@ public final class AmqpConnection {
                 // force. The deliveries leave this session's own books here, on this thread and in
                 // the order they were named; only the waiting for the disk is collected up.
                 List<CompletableFuture<Void>> waits = new ArrayList<>();
-                for (long id = first; id <= last; id++) {
+                List<Long> tooLate = new ArrayList<>();
+                // The deliveries there are, not every number in the range: that is the client's to
+                // choose, and four thousand million of them fit in one frame.
+                for (long id : idsWithin(unsettled, first, last)) {
                     Outgoing delivery = unsettled.remove(id);
                     if (delivery == null) {
-                        continue;
+                        continue; // Settled with an earlier delivery of the same message, above.
                     }
+                    Settlement settlement;
                     if (transaction != null && outcome.isAccepted()) {
-                        waits.add(acknowledgeInTransaction(delivery, transaction));
+                        settlement = acknowledgeInTransaction(delivery, transaction);
                     } else {
                         // Not accepted, so not transactional work however it was labelled. A
                         // release or a rejection says the consumer is not taking the message, and
                         // making that wait for a commit would hold a message back from every other
                         // consumer for as long as the client kept its transaction open.
-                        waits.add(apply(delivery, outcome));
+                        settlement = apply(delivery, outcome);
                     }
+                    waits.add(settlement.durable());
+                    if (!settlement.took()) {
+                        tooLate.add(id);
+                    }
+                }
+                if (!tooLate.isEmpty()) {
+                    LOG.fine(() -> "container '" + containerId + "' settled " + tooLate.size()
+                            + " delivery/deliveries whose lease had run out; the messages have gone"
+                            + " for redelivery");
                 }
 
                 Runnable answer = () -> {
                     if (!disposition.isSettled()) {
                         // The receiver wants this broker to settle; by now it has.
-                        send(channel, new Performative.Disposition(Boolean.FALSE,
-                                disposition.first(), disposition.last(), Boolean.TRUE,
-                                disposition.state(), null));
+                        answerSettled(disposition, first, last, tooLate);
                     }
                     pump(null);
                 };
@@ -2587,16 +2610,12 @@ public final class AmqpConnection {
             long first = disposition.first() == null ? 0 : disposition.first().longValue();
             long last = disposition.last() == null ? first : disposition.last().longValue();
             int released = 0;
-            for (long id = first; id <= last; id++) {
-                for (LinkState link : links.values()) {
-                    DeliveryKey claim = link.awaitingSettlement.remove(id);
-                    if (claim != null) {
-                        // The sender will not ask about this delivery again, so the broker can stop
-                        // being able to answer -- which frees the tag for reuse and unpins the log.
-                        giveUp(link, claim);
-                        released++;
-                        break;
-                    }
+            for (LinkState link : links.values()) {
+                for (long id : idsWithin(link.awaitingSettlement, first, last)) {
+                    // The sender will not ask about this delivery again, so the broker can stop
+                    // being able to answer -- which frees the tag for reuse and unpins the log.
+                    giveUp(link, link.awaitingSettlement.remove(id));
+                    released++;
                 }
             }
             if (released > 0) {
@@ -2604,6 +2623,68 @@ public final class AmqpConnection {
                 LOG.fine(() -> "container '" + containerId + "' settled " + count
                         + " claimed delivery/deliveries");
             }
+        }
+
+        /** The delivery ids a map has between two that a client named. A copy, to settle from. */
+        private List<Long> idsWithin(NavigableMap<Long, ?> deliveries, long first, long last) {
+            return last < first ? List.of()
+                    : List.copyOf(deliveries.subMap(first, true, last, true).keySet());
+        }
+
+        /**
+         * Tells a receiver that what it settled is settled, and what came of it.
+         *
+         * <p>In the client's own words, except for the deliveries that were no longer its to settle:
+         * those are answered `released`, because saying `accepted` back would confirm something that
+         * did not happen, and a client that is told can expect to see the message again. One frame for
+         * each run of the same answer, which is one frame when all went well.
+         */
+        private void answerSettled(Performative.Disposition asked, long first, long last,
+                                   List<Long> tooLate) {
+            if (tooLate.isEmpty()) {
+                send(channel, new Performative.Disposition(Boolean.FALSE, asked.first(),
+                        asked.last(), Boolean.TRUE, asked.state(), null));
+                return;
+            }
+            long next = first;
+            for (int i = 0; i < tooLate.size(); i++) {
+                long from = tooLate.get(i);
+                while (i + 1 < tooLate.size() && tooLate.get(i + 1) == tooLate.get(i) + 1) {
+                    i++;
+                }
+                sayTheyAreSettled(next, from - 1, asked.state());
+                sayTheyAreSettled(from, tooLate.get(i), DeliveryState.RELEASED);
+                next = tooLate.get(i) + 1;
+            }
+            sayTheyAreSettled(next, last, asked.state());
+        }
+
+        private void sayTheyAreSettled(long first, long last, Object state) {
+            if (first <= last) {
+                send(channel, new Performative.Disposition(Boolean.FALSE, UInt.of(first),
+                        UInt.of(last), Boolean.TRUE, state, null));
+            }
+        }
+
+        /**
+         * Takes a delivery off its link's books, and says which one the client's verdict is about.
+         *
+         * <p>Usually that delivery. But a client slower than its prefetch has leases run out on
+         * messages it has not got to, and they come back to it down the same link; what it then says
+         * about the first delivery of a message comes while the second is waiting behind it. It has
+         * dealt with that message, once, and nobody else has it, so the verdict is good for the later
+         * delivery too and both are finished with. Held to the first, it would be too late every time,
+         * and the message would go round until it was thrown out as abandoned.
+         *
+         * <p>Only on the same link. A later delivery anywhere else is another consumer's.
+         */
+        private Outgoing takeLatest(Outgoing delivery) {
+            Outgoing latest = delivery.link().inFlight.remove(delivery.lease().messageId());
+            if (latest == null) {
+                return delivery;
+            }
+            unsettled.remove(latest.deliveryId());
+            return latest;
         }
 
         /**
@@ -2615,16 +2696,13 @@ public final class AmqpConnection {
          * whole queue. {@code rejected} and a {@code modified} that says delivery failed are 'I
          * tried and could not', which is what the redelivery count is counting.
          */
-        private CompletableFuture<Void> apply(Outgoing delivery, DeliveryState.Outcome outcome)
+        private Settlement apply(Outgoing delivery, DeliveryState.Outcome outcome)
                 throws IOException {
-            LinkState link = links.get(delivery.handle());
-            if (link != null) {
-                link.inFlight.remove(Long.valueOf(delivery.messageId()));
-            }
             if (outcome.isAccepted()) {
                 // One of the two branches here that cost a force, and so one of the two that wait.
-                return manager.acknowledgeAsync(delivery.queue(), delivery.messageId(),
-                        LogRecord.AUTOCOMMIT, self).durable();
+                QueueManager.Acknowledgement ack = manager.acknowledgeAsync(
+                        takeLatest(delivery).lease(), LogRecord.AUTOCOMMIT, self);
+                return new Settlement(ack.accepted(), ack.durable());
             }
             if (outcome.deliveryFailed() || outcome.undeliverableHere()) {
                 // negativeAcknowledge advances the redelivery count and dead-letters the message
@@ -2639,8 +2717,9 @@ public final class AmqpConnection {
                 // The redelivery record is forced before the message goes back, which is the order
                 // that matters: a message redelivered with its backout count lost would be retried
                 // past its limit, and a poison message is exactly the one that must not be.
-                return manager.negativeAcknowledgeAsync(delivery.queue(), delivery.messageId(), self)
-                        .durable();
+                QueueManager.Returned returned = manager.negativeAcknowledgeAsync(
+                        takeLatest(delivery).lease(), self);
+                return new Settlement(returned.returned(), returned.durable());
             }
             // released, or a modified that does not blame the consumer. Back on the queue with the
             // redelivery count untouched: the consumer said it did not take the message, not that
@@ -2648,8 +2727,11 @@ public final class AmqpConnection {
             // its prefetch on shutdown dead-letter the queue behind it.
             // release writes nothing at all -- a lease is a memory idea, and a crash redelivers
             // the message anyway -- so there is no disk here to wait for.
-            manager.release(delivery.queue(), delivery.messageId());
-            return COMPLETED;
+            //
+            // This delivery and not a later one. It has not dealt with the message, so a second copy
+            // of it further down is still there to be worked on.
+            delivery.link().inFlight.remove(delivery.lease().messageId(), delivery);
+            return new Settlement(manager.release(delivery.lease()), COMPLETED);
         }
 
         /**
@@ -2659,17 +2741,20 @@ public final class AmqpConnection {
          * it back for redelivery. Dropped from this session's own in-flight list now, though,
          * because the queue manager owns its fate from here: a disconnect must not try to return a
          * message a transaction is already holding.
+         *
+         * <p>One that comes too late is remembered against the transaction, which can then only be
+         * rolled back. The disposition is often sent settled, so there may be no other way to say so.
          */
-        private CompletableFuture<Void> acknowledgeInTransaction(Outgoing delivery, long transaction)
+        private Settlement acknowledgeInTransaction(Outgoing delivery, Declared transaction)
                 throws IOException {
-            LinkState link = links.get(delivery.handle());
-            if (link != null) {
-                link.inFlight.remove(Long.valueOf(delivery.messageId()));
-            }
             // Returns an already-finished wait: a transactional acknowledgement is made durable by
             // its commit, so it has no force of its own to sit behind.
-            return manager.acknowledgeAsync(delivery.queue(), delivery.messageId(), transaction,
-                    self).durable();
+            QueueManager.Acknowledgement ack = manager.acknowledgeAsync(
+                    takeLatest(delivery).lease(), transaction.txnId, self);
+            if (!ack.accepted()) {
+                transaction.lostADelivery = true;
+            }
+            return new Settlement(ack.accepted(), ack.durable());
         }
 
         /** Ends this session with an error, handing back everything it held. */
@@ -2750,13 +2835,13 @@ public final class AmqpConnection {
         private boolean drain;
 
         /**
-         * Messages sent on this link and not yet settled, by the tag each went out under.
+         * Messages sent on this link and not yet settled, and the last delivery of each.
          *
-         * <p>A map rather than a set because a disconnect now has two possible answers: hand the
-         * messages back to the queue, or keep them for this link and report them by tag if it
-         * reattaches. The second needs the tags.
+         * <p>A message whose lease ran out can be sent here twice, and only the later delivery of it
+         * still stands for anything. A disconnect hands these back to the queue, or keeps them for this
+         * link and reports them by tag if it reattaches.
          */
-        private final Map<Long, Binary> inFlight = new LinkedHashMap<>();
+        private final Map<Long, Outgoing> inFlight = new LinkedHashMap<>();
 
         /**
          * Whether this link's deliveries are kept for it when its connection goes.
@@ -2822,7 +2907,7 @@ public final class AmqpConnection {
          * <p>Only the id-to-key mapping is here; the claim itself is in the log, which is why it
          * survives this object, this connection, and the broker.
          */
-        private final Map<Long, DeliveryKey> awaitingSettlement = new LinkedHashMap<>();
+        private final NavigableMap<Long, DeliveryKey> awaitingSettlement = new TreeMap<>();
 
         LinkState(long handle, String name, String queue, boolean clientIsReceiver,
                   boolean senderSettled) {
@@ -2850,11 +2935,11 @@ public final class AmqpConnection {
                 partial.release();
                 partial = null;
             }
-            List<Long> going = new ArrayList<>(toResume.size() + inFlight.size());
+            List<Leased> going = new ArrayList<>(toResume.size() + inFlight.size());
             for (Resumed pending : toResume) {
                 // Handed back at attach and never resent, because credit ran out or the connection
                 // went again. It is an ordinary in-flight message now and goes back like one.
-                going.add(pending.message().id());
+                going.add(pending.delivery().leased());
             }
             toResume.clear();
 
@@ -2866,7 +2951,7 @@ public final class AmqpConnection {
                 suspend();
                 return;
             }
-            going.addAll(inFlight.keySet());
+            inFlight.values().forEach(sent -> going.add(sent.lease()));
             inFlight.clear();
             returnToQueue(going);
         }
@@ -2880,14 +2965,13 @@ public final class AmqpConnection {
          */
         private void suspend() {
             List<AmqpLinkRegistry.HeldDelivery> held = new ArrayList<>();
-            for (Map.Entry<Long, Binary> delivery : inFlight.entrySet()) {
+            for (Outgoing sent : inFlight.values()) {
                 try {
-                    if (manager.holdDelivery(queue, delivery.getKey(), hold)) {
-                        held.add(new AmqpLinkRegistry.HeldDelivery(
-                                delivery.getValue(), queue, delivery.getKey()));
+                    if (manager.holdDelivery(sent.lease(), hold)) {
+                        held.add(new AmqpLinkRegistry.HeldDelivery(sent.tag(), sent.lease()));
                     }
                 } catch (IOException | RuntimeException e) {
-                    LOG.log(Level.FINE, "could not hold message " + delivery.getKey()
+                    LOG.log(Level.FINE, "could not hold message " + sent.lease().messageId()
                             + " on link '" + name + "'", e);
                 }
             }
@@ -2901,19 +2985,17 @@ public final class AmqpConnection {
         }
 
         /** Hands this link's deliveries back in one batch, which is one force for all of them. */
-        private void returnToQueue(List<Long> messageIds) {
-            if (messageIds.isEmpty()) {
+        private void returnToQueue(List<Leased> deliveries) {
+            if (deliveries.isEmpty()) {
                 return;
             }
             try {
                 // Abandoned rather than rejected: this consumer never said anything about these
                 // messages. Its connection went, or its link did, and a client with a large prefetch
                 // loses messages it had not looked at along with the one it was working on.
-                manager.abandonAll(messageIds.stream()
-                        .map(id -> new QueueManager.Abandonment(queue, id))
-                        .toList());
+                manager.abandonAll(deliveries);
             } catch (IOException | RuntimeException e) {
-                LOG.log(Level.FINE, "could not return " + messageIds.size()
+                LOG.log(Level.FINE, "could not return " + deliveries.size()
                         + " message(s) on link '" + name + "'", e);
             }
         }
@@ -2926,12 +3008,32 @@ public final class AmqpConnection {
      * had the first time -- that is how the consumer recognises it as the delivery it already
      * holds. The delivery id, by contrast, is new: ids are numbered within a session, and the
      * session is gone.
+     *
+     * @param link the link itself and not its handle, which the client can give to another link while
+     *             this is still outstanding
      */
-    private record Outgoing(long handle, String queue, long messageId, Binary tag) {
+    private record Outgoing(LinkState link, long deliveryId, Leased lease, Binary tag) {
     }
 
     /** A delivery handed back to the link that had it, waiting on credit to go out again. */
-    private record Resumed(Binary tag, Message message) {
+    private record Resumed(Binary tag, Delivery delivery) {
+    }
+
+    /** Whether a settlement took effect, and the wait for the disk that goes with it. */
+    private record Settlement(boolean took, CompletableFuture<Void> durable) {
+    }
+
+    /** A transaction a client declared, and whether it can still be committed. */
+    private static final class Declared {
+
+        private final long txnId;
+
+        /** Set when a message accepted in it had already gone to somebody else. */
+        private boolean lostADelivery;
+
+        Declared(long txnId) {
+            this.txnId = txnId;
+        }
     }
 
     /**
@@ -2973,9 +3075,7 @@ public final class AmqpConnection {
             return;
         }
         try {
-            manager.abandonAll(held.stream()
-                    .map(d -> new QueueManager.Abandonment(d.queue(), d.messageId()))
-                    .toList());
+            manager.abandonAll(held.stream().map(AmqpLinkRegistry.HeldDelivery::lease).toList());
         } catch (IOException | RuntimeException e) {
             LOG.log(Level.FINE, "could not return " + held.size() + " held message(s)", e);
         }

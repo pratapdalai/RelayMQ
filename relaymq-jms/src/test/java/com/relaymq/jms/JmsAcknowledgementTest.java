@@ -4,6 +4,7 @@ import com.relaymq.client.RelayMqMessage;
 import com.relaymq.client.QueueDefinition;
 import jakarta.jms.Connection;
 import jakarta.jms.IllegalStateException;
+import jakarta.jms.JMSException;
 import jakarta.jms.Message;
 import jakarta.jms.MessageConsumer;
 import jakarta.jms.MessageProducer;
@@ -13,6 +14,7 @@ import jakarta.jms.TextMessage;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -92,6 +94,28 @@ class JmsAcknowledgementTest extends JmsTestBase {
             first.acknowledge();
             awaitTrue("all three to be acknowledged",
                     () -> stats("client-ack-all").outstanding() == 0);
+        }
+    }
+
+    @Test
+    @DisplayName("one message that came too late does not keep the others from being acknowledged")
+    void oneTooLateDoesNotSpoilTheRest() throws Exception {
+        defineWithShortLease("short", Duration.ofSeconds(1));
+        definePersistent("long");
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.CLIENT_ACKNOWLEDGE)) {
+            Queue late = session.createQueue("short");
+            Queue inTime = session.createQueue("long");
+            session.createProducer(late).send(session.createTextMessage("late"));
+            session.createProducer(inTime).send(session.createTextMessage("in time"));
+            assertNotNull(session.createConsumer(late).receive(5_000));
+            Message last = session.createConsumer(inTime).receive(5_000);
+            awaitTrue("the first lease to run out", () -> stats("short").depth() == 1);
+
+            // Refused, because work that is about to be done again should not look finished.
+            assertThrows(JMSException.class, last::acknowledge);
+            assertEquals(0, stats("long").outstanding(), "but not for the one that was in time");
+            assertEquals(1, stats("short").outstanding());
         }
     }
 

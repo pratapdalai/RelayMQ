@@ -1,5 +1,6 @@
 package com.relaymq.core;
 
+import com.relaymq.api.selector.Selector;
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.core.wal.WriteAheadLog;
@@ -64,14 +65,14 @@ class AbandonBatchingTest {
     }
 
     /** Puts {@code count} messages on {@code queue}, leases every one, and names the deliveries. */
-    private static List<QueueManager.Abandonment> leaseAll(QueueManager manager, String queue,
+    private static List<QueueManager.Leased> leaseAll(QueueManager manager, String queue,
             int count) throws IOException {
         for (int i = 0; i < count; i++) {
             manager.put(queue, bytes("work-" + i));
         }
-        List<QueueManager.Abandonment> held = new ArrayList<>(count);
+        List<QueueManager.Leased> held = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
-            held.add(new QueueManager.Abandonment(queue, manager.get(queue).orElseThrow().id()));
+            held.add(manager.take(queue, Selector.ALL).orElseThrow().leased());
         }
         return held;
     }
@@ -81,7 +82,7 @@ class AbandonBatchingTest {
     void aDepartingConsumerForcesOnce() throws Exception {
         try (QueueManager manager = open()) {
             manager.defineQueue(leasedFor30s(ORDERS));
-            List<QueueManager.Abandonment> held = leaseAll(manager, ORDERS, 50);
+            List<QueueManager.Leased> held = leaseAll(manager, ORDERS, 50);
             long forcesBefore = manager.forceCount();
 
             assertEquals(50, manager.abandonAll(held), "all fifty were in flight");
@@ -100,7 +101,7 @@ class AbandonBatchingTest {
         // Why the queue is named per delivery rather than per batch: one client consumes from
         // whatever queues it likes, and when its socket goes they all come back together.
         try (QueueManager manager = open()) {
-            List<QueueManager.Abandonment> held = new ArrayList<>();
+            List<QueueManager.Leased> held = new ArrayList<>();
             for (int q = 0; q < 10; q++) {
                 manager.defineQueue(leasedFor30s("Q" + q));
                 held.addAll(leaseAll(manager, "Q" + q, 5));
@@ -144,7 +145,7 @@ class AbandonBatchingTest {
         try (QueueManager manager = open()) {
             manager.defineQueue(leasedFor30s(ORDERS));
             manager.defineQueue(leasedFor30s("REPORTS"));
-            List<QueueManager.Abandonment> held = new ArrayList<>(leaseAll(manager, "REPORTS", 3));
+            List<QueueManager.Leased> held = new ArrayList<>(leaseAll(manager, "REPORTS", 3));
             held.addAll(leaseAll(manager, ORDERS, 20));
             manager.deleteQueue("REPORTS");
 
@@ -165,7 +166,7 @@ class AbandonBatchingTest {
         // delivery. Returning it again would put one message on a queue twice.
         try (QueueManager manager = open()) {
             manager.defineQueue(leasedFor30s(ORDERS));
-            List<QueueManager.Abandonment> held = leaseAll(manager, ORDERS, 5);
+            List<QueueManager.Leased> held = leaseAll(manager, ORDERS, 5);
             clock.advance(Duration.ofSeconds(31));
             assertEquals(5, manager.runHousekeeping(), "the sweep got there first");
 
@@ -182,7 +183,7 @@ class AbandonBatchingTest {
         try (QueueManager manager = open()) {
             manager.defineQueue(new QueueConfig("FAST", false,
                     QueueConfig.DEFAULT_MAX_REDELIVERY, null, Duration.ofSeconds(30)));
-            List<QueueManager.Abandonment> held = leaseAll(manager, "FAST", 20);
+            List<QueueManager.Leased> held = leaseAll(manager, "FAST", 20);
             long forcesBefore = manager.forceCount();
 
             assertEquals(20, manager.abandonAll(held));
@@ -245,7 +246,7 @@ class AbandonBatchingTest {
             // a move is three records under an internal transaction rather than one.
             manager.defineQueue(new QueueConfig(ORDERS, true, QueueConfig.DEFAULT_MAX_REDELIVERY, 0,
                     DLQ, Duration.ofSeconds(30)));
-            List<QueueManager.Abandonment> held = leaseAll(manager, ORDERS, 10);
+            List<QueueManager.Leased> held = leaseAll(manager, ORDERS, 10);
             long forcesBefore = manager.forceCount();
 
             assertEquals(10, manager.abandonAll(held));
@@ -271,7 +272,7 @@ class AbandonBatchingTest {
                     QueueConfig.DEFAULT_MAX_REDELIVERY, 0, DLQ, Duration.ofSeconds(30)));
             manager.defineQueue(leasedFor30s("GONE"));
 
-            List<QueueManager.Abandonment> held = new ArrayList<>(leaseAll(manager, ORDERS, 8));
+            List<QueueManager.Leased> held = new ArrayList<>(leaseAll(manager, ORDERS, 8));
             held.addAll(leaseAll(manager, "POISON", 4));
             held.addAll(leaseAll(manager, "GONE", 2));
             manager.deleteQueue("GONE");

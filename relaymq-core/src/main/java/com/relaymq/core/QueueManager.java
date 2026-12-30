@@ -410,6 +410,19 @@ public final class QueueManager implements AutoCloseable {
     private final Map<Long, Long> transactionFirstSequence = new HashMap<>();
 
     private long nextMessageId = 1;
+
+    /**
+     * What the next delivery is known by.
+     *
+     * <p>In memory only, like the leases it numbers, and never started again while this broker runs.
+     * Message ids are, when a follower's log is cut back and rebuilt, so a number that was given out
+     * before that must not come to mean a delivery made after it.
+     */
+    private long nextLease = MessageQueue.NOT_LEASED + 1;
+
+    /** Leases below this were on queues that have since been rebuilt, and are nobody's. */
+    private long leaseFloor = nextLease;
+
     private RecoveryReport recoveryReport;
     private boolean closed;
 
@@ -893,7 +906,7 @@ public final class QueueManager implements AutoCloseable {
             case LogRecord.Ack ack -> {
                 // Recorded whatever became of the queue, so the resolution looks the same as any
                 // other; both resolution paths already tolerate a queue that is no longer there.
-                transaction.addAck(ack.queue(), ack.messageId());
+                transaction.addAck(ack.queue(), ack.messageId(), MessageQueue.NOT_LEASED);
                 MessageQueue queue = queues.get(ack.queue());
                 if (queue == null) {
                     // The queue went while the transaction was in doubt: nothing to reserve, and
@@ -901,7 +914,7 @@ public final class QueueManager implements AutoCloseable {
                     // the broker's totals.
                     return;
                 }
-                if (!queue.reserve(ack.messageId())) {
+                if (!queue.reserve(ack.messageId(), transaction.id())) {
                     // Nothing to hold: the message is not in this queue any more, which a purge or
                     // a queue delete can do to a prepared transaction. The commit will find nothing
                     // to discard, which is the same answer it gets when a purge races it live.
@@ -1522,7 +1535,7 @@ public final class QueueManager implements AutoCloseable {
                     queue.config().persistent(), now, expiry, 0, 0, options.properties(), body);
 
             if (options.txnId() != LogRecord.AUTOCOMMIT) {
-                Transaction transaction = transactions.require(options.txnId());
+                Transaction transaction = requireOpenTransaction(options.txnId());
                 if (queue.config().persistent()) {
                     WriteAheadLog.Location written = log.appendLocating(
                             toPutRecord(transaction.id(), message, options.deliveryKey()));
@@ -1870,6 +1883,59 @@ public final class QueueManager implements AutoCloseable {
     // ----------------------------------------------------------------------------------------
 
     /**
+     * A message as one delivery of it, named so that whoever was given it can settle that delivery and
+     * no other.
+     *
+     * <p>The queue and the id say which message. The lease says which time it was handed out. A
+     * consumer that is too slow has its lease run out, and the message goes to another; what the first
+     * then says about it is about a delivery that is over, and used to be taken for the second's.
+     *
+     * @param lease the number of the lease, from {@link Delivery#lease()}. Zero is no lease at all, and
+     *              settles nothing.
+     */
+    public record Leased(String queue, long messageId, long lease) {
+
+        public Leased {
+            Objects.requireNonNull(queue, "queue");
+            if (lease < MessageQueue.NOT_LEASED) {
+                throw new IllegalArgumentException("no lease has the number " + lease);
+            }
+        }
+    }
+
+    /** A message, and the number of the lease it was handed out under. */
+    public record Delivery(Message message, long lease) {
+
+        /** What to settle this delivery by. */
+        public Leased leased() {
+            return new Leased(message.queue(), message.id(), lease);
+        }
+
+        private Delivery with(Message whole) {
+            return new Delivery(whole, lease);
+        }
+    }
+
+    /**
+     * Whoever holds the message, for callers that settle by its id alone.
+     *
+     * <p>Not a number anybody can be given or can pass in, so a lease that was lost on the way can
+     * never come to mean this.
+     */
+    private static final long WHOEVER = -1;
+
+    /**
+     * Whether a settlement naming this lease is about the delivery that is out now.
+     *
+     * <p>Decided before anything is logged and never as it is applied. The log says that a message
+     * was acknowledged and not by whom, so replay removes it whoever had it, and so must an apply.
+     */
+    private static boolean isHeldUnder(MessageQueue queue, long messageId, long lease) {
+        return lease == WHOEVER ? queue.leaseNumber(messageId) != MessageQueue.NOT_LEASED
+                : queue.isLeasedUnder(messageId, lease);
+    }
+
+    /**
      * Takes the next message from a queue and leases it to the caller.
      *
      * <p>The message stays on the queue, invisible to other consumers, until it is acknowledged or
@@ -1896,29 +1962,46 @@ public final class QueueManager implements AutoCloseable {
      * @return the message, or empty if the queue has nothing ready that matches
      */
     public Optional<Message> get(String queueName, Selector selector) throws IOException {
+        return take(queueName, selector).map(Delivery::message);
+    }
+
+    /**
+     * As {@link #get(String, Selector)}, saying which delivery it is.
+     *
+     * <p>For anything that hands messages to more than one consumer. A caller that keeps only the id
+     * can settle what somebody else has been given since.
+     */
+    public Optional<Delivery> take(String queueName, Selector selector) throws IOException {
         Objects.requireNonNull(selector, "selector");
-        Optional<Message> taken;
+        Delivery taken;
         synchronized (lock) {
             requireOpen();
             requireLeader("deliver a message");
             MessageQueue queue = requireQueue(queueName);
             long now = clock.millis();
             sweep(queue, now);
-            taken = queue.poll(now, queue.config().visibilityTimeoutMillis(), selector);
+            long number = nextLease;
+            Optional<Message> polled = queue.poll(now, queue.config().visibilityTimeoutMillis(),
+                    selector, number);
             selectorScans += queue.lastScanLength();
-            if (taken.isEmpty() || taken.get().hasResidentBody()) {
-                return taken;
+            if (polled.isEmpty()) {
+                return Optional.empty();
             }
-            byte[] cached = bodies.get(taken.get().id());
+            nextLease++;
+            taken = new Delivery(polled.get(), number);
+            if (taken.message().hasResidentBody()) {
+                return Optional.of(taken);
+            }
+            byte[] cached = bodies.get(taken.message().id());
             if (cached != null) {
-                return Optional.of(taken.get().withBody(cached));
+                return Optional.of(taken.with(taken.message().withBody(cached)));
             }
         }
         // The read happens with the lock released. It is the one place a delivery touches the disk,
         // and holding the broker's single lock across it would put every put and every other get
         // behind it. Safe to do outside: the message is in flight, so nothing else can take it, and
         // the segment its body sits in is pinned for as long as the message is unacknowledged.
-        return Optional.of(materialise(taken.get()));
+        return Optional.of(taken.with(materialise(taken.message())));
     }
 
     /**
@@ -2301,7 +2384,7 @@ public final class QueueManager implements AutoCloseable {
             // there after a rollback. A transactional write is held by the transaction whether or
             // not it touches the disk, exactly as a put to a non-persistent queue is.
             if (options.txnId() != LogRecord.AUTOCOMMIT) {
-                Transaction transaction = transactions.require(options.txnId());
+                Transaction transaction = requireOpenTransaction(options.txnId());
                 WriteAheadLog.Location written = null;
                 if (!fanout.isEmpty()) {
                     written = log.appendLocating(new LogRecord.Publish(options.txnId(), topic,
@@ -2428,8 +2511,10 @@ public final class QueueManager implements AutoCloseable {
      * message stays in flight until {@link #commit}, and a {@link #rollback} returns it for
      * redelivery.
      *
-     * @return false if the lease had already lapsed and the message was given to another consumer,
-     *         in which case this acknowledgement had no effect
+     * <p>By the id alone, which is to say on behalf of whoever holds the message. A caller with more
+     * than one consumer has to say whose delivery it means; see {@link #acknowledge(Leased, long)}.
+     *
+     * @return false if the lease had already lapsed, in which case this acknowledgement had no effect
      */
     public boolean acknowledge(String queueName, long messageId) throws IOException {
         return acknowledge(queueName, messageId, LogRecord.AUTOCOMMIT);
@@ -2437,7 +2522,23 @@ public final class QueueManager implements AutoCloseable {
 
     /** Acknowledges within a transaction; see {@link #acknowledge(String, long)}. */
     public boolean acknowledge(String queueName, long messageId, long txnId) throws IOException {
-        PendingAck pending = beginAcknowledge(queueName, messageId, txnId);
+        return acknowledge(queueName, messageId, WHOEVER, txnId);
+    }
+
+    /**
+     * Acknowledges one delivery.
+     *
+     * @return false if that lease has lapsed, whether or not the message has been given to another
+     *         consumer since; this acknowledgement then had no effect. Inside a transaction one that
+     *         has lapsed is still good if nobody else has been given the message.
+     */
+    public boolean acknowledge(Leased delivery, long txnId) throws IOException {
+        return acknowledge(delivery.queue(), delivery.messageId(), delivery.lease(), txnId);
+    }
+
+    private boolean acknowledge(String queueName, long messageId, long lease, long txnId)
+            throws IOException {
+        PendingAck pending = beginAcknowledge(queueName, messageId, lease, txnId);
         if (pending.settled()) {
             return pending.accepted();
         }
@@ -2474,10 +2575,22 @@ public final class QueueManager implements AutoCloseable {
      */
     public Acknowledgement acknowledgeAsync(String queueName, long messageId, long txnId,
                                             Executor applyOn) throws IOException {
+        return acknowledgeAsync(queueName, messageId, WHOEVER, txnId, applyOn);
+    }
+
+    /** As {@link #acknowledge(Leased, long)}, without holding this thread for the disk. */
+    public Acknowledgement acknowledgeAsync(Leased delivery, long txnId, Executor applyOn)
+            throws IOException {
+        return acknowledgeAsync(delivery.queue(), delivery.messageId(), delivery.lease(), txnId,
+                applyOn);
+    }
+
+    private Acknowledgement acknowledgeAsync(String queueName, long messageId, long lease,
+                                             long txnId, Executor applyOn) throws IOException {
         Objects.requireNonNull(applyOn, "applyOn");
         // Thrown rather than returned as a failed future, so that a caller which acts on the answer
         // before waiting never gets as far as acting on a write that was refused outright.
-        PendingAck pending = beginAcknowledge(queueName, messageId, txnId);
+        PendingAck pending = beginAcknowledge(queueName, messageId, lease, txnId);
         if (pending.settled()) {
             return new Acknowledgement(pending.accepted(), CompletableFuture.completedFuture(null));
         }
@@ -2521,7 +2634,7 @@ public final class QueueManager implements AutoCloseable {
     }
 
     /** Does everything an acknowledgement does before its record has to be on the disk. */
-    private PendingAck beginAcknowledge(String queueName, long messageId, long txnId)
+    private PendingAck beginAcknowledge(String queueName, long messageId, long lease, long txnId)
             throws IOException {
         synchronized (lock) {
             requireOpen();
@@ -2529,11 +2642,10 @@ public final class QueueManager implements AutoCloseable {
             MessageQueue queue = requireQueue(queueName);
 
             if (txnId == LogRecord.AUTOCOMMIT) {
-                if (!queue.isInFlight(messageId) || queue.isReserved(messageId)) {
-                    // A reserved message is in flight, but it belongs to a prepared transaction and
-                    // nobody else may settle it. Answered as "your lease has gone" rather than with
-                    // an error, which is true -- reserving it took the lease away -- and is an
-                    // answer every consumer already knows how to handle.
+                if (!isHeldUnder(queue, messageId, lease)) {
+                    // Lapsed, and perhaps somebody else's by now, or a prepared transaction's:
+                    // reserving a message takes its lease away. All of them answered as "your lease
+                    // has gone", which is true and is an answer every consumer knows how to handle.
                     return PendingAck.settled(false);
                 }
                 if (!queue.config().persistent()) {
@@ -2550,16 +2662,30 @@ public final class QueueManager implements AutoCloseable {
                 return new PendingAck(false, true, sequence, queueName, messageId);
             }
 
-            Transaction transaction = transactions.require(txnId);
-            if (!queue.contains(messageId) || queue.isReserved(messageId)
-                    || queue.isEnding(messageId)) {
-                // Same rule inside a transaction: a message another transaction has prepared is
-                // spoken for, and a second transaction acknowledging it would be promised an
-                // outcome the first has already been promised. One whose end is in the log is gone
-                // in all but memory.
+            Transaction transaction = requireOpenTransaction(txnId);
+            long before = transaction.acknowledgedUnder(queueName, messageId);
+            if (queue.isLeasedUnder(messageId, before)) {
+                return PendingAck.settled(true); // Said twice, and once is enough.
+            }
+            long held = lease;
+            if (isHeldUnder(queue, messageId, lease)) {
+                held = queue.leaseNumber(messageId);
+            } else if ((lease == WHOEVER || lease >= leaseFloor && lease != MessageQueue.NOT_LEASED)
+                    && queue.leaseAgain(messageId, clock.millis(),
+                            queue.config().visibilityTimeoutMillis(), nextLease)) {
+                // Too late, but nobody has been given the message since, so what this consumer did
+                // with it is the only time it was done. Refusing would undo the rest of the
+                // transaction to have the same work done again. It is leased again, because the
+                // commit may be a while and until then it must not be given to anybody.
+                held = nextLease++;
+            } else {
+                // Somebody else's now, or gone, or going, or spoken for by a transaction that has
+                // been prepared and cannot be asked to share.
                 return PendingAck.settled(false);
             }
-            if (transaction.hasAcknowledged(queueName, messageId)) {
+            if (before != MessageQueue.NOT_LEASED) {
+                // Written down once already. What changes is which delivery a rollback gives back.
+                transaction.addAck(queueName, messageId, held);
                 return PendingAck.settled(true);
             }
             if (queue.config().persistent()) {
@@ -2569,7 +2695,7 @@ public final class QueueManager implements AutoCloseable {
                 transaction.markLogged();
                 noteTransactionRecord(transaction.id(), txnSequence);
             }
-            transaction.addAck(queueName, messageId);
+            transaction.addAck(queueName, messageId, held);
             return PendingAck.settled(true);
         }
     }
@@ -2642,11 +2768,23 @@ public final class QueueManager implements AutoCloseable {
      *         gone to somebody else, so there is nothing left to hold.
      */
     public boolean holdDelivery(String queueName, long messageId, Duration hold) throws IOException {
+        return holdDelivery(queueName, messageId, WHOEVER, hold);
+    }
+
+    /** Holds one delivery. False too if the message has been given to another consumer since. */
+    public boolean holdDelivery(Leased delivery, Duration hold) throws IOException {
+        return holdDelivery(delivery.queue(), delivery.messageId(), delivery.lease(), hold);
+    }
+
+    private boolean holdDelivery(String queueName, long messageId, long lease, Duration hold)
+            throws IOException {
         synchronized (lock) {
             requireOpen();
             requireLeader("hold a delivery");
             MessageQueue queue = requireQueue(queueName);
-            boolean held = queue.suspend(messageId, clock.millis() + Math.max(0, hold.toMillis()));
+            boolean held = isHeldUnder(queue, messageId, lease)
+                    && queue.suspend(messageId, queue.leaseNumber(messageId),
+                            clock.millis() + Math.max(0, hold.toMillis()));
             if (held) {
                 LOG.fine(() -> "holding message " + messageId + " on " + queueName + " for "
                         + hold.toSeconds() + "s in case its consumer comes back");
@@ -2666,26 +2804,49 @@ public final class QueueManager implements AutoCloseable {
      * @return the message exactly as it was first delivered, or empty if it is no longer being held
      */
     public Optional<Message> resumeDelivery(String queueName, long messageId) throws IOException {
-        Optional<Message> resumed;
+        return resumeDelivery(queueName, messageId, WHOEVER).map(Delivery::message);
+    }
+
+    /**
+     * Hands back the delivery that was held, as a new one.
+     *
+     * <p>New because the connection it was first made on may not be finished: what is still on its way
+     * from there must not settle what has been handed to the link since.
+     *
+     * @param delivery the delivery as it was held
+     */
+    public Optional<Delivery> resumeDelivery(Leased delivery) throws IOException {
+        return resumeDelivery(delivery.queue(), delivery.messageId(), delivery.lease());
+    }
+
+    private Optional<Delivery> resumeDelivery(String queueName, long messageId, long lease)
+            throws IOException {
+        Delivery resumed;
         synchronized (lock) {
             requireOpen();
             // The leader knows nothing of a hold made here, and may have given the message away.
             requireLeader("resume a delivery");
             MessageQueue queue = queues.get(queueName);
-            if (queue == null) {
+            if (queue == null || !isHeldUnder(queue, messageId, lease)) {
                 return Optional.empty();
             }
-            resumed = queue.resumeSuspended(messageId, clock.millis(),
-                    queue.config().visibilityTimeout().toMillis());
-            if (resumed.isEmpty() || resumed.get().hasResidentBody()) {
-                return resumed;
+            long number = nextLease;
+            Optional<Message> held = queue.resumeSuspended(messageId, queue.leaseNumber(messageId),
+                    clock.millis(), queue.config().visibilityTimeout().toMillis(), number);
+            if (held.isEmpty()) {
+                return Optional.empty();
             }
-            byte[] cached = bodies.get(resumed.get().id());
+            nextLease++;
+            resumed = new Delivery(held.get(), number);
+            if (resumed.message().hasResidentBody()) {
+                return Optional.of(resumed);
+            }
+            byte[] cached = bodies.get(resumed.message().id());
             if (cached != null) {
-                return Optional.of(resumed.get().withBody(cached));
+                return Optional.of(resumed.with(resumed.message().withBody(cached)));
             }
         }
-        return Optional.of(materialise(resumed.get()));
+        return Optional.of(resumed.with(materialise(resumed.message())));
     }
 
     /**
@@ -3064,16 +3225,24 @@ public final class QueueManager implements AutoCloseable {
     }
 
     public boolean release(String queueName, long messageId) throws IOException {
+        return release(queueName, messageId, WHOEVER);
+    }
+
+    /** Returns one delivery without counting it. False if that lease has lapsed. */
+    public boolean release(Leased delivery) throws IOException {
+        return release(delivery.queue(), delivery.messageId(), delivery.lease());
+    }
+
+    private boolean release(String queueName, long messageId, long lease) throws IOException {
         synchronized (lock) {
             requireOpen();
             requireLeader("return a message");
             MessageQueue queue = requireQueue(queueName);
-            Optional<Message> leased = queue.peekInFlight(messageId);
-            if (leased.isEmpty()) {
+            if (!isHeldUnder(queue, messageId, lease)) {
                 return false;
             }
-            queue.takeInFlight(messageId);
-            queue.requeue(leased.get());
+            queue.requeue(queue.takeBack(messageId,
+                    MessageQueue.Holder.lease(queue.leaseNumber(messageId))).orElseThrow());
             fireActivity(queueName);
             return true;
         }
@@ -3086,11 +3255,21 @@ public final class QueueManager implements AutoCloseable {
      * the consumer has said the message itself is the problem.
      */
     public boolean negativeAcknowledge(String queueName, long messageId) throws IOException {
+        return negativeAcknowledge(queueName, messageId, WHOEVER);
+    }
+
+    /** Refuses one delivery. False if that lease has lapsed. */
+    public boolean negativeAcknowledge(Leased delivery) throws IOException {
+        return negativeAcknowledge(delivery.queue(), delivery.messageId(), delivery.lease());
+    }
+
+    private boolean negativeAcknowledge(String queueName, long messageId, long lease)
+            throws IOException {
         synchronized (lock) {
             requireOpen();
             requireLeader("return a message");
             MessageQueue queue = requireQueue(queueName);
-            if (queue.peekInFlight(messageId).isEmpty()) {
+            if (!isHeldUnder(queue, messageId, lease)) {
                 return false;
             }
             returnForRedelivery(queue, messageId);
@@ -3141,16 +3320,28 @@ public final class QueueManager implements AutoCloseable {
      */
     public Returned negativeAcknowledgeAsync(String queueName, long messageId, Executor applyOn)
             throws IOException {
+        return negativeAcknowledgeAsync(queueName, messageId, WHOEVER, applyOn);
+    }
+
+    /** Refuses one delivery. Nothing is returned if that lease has lapsed. */
+    public Returned negativeAcknowledgeAsync(Leased delivery, Executor applyOn) throws IOException {
+        return negativeAcknowledgeAsync(delivery.queue(), delivery.messageId(), delivery.lease(),
+                applyOn);
+    }
+
+    private Returned negativeAcknowledgeAsync(String queueName, long messageId, long lease,
+                                              Executor applyOn) throws IOException {
         Objects.requireNonNull(applyOn, "applyOn");
         PendingReturn planned;
         synchronized (lock) {
             requireOpen();
             requireLeader("return a message");
             MessageQueue queue = requireQueue(queueName);
-            if (queue.peekInFlight(messageId).isEmpty()) {
+            if (!isHeldUnder(queue, messageId, lease)) {
                 return new Returned(false, CompletableFuture.completedFuture(null));
             }
-            planned = planReturn(queue, messageId, Message::withOneMoreRedelivery);
+            planned = planReturn(queue, messageId, currentHolder(queue, messageId),
+                    Message::withOneMoreRedelivery);
             if (planned.sequence() < 0) {
                 // Nothing was written, so there is nothing to wait for and nothing to hand over.
                 //
@@ -3179,21 +3370,6 @@ public final class QueueManager implements AutoCloseable {
             } finally {
                 finishLogWrite();
             }
-        }
-    }
-
-    /**
-     * One delivery a departing consumer was holding, named so a batch of them can be handed back.
-     *
-     * <p>A queue name per delivery rather than per batch because the callers do not have them
-     * grouped: a session's leases, or a connection's, span whatever queues that client was
-     * consuming from, and making the caller group them would only move this loop somewhere less
-     * careful.
-     */
-    public record Abandonment(String queue, long messageId) {
-
-        public Abandonment {
-            Objects.requireNonNull(queue, "queue");
         }
     }
 
@@ -3230,7 +3406,7 @@ public final class QueueManager implements AutoCloseable {
      *
      * @return how many messages were actually handed back, which is at most the number asked for
      */
-    public int abandonAll(Collection<Abandonment> deliveries) throws IOException {
+    public int abandonAll(Collection<Leased> deliveries) throws IOException {
         if (deliveries.isEmpty()) {
             return 0;
         }
@@ -3240,13 +3416,15 @@ public final class QueueManager implements AutoCloseable {
 
             List<PendingReturn> planned = new ArrayList<>(deliveries.size());
             boolean logged = false;
-            for (Abandonment delivery : deliveries) {
+            for (Leased delivery : deliveries) {
                 MessageQueue queue = queues.get(delivery.queue());
-                if (queue == null || queue.peekInFlight(delivery.messageId()).isEmpty()) {
+                if (queue == null
+                        || !isHeldUnder(queue, delivery.messageId(), delivery.lease())) {
                     continue;
                 }
-                PendingReturn one =
-                        planReturn(queue, delivery.messageId(), Message::withOneMoreAbandonment);
+                PendingReturn one = planReturn(queue, delivery.messageId(),
+                        MessageQueue.Holder.lease(delivery.lease()),
+                        Message::withOneMoreAbandonment);
                 planned.add(one);
                 logged |= one.sequence() >= 0;
             }
@@ -3375,7 +3553,7 @@ public final class QueueManager implements AutoCloseable {
                     // Reserved first, for one whose lease ran out while the transaction was open: it
                     // is back among the ready, and would be delivered and could be dead-lettered
                     // while the record that ends it is on its way to the disk.
-                    queue.reserve(ack.messageId());
+                    queue.reserve(ack.messageId(), txnId);
                     queue.markEnding(ack.messageId());
                 }
             }
@@ -3395,6 +3573,19 @@ public final class QueueManager implements AutoCloseable {
         if (transaction.isDecided()) {
             throw new IllegalArgumentException("no open transaction with id " + txnId);
         }
+        return transaction;
+    }
+
+    /**
+     * A transaction that may be added to, asked before the record that adds to it is written.
+     *
+     * <p>A put or an acknowledgement written after the record that commits or prepares its transaction
+     * is one that replay does not find there. The client would have been told that it was taken, and a
+     * restart would undo it.
+     */
+    private Transaction requireOpenTransaction(long txnId) {
+        Transaction transaction = requireUndecided(txnId);
+        transaction.requireOpen();
         return transaction;
     }
 
@@ -3528,9 +3719,19 @@ public final class QueueManager implements AutoCloseable {
                 MessageQueue queue = queues.get(ack.queue());
                 // Null where applyCommitted also checks for it: the queue can have been deleted
                 // under the transaction, and a deleted queue has already handed its messages back.
-                if (queue != null && queue.isInFlight(ack.messageId())) {
-                    PendingReturn planned =
-                            planReturn(queue, ack.messageId(), Message::withOneMoreRedelivery);
+                if (queue == null) {
+                    continue;
+                }
+                // Only what this transaction still has: its own reservation if it was prepared, or the
+                // delivery it acknowledged. If that lapsed the message is back already, and may be
+                // another consumer's or another transaction's.
+                MessageQueue.Holder holder = MessageQueue.Holder.transaction(txnId);
+                if (queue.heldBy(ack.messageId(), holder).isEmpty()) {
+                    holder = MessageQueue.Holder.lease(ack.lease());
+                }
+                if (queue.heldBy(ack.messageId(), holder).isPresent()) {
+                    PendingReturn planned = planReturn(queue, ack.messageId(), holder,
+                            Message::withOneMoreRedelivery);
                     returns.add(planned);
                     sequence = Math.max(sequence, planned.sequence());
                 }
@@ -3604,7 +3805,11 @@ public final class QueueManager implements AutoCloseable {
      * For a local transaction that race has a visible outcome and no promise attached. Once this
      * broker has answered "prepared" it has promised an outcome it cannot take back, so the messages
      * are reserved -- held with no deadline, invisible to {@link #get}, untouched by the lease
-     * sweeper -- until the outcome arrives. See {@link MessageQueue#reserve(long)}.
+     * sweeper -- until the outcome arrives. See {@link MessageQueue#reserve}.
+     *
+     * <p>One of them may have been given to somebody else already, its lease having run out. Then there
+     * is nothing to promise, and the prepare is refused: that consumer, or the branch it has since
+     * prepared, may have been told the same.
      *
      * <p>The record is forced before this returns, exactly as a commit is. A transaction manager
      * told "prepared" may immediately commit another resource manager's branch on the strength of
@@ -3615,6 +3820,8 @@ public final class QueueManager implements AutoCloseable {
      * @param xid   the branch name, which must not already name a prepared transaction here
      * @throws IllegalArgumentException if there is no such open transaction, or the branch is
      *                                  already prepared under a different transaction
+     * @throws LeaseLostException       if somebody else has a message it acknowledged. Nothing has been
+     *                                  written; all that is left for the transaction is to roll back
      */
     public void prepare(long txnId, Xid xid) throws IOException {
         PendingPrepare pending = beginPrepare(txnId, xid);
@@ -3665,13 +3872,24 @@ public final class QueueManager implements AutoCloseable {
                 return new PendingPrepare(txnId, xid, -1);
             }
 
+            // All of them looked at before any is taken, so that a refusal changes nothing.
+            for (Transaction.PendingAck ack : transaction.pendingAcks()) {
+                MessageQueue queue = queues.get(ack.queue());
+                if (queue != null
+                        && queue.isHeldElsewhere(ack.messageId(), ack.lease(), txnId)) {
+                    throw new LeaseLostException("transaction " + txnId + " cannot be prepared: the"
+                            + " lease on message " + ack.messageId() + " from " + ack.queue()
+                            + " ran out after it was acknowledged, and somebody else has it now");
+                }
+            }
+
             // Reserved before the record is written, not after. The reservation is what stops the
             // lease sweeper handing one of these messages to somebody else, and the window this
             // closes is exactly the one the force opens.
             for (Transaction.PendingAck ack : transaction.pendingAcks()) {
                 MessageQueue queue = queues.get(ack.queue());
                 if (queue != null) {
-                    queue.reserve(ack.messageId());
+                    queue.reserve(ack.messageId(), txnId);
                 }
             }
 
@@ -3680,6 +3898,9 @@ public final class QueueManager implements AutoCloseable {
                 sequence = log.append(new LogRecord.TxnPrepare(txnId, xid));
                 logWritesInFlight++;
             }
+            // Until that is applied nothing may be added and nobody else may end it, this broker
+            // included as it stops leading: what the log says is that it is in doubt.
+            transaction.markDecided();
             return new PendingPrepare(txnId, xid, sequence);
         }
     }
@@ -4052,7 +4273,8 @@ public final class QueueManager implements AutoCloseable {
             // a large prefetch it is the commonest way to hear nothing: messages sit in a consumer's
             // buffer while it works through the ones in front, and their leases lapse without the
             // application ever seeing them.
-            PendingReturn planned = planReturn(queue, messageId, Message::withOneMoreAbandonment);
+            PendingReturn planned = planReturn(queue, messageId, currentHolder(queue, messageId),
+                    Message::withOneMoreAbandonment);
             returns.add(planned);
             logged |= planned.sequence() >= 0;
         }
@@ -4103,7 +4325,8 @@ public final class QueueManager implements AutoCloseable {
      */
     private void returnToQueue(MessageQueue queue, long messageId, UnaryOperator<Message> advance)
             throws IOException {
-        PendingReturn planned = planReturn(queue, messageId, advance);
+        PendingReturn planned =
+                planReturn(queue, messageId, currentHolder(queue, messageId), advance);
         if (planned.sequence() >= 0) {
             log.sync();
         }
@@ -4130,9 +4353,13 @@ public final class QueueManager implements AutoCloseable {
     private sealed interface PendingReturn {
         long sequence();
 
-        /** Back on its own queue, to be tried again. */
-        record Requeue(MessageQueue queue, long messageId, Message retried, long sequence)
-                implements PendingReturn {
+        /**
+         * Back on its own queue, to be tried again.
+         *
+         * @param holder who it is taken back from, which has to be who still has it by then
+         */
+        record Requeue(MessageQueue queue, long messageId, MessageQueue.Holder holder,
+                       Message retried, long sequence) implements PendingReturn {
         }
 
         /** Tried too often, and the queue is configured to throw it away rather than keep it. */
@@ -4152,10 +4379,19 @@ public final class QueueManager implements AutoCloseable {
         }
     }
 
-    /** Decides what happens to a returned message and writes it down, without applying anything. */
-    private PendingReturn planReturn(MessageQueue queue, long messageId, UnaryOperator<Message> advance)
-            throws IOException {
-        Message delivered = queue.peekInFlight(messageId)
+    /** The consumer that has this message now, whoever it is. */
+    private static MessageQueue.Holder currentHolder(MessageQueue queue, long messageId) {
+        return MessageQueue.Holder.lease(queue.leaseNumber(messageId));
+    }
+
+    /**
+     * Decides what happens to a returned message and writes it down, without applying anything.
+     *
+     * @param holder who is giving it back, which the caller has checked is who has it
+     */
+    private PendingReturn planReturn(MessageQueue queue, long messageId, MessageQueue.Holder holder,
+                                     UnaryOperator<Message> advance) throws IOException {
+        Message delivered = queue.heldBy(messageId, holder)
                 .orElseThrow(() -> new IllegalStateException(
                         "message " + messageId + " is not in flight on " + queue.name()));
         Message retried = advance.apply(delivered);
@@ -4175,7 +4411,7 @@ public final class QueueManager implements AutoCloseable {
             sequence = log.append(new LogRecord.Redeliver(queue.name(), retried.id(),
                     retried.redeliveryCount(), retried.abandonedCount()));
         }
-        return new PendingReturn.Requeue(queue, messageId, retried, sequence);
+        return new PendingReturn.Requeue(queue, messageId, holder, retried, sequence);
     }
 
     /**
@@ -4205,11 +4441,12 @@ public final class QueueManager implements AutoCloseable {
     private void applyReturn(PendingReturn planned) {
         switch (planned) {
             case PendingReturn.Requeue requeue -> {
-                if (requeue.queue().takeInFlight(requeue.messageId()).isEmpty()) {
+                if (requeue.queue().takeBack(requeue.messageId(), requeue.holder()).isEmpty()) {
                     // Somebody got there first. Only reachable since rollbackAsync widened the gap
                     // between deciding on a return and making it: a lease that lapses in that gap
-                    // puts the message back itself, and requeueing it again would duplicate it. Or it
-                    // was acknowledged in that gap, and is going. The record stays in the log and
+                    // puts the message back itself, and requeueing it again would duplicate it, or
+                    // take it from the consumer it has been given to since. Or it was acknowledged in
+                    // that gap, and is going. The record stays in the log and
                     // replay reaches the same place, because a redelivery record only advances a
                     // count.
                     return;
@@ -5054,6 +5291,7 @@ public final class QueueManager implements AutoCloseable {
             epochStarts.tailMap(sequence, true).clear();
             epochLeaders.tailMap(sequence, true).clear();
             queues.clear();
+            leaseFloor = nextLease;
             putSequence.clear();
             unsettled.clear();
             unsettledInTransaction.clear();
@@ -5189,6 +5427,7 @@ public final class QueueManager implements AutoCloseable {
             epochLeaders.clear();
             epochStarts.put(baseSequence, baseEpoch);
             queues.clear();
+            leaseFloor = nextLease;
             putSequence.clear();
             unsettled.clear();
             unsettledInTransaction.clear();

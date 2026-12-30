@@ -247,33 +247,34 @@ class ReturnedOnceTest {
         Message message = new Message(7, ORDERS, (byte) 4, true, 0, Message.NEVER_EXPIRES, 0, 0,
                 Map.of(), bytes("poison"));
         queue.enqueue(message);
-        assertTrue(queue.reserve(7));
-        assertTrue(queue.isInFlight(7));
+        MessageQueue.Holder branch = MessageQueue.Holder.transaction(3);
+        assertTrue(queue.reserve(7, 3));
+        assertTrue(queue.heldBy(7, branch).isPresent());
         queue.markEnding(7);
 
-        assertFalse(queue.isInFlight(7));
+        assertTrue(queue.heldBy(7, branch).isEmpty());
         assertTrue(queue.contains(7), "it has not gone yet");
         assertEquals(1, queue.inFlightCount());
-        assertFalse(queue.reserve(7));
-        assertTrue(queue.takeInFlight(7).isEmpty());
+        assertFalse(queue.reserve(7, 3));
+        assertTrue(queue.takeBack(7, branch).isEmpty());
         assertTrue(queue.discard(7));
         assertFalse(queue.contains(7));
 
         // The name is free again afterwards, and a purge frees it too.
         queue.enqueue(message);
-        assertTrue(queue.reserve(7));
-        assertTrue(queue.isInFlight(7));
+        assertTrue(queue.reserve(7, 3));
+        assertTrue(queue.heldBy(7, branch).isPresent());
         queue.markEnding(7);
         queue.clear();
         queue.enqueue(message);
-        queue.poll(0, 1_000);
-        assertTrue(queue.isInFlight(7));
+        queue.poll(0, 1_000, 1);
+        assertTrue(queue.isLeasedUnder(7, 1));
         queue.markEnding(7);
         assertTrue(queue.lapsedLeaseIds(5_000).isEmpty());
         assertTrue(queue.discard(7));
         queue.enqueue(message);
-        queue.poll(0, 1_000);
-        assertTrue(queue.isInFlight(7));
+        queue.poll(0, 1_000, 2);
+        assertTrue(queue.isLeasedUnder(7, 2));
     }
 
     // ------------------------------------------------------------------------------------------

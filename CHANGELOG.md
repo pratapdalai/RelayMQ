@@ -29,6 +29,15 @@ leader last, as always.
 
 ### Fixed
 
+- **A consumer that was too late could settle a message that had gone to somebody else.** A lease runs
+  out, or a link closes, and the message is given to the next consumer; what the first one then said
+  about it was applied to the second one's delivery. An acknowledgement removed a message somebody was
+  still working on, and it was lost if they then failed. A rejection, a release or a rollback gave it to
+  a third, and could take it out of a transaction that had been prepared. It took two consumers and a
+  lease that ran out, over either protocol, in every release up to 0.3.2. A late answer now changes
+  nothing. A native client is told `LEASE_LAPSED`, as before when its message was gone, and an AMQP client
+  `released` in place of what it said. A transaction that acknowledged such a message cannot be prepared,
+  and over AMQP it is rolled back at its commit.
 - **A message could be accepted over AMQP and stored nowhere.** Only from a producer that settles in two
   steps. The broker remembered its open deliveries by container id, link name and tag alone, which any
   client may choose. Another user giving the same three, on any queue, had the broker take the
@@ -62,6 +71,8 @@ leader last, as always.
   dead letter queue. Both are kept.
 - A broker that stopped leading while a purge, a delete, a commit or a rollback was waiting for its disk
   could write to a log that was no longer its own, or leave a message where nobody would deliver it.
+- `Message.acknowledge()` in a `CLIENT_ACKNOWLEDGE` session stopped at the first message whose lease had
+  run out and left the rest to be delivered again. It acknowledges the rest and then throws.
 - A message past its redelivery limit whose body could not be read stopped the return of expired
   deliveries on every queue. It stays on its own queue, and the log says so.
 

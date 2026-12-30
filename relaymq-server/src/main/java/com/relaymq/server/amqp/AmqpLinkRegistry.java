@@ -1,6 +1,7 @@
 package com.relaymq.server.amqp;
 
 import com.relaymq.amqp.codec.Binary;
+import com.relaymq.core.QueueManager.Leased;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -70,8 +71,8 @@ public final class AmqpLinkRegistry {
         }
     }
 
-    /** One delivery being kept: where the message is, and what it was sent as. */
-    public record HeldDelivery(Binary tag, String queue, long messageId) {
+    /** One delivery being kept: what it was sent as, and the lease its message is held under. */
+    public record HeldDelivery(Binary tag, Leased lease) {
     }
 
     /** Everything one suspended link is holding, and until when. */
