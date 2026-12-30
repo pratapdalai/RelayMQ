@@ -1,11 +1,15 @@
 package com.relaymq.server.amqp;
 
+import com.relaymq.api.topic.TopicFilter;
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.queue.QueueConfig;
+import com.relaymq.core.topic.Subscription;
 import com.relaymq.core.wal.WriteAheadLog;
+import com.relaymq.server.LogLines;
 import com.relaymq.server.RelayMqServer;
 import com.relaymq.server.ServerConfig;
 import com.relaymq.server.security.AccessPolicy;
+import com.relaymq.server.security.Audit;
 import com.relaymq.server.security.PasswordFileAuthenticator;
 import com.relaymq.server.security.PasswordHash;
 import com.relaymq.server.security.Permission;
@@ -33,6 +37,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -72,13 +77,17 @@ class AmqpSecurityInteropTest {
                 "producer:" + PasswordHash.hash("producer-password".toCharArray(), FAST) + ":producer",
                 "consumer:" + PasswordHash.hash("consumer-password".toCharArray(), FAST) + ":consumer",
                 "operator:" + PasswordHash.hash("operator-password".toCharArray(), FAST) + ":operator",
+                "payroll:" + PasswordHash.hash("payroll-password".toCharArray(), FAST) + ":payroll",
                 ""));
 
         AccessPolicy policy = AccessPolicy.of(List.of(
                 AccessPolicy.rule("producer", "ORDERS.*", Permission.PUT),
                 AccessPolicy.rule("consumer", "ORDERS.*", Permission.CONSUME),
+                AccessPolicy.rule("payroll", "PAYROLL.*", Permission.CONSUME),
+                AccessPolicy.rule("payroll", "RelayMQ.*", Permission.CONSUME),
                 AccessPolicy.rule("operator", com.relaymq.protocol.Protocol.BROKER_TARGET,
-                        Permission.ADMIN)));
+                        Permission.ADMIN),
+                AccessPolicy.rule("operator", "RelayMQ.*", Permission.CONSUME, Permission.PUT)));
 
         TestCertificates.Issued issued = TestCertificates.issue(tempDir);
         TlsConfig tls = TlsConfig.of(issued.serverCertificate(), issued.serverKey());
@@ -174,6 +183,124 @@ class AmqpSecurityInteropTest {
                     () -> session.createProducer(session.createQueue(PAYROLL)));
         }
         assertEquals(0, manager.queueStats(PAYROLL).orElseThrow().depth());
+    }
+
+    /** What the broker answers a client that attaches to this queue, with the name taken out. */
+    private String refusalOf(String user, boolean consuming, String queue) throws JMSException {
+        try (Connection connection = factory(user, user + "-password").createConnection()) {
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            JMSException refused = assertThrows(JMSException.class, () -> {
+                if (consuming) {
+                    session.createConsumer(session.createQueue(queue));
+                } else {
+                    session.createProducer(session.createQueue(queue));
+                }
+            });
+            return refused.getClass().getName() + ": " + refused.getMessage().replace(queue, "QUEUE");
+        }
+    }
+
+    @Test
+    @DisplayName("a queue somebody may not touch is refused the same whether it is there or not")
+    void aRefusalDoesNotSayWhatExists() throws Exception {
+        try (LogLines audit = new LogLines(Audit.LOGGER_NAME)) {
+            for (boolean consuming : new boolean[] {true, false}) {
+                String there = refusalOf("producer", consuming, PAYROLL);
+                assertTrue(there.contains("not authorized"), there);
+                assertEquals(there, refusalOf("producer", consuming, "PAYROLL.NO.SUCH"));
+            }
+            assertEquals(2, audit.with("denied", "principal=producer", "queue=PAYROLL.NO.SUCH").size(),
+                    "somebody guessing at names is what the audit log is for: " + audit);
+        }
+        // Whoever may use the name is still told what is wrong with it.
+        String missing = refusalOf("producer", false, "ORDERS.NO.SUCH");
+        assertTrue(missing.contains("there is no queue named"), missing);
+    }
+
+    /** Leaves a durable subscription behind with one message waiting on it. */
+    private void payrollSubscribes() throws Exception {
+        try (Connection connection = factory("payroll", "payroll-password").createConnection()) {
+            connection.setClientID("shared-name");
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            session.createDurableConsumer(session.createTopic("PAYROLL.RUN"), "sub").close();
+        }
+        assertEquals(1, manager.publish("PAYROLL.RUN", "the salaries".getBytes(
+                java.nio.charset.StandardCharsets.UTF_8)).delivered());
+    }
+
+    @Test
+    @DisplayName("a topic somebody may read is no way into a subscription to one they may not")
+    void aSubscriptionIsNotSharedByItsName() throws Exception {
+        payrollSubscribes();
+
+        try (Connection connection = factory("consumer", "consumer-password").createConnection();
+             LogLines audit = new LogLines(Audit.LOGGER_NAME)) {
+            connection.setClientID("shared-name");
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            JMSException refused = assertThrows(JMSException.class, () -> {
+                jakarta.jms.Message read = session.createDurableConsumer(
+                        session.createTopic("ORDERS.NEW"), "sub").receive(2000);
+                throw new AssertionError("was let in, and read " + read);
+            });
+            assertFalse(refused.getMessage().contains("PAYROLL"),
+                    "nor told what it is a subscription to: " + refused.getMessage());
+            assertEquals(1, audit.with("denied", "principal=consumer", "queue=PAYROLL.RUN").size(),
+                    audit.toString());
+        }
+
+        try (Connection connection = factory("payroll", "payroll-password").createConnection()) {
+            connection.setClientID("shared-name");
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            assertNotNull(session.createDurableConsumer(session.createTopic("PAYROLL.RUN"), "sub")
+                    .receive(5000), "still there for whoever it belongs to");
+        }
+    }
+
+    @Test
+    @DisplayName("a subscription's own queue takes a rule for its name and one for its topic")
+    void aSubscriptionsQueueIsNotABackDoor() throws Exception {
+        payrollSubscribes();
+        String queue = manager.subscriptions().get(0).queueName();
+
+        for (boolean consuming : new boolean[] {true, false}) {
+            String there = refusalOf("operator", consuming, queue);
+            assertTrue(there.contains("not authorized") && !there.contains("PAYROLL"), there);
+        }
+
+        try (Connection connection = factory("payroll", "payroll-password").createConnection()) {
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            assertNotNull(session.createConsumer(session.createQueue(queue)).receive(5000),
+                    "read by whoever may do both");
+        }
+
+        // A publisher to the topic, who could otherwise write to one subscriber and no other.
+        manager.createSubscription(new Subscription("orders", TopicFilter.parse("ORDERS.NEW"),
+                "", true));
+        String past = refusalOf("producer", false, Subscription.queueNameOf("orders"));
+        assertEquals(past, refusalOf("producer", false, Subscription.queueNameOf("nobody")));
+        assertTrue(past.contains("not authorized"), past);
+    }
+
+    @Test
+    @DisplayName("a subscription somebody may not remove is refused as one that is not there")
+    void unsubscribeDoesNotSayWhatExists() throws Exception {
+        payrollSubscribes();
+
+        try (Connection connection = factory("consumer", "consumer-password").createConnection()) {
+            connection.setClientID("shared-name");
+            connection.start();
+            Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
+            JMSException there = assertThrows(JMSException.class, () -> session.unsubscribe("sub"));
+            JMSException missing = assertThrows(JMSException.class, () -> session.unsubscribe("no"));
+            assertEquals(missing.getClass(), there.getClass());
+            assertEquals(missing.getMessage(), there.getMessage());
+        }
+        assertEquals(1, manager.subscriptions().size());
     }
 
     @Test

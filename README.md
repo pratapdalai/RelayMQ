@@ -1535,6 +1535,8 @@ which is why that direction is durable. The asymmetry is the point, not an overs
   to be waited for and then was not there inside its own stated window has failed by its own
   definition, and a feature that withholds messages from other consumers must not be able to
   withhold them forever.
+- **They are kept for one user on one queue or topic.** The same container id and link name from another
+  user, or on another queue, are another link: it is told of nothing, and closing it gives nothing up.
 - **A delivery whose hold ran out is not reported at reattach.** Reporting it would have the client
   wait for a delivery that is already somebody else's.
 - **One hold, written down twice, on one clock.** A hold is a deadline in two places: on the
@@ -1568,8 +1570,9 @@ which is why that direction is durable. The asymmetry is the point, not an overs
   would try to fix.
 
 **What the evidence is.** The same shape as the producing direction, and for the same reason: the
-frames are built and read by hand in `AmqpConsumerRecoveryTest`, because no JMS client can ask for
-any of this.
+frames are built and read by hand in `AmqpConsumerRecoveryTest`, because nothing in JMS shows a tag or
+a resumed delivery. A JMS application can ask to be waited for all the same: Qpid's client sends
+`never` for every durable subscriber.
 
 Out of process, over a socket, against a broker running as its own process — every frame encoded and
 decoded by proton-j — a consumer took 12 deliveries, accepted 4, and had its socket closed under it
@@ -1682,7 +1685,20 @@ gate — so every rule in [Security](#security) has an AMQP test of its own.
 - `attach` is the authorization point: a source needs `consume` on the queue, a target needs `put`.
   A refusal is an `attach` with a null terminus followed by a `detach` carrying
   `amqp:unauthorized-access` and the reason — the AMQP way of saying no to one link without
-  destroying the connection.
+  destroying the connection. The permission is looked at before the queue is, so a name somebody may
+  not use is refused the same whether or not there is a queue behind it. Up to 0.3.1 it was the other
+  way round, and the answers told anybody who could sign in which queues exist. Opening the queue of a
+  subscription by its own name takes a rule for that name and one for the topic it holds.
+- **A container id and a link name prove nothing.** They are whatever a client says they are, and
+  messages are found again by them: those of a durable subscription, and the deliveries kept for
+  [a consumer that asked to be waited for](#the-consuming-direction-a-consumer-that-asks-to-be-waited-for).
+  Up to 0.3.1 the check was of the address in the attach, and what the names then found was handed over
+  whatever it was: a client allowed one topic, giving the names of a subscription to another, was sent
+  that one's messages. Now the subscription that is found has its own topic checked. If the client
+  recalled it by name alone, as JMS's `unsubscribe` does, a refusal is the same as for a subscription
+  that is not there. If it asked for a topic it may read, it is told that the names are in use, which
+  cannot be hidden, and not what for. The topic goes to the audit log. Deliveries are kept for the user
+  and the queue or topic as well as for the names.
 - The authorization identity in a `PLAIN` response is ignored rather than honoured. Honouring it
   would be letting one account act as another, which this broker has no notion of; treating it as
   the user name would let a client choose which account its password was checked against.
@@ -2022,7 +2038,9 @@ Authorization is the same gate as for every other command, but it is applied aga
 filter**, not against `RelayMQ.SUB.<name>`. A policy granting `consume` on `orders.*` lets a
 principal subscribe to `orders/#`; it does not need, and should not be given, a rule naming the
 internal queue. The subject a permission check sees is resolved from the subscription when the queue
-is a subscription queue, so `RelayMQ.SUB.*` never appears in a policy file.
+is a subscription queue, so `RelayMQ.SUB.*` never appears in a policy file. The one exception is an AMQP
+client that opens such a queue by its own name instead of attaching to the topic, which none has a
+reason to do: that takes a rule for the name as well.
 
 `unsubscribe` checks that the subscription exists *before* it checks permission, deliberately: the
 alternative tells an unauthorized caller whether a name is in use, and the name is often a client id.
@@ -4288,7 +4306,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,748 tests
+mvn test        # 1,755 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4512,7 +4530,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,748 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,755 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see

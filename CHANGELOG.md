@@ -20,6 +20,26 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
+Take the next release if clients that are not all trusted with the same queues and topics connect over
+AMQP. Every release up to 0.3.1 has the faults below.
+
+### Fixed
+
+- **A client allowed one topic could read a subscription to another over AMQP.** It had to give the
+  client id and the subscription name of the durable subscription it was after, and nothing checked that
+  subscription's own topic. It could then receive its messages.
+- **A client allowed one queue could be handed messages from another over AMQP.** This took a consumer
+  that had asked to be waited for (`expiry-policy: never`, which Qpid JMS sends for a durable
+  subscriber) and lost its connection. Within a minute, or longer if the consumer had asked for longer,
+  a client giving the same container id and link name was sent what was being kept for it, whatever
+  queue it was from. What is kept is now for the same user on the same queue or topic.
+- **AMQP told anybody signed in which queues exist.** A queue somebody may not use was refused with
+  `amqp:not-found` if it was not there and `amqp:unauthorized-access` if it was. It is now
+  `amqp:unauthorized-access` either way, and the attempt is in the audit log. Unsubscribing from a
+  subscription somebody may not read is answered as if there were none.
+- A subscription's own queue, `RelayMQ.SUB.` and its name, opened directly over AMQP now needs
+  permission on the subscription's topic as well as a rule that covers the name of the queue.
+
 ## [0.3.1] - 2026-12-30
 
 Take this one if anybody relies on the broker's log. In every release before it, somebody who knew no

@@ -46,17 +46,27 @@ public final class AmqpLinkRegistry {
      */
     public static final int MAX_SUSPENDED_LINKS = 1_000;
 
-    /** A link identified the way AMQP identifies one: by who holds it and what they call it. */
-    public record LinkId(String containerId, String linkName) {
+    /**
+     * A link identified the way AMQP identifies one, by who holds it and what they call it, and by
+     * the user and the queue or topic it was let in for.
+     *
+     * <p>The container id and the link name are whatever a client says they are, so by themselves
+     * they prove nothing. Without the source, a link attached to one queue was handed messages
+     * that were being kept for a link on another; without the user, somebody else's client could take over the
+     * work of this one.
+     */
+    public record LinkId(String user, String containerId, String linkName, String source) {
 
         public LinkId {
+            Objects.requireNonNull(user, "user");
             Objects.requireNonNull(containerId, "containerId");
             Objects.requireNonNull(linkName, "linkName");
+            Objects.requireNonNull(source, "source");
         }
 
         @Override
         public String toString() {
-            return containerId + "/" + linkName;
+            return containerId + "/" + linkName + " of " + user + " on " + source;
         }
     }
 

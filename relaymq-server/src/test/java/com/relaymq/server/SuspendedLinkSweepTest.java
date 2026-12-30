@@ -101,7 +101,7 @@ class SuspendedLinkSweepTest {
                     new Binary(("tag-" + i).getBytes(StandardCharsets.UTF_8)), ORDERS,
                     delivered.id()));
         }
-        server.suspendedLinks().suspend(new AmqpLinkRegistry.LinkId("fulfilment", "consumer"),
+        server.suspendedLinks().suspend(new AmqpLinkRegistry.LinkId("app", "fulfilment", "consumer", ORDERS),
                 held, HOLD, clock.millis());
         assertEquals(1, server.suspendedLinks().suspendedLinkCount());
         assertEquals(5, manager.heldDeliveryCount());

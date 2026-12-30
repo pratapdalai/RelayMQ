@@ -25,6 +25,7 @@ import com.relaymq.amqp.transport.PerformativeCodec;
 import com.relaymq.amqp.transport.SaslPerformative;
 import com.relaymq.amqp.transport.Terminus;
 import com.relaymq.core.MessageTooLargeException;
+import com.relaymq.core.NotLeaderException;
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.ResourceLimitException;
 import com.relaymq.core.wal.DeliveryKey;
@@ -32,6 +33,7 @@ import com.relaymq.core.queue.Message;
 import com.relaymq.core.topic.Subscription;
 import com.relaymq.core.wal.LogRecord;
 import com.relaymq.protocol.Credentials;
+import com.relaymq.server.CommandHandler;
 import com.relaymq.server.security.AccessPolicy;
 import com.relaymq.server.security.AuthenticationException;
 import com.relaymq.server.security.Audit;
@@ -739,7 +741,7 @@ public final class AmqpConnection {
         // not seen an open. And all of it after SASL, so that who is asking is known: the same
         // order, for the same reason, as the native handshake.
         boolean neverLockedOut = principal != null
-                && com.relaymq.server.CommandHandler.isNeverLockedOut(security, principal);
+                && CommandHandler.isNeverLockedOut(security, principal);
         holdsConnectionSlot = connections.admit(neverLockedOut);
 
         send(0, new Performative.Open(CONTAINER_ID, null, UInt.of(MAX_FRAME_SIZE),
@@ -940,6 +942,11 @@ public final class AmqpConnection {
         out.write(buffer);
     }
 
+    /** What a receiving link of this connection is known by while it is away. */
+    private AmqpLinkRegistry.LinkId linkId(LinkState link) {
+        return new AmqpLinkRegistry.LinkId(principal.name(), containerId, link.name, link.source);
+    }
+
     /** Writes an empty frame, which is AMQP's heartbeat. */
     public void sendHeartbeat() {
         if (closed || !opened) {
@@ -1045,7 +1052,7 @@ public final class AmqpConnection {
                 // it closed, and expects the subscription to be gone.
                 Subscription held = manager.subscription(
                         subscriptionNameFor(attach, true)).orElse(null);
-                if (held != null) {
+                if (held != null && mayConsume(held)) {
                     heldSubscription = held;
                     recovered = held.filter().text();
                     address = recovered;
@@ -1071,17 +1078,31 @@ public final class AmqpConnection {
                                         : "")));
                 return;
             }
-            if (!isTopic && manager.queueStats(address).isEmpty()) {
-                refuseAttach(attach, AmqpError.of(AmqpError.NOT_FOUND,
-                        "there is no queue named '" + address + "' on this broker"));
-                return;
-            }
+            // Before the queue is looked up, as everywhere else: somebody who may not use a name is
+            // refused the same whether or not there is anything behind it, or the difference is a
+            // way to find out which queues there are.
+            //
+            // A subscription's own queue needs a rule for its name and one for the topic it holds. A
+            // rule for the name alone would open every subscription there is, and one for the topic
+            // alone would let a publisher write to a single subscriber, past its selector. The client
+            // is told about the name it sent and the audit log about whichever was missing.
             Permission needed = clientIsReceiver ? Permission.CONSUME : Permission.PUT;
-            if (!security.policy().isAllowed(principal, needed, address)) {
-                Audit.denied(connectionId, principal, needed, address);
+            String subject = address;
+            boolean allowed = security.policy().isAllowed(principal, needed, subject);
+            if (allowed && !isTopic) {
+                subject = CommandHandler.authorizationSubject(manager, address);
+                allowed = security.policy().isAllowed(principal, needed, subject);
+            }
+            if (!allowed) {
+                Audit.denied(connectionId, principal, needed, subject);
                 refuseAttach(attach, AmqpError.of(AmqpError.UNAUTHORIZED_ACCESS,
                         "not authorized to " + needed.name().toLowerCase(java.util.Locale.ROOT)
                                 + " on '" + address + "'"));
+                return;
+            }
+            if (!isTopic && manager.queueStats(address).isEmpty()) {
+                refuseAttach(attach, AmqpError.of(AmqpError.NOT_FOUND,
+                        "there is no queue named '" + address + "' on this broker"));
                 return;
             }
 
@@ -1124,11 +1145,31 @@ public final class AmqpConnection {
                 try {
                     manager.createSubscription(new Subscription(subscription,
                             TopicFilter.parse(address), selector.text(), durableSubscription));
+                } catch (NotLeaderException e) {
+                    closeWithError(AmqpError.of(AmqpError.CONNECTION_FORCED, e.getMessage()));
+                    return;
                 } catch (IllegalStateException alreadyThere) {
                     // A durable subscriber reattaching, which is the normal case and not a fault:
                     // the subscription is what it came back for. What it asked for this time is not
                     // compared with what is there, because AMQP gives no way to report the
                     // difference other than refusing the link.
+                    //
+                    // Whether it may read what is there is another matter, and has not been asked
+                    // yet: the check above was of the topic in this attach. The name is a container
+                    // id and a link name, which anybody can send.
+                    Subscription there = manager.subscription(subscription).orElse(null);
+                    if (there == null) {
+                        // Gone since: an unsubscribe on another connection was finishing.
+                        refuseAttach(attach, AmqpError.of(AmqpError.LINK_DETACH_FORCED,
+                                "the subscription of this name was being removed; attach again"));
+                        return;
+                    }
+                    if (!mayConsume(there)) {
+                        refuseAttach(attach, AmqpError.of(AmqpError.NOT_ALLOWED,
+                                "another subscription is using this container id and link name;"
+                                        + " choose another client id or subscription name"));
+                        return;
+                    }
                     LOG.fine(() -> "reattaching to the existing subscription " + subscriptionOf(attach));
                 } catch (TopicException | SelectorException e) {
                     refuseAttach(attach, AmqpError.of(AmqpError.INVALID_FIELD, e.getMessage()));
@@ -1158,6 +1199,9 @@ public final class AmqpConnection {
                     settleMode(attach.sendSettleMode()));
             link.publishTo = publishTo;
             link.subscription = subscription;
+            if (subscription != null && !durableSubscription) {
+                link.source = "topic " + address;
+            }
             link.durableSubscription = durableSubscription;
             link.recoveredAddress = recovered;
             link.deleteOnClose = deleteOnClose;
@@ -1196,6 +1240,22 @@ public final class AmqpConnection {
             if (clientIsReceiver) {
                 pump(queue);
             }
+        }
+
+        /**
+         * Whether this connection may read a subscription that was already there.
+         *
+         * <p>Asked of the topic it is really a subscription to. A refusal goes to the audit log with
+         * that topic in it, and to the client without: the caller words it, so as not to say whose
+         * subscription it found or what is on it.
+         */
+        private boolean mayConsume(Subscription there) {
+            String topic = there.filter().text();
+            if (security.policy().isAllowed(principal, Permission.CONSUME, topic)) {
+                return true;
+            }
+            Audit.denied(connectionId, principal, Permission.CONSUME, topic);
+            return false;
         }
 
         /**
@@ -1441,7 +1501,7 @@ public final class AmqpConnection {
          */
         private Map<Object, Object> resumeHeldDeliveries(LinkState link) throws IOException {
             List<AmqpLinkRegistry.HeldDelivery> kept = suspendedLinks.resume(
-                    new AmqpLinkRegistry.LinkId(containerId, link.name), manager.clock().millis());
+                    linkId(link), manager.clock().millis());
             if (kept.isEmpty()) {
                 return null;
             }
@@ -1564,8 +1624,7 @@ public final class AmqpConnection {
                 // Nothing of this link survives, so nothing may be kept for it. AMQP's own rule,
                 // and the one that bounds the holding: a client that says it will never resume
                 // cannot leave messages nobody else can have.
-                releaseHeld(manager, suspendedLinks.forget(
-                        new AmqpLinkRegistry.LinkId(containerId, link.name)));
+                releaseHeld(manager, suspendedLinks.forget(linkId(link)));
             }
             link.releaseEverything(!closedForGood);
 
@@ -1767,8 +1826,10 @@ public final class AmqpConnection {
             byte[] tag = resume ? existingTag.bytes() : deliveryTag(link.nextTag++);
 
             if (!link.senderSettled) {
+                // The message's queue and not the link's, which differ for a resumed delivery of a
+                // subscription that is not durable: that is still on the queue of the old connection.
                 unsettled.put(deliveryId,
-                        new Outgoing(link.handle, link.queue, message.id(), new Binary(tag)));
+                        new Outgoing(link.handle, message.queue(), message.id(), new Binary(tag)));
                 link.inFlight.put(Long.valueOf(message.id()), new Binary(tag));
             }
             sendTransfer(link, deliveryId, tag, encoded, link.senderSettled, resume);
@@ -2575,6 +2636,12 @@ public final class AmqpConnection {
         private final boolean clientIsReceiver;
         private final boolean senderSettled;
 
+        /**
+         * What this link reads, by a name that is the same when it comes back: the queue, or the
+         * topic of a subscription that is not durable, whose queue is named after the connection.
+         */
+        private String source;
+
         /** Whether this link is a transaction coordinator rather than a link to a queue. */
         private boolean isCoordinator;
 
@@ -2706,6 +2773,7 @@ public final class AmqpConnection {
             this.handle = handle;
             this.name = name == null ? "(unnamed)" : name;
             this.queue = queue;
+            this.source = queue;
             this.clientIsReceiver = clientIsReceiver;
             this.senderSettled = senderSettled;
         }
@@ -2772,7 +2840,7 @@ public final class AmqpConnection {
                     + held.size() + " delivery/deliveries kept for " + hold.toSeconds() + "s");
             // Anything a previous suspension of this same link was holding is now unreachable.
             releaseHeld(manager, suspendedLinks.suspend(
-                    new AmqpLinkRegistry.LinkId(containerId, name), held, hold,
+                    linkId(this), held, hold,
                     manager.clock().millis()));
         }
 

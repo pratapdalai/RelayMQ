@@ -132,7 +132,7 @@ public final class CommandHandler {
      * there.
      */
     private void requirePermission(Session session, Permission permission, String queue) {
-        String subject = authorizationSubject(queue);
+        String subject = authorizationSubject(manager, queue);
         if (!security.policy().isAllowed(session.principal(), permission, subject)) {
             Audit.denied(session.sessionId(), session.principal(), permission, subject);
             throw new NotAuthorizedException(permission, subject);
@@ -152,8 +152,10 @@ public final class CommandHandler {
      * <p>A queue under the prefix with no subscription behind it falls through to its own name,
      * which no sensible policy grants. That is the safe direction: the alternative would let a stale
      * backing queue be read by anyone the topic rules happened to cover.
+     *
+     * <p>Shared with the AMQP listener, where an address can name such a queue as well.
      */
-    private String authorizationSubject(String queue) {
+    public static String authorizationSubject(QueueManager manager, String queue) {
         String subscription = Subscription.subscriptionOfQueue(queue);
         if (subscription == null) {
             return queue;

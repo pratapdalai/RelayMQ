@@ -14,7 +14,7 @@ JDK 21 and Maven 3.9+. `mvn` and `java` are **not** on `PATH` in a tool shell he
 source the untracked, machine-specific helper first, in the same command:
 
 ```bash
-. ./env.sh && mvn test                 # all 1,748 tests, about 6 minutes; most of it is relaymq-server
+. ./env.sh && mvn test                 # all 1,755 tests, about 6 minutes; most of it is relaymq-server
 . ./env.sh && mvn -pl relaymq-core test    # one module that has no upstream changes to pick up
 
 # One class, or one method, in a module that depends on others. -am builds the upstream modules
@@ -176,7 +176,9 @@ by `OneLineFormatter`, which only `Launcher` installs.
 
 Policy is allow-only, with no deny rules and no ordering. Broker-wide rights are granted against
 the reserved target `$broker`. Authorization is checked before a queue is looked up, and refusals
-are worded so they cannot be used to probe for queues, transactions or other consumers' leases.
+are worded so they cannot be used to probe for queues, transactions or other consumers' leases. An
+AMQP container id and link name are whatever the client says: anything found again by them (a
+subscription, a held delivery) has to be checked for what it is, not for what the attach asked for.
 
 ### Things built on top of queues
 

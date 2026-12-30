@@ -10,10 +10,13 @@ import com.relaymq.amqp.message.DeliveryState;
 import com.relaymq.amqp.transport.AmqpFraming;
 import com.relaymq.amqp.transport.Performative;
 import com.relaymq.amqp.transport.PerformativeCodec;
+import com.relaymq.amqp.transport.SaslPerformative;
 import com.relaymq.amqp.transport.Terminus;
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.core.wal.WriteAheadLog;
+import com.relaymq.server.security.AccessPolicy;
+import com.relaymq.server.security.Principal;
 import com.relaymq.server.security.SecurityConfig;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
@@ -165,7 +168,7 @@ class AmqpConsumerRecoveryTest {
                     return;
                 }
                 AmqpFraming.Header header = AmqpFraming.readHeader(frame);
-                if (header.isHeartbeat()) {
+                if (header.isHeartbeat() || header.type() != AmqpFraming.TYPE_AMQP) {
                     return;
                 }
                 Performative performative = PerformativeCodec.read(frame);
@@ -227,11 +230,28 @@ class AmqpConsumerRecoveryTest {
 
     /** Brings up a fresh connection, as a reconnecting client would. */
     private void connect(String containerId) {
+        connect(containerId, null);
+    }
+
+    /** The same, as somebody in particular. */
+    private void connectAs(String user) {
+        connect(CONTAINER, user);
+    }
+
+    private void connect(String containerId, String user) {
         driver = new Driver();
-        connection = new AmqpConnection(manager, SecurityConfig.insecureDevelopment(), driver,
+        SecurityConfig security = user == null ? SecurityConfig.insecureDevelopment()
+                : new SecurityConfig(anyPassword -> new Principal(user, Set.of()),
+                        AccessPolicy.allowEverything(), null, true);
+        connection = new AmqpConnection(manager, security, driver,
                 false, "test-" + System.nanoTime(), suspendedLinks, connectionThread,
                 Runnable::run);
 
+        if (user != null) {
+            connection.onProtocolHeader(AmqpFraming.SASL_PROTOCOL_HEADER);
+            connection.onSaslPerformative(new SaslPerformative.Init(Symbol.of("PLAIN"),
+                    tag("\0" + user + "\0password"), null));
+        }
         connection.onProtocolHeader(AmqpFraming.AMQP_PROTOCOL_HEADER);
         perform(new Performative.Open(containerId, null, UInt.of(AmqpConnection.MAX_FRAME_SIZE),
                 UShort.of(16), null, null, null, null, null, null));
@@ -866,6 +886,86 @@ class AmqpConsumerRecoveryTest {
 
         assertNull(attachEcho().unsettled());
         assertEquals(1, manager.heldDeliveryCount(), "still held for whoever it belongs to");
+    }
+
+    @Test
+    @DisplayName("the same names on another queue are not handed this one's deliveries, nor let go of them")
+    void deliveriesBelongToTheirQueue() throws IOException {
+        // A container id and a link name are whatever a client says they are. What somebody was let
+        // in to read is a queue, so that has to be part of whose deliveries these are.
+        String other = "ELSEWHERE";
+        manager.defineQueue(new QueueConfig(other, true, 5, null, LEASE));
+        put("order-1");
+        consume(10);
+        connection.onDisconnect();
+
+        connect(CONTAINER);
+        attach(new Terminus(true, other, null, Terminus.EXPIRY_NEVER, null,
+                null, null, null, null, null, null, null));
+        grant(10);
+        assertTrue(delivered().isEmpty(), "read from a queue it did not attach to: " + delivered());
+        assertNull(attachEcho().unsettled());
+        detach(true);
+        connection.onDisconnect();
+        assertEquals(1, manager.heldDeliveryCount(), "still kept for the link on the first queue");
+
+        connect(CONTAINER);
+        consume(10);
+        assertEquals(List.of("order-1"), delivered().stream().map(Sent::text).toList());
+        assertTrue(delivered().get(0).resumed());
+    }
+
+    @Test
+    @DisplayName("nor is another user who gives the same names")
+    void deliveriesBelongToTheirUser() throws IOException {
+        put("order-1");
+        connectAs("alice");
+        consume(10);
+        connection.onDisconnect();
+
+        connectAs("bob");
+        consume(10);
+        assertTrue(delivered().isEmpty(), "alice's client asked to be waited for: " + delivered());
+        detach(true);
+        assertEquals(1, manager.heldDeliveryCount());
+
+        connectAs("alice");
+        consume(10);
+        assertEquals(List.of("order-1"), delivered().stream().map(Sent::text).toList());
+    }
+
+    @Test
+    @DisplayName("a topic consumer that is not durable is waited for by its topic")
+    void aTopicConsumerResumesToo() throws IOException {
+        connect(CONTAINER);
+        attach(topicSource("orders/eu"));
+        grant(10);
+        manager.publish("orders/eu", "order-1".getBytes(StandardCharsets.UTF_8));
+        String queue = manager.subscriptions().get(0).queueName();
+        connection.onQueueActivity(queue);
+        assertEquals(1, delivered().size());
+        connection.onDisconnect();
+
+        // Its queue is named after the connection it had, and it comes back on another.
+        connect(CONTAINER);
+        attach(topicSource("orders/us"));
+        grant(10);
+        assertTrue(delivered().isEmpty(), "another topic is another link: " + delivered());
+        connection.onDisconnect();
+
+        connect(CONTAINER);
+        attach(topicSource("orders/eu"));
+        grant(10);
+        assertEquals(List.of("order-1"), delivered().stream().map(Sent::text).toList());
+        assertTrue(delivered().get(0).resumed());
+
+        accept(delivered().get(0).transfer().deliveryId().longValue());
+        assertEquals(1, manager.queueStats(queue).orElseThrow().totalAcknowledged());
+    }
+
+    private static Terminus topicSource(String topic) {
+        return new Terminus(true, topic, null, Terminus.EXPIRY_NEVER, null,
+                null, null, null, null, null, null, List.of(Symbol.of("topic")));
     }
 
     @Test

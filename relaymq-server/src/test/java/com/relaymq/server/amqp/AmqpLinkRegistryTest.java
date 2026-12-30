@@ -32,7 +32,7 @@ class AmqpLinkRegistryTest {
     private final AmqpLinkRegistry registry = new AmqpLinkRegistry();
 
     private static AmqpLinkRegistry.LinkId link(String container, String name) {
-        return new AmqpLinkRegistry.LinkId(container, name);
+        return new AmqpLinkRegistry.LinkId("app", container, name, ORDERS);
     }
 
     private static AmqpLinkRegistry.HeldDelivery delivery(String tag, long messageId) {
