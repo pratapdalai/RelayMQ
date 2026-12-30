@@ -20,7 +20,15 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
-Neither the log format (1) nor the wire protocol (13, and 12 as well) has changed. AMQP producers that
+## [0.3.3] - 2026-12-30
+
+Take this one if you run a cluster, if clients connect over AMQP, or if a consumer keeps the ids of the
+messages it has had so as to recognise one that is delivered twice. Messages could be lost, stored or
+delivered twice, or delivered with the body of another, and most of what is below is in every release up
+to 0.3.2.
+
+Neither the log format (1) nor the wire protocol (13, and 12 as well) has changed since 0.2.0. Upgrading is
+replacing the release and starting it. AMQP producers that
 settle in two steps (`rcv-settle-mode: second`) are the one thing to plan for: before **going back** to
 0.3.2 or earlier, have them settle what they have open or close their links, or a delivery resent across
 the change is stored twice. If that was not done, have them attach and close those links before they send
