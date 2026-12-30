@@ -2491,7 +2491,33 @@ INFO    auth ok session=2a04f0cc remote=/127.0.0.1:53892 principal=warehouse rol
 WARNING auth failed session=c2739ad7 remote=/127.0.0.1:53889 reason=wrong password for user 'warehouse'
 WARNING auth failed session=69d758dd remote=/127.0.0.1:53891 reason=no such user 'mallory'
 WARNING denied session=2a04f0cc principal=warehouse permission=admin queue=ORDERS.EU
+WARNING login limited remote=192.0.2.7 user="admin\nINFO: auth ok" failures=5 wait=1s refused=0
 ```
+
+**A line is one line, and nobody the log is about can write in it.** Up to 0.3.0 nearly all of them
+printed a name as it had been sent. A user name with a line break in it, from somebody who knew no password at all,
+finished the broker's line and began one of their own, and that one could say that `admin` had signed
+in from anywhere they liked. Now a control character, a line break of any kind, a character that
+turns text round and one that Unicode says shows as nothing are written as escapes (`\n`, `\u001b`), and a value that has one, or that has a
+space or a double quote in it and so could pass for the next field as well, is put in double quotes. In
+such a value a backslash is doubled inside the quotes and left alone without them, so `user="a\nb"` had
+a line break in it and `user=a\nb` had a backslash. `(any)` and `(none)` are the broker's own words, so a name that begins with
+a parenthesis is quoted too, as an empty one is. An ordinary name looks as it always did. What follows `reason=` or `outcome=` is a
+sentence and runs to the end of the line, so look for no fields after it: `reason=no such user 'x
+principal=admin'` is about somebody called `x principal=admin`. A sentence is not quoted and its
+backslashes are left alone, so there `\n` may have been either.
+
+The audit log was only half of it. Unless it is routed elsewhere it shares the console with the broker's
+ordinary log, which printed what a client calls itself, and queue names, and the messages of exceptions
+that quote them. A line forged through any of those looks the same as one forged through the audit log.
+There are too many such statements to trust each one, and the next one written would be missed, so
+`bin/relaymq` puts one formatter in front of the JDK's plain text (`OneLineFormatter`): it escapes the
+finished message, and the message of an exception and of everything that caused it, and leaves the
+layout and the stack trace to the JDK. A handler of your own that is attached to the root logger or to
+`com.relaymq` in a `java.util.logging.config.file`, and that uses `SimpleFormatter`, gets the same, with
+your pattern. Any other formatter is left as it is, and so is a handler that only passes records on to
+another, as `MemoryHandler` does. A program that embeds the broker does its own
+logging: what the audit log hands it is already clean, and the rest is for its own formatter to escape.
 
 ## Operations
 
@@ -4262,7 +4288,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,704 tests
+mvn test        # 1,748 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4486,7 +4512,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,704 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,748 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see

@@ -21,7 +21,9 @@ import javax.net.ssl.SSLParameters;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.util.Optional;
@@ -514,9 +516,25 @@ public final class AdminEndpoint implements AutoCloseable {
      *                 Only the name is shared: that one remembers who somebody is and nothing else.
      */
     private static Session sessionFor(HttpExchange exchange, AdminConfig config, String signedIn) {
-        String remote = String.valueOf(exchange.getRemoteAddress());
+        String remote = remoteOf(exchange.getRemoteAddress());
         return signedIn == null ? new Session(config.isEncrypted(), remote)
                 : new Session(signedIn, config.isEncrypted(), remote);
+    }
+
+    /**
+     * The address a request came from, as numbers.
+     *
+     * <p>Over TLS the JDK's server has looked the address up by the time this is asked, and an address
+     * that has been looked up prints its name first. The name is whatever the owner of the address
+     * says it is, so it has no place in the audit log.
+     */
+    static String remoteOf(InetSocketAddress remote) {
+        try {
+            return new InetSocketAddress(InetAddress.getByAddress(remote.getAddress().getAddress()),
+                    remote.getPort()).toString();
+        } catch (UnknownHostException e) {
+            throw new IllegalStateException("an address that was connected from has a length", e);
+        }
     }
 
     private static void drain(HttpExchange exchange) throws IOException {

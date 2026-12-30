@@ -20,6 +20,24 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Nobody can write their own lines in the broker's log.** A user name was logged as it was sent, line
+  breaks included, so somebody with no password at all could add a line saying that an administrator
+  had signed in. Anybody signed in could do it with the name their client gives itself, and with the
+  name of a queue. Line breaks, control characters and characters that reverse text are now written as
+  escapes such as `\n`, in the audit log and in everything else `bin/relaymq` prints. It is in every
+  release up to 0.3.0: in a log written by one of those, a line is not proof that the broker wrote it.
+
+### Changed
+
+- In the audit log a user, queue or target is written in double quotes if it has a space, a double quote
+  or an escape in it, begins with a parenthesis, or is empty, so that it cannot pass for another field.
+  Something that reads those lines has to expect that. Other names are written as before.
+- The audit log writes the address of a request to the admin port over TLS as numbers alone, as it does
+  everywhere else. It used to put first the name the address is registered under, which whoever owns
+  the address chooses.
+
 ## [0.3.0] - 2026-12-30
 
 The release for whoever looks after a broker: a console you sign in to and out of, a limit on guessing

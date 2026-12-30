@@ -25,6 +25,8 @@ import org.junit.jupiter.api.io.TempDir;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManagerFactory;
 import java.io.InputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -473,6 +475,7 @@ class AdminEndpointTest {
     @Test
     @DisplayName("the same credentials work once the endpoint itself serves TLS")
     void httpsServesTheApi() throws Exception {
+        List<String> audited = captureAudit();
         TestCertificates.Issued issued = TestCertificates.issue(tempDir.resolve("pki"));
         TlsConfig tls = TlsConfig.of(issued.serverCertificate(), issued.serverKey());
         startBroker(AdminConfig.on(0), tls);
@@ -485,6 +488,19 @@ class AdminEndpointTest {
 
         assertEquals(200, response.statusCode());
         assertTrue(response.body().contains(ORDERS), response.body());
+        // Not remote=localhost/127.0.0.1:1234: the JDK looks an address up when it starts TLS on it.
+        assertTrue(audited.stream().anyMatch(line -> line.startsWith("auth ok")
+                && line.contains(" remote=/")), audited.toString());
+    }
+
+    @Test
+    @DisplayName("an address is written as numbers, whatever name it has been looked up as")
+    void anAddressHasNoName() throws Exception {
+        InetAddress named = InetAddress.getByAddress("10.0.0.7.example.com",
+                new byte[] {(byte) 203, 0, 113, 9});
+        assertEquals("/203.0.113.9:4000", AdminEndpoint.remoteOf(new InetSocketAddress(named, 4000)));
+        assertEquals("/[0:0:0:0:0:0:0:1]:4000", AdminEndpoint.remoteOf(
+                new InetSocketAddress(InetAddress.getByName("::1"), 4000)));
     }
 
     @Test

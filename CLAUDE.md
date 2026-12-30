@@ -14,7 +14,7 @@ JDK 21 and Maven 3.9+. `mvn` and `java` are **not** on `PATH` in a tool shell he
 source the untracked, machine-specific helper first, in the same command:
 
 ```bash
-. ./env.sh && mvn test                 # all 1,704 tests, about 6 minutes; most of it is relaymq-server
+. ./env.sh && mvn test                 # all 1,748 tests, about 6 minutes; most of it is relaymq-server
 . ./env.sh && mvn -pl relaymq-core test    # one module that has no upstream changes to pick up
 
 # One class, or one method, in a module that depends on others. -am builds the upstream modules
@@ -169,6 +169,10 @@ hands its memory to that call, to be asked inside the attempt, and never looks f
 The console signs a person in through that same check and then holds a cookie (`ConsoleSessions`). A
 request with the `X-RelayMQ-Console` header is identified by the cookie alone, and one without it by
 `Authorization` alone; mixing the two breaks signing out or the defence against another site.
+
+Text a caller chose (a user, a queue, a client id, an exception's message) goes into an `Audit` line
+through `LogText.value`, or through `LogText.text` as the last thing on it. The ordinary log is cleaned
+by `OneLineFormatter`, which only `Launcher` installs.
 
 Policy is allow-only, with no deny rules and no ordering. Broker-wide rights are granted against
 the reserved target `$broker`. Authorization is checked before a queue is looked up, and refusals

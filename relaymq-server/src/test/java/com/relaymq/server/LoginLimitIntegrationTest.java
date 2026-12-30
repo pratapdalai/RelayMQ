@@ -221,8 +221,8 @@ class LoginLimitIntegrationTest {
             refusedOverTheWire("admin\nforged", "guess");
 
             assertEquals(List.of(
-                    "login limited remote=127.0.0.1 user=admin?forged failures=3 wait=1s refused=0",
-                    "login limited remote=127.0.0.1 user=admin?forged failures=4 wait=2s refused=4"),
+                    "login limited remote=127.0.0.1 user=\"admin\\nforged\" failures=3 wait=1s refused=0",
+                    "login limited remote=127.0.0.1 user=\"admin\\nforged\" failures=4 wait=2s refused=4"),
                     audit.stream().filter(line -> line.startsWith("login")).toList());
         } finally {
             logger.removeHandler(listener);

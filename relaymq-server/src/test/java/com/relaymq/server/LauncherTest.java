@@ -50,6 +50,28 @@ class LauncherTest {
     }
 
     @Test
+    @DisplayName("the broker's own console cannot be given a line by whoever it is logging about")
+    void theConsoleIsOneLineToAMessage() throws Exception {
+        var root = java.util.logging.Logger.getLogger("");
+        var console = new java.util.logging.ConsoleHandler();
+        var plain = new java.util.logging.SimpleFormatter();
+        console.setFormatter(plain);
+        var before = new java.util.HashMap<java.util.logging.Handler, java.util.logging.Formatter>();
+        for (var handler : root.getHandlers()) {
+            before.put(handler, handler.getFormatter());
+        }
+        root.addHandler(console);
+        try {
+            Launcher.main(new String[] {"--help"});
+            org.junit.jupiter.api.Assertions.assertInstanceOf(OneLineFormatter.class,
+                    console.getFormatter());
+        } finally {
+            root.removeHandler(console);
+            before.forEach(java.util.logging.Handler::setFormatter);
+        }
+    }
+
+    @Test
     @DisplayName("a start the disk refused is worth another try, and one the data refused is not")
     void aRefusedStartHasAStatus() {
         assertEquals(Launcher.LOG_FAILED, Launcher.statusOf(

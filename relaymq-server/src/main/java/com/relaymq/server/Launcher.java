@@ -73,6 +73,7 @@ public final class Launcher {
      * these refusals are decisions, and should read as such.
      */
     public static void main(String[] args) throws Exception {
+        OneLineFormatter.install();
         try {
             run(args);
         } catch (IllegalArgumentException | java.io.IOException e) {

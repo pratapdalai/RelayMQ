@@ -373,8 +373,9 @@ public final class CommandHandler {
         session.markConnected(connect.clientId(), principal);
         Audit.authenticated(session.sessionId(), session.remoteAddress(), principal,
                 session.isEncrypted());
-        LOG.info(() -> "session " + session.sessionId() + " connected as " + session.clientId()
-                + " (principal " + principal.name() + ", protocol " + agreed.getAsInt() + ")");
+        LOG.info(() -> "session " + session.sessionId() + " connected as "
+                + LogText.value(session.clientId()) + " (principal "
+                + LogText.value(principal.name()) + ", protocol " + agreed.getAsInt() + ")");
         return new Response.Connected(agreed.getAsInt(), session.sessionId());
     }
 
@@ -1543,6 +1544,7 @@ public final class CommandHandler {
                     + " message(s) from departing session " + session.sessionId()
                     + "; their leases will lapse instead", e);
         }
-        LOG.info(() -> "session " + session.sessionId() + " (" + session.clientId() + ") disconnected");
+        LOG.info(() -> "session " + session.sessionId() + " ("
+                + LogText.value(session.clientId()) + ") disconnected");
     }
 }

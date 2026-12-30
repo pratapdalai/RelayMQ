@@ -5,6 +5,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
+import java.util.logging.SimpleFormatter;
 
 /**
  * What one class writes to the log while a test is looking, as "LEVEL message".
@@ -16,6 +17,7 @@ public final class LogLines extends Handler implements AutoCloseable {
 
     private final Logger logger;
     private final List<String> lines = new CopyOnWriteArrayList<>();
+    private final SimpleFormatter format = new SimpleFormatter();
 
     /** @param className the class whose logger to listen to, by name, since it may not be visible */
     public LogLines(String className) {
@@ -30,7 +32,8 @@ public final class LogLines extends Handler implements AutoCloseable {
 
     @Override
     public void publish(LogRecord record) {
-        lines.add(record.getLevel() + " " + record.getMessage());
+        // Filled in, since the audit log's messages are templates and a reader never sees one.
+        lines.add(record.getLevel() + " " + format.formatMessage(record));
     }
 
     @Override

@@ -1,5 +1,7 @@
 package com.relaymq.server.security;
 
+import com.relaymq.server.LogText;
+
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 
@@ -12,6 +14,10 @@ import java.lang.System.Logger.Level;
  *
  * <p>Nothing here ever takes a credential. The only way a password reaches a log is if something
  * logs a {@code Connect} command, which is why its {@code toString} redacts.
+ *
+ * <p>Nothing a caller chose is printed as it came, either. Whoever adds a line passes each such field
+ * through {@link LogText#value}, and free text through {@link LogText#text} and at the end of the line,
+ * where there is no field after it to be mistaken for.
  */
 public final class Audit {
 
@@ -25,7 +31,7 @@ public final class Audit {
     public static void authenticated(String sessionId, String remote, Principal principal,
                                     boolean encrypted) {
         LOG.log(Level.INFO, "auth ok session={0} remote={1} principal={2} roles={3} tls={4}",
-                sessionId, remote, principal.name(), principal.roles(), encrypted);
+                sessionId, remote, LogText.value(principal.name()), principal.roles(), encrypted);
     }
 
     /**
@@ -37,7 +43,7 @@ public final class Audit {
      */
     public static void authenticationFailed(String sessionId, String remote, String reason) {
         LOG.log(Level.WARNING, "auth failed session={0} remote={1} reason={2}",
-                sessionId, remote, reason);
+                sessionId, remote, LogText.text(reason));
     }
 
     /**
@@ -48,8 +54,7 @@ public final class Audit {
      */
     static void loginLimited(String address, String user, int failures, long seconds, int refused) {
         LOG.log(Level.WARNING, "login limited remote={0} user={1} failures={2} wait={3}s refused={4}",
-                address, user == null ? "(any)" : user.replaceAll("\\p{Cntrl}", "?"), failures, seconds,
-                refused);
+                address, user == null ? "(any)" : LogText.value(user), failures, seconds, refused);
     }
 
     /**
@@ -61,19 +66,19 @@ public final class Audit {
      */
     public static void signedIn(String sessionId, String remote, Principal principal) {
         LOG.log(Level.INFO, "console signed in session={0} remote={1} principal={2}",
-                sessionId, remote, principal.name());
+                sessionId, remote, LogText.value(principal.name()));
     }
 
     public static void signedOut(String sessionId, String remote, Principal principal) {
         LOG.log(Level.INFO, "console signed out session={0} remote={1} principal={2}",
-                sessionId, remote, principal.name());
+                sessionId, remote, LogText.value(principal.name()));
     }
 
     public static void denied(String sessionId, Principal principal, Permission permission,
                               String queue) {
         LOG.log(Level.WARNING, "denied session={0} principal={1} permission={2} queue={3}",
-                sessionId, principal == null ? "(none)" : principal.name(),
-                permission.wireName(), queue);
+                sessionId, principal == null ? "(none)" : LogText.value(principal.name()),
+                permission.wireName(), LogText.value(queue));
     }
 
     /**
@@ -86,12 +91,12 @@ public final class Audit {
     public static void administered(String sessionId, Principal principal, String operation,
                                     String target, String outcome) {
         LOG.log(Level.INFO, "admin session={0} principal={1} operation={2} target={3} outcome={4}",
-                sessionId, principal == null ? "(none)" : principal.name(),
-                operation, target, outcome);
+                sessionId, principal == null ? "(none)" : LogText.value(principal.name()),
+                operation, LogText.value(target), LogText.text(outcome));
     }
 
     public static void refused(String sessionId, String remote, String reason) {
         LOG.log(Level.WARNING, "refused session={0} remote={1} reason={2}",
-                sessionId, remote, reason);
+                sessionId, remote, LogText.text(reason));
     }
 }
