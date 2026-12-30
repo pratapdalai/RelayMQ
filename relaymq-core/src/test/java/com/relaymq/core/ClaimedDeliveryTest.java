@@ -1,7 +1,9 @@
 package com.relaymq.core;
 
+import com.relaymq.api.topic.TopicFilter;
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
+import com.relaymq.core.topic.Subscription;
 import com.relaymq.core.wal.DeliveryKey;
 import com.relaymq.core.wal.WriteAheadLog;
 import org.junit.jupiter.api.DisplayName;
@@ -167,7 +169,7 @@ class ClaimedDeliveryTest {
             assertEquals(id, claim(second, key("t1"), "order-1"),
                     "a producer resending after the broker restarted must not create a duplicate");
             assertEquals(1, depth(second));
-            assertEquals(id, second.recordedDelivery(key("t1")).orElseThrow());
+            assertEquals(id, second.recordedDelivery(key("t1"), ORDERS).orElseThrow());
         }
     }
 
@@ -278,6 +280,79 @@ class ClaimedDeliveryTest {
         }
     }
 
+    // -- the queue a claim is on -----------------------------------------------------------
+
+    @Test
+    @DisplayName("a claim on one queue is no answer for a message going to another")
+    void aClaimIsOnAQueue() throws IOException {
+        QueueManager first = open();
+        long id;
+        try {
+            first.defineQueue(QueueConfig.persistent("ELSEWHERE"));
+            claim(first, key("t1"), "order-1");
+            assertTrue(first.recordedDelivery(key("t1"), "ELSEWHERE").isEmpty());
+            assertEquals(0, first.unsettledDeliveries("sender-1", "link-a", "ELSEWHERE").size());
+            assertEquals(0, first.forgetDeliveries("sender-1", "link-a", "ELSEWHERE"));
+
+            id = first.put("ELSEWHERE", bytes("another"),
+                    QueueManager.PutOptions.defaults().forDelivery(key("t1")));
+            assertEquals(1, depth(first));
+            assertEquals(1, first.queueStats("ELSEWHERE").orElseThrow().depth());
+            assertEquals(id, first.recordedDelivery(key("t1"), "ELSEWHERE").orElseThrow());
+        } finally {
+            first.stopAbruptly();
+        }
+        try (QueueManager second = open()) {
+            assertEquals(1, depth(second));
+            assertEquals(1, second.queueStats("ELSEWHERE").orElseThrow().depth());
+            assertEquals(id, second.recordedDelivery(key("t1"), "ELSEWHERE").orElseThrow());
+            assertEquals(1, second.unsettledDeliveryCount());
+        }
+    }
+
+    @Test
+    @DisplayName("claims go with the queue they were on, and stay gone")
+    void claimsGoWithTheirQueue() throws IOException {
+        QueueManager first = open();
+        try {
+            first.defineQueue(QueueConfig.persistent("ELSEWHERE"));
+            claim(first, key("t1"), "order-1");
+            first.put("ELSEWHERE", bytes("another"),
+                    QueueManager.PutOptions.defaults().forDelivery(key("t2")));
+
+            first.deleteQueue("ELSEWHERE");
+            assertEquals(1, first.unsettledDeliveryCount(), "nothing is left that could release it");
+            assertTrue(first.recordedDelivery(key("t1"), ORDERS).isPresent());
+        } finally {
+            first.stopAbruptly();
+        }
+        try (QueueManager second = open()) {
+            assertEquals(1, second.unsettledDeliveryCount());
+            assertTrue(second.recordedDelivery(key("t1"), ORDERS).isPresent());
+        }
+    }
+
+    @Test
+    @DisplayName("claims go with the subscription they were on, and stay gone")
+    void claimsGoWithTheirSubscription() throws IOException {
+        QueueManager first = open();
+        try {
+            Subscription news = new Subscription("news", TopicFilter.parse("prices"), "", true);
+            first.createSubscription(news);
+            first.put(news.queueName(), bytes("price"),
+                    QueueManager.PutOptions.defaults().forDelivery(key("t1")));
+            assertEquals(1, first.unsettledDeliveryCount());
+
+            first.deleteSubscription("news");
+            assertEquals(0, first.unsettledDeliveryCount());
+        } finally {
+            first.stopAbruptly();
+        }
+        try (QueueManager second = open()) {
+            assertEquals(0, second.unsettledDeliveryCount());
+        }
+    }
+
     // -- bookkeeping -----------------------------------------------------------------------
 
     @Test
@@ -291,10 +366,10 @@ class ClaimedDeliveryTest {
             manager.put(ORDERS, bytes("d"), QueueManager.PutOptions.defaults()
                     .forDelivery(DeliveryKey.of("sender-2", "link-a", bytes("t1"))));
 
-            assertEquals(2, manager.unsettledDeliveries("sender-1", "link-a").size());
-            assertEquals(1, manager.unsettledDeliveries("sender-1", "link-b").size());
-            assertEquals(1, manager.unsettledDeliveries("sender-2", "link-a").size());
-            assertEquals(0, manager.unsettledDeliveries("sender-3", "link-a").size());
+            assertEquals(2, manager.unsettledDeliveries("sender-1", "link-a", ORDERS).size());
+            assertEquals(1, manager.unsettledDeliveries("sender-1", "link-b", ORDERS).size());
+            assertEquals(1, manager.unsettledDeliveries("sender-2", "link-a", ORDERS).size());
+            assertEquals(0, manager.unsettledDeliveries("sender-3", "link-a", ORDERS).size());
             assertEquals(4, manager.unsettledDeliveryCount());
         }
     }
@@ -310,7 +385,7 @@ class ClaimedDeliveryTest {
                     QueueManager.PutOptions.defaults()
                             .forDelivery(DeliveryKey.of("sender-2", "link-a", bytes("t1"))));
 
-            assertEquals(2, first.forgetDeliveries("sender-1", "link-a"));
+            assertEquals(2, first.forgetDeliveries("sender-1", "link-a", ORDERS));
             assertEquals(1, first.unsettledDeliveryCount(), "sender-2 kept its claim");
         } finally {
             first.stopAbruptly();
@@ -320,7 +395,7 @@ class ClaimedDeliveryTest {
             // Logged, not merely forgotten: a sender that closed its link said it will never
             // resume, and a restart must not resurrect claims nothing can release.
             assertEquals(1, second.unsettledDeliveryCount());
-            assertEquals(0, second.unsettledDeliveries("sender-1", "link-a").size());
+            assertEquals(0, second.unsettledDeliveries("sender-1", "link-a", ORDERS).size());
         }
     }
 
@@ -339,7 +414,7 @@ class ClaimedDeliveryTest {
             assertEquals(2, depth(manager), "the third message was refused, not quietly dropped");
 
             // A resend of something already held is still answered: it claims nothing new.
-            assertEquals(manager.recordedDelivery(key("t1")).orElseThrow(),
+            assertEquals(manager.recordedDelivery(key("t1"), ORDERS).orElseThrow(),
                     claim(manager, key("t1"), "a"));
 
             manager.settleDelivery(key("t1"));
@@ -394,9 +469,9 @@ class ClaimedDeliveryTest {
             assertEquals(id, claim(manager, DeliveryKey.of("sender-1", "link-a", bytes("t1")),
                     "order-1"), "the key kept its own copy of the tag");
 
-            List<DeliveryKey> held = manager.unsettledDeliveries("sender-1", "link-a");
+            List<DeliveryKey> held = manager.unsettledDeliveries("sender-1", "link-a", ORDERS);
             held.get(0).tag()[0] = 'Y';
-            assertEquals(id, manager.recordedDelivery(key("t1")).orElseThrow(),
+            assertEquals(id, manager.recordedDelivery(key("t1"), ORDERS).orElseThrow(),
                     "and hands out copies too");
         }
     }

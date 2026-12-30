@@ -560,7 +560,7 @@ class AmqpLinkRecoveryTest {
     }
 
     @Test
-    @DisplayName("a delivery settled as its write lands on a broker that has just stopped leading")
+    @DisplayName("a delivery settled while it is at the disk of a broker that has just stopped leading")
     void settlingInTheWindowOnAFollower() throws IOException {
         manager = openManager();
         connect();
@@ -572,14 +572,10 @@ class AmqpLinkRecoveryTest {
                 UInt.of(HANDLE), UInt.of(delivery), tag("t1"), UInt.ZERO,
                 null, null, null, null, null, null, null), payload);
         payload.release();
-        performWithoutSettling(new Performative.Disposition(Boolean.FALSE, UInt.of(delivery),
-                UInt.of(delivery), Boolean.TRUE, DeliveryState.ACCEPTED, null));
-        // The put is applied by the connection's thread and answered by it a task later, and the
-        // broker stops leading in between.
-        connectionThread.runNext();
-        assertEquals(1, manager.unsettledDeliveryCount());
         manager.demote("another-broker");
         long end = manager.nextSequence();
+        performWithoutSettling(new Performative.Disposition(Boolean.FALSE, UInt.of(delivery),
+                UInt.of(delivery), Boolean.TRUE, DeliveryState.ACCEPTED, null));
         connectionThread.settle(connection);
         assertSentElsewhere(end);
     }
@@ -810,8 +806,8 @@ class AmqpLinkRecoveryTest {
         // connection. Sharing them would have one producer silencing another's messages.
         assertEquals(2, depth());
         assertEquals(2, manager.unsettledDeliveryCount());
-        assertEquals(1, manager.unsettledDeliveries(CONTAINER, LINK).size());
-        assertEquals(1, manager.unsettledDeliveries(CONTAINER, "other-producer").size());
+        perform(new Performative.Detach(UInt.of(9), Boolean.TRUE, null));
+        assertEquals(1, manager.unsettledDeliveryCount(), "and closing one gives up its own");
     }
 
     @Test

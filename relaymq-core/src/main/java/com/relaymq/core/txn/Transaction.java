@@ -68,8 +68,8 @@ public final class Transaction {
      *
      * <p>Kept beside the list rather than counted from it, because the count is asked for on every
      * put once a queue has a depth limit, and walking the list each time would make a transaction
-     * of a hundred thousand puts cost five thousand million comparisons. Written in one place,
-     * {@link #addPut}, and nothing is ever removed from the list, so the two cannot disagree.
+     * of a hundred thousand puts cost five thousand million comparisons. Written where the list is,
+     * in {@link #addPut} and {@link #dropPutsTo}, so the two cannot disagree.
      */
     private final Map<String, Integer> pendingPutsByQueue = new HashMap<>();
     private State state = State.OPEN;
@@ -125,6 +125,21 @@ public final class Transaction {
         requireOpen();
         pendingPuts.add(message);
         pendingPutsByQueue.merge(message.queue(), 1, Integer::sum);
+    }
+
+    /**
+     * Forgets what was put on a queue which is no more, and says what that was.
+     *
+     * <p>Whatever the transaction's state: one in doubt has promised that it can commit, and it can,
+     * but not to a queue that somebody has since removed.
+     */
+    public List<Message> dropPutsTo(String queue) {
+        if (pendingPutsByQueue.remove(queue) == null) {
+            return List.of();
+        }
+        List<Message> dropped = new ArrayList<>();
+        pendingPuts.removeIf(message -> message.queue().equals(queue) && dropped.add(message));
+        return dropped;
     }
 
     /** How many messages this transaction is holding for one queue, to enqueue if it commits. */

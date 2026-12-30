@@ -23,9 +23,9 @@ import java.util.Objects;
  *
  * <p>Three opaque parts: the <em>sender</em>, the <em>link</em> it sent on, and the <em>tag</em> it
  * gave that delivery. The core attaches no meaning to any of them; it compares them. AMQP 1.0
- * supplies all three — a container id, a link name and a delivery tag — which is why this exists in
- * the shape it does, but nothing here is AMQP, and the native protocol could use the same mechanism
- * by filling the same three fields.
+ * supplies all three — a container id together with the user and the queue, a link name and a
+ * delivery tag — which is why this exists in the shape it does, but nothing here is AMQP, and the
+ * native protocol could use the same mechanism by filling the same three fields.
  *
  * <p>A tag only has to be unique among the deliveries a link has <em>not settled</em>. So a key is
  * not a permanent name for a message: it is a claim ticket, valid until the sender gives it up, and

@@ -156,6 +156,12 @@ public final class AmqpConnection {
      */
     private static final int MAX_UNSETTLED_IN_ATTACH = 500;
 
+    /**
+     * Begins the name a claim is filed under. A release up to 0.3.2 wrote one that begins like this only
+     * for a container that called itself that, since it checked nothing about a container's name.
+     */
+    private static final String CLAIMANT = "\u0001";
+
     /** How long a resumable link's deliveries are kept when its source names no timeout. */
     private static final Duration DEFAULT_HOLD = Duration.ofSeconds(60);
 
@@ -1220,7 +1226,7 @@ public final class AmqpConnection {
 
             Map<Object, Object> resumed = clientIsReceiver
                     ? resumeHeldDeliveries(link)
-                    : link.twoPhase ? heldDeliveries(link) : null;
+                    : keepsClaims(link) ? heldDeliveries(link) : null;
             send(channel, new Performative.Attach(attach.name(), attach.handle(),
                     clientIsReceiver ? Boolean.FALSE : Boolean.TRUE,
                     UByte.of(link.senderSettled ? 1 : 0),
@@ -1549,7 +1555,11 @@ public final class AmqpConnection {
          * delivery it took. There is no middle state to report: it stored the message or it did not.
          */
         private Map<Object, Object> heldDeliveries(LinkState link) {
-            List<DeliveryKey> held = manager.unsettledDeliveries(containerId, link.name);
+            List<DeliveryKey> held = new ArrayList<>(
+                    manager.unsettledDeliveries(claimant(link), link.name, link.queue));
+            if (claimantBefore() != null) {
+                held.addAll(manager.unsettledDeliveries(claimantBefore(), link.name, link.queue));
+            }
             if (held.isEmpty()) {
                 return null;
             }
@@ -1593,14 +1603,17 @@ public final class AmqpConnection {
                 // left open: there is no longer any link on which a discharge could arrive.
                 rollbackEverything("its coordinator was detached");
             }
-            if (link.twoPhase && !link.clientIsReceiver && Boolean.TRUE.equals(detach.closed())) {
+            boolean closedForGood = Boolean.TRUE.equals(detach.closed());
+            if (keepsClaims(link) && closedForGood) {
                 // Closed, not suspended. The client has said it will never resume this link, so the
                 // claims it left behind can never be asked about, and keeping them would pin log
                 // records nothing can release. A detach that does *not* close says the opposite,
                 // and so does a connection that simply drops -- those keep their claims, which is
                 // the whole point of the mechanism.
                 try {
-                    int forgotten = manager.forgetDeliveries(containerId, link.name);
+                    int forgotten = manager.forgetDeliveries(claimant(link), link.name, link.queue)
+                            + (claimantBefore() == null ? 0 : manager.forgetDeliveries(
+                                    claimantBefore(), link.name, link.queue));
                     if (forgotten > 0) {
                         LOG.fine(() -> "link '" + link.name + "' of container '" + containerId
                                 + "' was closed, forgetting " + forgotten + " claimed delivery/ies");
@@ -1617,20 +1630,17 @@ public final class AmqpConnection {
                 }
             }
             link.awaitingSettlement.clear();
-            link.claimsBeingWritten.clear();
             // The client attached a link to this subscription with no source and has now closed it,
             // which is how JMS's unsubscribe reaches a broker over AMQP. Everything waiting on the
             // subscription goes with it, which is what unsubscribe means.
             String durableToRemove =
-                    link.deleteOnClose != null && Boolean.TRUE.equals(detach.closed())
-                            ? link.deleteOnClose : null;
+                    link.deleteOnClose != null && closedForGood ? link.deleteOnClose : null;
             // A non-durable subscription exists for this link and nothing else. Removed on any
             // detach, closing or not: a suspended link keeps its deliveries, but a subscription that
             // is not durable has nothing to come back to -- that is what the client said when it did
             // not ask for a durable one.
             String transientToRemove = link.subscription != null && !link.durableSubscription
                     ? link.subscription : null;
-            boolean closedForGood = Boolean.TRUE.equals(detach.closed());
             if (closedForGood && link.clientIsReceiver) {
                 // Nothing of this link survives, so nothing may be kept for it. AMQP's own rule,
                 // and the one that bounds the holding: a client that says it will never resume
@@ -1994,18 +2004,21 @@ public final class AmqpConnection {
                 return;
             }
 
-            if (transfer.deliveryId() != null) {
-                link.partialDeliveryId = transfer.deliveryId().longValue();
-                link.partialSettled = transfer.isSettled();
-                // Which transaction this delivery belongs to, if any. Only on the first frame: the
-                // continuations of a fragmented message carry the handle and nothing else.
+            if (link.partial == null) {
+                if (transfer.deliveryId() != null) {
+                    link.partialDeliveryId = transfer.deliveryId().longValue();
+                }
+                link.partialSettled = false;
+                // Which transaction this delivery belongs to, if any, and what it is called. From the
+                // first frame of a fragmented message and no other: the rest need not say any of it
+                // again, and one that says a part of it again does not mean that the rest is gone.
                 link.partialState = transfer.state();
                 link.partialTag = transfer.deliveryTag();
                 link.partialResume = Boolean.TRUE.equals(transfer.resume());
-            }
-            if (link.partial == null) {
                 link.partial = out.alloc().buffer(payload.readableBytes() + 64);
             }
+            // Settled is the exception. A sender may say it on any frame, and need say it only once.
+            link.partialSettled |= transfer.isSettled();
             link.partial.writeBytes(payload);
 
             if (transfer.hasMore()) {
@@ -2041,17 +2054,22 @@ public final class AmqpConnection {
 
         private void store(LinkState link, ByteBuf assembled, long deliveryId, boolean presettled,
                            Object state, Binary tag, boolean resume) throws IOException {
-            DeliveryKey claim = claimOf(link, tag);
-            if (claim != null) {
-                OptionalLong already = manager.recordedDelivery(claim);
+            DeliveryKey claimed = claimOf(link, tag);
+            if (claimed != null) {
+                OptionalLong already = alreadyHere(link, claimed);
                 if (already.isPresent()) {
                     // This exact delivery is already here. Answered without decoding the body,
                     // which is not only cheaper: a sender resuming a delivery purely to settle it
                     // is allowed to send no body at all, and decoding one would reject the very
                     // frame that was about to resolve it.
-                    LOG.fine(() -> "link '" + link.name + "' re-sent delivery " + claim
+                    LOG.fine(() -> "link '" + link.name + "' re-sent delivery " + claimed
                             + ", already stored as message " + already.getAsLong());
-                    link.awaitingSettlement.put(deliveryId, claim);
+                    if (presettled) {
+                        // Sent as settled, so the sender will say nothing more about it.
+                        giveUp(link, claimed);
+                        return;
+                    }
+                    link.awaitingSettlement.put(deliveryId, claimed);
                     settle(deliveryId, presettled, DeliveryState.ACCEPTED, false);
                     return;
                 }
@@ -2059,10 +2077,13 @@ public final class AmqpConnection {
                     // Resuming something this broker never had. Stored as new rather than refused:
                     // the alternative is to drop a message on the sender's word that it already sent
                     // it, and a message wrongly stored twice is recoverable where one dropped is not.
-                    LOG.fine(() -> "link '" + link.name + "' resumed delivery " + claim
+                    LOG.fine(() -> "link '" + link.name + "' resumed delivery " + claimed
                             + ", which this broker does not hold; treating it as new");
                 }
             }
+            // A delivery sent as settled is one its sender has given up already. A claim on it would
+            // never be released, and would answer for the next message under the same tag.
+            DeliveryKey claim = presettled ? null : claimed;
 
             byte[] encoded = new byte[assembled.readableBytes()];
             assembled.getBytes(assembled.readerIndex(), encoded);
@@ -2138,12 +2159,12 @@ public final class AmqpConnection {
                 return;
             }
             if (claim != null) {
-                // Recorded before the wait, not in the continuation. A sender may settle this
-                // delivery the moment it is accepted, and the disposition saying so arrives on this
-                // same thread: a claim filed later would be filed after the frame that gives it up,
-                // and the broker would hold a claim nobody will ever release.
+                // Recorded before the wait, not in the continuation. A sender does not have to wait
+                // for the answer to settle a delivery it has stopped caring about, and the
+                // disposition saying so arrives on this same thread: a claim noted later would be
+                // noted after the frame that gives it up, and the broker would hold one that nobody
+                // will ever release. The queue manager knows of it from now as well.
                 link.awaitingSettlement.put(deliveryId, claim);
-                link.claimsBeingWritten.put(deliveryId, Boolean.FALSE);
             }
 
             Object outcome = txnId == null
@@ -2157,7 +2178,6 @@ public final class AmqpConnection {
                     // for as long as it is willing to.
                     if (claim != null) {
                         link.awaitingSettlement.remove(deliveryId);
-                        link.claimsBeingWritten.remove(deliveryId);
                     }
                     reject(deliveryId, presettled, AmqpError.of(AmqpError.INTERNAL_ERROR,
                             "this broker could not store the message: " + rootMessage(failure)));
@@ -2168,52 +2188,96 @@ public final class AmqpConnection {
                 // waiting at it. Inside a transaction the outcome is wrapped in the transactional
                 // state, which is how the client is told the broker took the message *into the
                 // transaction* rather than onto the queue, provisional until the discharge.
-                settle(deliveryId, presettled, outcome, claim == null);
-                if (Boolean.TRUE.equals(link.claimsBeingWritten.remove(deliveryId))) {
-                    // The sender gave the tag up while this was at the disk. Now there is a claim
-                    // to give up, so now it is given up -- the frame that asked for it is long gone.
-                    releaseClaim(link, deliveryId);
-                }
+                settle(deliveryId, presettled, outcome, !senderSettles(link, tag));
             }));
-        }
-
-        /**
-         * Gives up one claim the sender has settled, logging rather than throwing if the disk will
-         * not take it.
-         *
-         * <p>Separate because it is reached from a continuation, which has no caller left to throw
-         * an {@link IOException} at. Losing this record costs one redundant round trip on the next
-         * attach and nothing else, which is why the queue manager only flushes it.
-         */
-        private void releaseClaim(LinkState link, long deliveryId) {
-            DeliveryKey claim = link.awaitingSettlement.remove(deliveryId);
-            if (claim == null) {
-                return;
-            }
-            try {
-                manager.settleDelivery(claim);
-            } catch (NotLeaderException e) {
-                closeWithError(AmqpError.of(AmqpError.CONNECTION_FORCED, e.getMessage()));
-            } catch (IOException e) {
-                LOG.log(Level.WARNING, "a sender settled delivery " + deliveryId
-                        + " but its claim could not be released", e);
-            }
         }
 
         /**
          * The name this delivery is claimed under, or null if this link does not claim deliveries.
          *
-         * <p>Three things have to be true. The link must settle in two phases, because otherwise
-         * there is no interval in which a claim could be asked about. The sender must have given a
-         * tag, because that is the name. And the tag must be a legal length -- a check that belongs
-         * here rather than in the core, which is given keys and does not negotiate them.
+         * <p>The link has to keep claims at all, and the sender has to settle this delivery itself,
+         * because otherwise there is no interval in which a claim could be asked about.
          */
         private DeliveryKey claimOf(LinkState link, Binary tag) {
-            if (!link.twoPhase || tag == null || tag.length() == 0
-                    || tag.length() > DeliveryKey.MAX_TAG_BYTES) {
-                return null;
+            return keepsClaims(link) && senderSettles(link, tag)
+                    ? DeliveryKey.of(claimant(link), link.name, tag.bytes()) : null;
+        }
+
+        /**
+         * Whether claims are kept for what is sent on this link.
+         *
+         * <p>Not for a publication, which is no message or several. Nor for a link the client
+         * receives on: it may have the same name as one it sends on, and has nothing to say about
+         * what was sent there.
+         */
+        private boolean keepsClaims(LinkState link) {
+            return link.twoPhase && !link.clientIsReceiver && link.publishTo == null;
+        }
+
+        /**
+         * Whether the sender settles this delivery, rather than the broker as it accepts it.
+         *
+         * <p>It must have given a tag, because that is how it will name the delivery, and one of a
+         * legal length -- a check that belongs here rather than in the core, which is given keys and
+         * does not negotiate them.
+         */
+        private boolean senderSettles(LinkState link, Binary tag) {
+            return link.twoPhase && tag != null && tag.length() > 0
+                    && tag.length() <= DeliveryKey.MAX_TAG_BYTES;
+        }
+
+        /**
+         * Who claims what is sent on this link: this user, in this container, on this queue.
+         *
+         * <p>A container id is whatever the client says it is, and so is a link name. Claims filed
+         * under those alone could be seen, given up or made in advance by anybody who gave the same
+         * two, and a message sent under a tag somebody else had claimed was accepted and dropped.
+         *
+         * <p>Each part has its length in front, so that no choice of one can be read as another.
+         */
+        private String claimant(LinkState link) {
+            String user = principal.name();
+            return CLAIMANT + user.length() + ':' + user
+                    + link.queue.length() + ':' + link.queue + containerId;
+        }
+
+        /**
+         * Who claims were filed under up to 0.3.2: the container alone. None are any longer, and
+         * those there are still have to be answered for and released.
+         *
+         * @return null for a container that calls itself what {@link #claimant} makes, which would
+         *         otherwise be given the claims of whoever that is
+         */
+        private String claimantBefore() {
+            return containerId.startsWith(CLAIMANT) ? null : containerId;
+        }
+
+        /** The same delivery as an older release would have filed it, or null. */
+        private DeliveryKey claimedBefore(LinkState link, DeliveryKey claim) {
+            return claimantBefore() == null ? null
+                    : DeliveryKey.of(claimantBefore(), link.name, claim.tagNoCopy());
+        }
+
+        /** The message this delivery was stored as, if it was. */
+        private OptionalLong alreadyHere(LinkState link, DeliveryKey claim) {
+            OptionalLong already = manager.recordedDelivery(claim, link.queue);
+            DeliveryKey before = claimedBefore(link, claim);
+            return already.isPresent() || before == null
+                    ? already : manager.recordedDelivery(before, link.queue);
+        }
+
+        /**
+         * Gives up a claim, and one an older release filed for the same delivery.
+         *
+         * <p>Both can be there, if brokers of both releases have led in turn. One left behind would
+         * answer for the next message under the tag.
+         */
+        private void giveUp(LinkState link, DeliveryKey claim) throws IOException {
+            manager.settleDelivery(claim);
+            DeliveryKey before = claimedBefore(link, claim);
+            if (before != null && manager.recordedDelivery(before, link.queue).isPresent()) {
+                manager.settleDelivery(before);
             }
-            return DeliveryKey.of(containerId, link.name, tag.bytes());
         }
 
         // -- the coordinator ---------------------------------------------------------------
@@ -2525,19 +2589,11 @@ public final class AmqpConnection {
             int released = 0;
             for (long id = first; id <= last; id++) {
                 for (LinkState link : links.values()) {
-                    if (link.claimsBeingWritten.containsKey(id)) {
-                        // Inside the window: the claim is not registered yet, so there is nothing
-                        // here to settle. Remembered instead, and settled by the continuation that
-                        // registers it. Counted as released because to the sender it is.
-                        link.claimsBeingWritten.put(id, Boolean.TRUE);
-                        released++;
-                        break;
-                    }
                     DeliveryKey claim = link.awaitingSettlement.remove(id);
                     if (claim != null) {
                         // The sender will not ask about this delivery again, so the broker can stop
                         // being able to answer -- which frees the tag for reuse and unpins the log.
-                        manager.settleDelivery(claim);
+                        giveUp(link, claim);
                         released++;
                         break;
                     }
@@ -2760,26 +2816,13 @@ public final class AmqpConnection {
         private boolean incompleteUnsettled;
 
         /**
-         * Deliveries accepted on this link and not yet given up by the sender, by delivery id.
+         * Deliveries taken on this link and not yet given up by the sender, by delivery id. Ones
+         * still at the disk are here too: they may be given up before they are accepted.
          *
          * <p>Only the id-to-key mapping is here; the claim itself is in the log, which is why it
          * survives this object, this connection, and the broker.
          */
         private final Map<Long, DeliveryKey> awaitingSettlement = new LinkedHashMap<>();
-
-        /**
-         * Claimed deliveries whose record is still at the disk, and whether the sender has already
-         * given the tag up, by delivery id.
-         *
-         * <p>This exists only because a transfer is now answered after its record is durable rather
-         * than before. A sender does not have to wait for that answer to settle a delivery it has
-         * stopped caring about, so the frame giving the claim up can arrive before the claim is
-         * registered -- and settling a claim the broker does not hold yet does nothing at all, which
-         * would leave a claim that pins the log and burns its tag for the life of the link. A
-         * settlement that lands inside the window is remembered here and made when the record
-         * applies, which is the first moment there is anything to settle.
-         */
-        private final Map<Long, Boolean> claimsBeingWritten = new LinkedHashMap<>();
 
         LinkState(long handle, String name, String queue, boolean clientIsReceiver,
                   boolean senderSettled) {

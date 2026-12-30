@@ -1,6 +1,7 @@
 package com.relaymq.core.txn;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
@@ -91,6 +92,11 @@ public final class TransactionManager {
     /** Forgets a transaction once it has been committed or rolled back. */
     public void release(long txnId) {
         open.remove(txnId);
+    }
+
+    /** Every transaction that is unresolved, prepared ones included, as they are now. */
+    public List<Transaction> unresolved() {
+        return List.copyOf(open.values());
     }
 
     /**

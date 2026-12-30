@@ -548,11 +548,25 @@ goes for acknowledgements and commits too: a lease that ran out behind one of th
 delivered again for nothing. A transaction holds each acknowledgement once. Replay keeps the first of
 two such puts and says so, because logs that have them exist.
 
+A commit marks what it acknowledges in the same way, and first takes back a message whose lease has
+already run out, which would otherwise be handed to somebody else while the record that ends it is
+being written. A transaction whose outcome is in the log takes no second one, and a broker that stops
+leading at that moment leaves it to its own apply rather than rolling it back.
+
 One more thing depended on it. A message keeps its id when it is dead-lettered, and the pin that keeps
 its record from being pruned goes by id. An acknowledgement that arrived late, from a transaction that
 still held the message, found nothing to remove and took the pin with it. The dead-lettered copy was
-then one prune from losing its record. An acknowledgement now unpins only what it removed.
-`ReturnedOnceTest` covers all of it.
+then one prune from losing its record. An acknowledgement now unpins only what it removed, and a prune
+waits for a move whose records are down and not yet applied, since nothing pins the message until then.
+
+Looking there turned up three more. An operation that waits for the log to be applied — a purge, a
+delete — gives up the lock to do it, and now asks again afterwards whether this broker still leads,
+since what it writes next would stand in the new leader's place. A message past its limit whose body
+cannot be read back is left on its queue with an error in the log, where it used to stop the
+housekeeping of every queue. And a new leader gave out ids starting after the last message it had
+*queued*: one held by a prepared transaction was not counted, so the next message could be given its
+id, and one of the two was lost at the commit. It now counts those too.
+`ReturnedOnceTest` covers it, and `ReplicationTest` the ids.
 
 Once the return path was planned and applied in two halves, the housekeeping sweep could have the
 same treatment, and it was the last caller paying per message. A sweep does two jobs on every queue
@@ -1427,9 +1441,9 @@ claim and the broker's memory of it end in the same instant. `second` keeps the 
 the sender gives it up, and that interval is the whole mechanism. So this is not a mode the broker
 could usefully honour in spirit while settling early.
 
-**What the broker remembers.** For each open delivery: the sender's container id, the link name, the
-tag, and the message id it stored. Three opaque strings and a number, written *inside* the put
-record rather than in one of their own — because a crash between storing a message and recording how
+**What the broker remembers.** For each open delivery: who sent it (the user, the queue and the
+container id), the link name, the tag, and the message id it stored. Three opaque strings and a
+number, written *inside* the put record rather than in one of their own — because a crash between storing a message and recording how
 to recognise its resend would leave the broker holding a message it could no longer identify, which
 is exactly the duplicate the mechanism exists to prevent. One record cannot be half written.
 
@@ -1464,6 +1478,29 @@ sent again, and a tag missing from it never landed and must be.
 - **A claim outlives the message.** Once consumed and acknowledged, the message is gone but the
   sender still has not settled, so a resend is still a resend and is answered as one. Answering it
   as new would put a duplicate on a queue whose consumer has already dealt with the original.
+- **A claim belongs to one user, on one queue.** Up to 0.3.2 it was filed under the container id, the
+  link name and the tag, all of which are whatever a client says they are. A user who gave the same
+  three as another could claim a tag first, on any queue at all, and the other's message was then
+  answered `accepted` as a resend and stored nowhere. The same names listed what the other had open
+  and gave it up. No malice was needed either: one producer with one link name on two queues did it to
+  itself. The user and the queue are now part of the name a claim is filed under, each with its length
+  in front, so that no choice of one reads as another. Anonymous users are all one user, and between
+  them only the queue tells claims apart.
+- **What an older release filed is still honoured.** The record has not changed shape, only what is
+  written in its first field. A claim under a container id alone is answered for and released as it was,
+  on a link to the queue it is on and no other. It proves no user, because nothing was written down
+  that could. Nor would one that looked like the new kind, because the container id it is written in was
+  never checked. There are no more of them once those senders have settled or closed.
+- **A delivery sent already settled is not claimed.** Its sender has given it up in advance and will
+  never release a claim, so one that was kept answered for the next message under that tag. An open
+  delivery sent again as settled is given up there and then.
+- **Claims go with their queue.** They outlive their message, but a sender gives one up on a link to the
+  queue, and there can be no such link once the queue or subscription has been deleted. Those claims
+  used to hold on to their part of the log for good.
+- **The same message sent again before the first is on the disk is stored once.** A sender that loses its
+  connection may be back, and sending again, while the force it was waiting for is still running. It is
+  not told on attaching that the message is here, because that is not yet known. The resend waits for the
+  record that is already on its way, and gets the first one's answer.
 - **A claim pins its log record against pruning**, because that record is the only evidence the
   broker ever took the delivery. An unbounded index is therefore an unbounded log, so there is a
   ceiling — 10,000 by default — past which a claimed put is refused with
@@ -1473,7 +1510,8 @@ sent again, and a tag missing from it never landed and must be.
   nothing.
 - **A closing detach forgets the link's claims; a dropped connection keeps them.** That is exactly
   what AMQP's `closed` flag means, and it is what bounds the index for a well-behaved client: a
-  client that says it will never resume cannot leave claims nothing can release.
+  client that says it will never resume cannot leave claims nothing can release. That includes a
+  delivery still on its way to the disk as the link closes, and one in a transaction not yet committed.
 - **Only the leader answers for a claim, or gives one up.** Giving one up is a record, and until 0.3.2
   these were the only client's records written without asking who leads. A producer that settled, or
   closed its link, on a broker that had just been replaced made that broker write one of its own where
@@ -1482,7 +1520,11 @@ sent again, and a tag missing from it never landed and must be.
   elected. The connection is now closed with `amqp:connection:forced`, naming the leader, and no
   detach is sent, because that would say the claims were gone.
 - **A transaction's claims commit and roll back with it.** A sender resending after a rollback is
-  sending something the broker does not have, and must be allowed to.
+  sending something the broker does not have, and must be allowed to. One given up before the commit is
+  gone, and the commit does not bring it back, which until 0.3.2 it did.
+- **A message in several frames has one tag and one transaction, from the first.** The rest may say the
+  delivery's id again, and until 0.3.2 that made the broker forget the other two: the message was stored
+  outside its transaction. A sender may say on any frame that the delivery is settled.
 - **Resuming a delivery the broker never had stores it.** The sender is wrong about what the broker
   holds; believing it would mean dropping a message on its say-so. A message wrongly stored twice can
   be deduplicated downstream; one never stored cannot be recovered at all.
@@ -1681,14 +1723,18 @@ Four things about them are worth stating:
   redelivers is, by definition, the one that crashed the consumer. The same wait covers a rejection
   that ends in a dead-letter move instead of a requeue: that writes three records under an internal
   transaction, and the wait is for the commit record closing it, so the move stays all-or-nothing.
-- **A claim is filed before the wait, not in the continuation.** This is the bug the conversion
-  introduced and the one the mutation testing found. A sender does not have to wait for a
-  disposition before giving up a delivery tag it no longer cares about, so the frame that releases
+- **A claim can be given up from the moment its put is written, not from when it is filed.** This is the
+  bug the conversion introduced and the one the mutation testing found. A sender does not have to wait
+  for a disposition before giving up a delivery tag it no longer cares about, so the frame that releases
   the claim can arrive *inside* the window — before the claim exists. Settling a claim the broker
-  does not hold yet does nothing at all, so the claim was left behind: pinning its log record and
-  burning its tag for the life of the link. A settlement that lands inside the window is now
-  remembered and made when the record applies, which is the first moment there is anything to
-  settle.
+  does not hold yet did nothing at all, so the claim was left behind: pinning its log record and
+  burning its tag for the life of the link. Until 0.3.2 the connection remembered such a settlement and
+  made it when the record was applied, which was too late in three ways. A new message under the same
+  tag could arrive first and be answered as a resend, accepted and stored nowhere. Or it was written
+  first, and the settlement that followed was then of the wrong one. Or the connection had gone, and
+  nobody made it. The queue manager now knows of a claim while its put is at the disk. It tells nobody of
+  it, since the message is not yet known to be safe, but gives it up at once and logs that behind the
+  put, so that the next message under the tag comes after both.
 
 ### Security is the same gate
 
@@ -1727,7 +1773,8 @@ gate — so every rule in [Security](#security) has an AMQP test of its own.
   recalled it by name alone, as JMS's `unsubscribe` does, a refusal is the same as for a subscription
   that is not there. If it asked for a topic it may read, it is told that the names are in use, which
   cannot be hidden, and not what for. The topic goes to the audit log. Deliveries are kept for the user
-  and the queue or topic as well as for the names.
+  and the queue or topic as well as for the names, and so is
+  [what a producer has open](#link-recovery-which-is-how-a-resend-stops-being-a-duplicate).
 - The authorization identity in a `PLAIN` response is ignored rather than honoured. Honouring it
   would be letting one account act as another, which this broker has no notion of; treating it as
   the user name would let a client choose which account its password was checked against.
@@ -1768,7 +1815,8 @@ act as though it did.
   [Link recovery](#link-recovery-which-is-how-a-resend-stops-being-a-duplicate) — and a transfer to a
   *topic* cannot. A publication is one record naming the ids it created, and the claim index keys a
   tag to one message id. So an AMQP topic sender gets at-least-once with no resend check: a publisher
-  that resends after an uncertain failure may fan the message out twice. A publication carrying an
+  that resends after an uncertain failure may fan the message out twice. Its link may still settle in
+  two phases; it is told of nothing open, and what it sends is never taken for a resend. A publication carrying an
   application-level identifier that subscribers de-duplicate on is the answer for now.
 
 ### The frame details that bite
@@ -3389,6 +3437,18 @@ relaymq: ...log-00000000000000000000.seg: log format version 2, this build under
 which was checked by handing the published 0.1.0 archive such a directory. It refuses, exits 2, and
 leaves the segment byte for byte as it was.
 
+**Producers that settle in two steps** (`rcv-settle-mode: second`, over AMQP) need one thing more when
+going back to 0.3.2 or earlier: have them settle what they have open, or close their links, first. The
+older release opens the directory, but looks for claims under a name the newer one no longer uses. A
+delivery resent across the change is stored a second time, and its claim is left with nobody to release
+it. The same is true of putting names to users who were anonymous, or renaming one: the claims are
+under the old name.
+
+A claim left behind like that is not harmless later. If the newer release runs again, or the user gets
+the old name back, it still stands for a message sent long ago. A new message under the same tag is
+then answered as a resend: accepted, and not stored. Before such a producer sends anything, have it
+attach each of those links and close it again, which gives up whatever was kept.
+
 #### A cluster
 
 One broker at a time, **followers first and the leader last**, each allowed to catch up before the
@@ -4335,7 +4395,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,785 tests
+mvn test        # 1,828 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4559,7 +4619,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,785 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,828 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -4664,7 +4724,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 |-------|--------|
 | `RecordCodecTest` | round-trips, non-ASCII text, bodies past the 64 KiB `writeUTF` ceiling, unknown record types, a delivery claim surviving the encoding, and a put written *before* claims existed and one written before the abandoned count still reading, a record that ends partway through a field refused instead of read as an older one, and every record type refused when it carries a byte more than this build reads — the check that stops an older release reading a newer record short |
 | `HeldDeliveryTest` | the core half of waiting for a consumer: a held delivery offered to nobody else and not reclaimed while its hold runs, resumed as the very same message with a fresh lease, still acknowledgeable, refused for anything not in flight, and — the case that carries the design — a hold that runs out taking the ordinary lapsed-lease path, backout count and dead-letter queue included, plus a restart proving it was never durable |
-| `ClaimedDeliveryTest` | the producer's half of exactly-once: a resend answered rather than stored, a different tag being a different message, a tag reusable once settled, a claim outliving the message it was made for and pinning its log record until it is given up, a bounded index that refuses rather than forgets, a transaction's claims committing and rolling back with it, and — the one that carries the feature — all of it surviving `stopAbruptly()` |
+| `ClaimedDeliveryTest` | the producer's half of exactly-once: a resend answered rather than stored, a different tag being a different message, a tag reusable once settled, a claim outliving the message it was made for and pinning its log record until it is given up, a claim on one queue being no answer on another, claims going with a deleted queue or subscription and staying gone, a bounded index that refuses rather than forgets, a transaction's claims committing and rolling back with it, and — the one that carries the feature — all of it surviving `stopAbruptly()` |
 | `LogSegmentTest` | framing, torn-tail truncation, zero-filled tails, mid-segment corruption, foreign files, and reading one record back by its offset: the right record returned, an offset that names something else refused rather than decoded, an offset past the end refused |
 | `ReplicaReadTest` | what a replica is sent, compared with what was written, from every position in the log and after everything that can move a record or forget one: growth, a roll, a restart, a truncation anywhere, a prune, a reset. Then the same read with the log being truncated and rewritten under it, or pruned; that it holds up no producer, that it returns nothing the disk does not have, and that a damaged record is an error and not the end of the log |
 | `MessageSizeLimitTest` | the most a message may come to: the limit and one byte past it, for a body, for properties, for the name an AMQP sender gives a delivery and for the subscriptions a publication is written down for; and what a replica is handed, which has to stop short of the limit and, across segments of a few records each and from every position, never leave one out |
@@ -4676,7 +4736,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `AckContinuationTest` | the acknowledgement that gives its thread back, which runs the opposite way round from the put: a message must not leave memory *before* its record is down. The apply is driven by hand so the window can be inspected — the thread returned while the message is still held, the answer known before the disk, a lapsed lease refused on the caller's thread for no force at all, a transactional acknowledgement settled at once because its commit owns its durability, an unknown queue thrown rather than failed through the future, five hundred in flight from one thread sharing their forces, a delete made to wait and `close` made to wait, a refused apply undone — and the promise itself, an acknowledgement forced but never applied still honoured after a kill |
 | `CommitContinuationTest` | the sharpest line in the broker, crossed by a different thread: a transaction's puts and acknowledgements all take effect at the instant its commit record is durable, and never half of them. Before the apply runs the transaction looks entirely uncommitted on every queue it touched; after it, all of it is there. Plus a commit forced but unapplied replaying in full after a kill, an uncommitted one leaving nothing, a transaction with nothing logged committing on the calling thread with no force, an unknown transaction thrown rather than failed through the future, two hundred commits in flight, and `close` waiting for one that has not applied |
 | `NackContinuationTest` | the consumer's rejection, where the ordering is the easiest of the five to get backwards: what it writes is the backout count, so the message must go back on the queue only *after* that record is down -- the message a crash redelivers is, by definition, the one that crashed the consumer. The thread returned while the message is still in flight and still undeliverable, a kill in that window still returning it with the attempt counted, a lapsed lease refused on the caller's thread for no force at all, a non-persistent queue applied inline because it writes nothing, an unknown queue thrown rather than failed through the future, five hundred rejections in flight sharing their forces, `close` waiting for an unapplied one, a lease lapsing inside the window where returning twice would duplicate -- and the branch no other continuation has: a rejection past its limit dead-letters instead, which writes three records under an internal transaction, and the wait is for the commit that closes it, so the move is still visible nowhere or everywhere |
-| `ReturnedOnceTest` | one end per delivery, with the first held between the disk and memory while the second is asked for: acknowledged twice in one transaction or once in two, refused as the lease runs out, held or prepared after it was refused, acknowledged or committed as the lease runs out, each leaving one copy or none and a log that opens; a late commit that leaves a dead-lettered message its place in the log; and a log in which an earlier release said it twice, opened and replicated |
+| `ReturnedOnceTest` | one end per delivery, with the first held between the disk and memory while the second is asked for: acknowledged twice in one transaction or once in two, refused as the lease runs out, held or prepared after it was refused, acknowledged or committed as the lease runs out, each leaving one copy or none and a log that opens; an outcome that is in the log when the broker stops leading, and a purge that was waiting when it did; a body that cannot be read holding up no other message; a prune asked for while a message is on its way to the dead letter queue; a late commit that leaves a dead-lettered message its place in the log; and a log in which an earlier release said it twice, opened and replicated |
 | `RollbackContinuationTest` | the write whose force was paying for something other than its own record: the abort record needs none, because replay drops an uncommitted transaction at the end of the log, and the force is really for the redelivery records a rollback writes for the messages it hands back. So the assertions are about counting -- fifty returned messages costing **one** force between them where they used to cost fifty-one, serially -- plus the thread returned before the messages come back, puts and returns taking effect together, a transaction that wrote nothing settling inline with no force and no executor, an unknown transaction thrown rather than failed through the future, the records down before the apply so a kill still returns them with their counts advanced, the blocking path forcing before it returns, `close` waiting for an unapplied rollback, and the race the wider window created: a lease lapsing between the decision and the apply, where requeueing twice would put one message on a queue twice |
 | `SweepBatchingTest` | the housekeeping tick, where the assertions are force counts because there is nothing else to measure: expiries and lapsed leases on one queue sharing a force, ten queues sharing a force, a sweep that found nothing forcing nothing, the sweep `get` does costing one force rather than two, a non-persistent queue writing nothing at all, a sweep whose returns dead-letter still batching, and the two that are not about batching -- the abandonment counts down before the messages come back, so a kill in the window cannot lose them, and an expired message's pin released with it, without which a queue of short-lived messages grows a log it can never prune while reporting a depth of zero |
 | `SuspendedLinkSweepTest` | one line of scheduling, and the reason the broker's clock was threaded through the link registry: that the housekeeping tick really does give up the holds that have run out. It asserts the registry's record going away rather than the messages coming back, because the messages come back either way -- a held delivery's lease carries the same deadline, so the core's own sweep returns them in the same tick. The record is the part only this clears, and leaving it means a link reattaching later is told it can resume a delivery somebody else now has |
@@ -4764,6 +4824,9 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `AmqpTransactionTest` | the transaction paths a well-behaved client never reaches, driven frame by frame: a transfer and a disposition naming a transaction nobody declared, a discharge arriving twice, a `declare` carrying a `global-id`, a coordinator put where a source belongs, a pre-settled coordinator message, nonsense sent to a coordinator, a transactional *rejection* applied at once rather than held, and a rollback on each of detach, end, close and a dropped socket |
 | `AmqpInteropTest` (topics) | somebody else's client doing pub/sub: a topic recognised by its `topic` capability rather than by its name, fan-out to two AMQP subscribers, a durable subscription that Qpid re-attaches to with no source address and finds again, `unsubscribe` arriving as an attach with no source at all followed by a closing detach, a non-durable subscription deleted when its receiver detaches, a wildcard producer refused at the *attach* — which is where Qpid surfaces it, from `createProducer` — and a subscription selector sent as an AMQP filter and applied at fan-out |
 | `AmqpLinkRecoveryTest` | link recovery in the **producing** direction, driven frame by frame because no JMS client can reach it: the default mode settling on the spot and claiming nothing, `second` holding the delivery open, a reattached link being told what arrived, a resend not stored twice, a resend with no body at all still resolved, a closing detach forgetting the claims where a dropped connection keeps them, `durable: 2` answered rather than refused on a source and honoured on a target, a filter this broker does not apply dropped from the attach echo rather than claimed, claims kept apart by link and by container and untouched by a consumer's link of the same name, the claim surviving the broker restarting, and a broker that has stopped leading writing nothing and sending the client elsewhere, whether it settles, closes, reattaches or resends. Plus the three frames that make up AMQP's **unsubscribe**, which no JMS client can be made to send out of order: an attach with no source element at all answered with the node the broker holds rather than with a null terminus — which would read as a refusal and leave the client waiting for the detach a refusal must carry — then a detach that does *not* close leaving the subscription alone, and one that does taking it away |
+| `ClaimGivenUpEarlyTest` | a claim given up before there is one to give up, each asked of the running broker and again after a kill: settled or closed while the message is at the disk, or before its transaction commits, or while a branch is in doubt; the tag used again at once and the second message known by it; the same message sent twice while the first is at the disk stored once and answered no sooner; one that never reached the disk no answer for the next |
+| `RemovedSubscriptionTest` | what a removed subscription takes with it: publications still in an open transaction or a branch in doubt, whether or not another subscription has the name by the commit; and one that stays removed after a prune has taken the record that made it |
+| `AmqpClaimOwnershipTest` | whose a claimed delivery is, with two signed-in users who give the same container id, link name and tags: neither one's message swallowed, listed or given up by the other, on one queue or two; a user and queue, or a container id, chosen to read as somebody else's claim; one link name on two queues; a publication never taken for a resend; claims filed as 0.3.2 filed them still answered for, released, and kept to their queue; the claims nobody would give up — sent as settled, or at the disk as the link closes, or as the connection goes — not kept; and a message in several frames keeping the tag of its first and the settlement of any |
 | `AmqpConsumerRecoveryTest` | link recovery in the **consuming** direction, frame by frame for the same reason: a dropped consumer's deliveries kept rather than requeued, a reattach handed the same messages under the same tags with `resume` set and new ids, nothing held under the default expiry policy or any of the other three, a closing detach releasing what a suspending one keeps — including a suspension another connection left under the same link name — the granted hold echoed back and capped, `durable: 2` clamped to 1, resumed deliveries pumped before new ones, a tag never reused while the delivery holding it is open, a hold that ran out not reported and redelivered as new, links kept apart by name and by container, and a pre-settled link having nothing to hold. Plus the hold ending by running out rather than by being detached: in the order production sees it, where the core has already reclaimed the leases and the sweep has only its own record left to clear and nothing to write; in the order it must survive, where the core has not swept yet and the sweep hands twenty deliveries back for one force; and a hold half way through its sixty seconds left exactly where it is |
 | `AmqpLinkRegistryTest` | the two ways a suspension ends badly: the hold running out, and a thousand links holding at once. Every method hands back what it dropped, because a delivery this class forgets is a message nobody would ever put back |
 | `AmqpBackoutCountTest` | what a returned delivery counts: a dropped connection blaming nobody, a twenty-message prefetch coming back as twenty untouched messages rather than twenty failures, eight reconnections not dead-lettering a message no consumer ever looked at — and, the other half of the bargain, a consumer that never succeeds still bounded. Plus each outcome counting what it says it does: `rejected` a backout, `released` nothing at all, `modified` whichever its `delivery-failed` flag claims |

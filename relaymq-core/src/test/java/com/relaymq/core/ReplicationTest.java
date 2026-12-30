@@ -121,10 +121,10 @@ class ReplicationTest {
 
             long end = follower.nextSequence();
             assertThrows(NotLeaderException.class, () -> follower.settleDelivery(key));
-            assertThrows(NotLeaderException.class, () -> follower.forgetDeliveries("sender", "link"));
-            assertThrows(NotLeaderException.class, () -> follower.recordedDelivery(key));
+            assertThrows(NotLeaderException.class, () -> follower.forgetDeliveries("sender", "link", ORDERS));
+            assertThrows(NotLeaderException.class, () -> follower.recordedDelivery(key, ORDERS));
             assertThrows(NotLeaderException.class,
-                    () -> follower.unsettledDeliveries("sender", "link"));
+                    () -> follower.unsettledDeliveries("sender", "link", ORDERS));
 
             // A record of its own here would stand where the leader's next one belongs, and that
             // one, acknowledged to somebody, would never be on this broker.

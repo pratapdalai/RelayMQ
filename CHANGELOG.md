@@ -20,8 +20,30 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
+Neither the log format (1) nor the wire protocol (13, and 12 as well) has changed. AMQP producers that
+settle in two steps (`rcv-settle-mode: second`) are the one thing to plan for: before **going back** to
+0.3.2 or earlier, have them settle what they have open or close their links, or a delivery resent across
+the change is stored twice. If that was not done, have them attach and close those links before they send
+anything once this release runs again; the README says why, under *Going back*. In a cluster, upgrade the
+leader last, as always.
+
 ### Fixed
 
+- **A message could be accepted over AMQP and stored nowhere.** Only from a producer that settles in two
+  steps. The broker remembered its open deliveries by container id, link name and tag alone, which any
+  client may choose. Another user giving the same three, on any queue, had the broker take the
+  producer's message for one it already held. They could also see which tags the producer had open, and
+  give them up. A producer using one link name for two queues could do it to itself. What is remembered
+  is now for one user on one queue, and what an earlier release left is still recognised.
+- **An open delivery that nobody could close kept its part of the log for good**, and could swallow a later
+  message with the same tag: one sent as already settled, one settled or closed while it was being
+  written or before its transaction committed, and any on a queue or subscription since deleted. A tag
+  used again straight away could also have the wrong one of its two messages forgotten.
+- **An AMQP message in several frames could leave its transaction.** If a later frame repeated the delivery
+  id without the rest, the message was stored at once, and a rollback did not take it back.
+- **A subscription removed during a transaction could come back after a restart**, as a queue that nobody
+  reads, holding what the transaction had published to it. So could one whose own record had been pruned
+  from the log. Both stay removed.
 - **A message moved to the dead letter queue twice could stop the broker from starting.** It took a
   message at its redelivery limit and two ends for one delivery: a client that acknowledged it twice
   in a transaction and rolled that back, or that refused it just as its lease ran out. The operation
@@ -33,8 +55,15 @@ broker that reads one release's bytes as another's.
   link on a broker that was no longer the leader had that broker write a record of its own, in the
   place of the leader's next one. If the broker was elected later, that record was missing. Such a
   client is now disconnected with `amqp:connection:forced` and told who leads.
+- **After a failover, a new message could be given the id of one in a prepared transaction.** One of the
+  two was then lost when that transaction committed. The new leader counts those ids too.
 - A message that was dead-lettered while a transaction still held an acknowledgement of it could be
-  pruned from the log once that transaction committed. It is kept.
+  pruned from the log once that transaction committed, as could one a prune found on its way to the
+  dead letter queue. Both are kept.
+- A broker that stopped leading while a purge, a delete, a commit or a rollback was waiting for its disk
+  could write to a log that was no longer its own, or leave a message where nobody would deliver it.
+- A message past its redelivery limit whose body could not be read stopped the return of expired
+  deliveries on every queue. It stays on its own queue, and the log says so.
 
 ## [0.3.2] - 2026-12-30
 
