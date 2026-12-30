@@ -20,8 +20,12 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
-Take the next release if clients that are not all trusted with the same queues and topics connect over
-AMQP. Every release up to 0.3.1 has the faults below.
+## [0.3.2] - 2026-12-30
+
+Take this one if clients that are not all trusted with the same queues and topics connect over AMQP.
+Every release up to 0.3.1 has the faults below. A broker started with `--amqp-port off` does not.
+Neither the log format (1) nor the wire protocol (13, and 12 as well) has changed since 0.2.0.
+Upgrading is replacing the release and starting it, and so is going back.
 
 ### Fixed
 
