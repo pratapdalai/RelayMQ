@@ -361,6 +361,23 @@ class HeldDeliveryTest {
         }
     }
 
+    @Test
+    @DisplayName("a held delivery is not resumed on a follower")
+    void onlyALeaderMayResume() throws IOException {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(queue());
+            manager.put(ORDERS, bytes("work"));
+            Message taken = manager.get(ORDERS).orElseThrow();
+            org.junit.jupiter.api.Assertions.assertTrue(
+                    manager.holdDelivery(ORDERS, taken.id(), Duration.ofMinutes(5)));
+            manager.demote("other-node");
+
+            // The leader knows nothing of the hold and is giving the message to somebody else.
+            org.junit.jupiter.api.Assertions.assertThrows(NotLeaderException.class,
+                    () -> manager.resumeDelivery(ORDERS, taken.id()));
+        }
+    }
+
     private static QueueStats stats(QueueManager manager) {
         QueueManager.QueueStats stats = manager.queueStats(ORDERS).orElseThrow();
         return new QueueStats(stats.depth(), stats.inFlight(), stats.held(),

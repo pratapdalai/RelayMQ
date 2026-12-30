@@ -1,7 +1,9 @@
 package com.relaymq.core;
 
+import com.relaymq.api.txn.Xid;
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
+import com.relaymq.core.wal.DeliveryKey;
 import com.relaymq.core.wal.DivergedBeyondRepairException;
 import com.relaymq.core.wal.SyncPolicy;
 import com.relaymq.core.wal.UnsupportedLogFormatException;
@@ -103,6 +105,69 @@ class ReplicationTest {
             assertEquals(leader.nextSequence(), follower.nextSequence());
             assertEquals(3, follower.queueStats(ORDERS).orElseThrow().depth());
             assertEquals(leader.epoch(), follower.epoch());
+        }
+    }
+
+    @Test
+    @DisplayName("a follower neither answers for a sender's claims nor gives one up")
+    void aFollowerLeavesClaimsToItsLeader() throws IOException {
+        DeliveryKey key = new DeliveryKey("sender", "link", new byte[] {1});
+        try (QueueManager leader = openLeader(); QueueManager follower = openFollower()) {
+            leader.beginEpoch("leader-1");
+            leader.defineQueue(QueueConfig.persistent(ORDERS));
+            leader.put(ORDERS, bytes("one"), QueueManager.PutOptions.defaults().forDelivery(key));
+            replicate(leader, follower);
+            assertEquals(1, follower.unsettledDeliveryCount());
+
+            long end = follower.nextSequence();
+            assertThrows(NotLeaderException.class, () -> follower.settleDelivery(key));
+            assertThrows(NotLeaderException.class, () -> follower.forgetDeliveries("sender", "link"));
+            assertThrows(NotLeaderException.class, () -> follower.recordedDelivery(key));
+            assertThrows(NotLeaderException.class,
+                    () -> follower.unsettledDeliveries("sender", "link"));
+
+            // A record of its own here would stand where the leader's next one belongs, and that
+            // one, acknowledged to somebody, would never be on this broker.
+            assertEquals(end, follower.nextSequence());
+            leader.put(ORDERS, bytes("two"));
+            assertTrue(leader.settleDelivery(key));
+            replicate(leader, follower);
+            assertEquals(leader.nextSequence(), follower.nextSequence());
+            assertEquals(2, follower.queueStats(ORDERS).orElseThrow().depth());
+            assertEquals(0, follower.unsettledDeliveryCount());
+        }
+    }
+
+    @Test
+    @DisplayName("a new leader gives no message an id that one in doubt already has")
+    void aNewLeaderSkipsTheIdsThatAreInDoubt() throws IOException {
+        for (boolean elected : new boolean[] {false, true}) {
+            Path one = leaderDirectory.resolve("elected-" + elected);
+            Path two = followerDirectory.resolve("elected-" + elected);
+            Xid branch = new Xid(1, bytes("global"), bytes("branch"));
+            try (QueueManager leader = QueueManager.open(one, WriteAheadLog.Config.durable(), clock,
+                         ReplicationRole.LEADER);
+                 QueueManager follower = openFollower(two)) {
+                leader.beginEpoch("leader-1");
+                leader.defineQueue(QueueConfig.persistent(ORDERS));
+                long txn = leader.beginTransaction();
+                leader.put(ORDERS, bytes("in doubt"),
+                        QueueManager.PutOptions.defaults().inTransaction(txn));
+                leader.prepare(txn, branch);
+                replicate(leader, follower);
+
+                if (elected) {
+                    follower.assumeLeadership(follower.epoch() + 1, "follower-1");
+                } else {
+                    follower.promote("follower-1");
+                }
+                follower.put(ORDERS, bytes("new"));
+                follower.commitPrepared(branch);
+                assertEquals(List.of("in doubt", "new"), drain(follower, ORDERS));
+            }
+            try (QueueManager again = openFollower(two)) {
+                assertEquals(2, again.queueStats(ORDERS).orElseThrow().depth());
+            }
         }
     }
 

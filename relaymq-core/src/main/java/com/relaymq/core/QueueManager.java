@@ -985,6 +985,17 @@ public final class QueueManager implements AutoCloseable {
                     queue = new MessageQueue(QueueConfig.persistent(put.queue()));
                     queues.put(put.queue(), queue);
                 }
+                if (queue.findReady(put.messageId()).filter(m -> movedTwice(m, put)).isPresent()) {
+                    // Two records putting one message on one queue. Releases up to 0.3.2 could write
+                    // them: a message moved to the dead letter queue twice over, because it was
+                    // acknowledged twice in a transaction that was rolled back, or refused as its
+                    // lease ran out. They are the same message, so one of them is all there is to
+                    // keep, and refusing the log for it would be refusing to start. Two messages
+                    // that only share an id are not that, and are left to be refused below.
+                    LOG.log(Level.WARNING, () -> "message " + put.messageId() + " was moved to "
+                            + put.queue() + " twice; keeping one of it");
+                    break;
+                }
                 // Without its body. This is the half of the change that matters most: a broker
                 // restarting over a million-message backlog rebuilds an index, not a heap full of
                 // payloads, and the bodies stay where recovery found them.
@@ -1028,7 +1039,6 @@ public final class QueueManager implements AutoCloseable {
             }
             case LogRecord.Ack ack -> {
                 MessageQueue queue = queues.get(ack.queue());
-                unpin(ack.messageId());
                 // discard, not remove: the message has left the queue for good, and counting it
                 // keeps totalEnqueued - totalAcknowledged — the figure an operator reads as "still
                 // outstanding" — correct. With the mechanical remove, every recovered or replicated
@@ -1040,6 +1050,9 @@ public final class QueueManager implements AutoCloseable {
                     // fell below the horizon.
                     counters[1]++;
                 } else {
+                    // Only now. A message keeps its id when it is moved to a dead letter queue, so
+                    // the pin of one that is not here may belong to it there.
+                    unpin(ack.messageId());
                     counters[0]--;
                 }
                 if (ack.messageId() > counters[2]) {
@@ -1066,6 +1079,13 @@ public final class QueueManager implements AutoCloseable {
             default -> throw new IllegalStateException(
                     "record type cannot appear here during recovery: " + record);
         }
+    }
+
+    /** Whether a put is a second record of the move that put this message where it is. */
+    private static boolean movedTwice(Message there, LogRecord.Put put) {
+        PropertyValue source = there.properties().get(Message.SOURCE_QUEUE);
+        return source != null && source.equals(put.properties().get(Message.SOURCE_QUEUE))
+                && there.enqueueTime() == put.enqueueTime();
     }
 
     /** One subscription's copy of a replayed publication. */
@@ -1156,7 +1176,7 @@ public final class QueueManager implements AutoCloseable {
             requireLeader("purge a queue");
             // See deleteQueue: a purge must not land between another thread's append and its apply,
             // or a message replay discards would survive in memory.
-            awaitAppliedLog();
+            awaitAppliedLog("purge a queue");
             MessageQueue queue = requireQueue(name);
             int depth = queue.depth() + queue.inFlightCount();
             if (queue.config().persistent()) {
@@ -1187,7 +1207,7 @@ public final class QueueManager implements AutoCloseable {
             requireLeader("delete a queue");
             // Before anything else: a put between its append and its apply would otherwise come back
             // after the delete record and leave a message on a queue replay says is gone.
-            awaitAppliedLog();
+            awaitAppliedLog("delete a queue");
             MessageQueue queue = requireQueue(name);
             if (transactions.openCount() > 0) {
                 throw new IllegalStateException("cannot delete " + name + " while "
@@ -1742,6 +1762,18 @@ public final class QueueManager implements AutoCloseable {
         }
     }
 
+    /**
+     * The same, for an operation that writes when the wait is over.
+     *
+     * <p>Asked again afterwards, because the lock was not held and this broker may have stopped
+     * leading, or closed. A record written then would stand where the new leader's next one belongs.
+     */
+    private void awaitAppliedLog(String operation) {
+        awaitAppliedLog();
+        requireOpen();
+        requireLeader(operation);
+    }
+
     /** Marks one of the writes counted by {@link #logWritesInFlight} as applied. Holds {@code lock}. */
     private void finishLogWrite() {
         logWritesInFlight--;
@@ -1962,7 +1994,7 @@ public final class QueueManager implements AutoCloseable {
             }
             // Before the records: a copy part-way between its publication record and its apply is a
             // message this delete would not see, and it would land on a queue that no longer exists.
-            awaitAppliedLog();
+            awaitAppliedLog("remove a subscription");
             String queueName = removed.subscription().queueName();
             MessageQueue queue = queues.remove(queueName);
             if (queue != null) {
@@ -2434,16 +2466,22 @@ public final class QueueManager implements AutoCloseable {
                 // crash in between lose the acknowledgement of a message already dropped in memory.
                 long sequence =
                         log.append(new LogRecord.Ack(LogRecord.AUTOCOMMIT, queueName, messageId));
+                queue.markEnding(messageId);
                 logWritesInFlight++;
                 return new PendingAck(false, true, sequence, queueName, messageId);
             }
 
             Transaction transaction = transactions.require(txnId);
-            if (!queue.contains(messageId) || queue.isReserved(messageId)) {
+            if (!queue.contains(messageId) || queue.isReserved(messageId)
+                    || queue.isEnding(messageId)) {
                 // Same rule inside a transaction: a message another transaction has prepared is
                 // spoken for, and a second transaction acknowledging it would be promised an
-                // outcome the first has already been promised.
+                // outcome the first has already been promised. One whose end is in the log is gone
+                // in all but memory.
                 return PendingAck.settled(false);
+            }
+            if (transaction.hasAcknowledged(queueName, messageId)) {
+                return PendingAck.settled(true);
             }
             if (queue.config().persistent()) {
                 long txnSequence =
@@ -2467,14 +2505,12 @@ public final class QueueManager implements AutoCloseable {
         synchronized (lock) {
             try {
                 MessageQueue queue = queues.get(pending.queueName());
-                // discard, not acknowledge: exactly what replay does with an Ack record, and for the
-                // same reason -- the lease may have lapsed and the message gone back to ready while
-                // this record was being forced. Replay would remove it from wherever it sits, so this
-                // does too, and live state and recovered state cannot disagree.
-                if (queue != null) {
-                    queue.discard(pending.messageId());
+                // discard, not acknowledge: exactly what replay does with an Ack record, which is to
+                // remove the message from wherever it sits, so live state and recovered state cannot
+                // disagree. Unpinned only if it was there; see applyRecovered.
+                if (queue != null && queue.discard(pending.messageId())) {
+                    unpin(pending.messageId());
                 }
-                unpin(pending.messageId());
             } finally {
                 finishLogWrite();
             }
@@ -2554,6 +2590,8 @@ public final class QueueManager implements AutoCloseable {
         Optional<Message> resumed;
         synchronized (lock) {
             requireOpen();
+            // The leader knows nothing of a hold made here, and may have given the message away.
+            requireLeader("resume a delivery");
             MessageQueue queue = queues.get(queueName);
             if (queue == null) {
                 return Optional.empty();
@@ -2632,9 +2670,13 @@ public final class QueueManager implements AutoCloseable {
      *
      * <p>A sender asks this, through its protocol, when it does not know whether its last send
      * arrived: an answer means it did, and resending would duplicate it.
+     *
+     * <p>A leader's to answer, as a put is a leader's to take. A follower may hold the end of a log
+     * that is about to be cut back, and the answer is a promise that the message is kept.
      */
     public OptionalLong recordedDelivery(DeliveryKey key) {
         synchronized (lock) {
+            requireLeader("say which deliveries it holds");
             Unsettled found = unsettled.get(key);
             return found == null ? OptionalLong.empty() : OptionalLong.of(found.messageId());
         }
@@ -2655,6 +2697,7 @@ public final class QueueManager implements AutoCloseable {
     public boolean settleDelivery(DeliveryKey key) throws IOException {
         synchronized (lock) {
             requireOpen();
+            requireLeader("settle a delivery");
             Unsettled removed = unsettled.remove(key);
             if (removed == null) {
                 return false;
@@ -2676,6 +2719,7 @@ public final class QueueManager implements AutoCloseable {
      */
     public List<DeliveryKey> unsettledDeliveries(String sender, String link) {
         synchronized (lock) {
+            requireLeader("say which deliveries it holds");
             List<DeliveryKey> found = new ArrayList<>();
             for (DeliveryKey key : unsettled.keySet()) {
                 if (key.sender().equals(sender) && key.link().equals(link)) {
@@ -2699,6 +2743,7 @@ public final class QueueManager implements AutoCloseable {
     public int forgetDeliveries(String sender, String link) throws IOException {
         synchronized (lock) {
             requireOpen();
+            requireLeader("forget a sender's deliveries");
             List<DeliveryKey> going = unsettledDeliveries(sender, link);
             boolean logged = false;
             for (DeliveryKey key : going) {
@@ -3125,16 +3170,42 @@ public final class QueueManager implements AutoCloseable {
         synchronized (lock) {
             requireOpen();
             requireLeader("commit a transaction");
-            Transaction transaction = transactions.require(txnId);
+            Transaction transaction = requireUndecided(txnId);
             requireResolvableById(transaction, resolvingBranch, "committed");
 
             if (!transaction.hasLoggedWork()) {
+                transaction.markDecided();
                 return new PendingCommit(txnId, -1);
             }
             long sequence = log.append(new LogRecord.TxnCommit(txnId));
+            transaction.markDecided();
+            for (Transaction.PendingAck ack : transaction.pendingAcks()) {
+                MessageQueue queue = queues.get(ack.queue());
+                if (queue != null) {
+                    // Reserved first, for one whose lease ran out while the transaction was open: it
+                    // is back among the ready, and would be delivered and could be dead-lettered
+                    // while the record that ends it is on its way to the disk.
+                    queue.reserve(ack.messageId());
+                    queue.markEnding(ack.messageId());
+                }
+            }
             logWritesInFlight++;
             return new PendingCommit(txnId, sequence);
         }
+    }
+
+    /**
+     * An open transaction, or the answer there would be if it were already over.
+     *
+     * <p>Between an outcome being logged and being applied it is still among the open ones, and a
+     * second outcome would be a record contradicting the first and an apply that found nothing.
+     */
+    private Transaction requireUndecided(long txnId) {
+        Transaction transaction = transactions.require(txnId);
+        if (transaction.isDecided()) {
+            throw new IllegalArgumentException("no open transaction with id " + txnId);
+        }
+        return transaction;
     }
 
     /** Applies a committed transaction once its record is on the disk, or at once if it had none. */
@@ -3169,12 +3240,12 @@ public final class QueueManager implements AutoCloseable {
         for (Transaction.PendingAck ack : transaction.pendingAcks()) {
             MessageQueue queue = queues.get(ack.queue());
             // discard rather than acknowledge, matching what replay does with the same Ack record:
-            // a lease that lapsed while the commit was being forced put the message back in the
-            // ready set, where acknowledge would not find it and replay would.
-            if (queue != null) {
-                queue.discard(ack.messageId());
+            // a lease that lapsed while the transaction was open put the message back in the ready
+            // set, where acknowledge would not find it and replay would. Unpinned only if it was
+            // there: one that was dead-lettered meanwhile has a pin that is not this queue's.
+            if (queue != null && queue.discard(ack.messageId())) {
+                unpin(ack.messageId());
             }
-            unpin(ack.messageId());
         }
 
         transaction.markCommitted();
@@ -3258,7 +3329,7 @@ public final class QueueManager implements AutoCloseable {
         synchronized (lock) {
             requireOpen();
             requireLeader("roll back a transaction");
-            Transaction transaction = transactions.require(txnId);
+            Transaction transaction = requireUndecided(txnId);
             requireResolvableById(transaction, resolvingBranch, "rolled back");
 
             long sequence = -1;
@@ -3277,6 +3348,7 @@ public final class QueueManager implements AutoCloseable {
                     sequence = Math.max(sequence, planned.sequence());
                 }
             }
+            transaction.markDecided();
             if (sequence >= 0) {
                 logWritesInFlight++;
             }
@@ -3389,7 +3461,7 @@ public final class QueueManager implements AutoCloseable {
             if (xid == null) {
                 throw new IllegalArgumentException("a prepare must name the branch it prepares");
             }
-            Transaction transaction = transactions.require(txnId);
+            Transaction transaction = requireUndecided(txnId);
             Long already = preparedByXid.get(xid);
             if (already != null && already != txnId) {
                 throw new IllegalArgumentException("branch " + xid.canonical()
@@ -3599,6 +3671,9 @@ public final class QueueManager implements AutoCloseable {
             // log has to stay byte-identical to its leader's, so it cannot. See the known limits in
             // the README: a follower's log grows until it is promoted.
             requireLeader("prune the log");
+            // A message moved to a dead letter queue is pinned as the move is applied. One whose
+            // records are down and not yet applied is pinned by nothing, and would be pruned away.
+            awaitAppliedLog("prune the log");
             long horizon = horizonSequence();
 
             // Rolled first so the re-stated definitions begin a segment of their own. Appending them
@@ -3900,7 +3975,12 @@ public final class QueueManager implements AutoCloseable {
 
         if (retried.redeliveryCount() > queue.config().maxRedelivery()
                 || retried.abandonedCount() > queue.config().maxAbandoned()) {
-            return planDeadLetter(queue, retried);
+            Message whole = wholeIfReadable(queue, retried);
+            if (whole != null) {
+                PendingReturn planned = planDeadLetter(queue, whole);
+                queue.markEnding(messageId);
+                return planned;
+            }
         }
 
         long sequence = -1;
@@ -3911,6 +3991,29 @@ public final class QueueManager implements AutoCloseable {
         return new PendingReturn.Requeue(queue, messageId, retried, sequence);
     }
 
+    /**
+     * A message with the body a move to the dead letter queue has to write again, or null if the log
+     * will not give it up.
+     *
+     * <p>Such a message goes back on its own queue instead, its count past the limit, and is tried
+     * again the next time round. Failing here would take with it every other message being returned in
+     * the same pass, whose records are already written, and one damaged record would stop the
+     * housekeeping of every queue on the broker.
+     */
+    private Message wholeIfReadable(MessageQueue queue, Message message) {
+        if (!queue.config().hasDeadLetterQueue()) {
+            return message;
+        }
+        try {
+            return materialise(message);
+        } catch (IOException e) {
+            LOG.log(Level.SEVERE, "message " + message.id() + " on " + queue.name() + " has been"
+                    + " returned too often, and stays there because its body could not be read to"
+                    + " move it to " + queue.config().deadLetterQueue(), e);
+            return null;
+        }
+    }
+
     /** Moves a returned message in memory, its records already on the disk. */
     private void applyReturn(PendingReturn planned) {
         switch (planned) {
@@ -3918,9 +4021,10 @@ public final class QueueManager implements AutoCloseable {
                 if (requeue.queue().takeInFlight(requeue.messageId()).isEmpty()) {
                     // Somebody got there first. Only reachable since rollbackAsync widened the gap
                     // between deciding on a return and making it: a lease that lapses in that gap
-                    // puts the message back itself, and requeueing it again would duplicate it. The
-                    // record stays in the log and replay reaches the same place, because a
-                    // redelivery record only advances a count.
+                    // puts the message back itself, and requeueing it again would duplicate it. Or it
+                    // was acknowledged in that gap, and is going. The record stays in the log and
+                    // replay reaches the same place, because a redelivery record only advances a
+                    // count.
                     return;
                 }
                 // A redelivery is the same arrival again, not a new one, so the arrival count stands.
@@ -3973,11 +4077,11 @@ public final class QueueManager implements AutoCloseable {
                     Integer.MAX_VALUE, null, QueueConfig.DEFAULT_VISIBILITY_TIMEOUT));
         }
 
-        // Read back before it is written again. A message on its way to the dead letter queue is
-        // one whose body has usually been in the log for a while, and the move writes a new record
-        // under the new queue's name -- so this is the one path that has to hold the body to do its
-        // work. It is also the rarest, which is why it may pay for the read.
-        Message dead = materialise(message).movedTo(dlqName);
+        // Its body was read back by the caller. A message on its way to the dead letter queue is one
+        // whose body has usually been in the log for a while, and the move writes a new record under
+        // the new queue's name -- so this is the one path that has to hold the body to do its work.
+        // It is also the rarest, which is why it may pay for the read.
+        Message dead = message.movedTo(dlqName);
         boolean logged = source.config().persistent() || dlq.config().persistent();
         if (!logged) {
             return new PendingReturn.DeadLetter(source, dlq, message.id(), dead, -1, -1);
@@ -4635,6 +4739,7 @@ public final class QueueManager implements AutoCloseable {
                 throw new IllegalStateException("this broker already leads epoch " + epoch);
             }
             int abandoned = settleBufferedTransactions();
+            nextMessageId = Math.max(nextMessageId, counters[2] + 1);
             role = ReplicationRole.LEADER;
             this.epoch = Math.max(epoch, taken) + 1;
             this.leaderId = leaderId;
@@ -4669,6 +4774,10 @@ public final class QueueManager implements AutoCloseable {
                 return this.epoch;
             }
             int abandoned = settleBufferedTransactions();
+            // After it, not only after each batch. A message in a prepared transaction is counted
+            // when the transaction is put back in doubt, which is here, and giving its id to another
+            // would leave two messages with one body between them and a commit that cannot apply.
+            nextMessageId = Math.max(nextMessageId, counters[2] + 1);
             role = ReplicationRole.LEADER;
             this.epoch = epoch;
             this.leaderId = leaderId;
@@ -4980,7 +5089,9 @@ public final class QueueManager implements AutoCloseable {
      */
     private void rollbackOpenTransactions() throws IOException {
         for (long txnId : new ArrayList<>(openTransactionIds())) {
-            if (transactions.find(txnId).map(Transaction::isPrepared).orElse(false)) {
+            // Nor one whose outcome is in the log already. Its own apply finishes it, and an answer
+            // from here would contradict what the log says.
+            if (transactions.find(txnId).map(t -> t.isPrepared() || t.isDecided()).orElse(false)) {
                 continue;
             }
             rollback(txnId);

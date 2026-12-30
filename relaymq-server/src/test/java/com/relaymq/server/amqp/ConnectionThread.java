@@ -60,6 +60,19 @@ final class ConnectionThread implements Executor {
         runWhateverIsQueued();
     }
 
+    /** Waits for one task and runs it, for a test that has something to do between two. */
+    void runNext() {
+        Runnable task;
+        try {
+            task = pending.poll(PATIENCE_MILLIS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("interrupted while waiting for a task", e);
+        }
+        assertNotNull(task, "nothing arrived to run");
+        task.run();
+    }
+
     /**
      * Runs what is outstanding without asserting anything, for a test tearing itself down.
      *

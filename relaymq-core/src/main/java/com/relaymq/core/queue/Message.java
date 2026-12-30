@@ -85,6 +85,9 @@ public record Message(
     /** Sentinel {@link #expiryTime} meaning the message is never discarded for age. */
     public static final long NEVER_EXPIRES = 0L;
 
+    /** The property that says which queue a dead-lettered message came from. */
+    public static final String SOURCE_QUEUE = "RELAYMQ_SourceQueue";
+
     /**
      * The id of a message that has not been given one.
      *
@@ -268,7 +271,7 @@ public record Message(
     /** This message re-addressed to another queue, as happens when it is dead-lettered. */
     public Message movedTo(String targetQueue) {
         Map<String, PropertyValue> annotated = new LinkedHashMap<>(properties);
-        annotated.put("RELAYMQ_SourceQueue", PropertyValue.of(queue));
+        annotated.put(SOURCE_QUEUE, PropertyValue.of(queue));
         annotated.put("RELAYMQ_RedeliveryCount", PropertyValue.of(redeliveryCount));
         // Both counts, because which limit was reached is the first question an operator asks of a
         // message on a dead letter queue: consumers kept failing at it, or consumers kept vanishing

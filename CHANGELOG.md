@@ -20,6 +20,22 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A message moved to the dead letter queue twice could stop the broker from starting.** It took a
+  message at its redelivery limit and two ends for one delivery: a client that acknowledged it twice
+  in a transaction and rolled that back, or that refused it just as its lease ran out. The operation
+  failed, and at the next start the log was refused with `message N is already on queue`. A delivery
+  now ends once. A broker that a release up to 0.3.2 left in that state starts under this one, with
+  one copy of the message and a warning.
+- **A follower could lose a message its leader had acknowledged.** Only with AMQP producers that settle
+  in two steps (`rcv-settle-mode: second`) and a cluster. One that settled a delivery or closed its
+  link on a broker that was no longer the leader had that broker write a record of its own, in the
+  place of the leader's next one. If the broker was elected later, that record was missing. Such a
+  client is now disconnected with `amqp:connection:forced` and told who leads.
+- A message that was dead-lettered while a transaction still held an acknowledgement of it could be
+  pruned from the log once that transaction committed. It is kept.
+
 ## [0.3.2] - 2026-12-30
 
 Take this one if clients that are not all trusted with the same queues and topics connect over AMQP.

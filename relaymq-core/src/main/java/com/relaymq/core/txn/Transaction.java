@@ -5,10 +5,13 @@ import com.relaymq.api.txn.Xid;
 import com.relaymq.core.queue.Message;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * A unit of work whose puts and acknowledgements take effect together, or not at all.
@@ -53,7 +56,12 @@ public final class Transaction {
 
     private final long id;
     private final List<Message> pendingPuts = new ArrayList<>();
-    private final List<PendingAck> pendingAcks = new ArrayList<>();
+
+    /**
+     * In the order they were made, and each once. A client may acknowledge a message twice in one
+     * transaction, and a rollback that returned it twice could move it to the dead letter queue twice.
+     */
+    private final Set<PendingAck> pendingAcks = new LinkedHashSet<>();
 
     /**
      * How many of {@link #pendingPuts} are for each queue.
@@ -66,6 +74,7 @@ public final class Transaction {
     private final Map<String, Integer> pendingPutsByQueue = new HashMap<>();
     private State state = State.OPEN;
     private boolean loggedWork;
+    private boolean decided;
 
     /** The branch a transaction manager prepared, or null while this is nobody's branch but ours. */
     private Xid xid;
@@ -128,14 +137,19 @@ public final class Transaction {
         pendingAcks.add(new PendingAck(queue, messageId));
     }
 
+    /** Whether this transaction has already acknowledged that message. */
+    public boolean hasAcknowledged(String queue, long messageId) {
+        return pendingAcks.contains(new PendingAck(queue, messageId));
+    }
+
     /** Messages to enqueue on commit, in the order they were put. */
     public List<Message> pendingPuts() {
         return Collections.unmodifiableList(pendingPuts);
     }
 
     /** Acknowledgements to apply on commit. */
-    public List<PendingAck> pendingAcks() {
-        return Collections.unmodifiableList(pendingAcks);
+    public Collection<PendingAck> pendingAcks() {
+        return Collections.unmodifiableSet(pendingAcks);
     }
 
     /** Whether this transaction has done anything at all. */
@@ -157,6 +171,21 @@ public final class Transaction {
     /** Whether a commit or rollback record has to be logged to resolve this transaction. */
     public boolean hasLoggedWork() {
         return loggedWork;
+    }
+
+    /**
+     * Records that this transaction's outcome is written down and only has to be applied.
+     *
+     * <p>It stays open until then, because the apply needs what it holds. Nothing may give it another
+     * outcome meanwhile, a broker rolling back what is open as it stops leading included.
+     */
+    public void markDecided() {
+        decided = true;
+    }
+
+    /** Whether the outcome is written down, whether or not it has been applied. */
+    public boolean isDecided() {
+        return decided;
     }
 
     public void markCommitted() {

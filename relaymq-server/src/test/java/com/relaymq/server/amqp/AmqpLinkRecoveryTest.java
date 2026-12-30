@@ -9,6 +9,7 @@ import com.relaymq.amqp.codec.ULong;
 import com.relaymq.amqp.codec.UShort;
 import com.relaymq.amqp.message.AmqpMessage;
 import com.relaymq.amqp.message.DeliveryState;
+import com.relaymq.amqp.transport.AmqpError;
 import com.relaymq.amqp.transport.AmqpFraming;
 import com.relaymq.amqp.transport.Performative;
 import com.relaymq.amqp.transport.PerformativeCodec;
@@ -84,12 +85,18 @@ class AmqpLinkRecoveryTest {
     /** Collects what the connection writes, decoded. */
     private static final class Driver implements AmqpConnection.Output {
 
+        /** Its own, so that what is left in it is what the connection forgot to release. */
+        private final UnpooledByteBufAllocator buffers = new UnpooledByteBufAllocator(false);
         private final List<Object> written = new ArrayList<>();
         private boolean closed;
 
         @Override
         public ByteBufAllocator alloc() {
-            return UnpooledByteBufAllocator.DEFAULT;
+            return buffers;
+        }
+
+        long bytesHeld() {
+            return buffers.metric().usedHeapMemory() + buffers.metric().usedDirectMemory();
         }
 
         @Override
@@ -454,6 +461,127 @@ class AmqpLinkRecoveryTest {
         // resend would silently drop a genuine second message.
         assertEquals(2, depth(), "the sender had given this tag up, so it names something new");
         assertEquals(1, manager.unsettledDeliveryCount());
+    }
+
+    @Test
+    @DisplayName("closing a consumer's link leaves a producer of the same name its claims")
+    void aConsumersLinkHasNoClaims() throws IOException {
+        manager = openManager();
+        connect();
+        attach(true, null);
+        send(tag("t1"), "order-1", false);
+        perform(new Performative.Attach(LINK, UInt.of(OTHER_HANDLE), Boolean.TRUE,
+                UByte.of(0), UByte.of(1), Terminus.of(true, ORDERS), Terminus.of(false, null),
+                null, null, null, null, null, null, null));
+        perform(new Performative.Detach(UInt.of(OTHER_HANDLE), Boolean.TRUE, null));
+        assertEquals(1, manager.unsettledDeliveryCount());
+    }
+
+    // -- a broker that has stopped leading --------------------------------------------------
+
+    /** Sends one claimed delivery and then has the broker stop leading, its log as long as it is. */
+    private long sendAndStopLeading() throws IOException {
+        manager = openManager();
+        connect();
+        attach(true, null);
+        long delivery = send(tag("t1"), "order-1", false);
+        manager.demote("another-broker");
+        driver.clear();
+        return delivery;
+    }
+
+    /**
+     * That the client was told to go elsewhere, and that this broker wrote nothing.
+     *
+     * <p>A record of its own on a follower stands where its leader's next one belongs.
+     */
+    private void assertSentElsewhere(long end) {
+        Performative.Close close = driver.last(Performative.Close.class).orElseThrow(
+                () -> new AssertionError("the client was not told to go elsewhere"));
+        assertEquals(AmqpError.CONNECTION_FORCED, close.error().condition());
+        assertTrue(driver.last(Performative.Detach.class).isEmpty(),
+                "a detach would say the claims were gone");
+        assertEquals(end, manager.nextSequence());
+        assertEquals(1, manager.unsettledDeliveryCount());
+    }
+
+    @Test
+    @DisplayName("a broker that has stopped leading does not settle a delivery, and says so")
+    void settlingOnAFollower() throws IOException {
+        long delivery = sendAndStopLeading();
+        long end = manager.nextSequence();
+        settle(delivery);
+        assertSentElsewhere(end);
+    }
+
+    @Test
+    @DisplayName("a broker that has stopped leading does not forget a closed link's claims, and says so")
+    void closingALinkOnAFollower() throws IOException {
+        sendAndStopLeading();
+        long end = manager.nextSequence();
+        perform(new Performative.Detach(UInt.of(HANDLE), Boolean.TRUE, null));
+        assertSentElsewhere(end);
+    }
+
+    @Test
+    @DisplayName("half a message is not kept when its link is closed on a broker that has stopped leading")
+    void closingALinkInTheMiddleOfAMessageOnAFollower() throws IOException {
+        sendAndStopLeading();
+        ByteBuf payload = Unpooled.wrappedBuffer(message("half"));
+        frame(CHANNEL, new Performative.Transfer(
+                UInt.of(HANDLE), UInt.of(nextDeliveryId++), tag("t2"), UInt.ZERO,
+                null, Boolean.TRUE, null, null, null, null, null), payload);
+        payload.release();
+        assertTrue(driver.bytesHeld() > 0, "the test needs the broker to be holding half a message");
+        perform(new Performative.Detach(UInt.of(HANDLE), Boolean.TRUE, null));
+        assertEquals(0, driver.bytesHeld());
+    }
+
+    @Test
+    @DisplayName("a broker that has stopped leading does not say what it holds")
+    void reattachingToAFollower() throws IOException {
+        sendAndStopLeading();
+        long end = manager.nextSequence();
+        connection.onDisconnect();
+        connect();
+        attach(true, Map.of(tag("t1"), DeliveryState.ACCEPTED));
+        assertSentElsewhere(end);
+        assertTrue(driver.last(Performative.Attach.class).isEmpty());
+    }
+
+    @Test
+    @DisplayName("a resend to a broker that has stopped leading is not accepted")
+    void resendingToAFollower() throws IOException {
+        sendAndStopLeading();
+        long end = manager.nextSequence();
+        send(tag("t1"), "order-1", true);
+        assertTrue(driver.last(Performative.Disposition.class).isEmpty());
+        assertSentElsewhere(end);
+    }
+
+    @Test
+    @DisplayName("a delivery settled as its write lands on a broker that has just stopped leading")
+    void settlingInTheWindowOnAFollower() throws IOException {
+        manager = openManager();
+        connect();
+        attach(true, null);
+        driver.clear();
+        long delivery = nextDeliveryId++;
+        ByteBuf payload = Unpooled.wrappedBuffer(message("order-1"));
+        connection.onPerformative(CHANNEL, new Performative.Transfer(
+                UInt.of(HANDLE), UInt.of(delivery), tag("t1"), UInt.ZERO,
+                null, null, null, null, null, null, null), payload);
+        payload.release();
+        performWithoutSettling(new Performative.Disposition(Boolean.FALSE, UInt.of(delivery),
+                UInt.of(delivery), Boolean.TRUE, DeliveryState.ACCEPTED, null));
+        // The put is applied by the connection's thread and answered by it a task later, and the
+        // broker stops leading in between.
+        connectionThread.runNext();
+        assertEquals(1, manager.unsettledDeliveryCount());
+        manager.demote("another-broker");
+        long end = manager.nextSequence();
+        connectionThread.settle(connection);
+        assertSentElsewhere(end);
     }
 
     @Test

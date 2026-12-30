@@ -683,6 +683,10 @@ public final class AmqpConnection {
             LOG.log(Level.WARNING, "AMQP connection " + connectionId + " failed on storage", e);
             closeWithError(AmqpError.of(AmqpError.INTERNAL_ERROR,
                     "the broker could not complete the operation: " + e.getMessage()));
+        } catch (NotLeaderException e) {
+            // This broker led when the client connected and does not now. Nothing on this connection
+            // can be answered here, and the reason says who to ask instead.
+            closeWithError(AmqpError.of(AmqpError.CONNECTION_FORCED, e.getMessage()));
         } catch (RuntimeException e) {
             LOG.log(Level.WARNING, "AMQP connection " + connectionId + " failed unexpectedly", e);
             closeWithError(AmqpError.of(AmqpError.INTERNAL_ERROR, String.valueOf(e.getMessage())));
@@ -1589,7 +1593,7 @@ public final class AmqpConnection {
                 // left open: there is no longer any link on which a discharge could arrive.
                 rollbackEverything("its coordinator was detached");
             }
-            if (link.twoPhase && Boolean.TRUE.equals(detach.closed())) {
+            if (link.twoPhase && !link.clientIsReceiver && Boolean.TRUE.equals(detach.closed())) {
                 // Closed, not suspended. The client has said it will never resume this link, so the
                 // claims it left behind can never be asked about, and keeping them would pin log
                 // records nothing can release. A detach that does *not* close says the opposite,
@@ -1601,6 +1605,13 @@ public final class AmqpConnection {
                         LOG.fine(() -> "link '" + link.name + "' of container '" + containerId
                                 + "' was closed, forgetting " + forgotten + " claimed delivery/ies");
                     }
+                } catch (NotLeaderException e) {
+                    // Not swallowed like the rest. The claims are its leader's to give up, and a
+                    // detach would tell the sender that they were gone. The link has left the session,
+                    // so closing the connection does not release what it was in the middle of.
+                    link.releaseEverything(false);
+                    closeWithError(AmqpError.of(AmqpError.CONNECTION_FORCED, e.getMessage()));
+                    return;
                 } catch (IOException | RuntimeException e) {
                     LOG.log(Level.FINE, "could not forget the claims of link '" + link.name + "'", e);
                 }
@@ -2181,6 +2192,8 @@ public final class AmqpConnection {
             }
             try {
                 manager.settleDelivery(claim);
+            } catch (NotLeaderException e) {
+                closeWithError(AmqpError.of(AmqpError.CONNECTION_FORCED, e.getMessage()));
             } catch (IOException e) {
                 LOG.log(Level.WARNING, "a sender settled delivery " + deliveryId
                         + " but its claim could not be released", e);

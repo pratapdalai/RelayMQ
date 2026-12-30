@@ -5,9 +5,11 @@ import com.relaymq.api.selector.Selector;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.TreeSet;
 
 /**
@@ -84,6 +86,16 @@ public final class MessageQueue {
      */
     private final Map<Long, Message> reserved = new HashMap<>();
     private final TreeSet<Lease> leasesByExpiry = new TreeSet<>(LEASE_ORDER);
+
+    /**
+     * Messages out of the ready set whose end is in the log and not yet applied here.
+     *
+     * <p>A durable end is logged, forced and only then applied, and for the length of that force the
+     * message is still in this queue. It must not be given a second end meanwhile. Two moves to the
+     * dead letter queue are two records putting one message there, and the second cannot be applied,
+     * live or on replay: that was a broker that would not start.
+     */
+    private final Set<Long> ending = new HashSet<>();
 
     private long totalEnqueued;
     private long totalAcknowledged;
@@ -282,14 +294,45 @@ public final class MessageQueue {
      * Takes a message back from its consumer without acknowledging it, as on an explicit negative
      * acknowledgement or a rolled back transaction. The caller decides where it goes next.
      *
-     * @return the message as it was delivered, or empty if its lease had already lapsed
+     * @return the message as it was delivered, or empty if its lease had already lapsed or its end
+     *         is already decided
      */
     public Optional<Message> takeInFlight(long messageId) {
+        if (ending.contains(messageId)) {
+            return Optional.empty();
+        }
         Lease lease = unlease(messageId);
         if (lease != null) {
             return Optional.of(lease.message());
         }
         return Optional.ofNullable(reserved.remove(messageId));
+    }
+
+    /**
+     * Says that this message's end is in the log, so that nothing gives it another before it is
+     * applied.
+     *
+     * <p>It stays where it is and still counts towards what this queue holds, but its lease no longer
+     * runs out, and whatever asks whether it may be taken back or settled is told that it may not.
+     * Only {@link #remove(long)}, {@link #discard(long)} and {@link #clear()} reach it.
+     *
+     * <p>For a message that goes for good: acknowledged, committed, moved or thrown away. Not for one
+     * on its way back to be tried again. Two of those write the same thing twice, and the lease has to
+     * go on running in case the first is never applied.
+     */
+    public void markEnding(long messageId) {
+        Lease lease = inFlight.get(messageId);
+        if (lease != null) {
+            leasesByExpiry.remove(lease);
+            ending.add(messageId);
+        } else if (reserved.containsKey(messageId)) {
+            ending.add(messageId);
+        }
+    }
+
+    /** Whether this message's end is in the log and only has to be applied. */
+    public boolean isEnding(long messageId) {
+        return ending.contains(messageId);
     }
 
     /**
@@ -309,10 +352,13 @@ public final class MessageQueue {
      * promised an outcome it can no longer take back.
      *
      * @return true if the message was found and reserved; false if it is no longer in this queue at
-     *         all, which means another consumer has already acknowledged it and the promise this
-     *         reservation exists to keep has already been broken elsewhere
+     *         all or is about to leave it, which means another consumer has already acknowledged it
+     *         and the promise this reservation exists to keep has already been broken elsewhere
      */
     public boolean reserve(long messageId) {
+        if (ending.contains(messageId)) {
+            return false;
+        }
         if (reserved.containsKey(messageId)) {
             return true;
         }
@@ -355,7 +401,7 @@ public final class MessageQueue {
      */
     public boolean suspend(long messageId, long untilMillis) {
         Lease lease = inFlight.get(messageId);
-        if (lease == null) {
+        if (lease == null || ending.contains(messageId)) {
             return false;
         }
         unlease(messageId);
@@ -370,7 +416,7 @@ public final class MessageQueue {
      */
     public Optional<Message> resumeSuspended(long messageId, long nowMillis, long leaseMillis) {
         Lease lease = inFlight.get(messageId);
-        if (lease == null || !lease.suspended()) {
+        if (lease == null || !lease.suspended() || ending.contains(messageId)) {
             return Optional.empty();
         }
         unlease(messageId);
@@ -410,6 +456,7 @@ public final class MessageQueue {
             return null;
         }
         leasesByExpiry.remove(lease);
+        ending.remove(messageId);
         if (lease.suspended()) {
             suspended--;
         }
@@ -478,6 +525,7 @@ public final class MessageQueue {
         // Reservations last: a message held for a prepared transaction is still in this queue, and
         // a commit arriving for it has to be able to remove it. Leaving it unreachable from here
         // would make discard() report "no such message" for one the broker is holding on purpose.
+        ending.remove(messageId);
         return reserved.remove(messageId) != null;
     }
 
@@ -512,6 +560,7 @@ public final class MessageQueue {
         inFlight.clear();
         reserved.clear();
         leasesByExpiry.clear();
+        ending.clear();
         suspended = 0;
         totalAcknowledged += removed.size();
         return removed;
@@ -560,13 +609,23 @@ public final class MessageQueue {
      * has to be able to return the messages it acknowledged, and a rollback that could not see them
      * would drop them instead. What a reservation is not visible to is {@link #poll}, because it is
      * not in the ready set, and the lease sweeper, because it is in no expiry order.
+     *
+     * <p>One whose end is in the log does not count, for the same question: see
+     * {@link #markEnding(long)}.
      */
     public boolean isInFlight(long messageId) {
-        return inFlight.containsKey(messageId) || reserved.containsKey(messageId);
+        return !ending.contains(messageId)
+                && (inFlight.containsKey(messageId) || reserved.containsKey(messageId));
     }
 
-    /** The in-flight message with this id, without taking it back from its consumer. */
+    /**
+     * The message with this id if {@link #isInFlight(long)}, without taking it back from its
+     * consumer.
+     */
     public Optional<Message> peekInFlight(long messageId) {
+        if (ending.contains(messageId)) {
+            return Optional.empty();
+        }
         Lease lease = inFlight.get(messageId);
         if (lease != null) {
             return Optional.of(lease.message());
