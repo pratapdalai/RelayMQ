@@ -36,8 +36,9 @@ public final class BrokerChannelHandler
     private static final Logger LOG = Logger.getLogger(BrokerChannelHandler.class.getName());
 
     /**
-     * Correlation id used when replying to a frame that could not be parsed, since its real one
-     * could not be read.
+     * Correlation id of an error that answers no request in particular: the reply to a frame that
+     * could not be parsed, whose real one could not be read, and what a client is told when its user
+     * has been removed or changed.
      */
     private static final int UNKNOWN_CORRELATION_ID = 0;
 
@@ -158,6 +159,17 @@ public final class BrokerChannelHandler
         } else {
             tls.closeOutbound().addListener(told -> channel.shutdownOutput());
         }
+    }
+
+    /** Closes the connection if its user is no longer who it was when the connection was made. */
+    @Override
+    public void userEventTriggered(ChannelHandlerContext ctx, Object event) throws Exception {
+        if (event == UsersReloaded.EVENT && !hangingUp && session.isConnected()
+                && !dispatcher.isCurrent(session)) {
+            answerAndHangUp(ctx, new FrameCodec.ResponseEnvelope(UNKNOWN_CORRELATION_ID,
+                    new Response.Error(ErrorCode.AUTHENTICATION_FAILED, UsersReloaded.REASON)));
+        }
+        super.userEventTriggered(ctx, event);
     }
 
     @Override

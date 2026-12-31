@@ -67,7 +67,7 @@ public final class Session {
     /** What this session holds: for each queue, the messages and the lease it has each under. */
     private final Map<String, Map<Long, Long>> leasedByQueue = new LinkedHashMap<>();
     private final Map<Long, List<Leased>> acknowledgedInTransaction = new LinkedHashMap<>();
-    private final Set<Xid> preparedHere = new LinkedHashSet<>();
+    private final Map<Xid, Long> preparedHere = new LinkedHashMap<>();
 
     private final boolean encrypted;
     private final String remoteAddress;
@@ -224,17 +224,26 @@ public final class Session {
      * <p>Kept per session and not per principal: the claim is "I am the connection that was told
      * prepared", which is as specific as this broker can be without inventing an owner for a
      * transaction that outlives every connection.
+     *
+     * @param txnId which transaction the branch is, because the identifier can be used again
      */
-    public void addPreparedBranch(Xid xid) {
+    public void addPreparedBranch(Xid xid, long txnId) {
         synchronized (lock) {
-            preparedHere.add(xid);
+            preparedHere.put(xid, txnId);
         }
     }
 
-    /** Whether this session is the one that prepared this branch. */
+    /** Whether this session has prepared a branch of that name and has not resolved it. */
     public boolean preparedBranch(Xid xid) {
         synchronized (lock) {
-            return preparedHere.contains(xid);
+            return preparedHere.containsKey(xid);
+        }
+    }
+
+    /** Whether this session is the one that prepared that transaction as this branch. */
+    public boolean preparedBranch(Xid xid, long txnId) {
+        synchronized (lock) {
+            return preparedHere.getOrDefault(xid, 0L) == txnId;
         }
     }
 

@@ -70,7 +70,9 @@ final class CommandDispatcher implements AutoCloseable {
     /** Answers a command, perhaps later. */
     CompletableFuture<Response> dispatch(Session session, Command command) {
         if (command instanceof Command.Get get && get.wantsToWait() && session.isConnected()) {
-            return waiting.await(session, get);
+            Response refusal = commands.refuseGet(session, get);
+            return refusal != null ? CompletableFuture.completedFuture(refusal)
+                    : waiting.await(session, get);
         }
         if (command instanceof Command.FetchRecords fetch && fetch.waitMillis() > 0
                 && session.isConnected()) {
@@ -233,6 +235,11 @@ final class CommandDispatcher implements AutoCloseable {
             replication.unparkFetch(wake);
         });
         return answer;
+    }
+
+    /** Whether the user of a session is still the one it was opened for; see {@link UsersReloaded}. */
+    boolean isCurrent(Session session) {
+        return commands.isCurrent(session);
     }
 
     /** Releases everything a departing session held, parked requests included. */

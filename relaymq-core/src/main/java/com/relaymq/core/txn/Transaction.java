@@ -156,6 +156,12 @@ public final class Transaction {
         return pendingPutsByQueue.getOrDefault(queue, 0);
     }
 
+    /** Whether this transaction has put anything on that queue or acknowledged anything from it. */
+    public boolean involves(String queue) {
+        return pendingPutsByQueue.containsKey(queue)
+                || pendingAcks.keySet().stream().anyMatch(ack -> ack.queue().equals(queue));
+    }
+
     /** Notes an acknowledgement, or that one already made is now of a later delivery. */
     public void addAck(String queue, long messageId, long lease) {
         requireOpen();

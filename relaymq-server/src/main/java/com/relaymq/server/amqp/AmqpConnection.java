@@ -26,6 +26,7 @@ import com.relaymq.amqp.transport.SaslPerformative;
 import com.relaymq.amqp.transport.Terminus;
 import com.relaymq.core.MessageTooLargeException;
 import com.relaymq.core.NotLeaderException;
+import com.relaymq.core.QueueInTheWayException;
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.QueueManager.Delivery;
 import com.relaymq.core.QueueManager.Leased;
@@ -35,6 +36,8 @@ import com.relaymq.core.topic.Subscription;
 import com.relaymq.core.wal.LogRecord;
 import com.relaymq.protocol.Credentials;
 import com.relaymq.server.CommandHandler;
+import com.relaymq.server.LogText;
+import com.relaymq.server.UsersReloaded;
 import com.relaymq.server.security.AccessPolicy;
 import com.relaymq.server.security.AuthenticationException;
 import com.relaymq.server.security.Audit;
@@ -235,6 +238,8 @@ public final class AmqpConnection {
     private final boolean encrypted;
     private final String remoteAddress;
     private final String connectionId = UUID.randomUUID().toString();
+    /** How many subscriptions that are not durable this connection has asked for. */
+    private long transients;
 
     private final Executor self;
 
@@ -950,6 +955,18 @@ public final class AmqpConnection {
                         manager.replicationState().leaderId()).getMessage()));
     }
 
+    /** Closes the connection if its user is no longer who it was when the connection was made. */
+    public void onUsersReloaded() {
+        if (closed || principal == null || security.authenticator().isCurrent(principal)) {
+            return;
+        }
+        Audit.refused(connectionId, remoteAddress, UsersReloaded.auditReason(principal));
+        // Not amqp:unauthorized-access, which a client that reconnects by itself takes for the end of
+        // the matter. Its user may only have been given another role. One that has gone, or has another
+        // password, is told so when it signs in again.
+        closeWithError(AmqpError.of(AmqpError.CONNECTION_FORCED, UsersReloaded.REASON));
+    }
+
     /** Pushes whatever credit allows on every link, for instance after a reconnect or a flow. */
     public void pumpAll() {
         if (closed) {
@@ -1160,20 +1177,31 @@ public final class AmqpConnection {
             // refused the same whether or not there is anything behind it, or the difference is a
             // way to find out which queues there are.
             //
-            // A subscription's own queue needs a rule for its name and one for the topic it holds. A
-            // rule for the name alone would open every subscription there is, and one for the topic
-            // alone would let a publisher write to a single subscriber, past its selector. The client
-            // is told about the name it sent and the audit log about whichever was missing.
+            // A subscription's own queue needs a rule for its name and one for the topic it holds,
+            // and can only be read: see CommandHandler.notForPuts. With the first and not the second,
+            // the answer is that there is no such queue, which is what it is when there is none. The
+            // audit log has whichever was missing.
             //
             // Asked again each time the link is used: see refusalNow.
             Permission needed = clientIsReceiver ? Permission.CONSUME : Permission.PUT;
-            if (!mayUse(needed, address, isTopic)) {
+            boolean toBeRefused = !isTopic && !clientIsReceiver
+                    && Subscription.isSubscriptionQueue(address);
+            String lacking = toBeRefused ? lacksByName(needed, address)
+                    : lacks(needed, address, isTopic);
+            if (lacking != null && (isTopic
+                    || !security.policy().isAllowed(principal, needed, address))) {
+                String said = isTopic ? lacking : address;
                 refuseAttach(attach, AmqpError.of(AmqpError.UNAUTHORIZED_ACCESS,
                         "not authorized to " + needed.name().toLowerCase(java.util.Locale.ROOT)
-                                + " on '" + address + "'"));
+                                + " on '" + said + "'" + CommandHandler.includedIn(address, said)));
                 return;
             }
-            if (!isTopic && manager.queueStats(address).isEmpty()) {
+            if (toBeRefused) {
+                refuseAttach(attach, AmqpError.of(AmqpError.NOT_ALLOWED,
+                        CommandHandler.notForPuts(address)));
+                return;
+            }
+            if (!isTopic && (lacking != null || manager.queueStats(address).isEmpty())) {
                 refuseAttach(attach, AmqpError.of(AmqpError.NOT_FOUND,
                         "there is no queue named '" + address + "' on this broker"));
                 return;
@@ -1220,6 +1248,11 @@ public final class AmqpConnection {
                             TopicFilter.parse(address), selector.text(), durableSubscription));
                 } catch (NotLeaderException e) {
                     closeWithError(AmqpError.of(AmqpError.CONNECTION_FORCED, e.getMessage()));
+                    return;
+                } catch (QueueInTheWayException e) {
+                    // Nothing the client does will move it, so somebody has to be told who can.
+                    LOG.log(Level.WARNING, "refusing a link: {0}", LogText.text(e.getMessage()));
+                    refuseAttach(attach, AmqpError.of(AmqpError.NOT_ALLOWED, e.getMessage()));
                     return;
                 } catch (IllegalStateException alreadyThere) {
                     // A durable subscriber reattaching, which is the normal case and not a fault:
@@ -1315,18 +1348,30 @@ public final class AmqpConnection {
             }
         }
 
-        /** Whether this connection has a right to what an address names. A refusal is audited. */
-        private boolean mayUse(Permission needed, String address, boolean isTopic) {
-            String subject = address;
-            boolean allowed = security.policy().isAllowed(principal, needed, subject);
-            if (allowed && !isTopic) {
-                subject = CommandHandler.authorizationSubject(manager, address);
-                allowed = security.policy().isAllowed(principal, needed, subject);
+        /**
+         * What this connection has no right to of what an address names, or null if it has a right to
+         * all of it. A refusal is audited.
+         */
+        private String lacks(Permission needed, String address, boolean isTopic) {
+            if (!isTopic && lacksByName(needed, address) != null) {
+                return address;
             }
-            if (!allowed) {
-                Audit.denied(connectionId, principal, needed, subject);
+            String lacking = isTopic
+                    ? security.policy().lacksOnTopics(principal, needed, address)
+                    : CommandHandler.lacksOnQueue(security, manager, principal, needed, address);
+            if (lacking != null) {
+                Audit.denied(connectionId, principal, needed, lacking);
             }
-            return allowed;
+            return lacking;
+        }
+
+        /** The same of a queue's name alone, whatever is behind it. */
+        private String lacksByName(Permission needed, String queue) {
+            if (security.policy().isAllowed(principal, needed, queue)) {
+                return null;
+            }
+            Audit.denied(connectionId, principal, needed, queue);
+            return queue;
         }
 
         /**
@@ -1353,8 +1398,8 @@ public final class AmqpConnection {
                 }
                 allowed = mayConsume(there);
             } else {
-                allowed = mayUse(link.clientIsReceiver ? Permission.CONSUME : Permission.PUT,
-                        link.queue, link.publishTo != null);
+                allowed = lacks(link.clientIsReceiver ? Permission.CONSUME : Permission.PUT,
+                        link.queue, link.publishTo != null) == null;
             }
             return allowed ? null : AmqpError.of(AmqpError.UNAUTHORIZED_ACCESS, "the right to "
                     + (link.clientIsReceiver ? "consume" : "put") + " on this link was withdrawn");
@@ -1368,12 +1413,12 @@ public final class AmqpConnection {
          * subscription it found or what is on it.
          */
         private boolean mayConsume(Subscription there) {
-            String topic = there.filter().text();
-            if (security.policy().isAllowed(principal, Permission.CONSUME, topic)) {
-                return true;
+            String lacking = security.policy()
+                    .lacksOnTopics(principal, Permission.CONSUME, there.filter().text());
+            if (lacking != null) {
+                Audit.denied(connectionId, principal, Permission.CONSUME, lacking);
             }
-            Audit.denied(connectionId, principal, Permission.CONSUME, topic);
-            return false;
+            return lacking == null;
         }
 
         /**
@@ -1511,13 +1556,14 @@ public final class AmqpConnection {
          * two clients may each call their link {@code durable-sub} and they are not the same
          * subscriber.
          *
-         * <p>A non-durable one is named after the connection as well, so that it cannot outlive or
-         * collide with anything: it is removed when the link closes.
+         * <p>A non-durable one is named after the connection as well, and numbered, so that it cannot
+         * collide with anything: it ends when the link does, and the next link of that name may be to
+         * another topic while deliveries from the last one are still out.
          */
         private String subscriptionNameFor(Performative.Attach attach, boolean durable) {
             String name = subscriptionOf(attach);
             return durable ? "amqp|" + containerId + "|" + name
-                    : "amqp-transient|" + connectionId + "|" + name;
+                    : "amqp-transient|" + connectionId + "|" + ++transients + "|" + name;
         }
 
         private String subscriptionOf(Performative.Attach attach) {
@@ -1758,11 +1804,6 @@ public final class AmqpConnection {
                 refusal = AmqpError.of(AmqpError.UNAUTHORIZED_ACCESS,
                         "the right to remove this subscription was withdrawn");
             }
-            // A non-durable subscription exists for this link and nothing else. Removed on any
-            // detach, closing or not: a suspended link keeps its deliveries, but a subscription that
-            // is not durable has nothing to come back to -- that is what the client said when it did
-            // not ask for a durable one.
-            String transientToRemove = transientSubscriptionOf(link);
             if (closedForGood && link.clientIsReceiver) {
                 // Nothing of this link survives, so nothing may be kept for it. AMQP's own rule,
                 // and the one that bounds the holding: a client that says it will never resume
@@ -1771,19 +1812,13 @@ public final class AmqpConnection {
             }
             link.releaseEverything(!closedForGood);
             leaveBehind(link);
-            detachOnceRemoved(durableToRemove, transientToRemove,
+            detachOnceRemoved(durableToRemove,
                     new Performative.Detach(detach.handle(), detach.closed(), refusal));
         }
 
-        /** The subscription that goes when this link does, or null. */
-        private String transientSubscriptionOf(LinkState link) {
-            return link.subscription != null && !link.durableSubscription ? link.subscription : null;
-        }
-
-        /** Sends a detach, after removing the subscriptions that go with the link if there are any. */
-        private void detachOnceRemoved(String durableToRemove, String transientToRemove,
-                                       Performative.Detach detach) {
-            if (durableToRemove == null && transientToRemove == null) {
+        /** Sends a detach, after removing the subscription it asked to be rid of if it did. */
+        private void detachOnceRemoved(String durableToRemove, Performative.Detach detach) {
+            if (durableToRemove == null) {
                 say(detach);
                 out.flush();
                 return;
@@ -1806,10 +1841,12 @@ public final class AmqpConnection {
             Runnable answer = () -> continueOnOwnThread(() -> say(detach));
             try {
                 blocking.execute(() -> {
-                    remove(durableToRemove, Level.WARNING, "a client closed a link asking to remove "
-                            + "the durable subscription " + durableToRemove);
-                    remove(transientToRemove, Level.FINE,
-                            "could not remove the non-durable subscription " + transientToRemove);
+                    try {
+                        manager.deleteSubscription(durableToRemove);
+                    } catch (IOException | RuntimeException e) {
+                        LOG.log(Level.WARNING, "a client closed a link asking to remove the durable"
+                                + " subscription " + durableToRemove, e);
+                    }
                     answer.run();
                 });
             } catch (RejectedExecutionException e) {
@@ -1820,18 +1857,6 @@ public final class AmqpConnection {
                 LOG.log(Level.WARNING, "could not schedule the removal of a subscription for a "
                         + "closing link; it remains defined", e);
                 answer.run();
-            }
-        }
-
-        /** Removes a subscription, or does nothing when there is none to remove. */
-        private void remove(String subscription, Level level, String whatWentWrong) {
-            if (subscription == null) {
-                return;
-            }
-            try {
-                manager.deleteSubscription(subscription);
-            } catch (IOException | RuntimeException e) {
-                LOG.log(level, whatWentWrong, e);
             }
         }
 
@@ -2714,8 +2739,8 @@ public final class AmqpConnection {
             AmqpError why = link.closedBecause;
             if (why != null) {
                 link.closedBecause = null;
-                detachOnceRemoved(null, transientSubscriptionOf(link),
-                        new Performative.Detach(UInt.of(link.handle), Boolean.TRUE, why));
+                say(new Performative.Detach(UInt.of(link.handle), Boolean.TRUE, why));
+                out.flush();
             }
         }
 
@@ -3262,13 +3287,24 @@ public final class AmqpConnection {
         }
 
         /**
-         * Gives up this link's open deliveries.
+         * Gives up this link's open deliveries, and the subscription it read if that was only for it.
+         *
+         * <p>A subscription that is not durable is made for one link and has no other reader. However
+         * the link ends, closed, or suspended, or with its session or the connection, nothing more is
+         * wanted on it. Deliveries that are being kept for the link are, and outlast it.
          *
          * @param mayHold whether the link might still come back. True when a connection drops or a
          *                link is suspended; false when it is closed for good or refused, because
          *                then there is nobody left to hold anything for.
          */
         void releaseEverything(boolean mayHold) {
+            giveUpDeliveries(mayHold);
+            if (subscription != null && !durableSubscription) {
+                manager.retireSubscription(subscription);
+            }
+        }
+
+        private void giveUpDeliveries(boolean mayHold) {
             if (partial != null) {
                 partial.release();
                 partial = null;

@@ -32,6 +32,7 @@ import com.relaymq.server.replication.ReplicationService;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.Objects;
 import java.util.OptionalInt;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -68,6 +69,7 @@ public final class CommandHandler {
     private final ReplicationService replication;
     private final ConnectionLimit connections;
     private final VersionRange versions;
+    private volatile Runnable usersReloaded = () -> { };
 
     public CommandHandler(QueueManager manager, SecurityConfig security, BrokerMetrics metrics,
                           ReplicationService replication, ConnectionLimit connections) {
@@ -111,17 +113,25 @@ public final class CommandHandler {
      * not.
      */
     private static final class NotAuthorizedException extends RuntimeException {
-        private final Permission permission;
-        private final String queue;
-
         NotAuthorizedException(Permission permission, String queue) {
             // "target" for a reserved name, because calling '$broker' a queue would send an
             // operator looking for a queue to grant permission on, and there is not one.
-            super("not authorized to " + permission.wireName() + " on "
-                            + (isReserved(queue) ? "target '" : "queue '") + queue + "'",
-                    null, false, false);
-            this.permission = permission;
-            this.queue = queue;
+            this(permission, isReserved(queue) ? "target" : "queue", queue, "");
+        }
+
+        NotAuthorizedException(Permission permission, String kind, String name, String why) {
+            super("not authorized to " + permission.wireName() + " on " + kind + " '" + name + "'"
+                    + why, null, false, false);
+        }
+    }
+
+    /**
+     * Thrown by {@link #requirePermission} for a subscription's queue that the caller's rules cover by
+     * name and not by topic. {@link #refusalFor} answers it as it would if there were no such queue.
+     */
+    private static final class HiddenQueueException extends RuntimeException {
+        HiddenQueueException(String queue) {
+            super("no such queue: " + queue, null, false, false);
         }
     }
 
@@ -132,13 +142,75 @@ public final class CommandHandler {
      * refused identically whether the queue exists or not, or the difference between
      * {@code NOT_AUTHORIZED} and {@code UNKNOWN_QUEUE} becomes a way to find out which queues are
      * there.
+     *
+     * <p>The caller is told about the name it sent, and the audit log about the one that was refused.
+     * For a subscription's queue those differ, and the second says that there is such a subscription
+     * and what it is to. A caller that would have been let through to find no queue of that name, had
+     * there been no subscription, is told that there is none.
      */
     private void requirePermission(Session session, Permission permission, String queue) {
-        String subject = authorizationSubject(manager, queue);
-        if (!security.policy().isAllowed(session.principal(), permission, subject)) {
-            Audit.denied(session.sessionId(), session.principal(), permission, subject);
-            throw new NotAuthorizedException(permission, subject);
+        String lacking = lacksOnQueue(security, manager, session.principal(), permission, queue);
+        if (lacking != null) {
+            Audit.denied(session.sessionId(), session.principal(), permission, lacking);
+            if (security.policy().isAllowed(session.principal(), permission, queue)) {
+                throw new HiddenQueueException(queue);
+            }
+            throw new NotAuthorizedException(permission, queue);
         }
+    }
+
+    /**
+     * The right to say what became of a delivery.
+     *
+     * <p>A caller that holds none on that queue is told so whatever the queue is, which is what it
+     * would hear if there were no such queue.
+     */
+    private void requireToSettle(Session session, String queue, Optional<Leased> held) {
+        try {
+            requirePermission(session, Permission.CONSUME, queue);
+        } catch (HiddenQueueException e) {
+            if (held.isPresent()) {
+                throw new NotAuthorizedException(Permission.CONSUME, queue);
+            }
+        }
+    }
+
+    /**
+     * What must hold before a queue is written to by name: a rule for the name, and that it is no
+     * subscription's. Whether there is such a subscription is not looked at, so neither answer says.
+     *
+     * @return why not, or null
+     */
+    private Response refuseToWriteTo(Session session, String queue) {
+        if (!Subscription.isSubscriptionQueue(queue)) {
+            requirePermission(session, Permission.PUT, queue);
+            return null;
+        }
+        requirePermissionByName(session, Permission.PUT, queue);
+        return new Response.Error(ErrorCode.INVALID_ARGUMENT, notForPuts(queue));
+    }
+
+    /** For what is refused whatever is behind the name, so that nothing about that is given away. */
+    private void requirePermissionByName(Session session, Permission permission, String queue) {
+        if (!security.policy().isAllowed(session.principal(), permission, queue)) {
+            Audit.denied(session.sessionId(), session.principal(), permission, queue);
+            throw new NotAuthorizedException(permission, queue);
+        }
+    }
+
+    /** The same for every topic a filter takes in, of which the filter may be one. */
+    private void requireTopicPermission(Session session, Permission permission, String filter) {
+        String lacking = security.policy()
+                .lacksOnTopics(session.principal(), permission, filter);
+        if (lacking != null) {
+            Audit.denied(session.sessionId(), session.principal(), permission, lacking);
+            throw new NotAuthorizedException(permission, "topic", lacking, includedIn(filter, lacking));
+        }
+    }
+
+    /** Why a topic that nobody asked for by name is the one that was refused. */
+    public static String includedIn(String filter, String lacking) {
+        return lacking.equals(filter) ? "" : ", which '" + filter + "' takes in";
     }
 
     /**
@@ -148,23 +220,27 @@ public final class CommandHandler {
      * that name would be the wrong question twice over. An operator would have to write a rule
      * covering {@code RelayMQ.SUB.*}, which grants every subscription at once; and the thing being
      * protected is not the queue, which the broker made, but the topic whose messages are on it. So
-     * a subscription's queue is authorized against its <em>topic filter</em>: granting consume on
-     * {@code orders/#} is what lets a caller subscribe to that subtree and then read what arrives.
+     * a subscription's queue is authorized against its <em>topic filter</em>: what lets a caller
+     * subscribe to {@code orders/#} is what lets it read what arrives. See
+     * {@link com.relaymq.server.security.AccessPolicy#lacksOnTopics}.
      *
      * <p>A queue under the prefix with no subscription behind it falls through to its own name,
      * which no sensible policy grants. That is the safe direction: the alternative would let a stale
      * backing queue be read by anyone the topic rules happened to cover.
      *
      * <p>Shared with the AMQP listener, where an address can name such a queue as well.
+     *
+     * @return what was refused, or null if nothing was
      */
-    public static String authorizationSubject(QueueManager manager, String queue) {
-        String subscription = Subscription.subscriptionOfQueue(queue);
-        if (subscription == null) {
-            return queue;
+    public static String lacksOnQueue(SecurityConfig security, QueueManager manager,
+                                      Principal principal, Permission permission, String queue) {
+        String name = Subscription.subscriptionOfQueue(queue);
+        Subscription subscription = name == null ? null : manager.subscription(name).orElse(null);
+        if (subscription != null) {
+            return security.policy()
+                    .lacksOnTopics(principal, permission, subscription.filter().text());
         }
-        return manager.subscription(subscription)
-                .map(found -> found.filter().text())
-                .orElse(queue);
+        return security.policy().isAllowed(principal, permission, queue) ? null : queue;
     }
 
     /**
@@ -249,6 +325,9 @@ public final class CommandHandler {
         }
         if (failure instanceof NotAuthorizedException e) {
             return new Response.Error(ErrorCode.NOT_AUTHORIZED, e.getMessage());
+        }
+        if (failure instanceof HiddenQueueException e) {
+            return new Response.Error(ErrorCode.UNKNOWN_QUEUE, e.getMessage());
         }
         if (failure instanceof TopicException e) {
             // Before IllegalArgumentException only because it is not one: a topic that cannot be
@@ -383,6 +462,11 @@ public final class CommandHandler {
         return new Response.Connected(agreed.getAsInt(), session.sessionId());
     }
 
+    /** What to do when the users have been read again. Configuration: call it before listening. */
+    void whenUsersAreReloaded(Runnable action) {
+        usersReloaded = Objects.requireNonNull(action, "action");
+    }
+
     /**
      * Whether a caller is one the connection limit must not turn away.
      *
@@ -416,9 +500,16 @@ public final class CommandHandler {
         if (isReserved(c.queue())) {
             return reservedName(c.queue());
         }
-        requirePermission(session, Permission.ADMIN, c.queue());
+        if (Subscription.isSubscriptionQueue(c.queue())) {
+            requirePermissionByName(session, Permission.ADMIN, c.queue()); // Refused below, always.
+        } else {
+            requirePermission(session, Permission.ADMIN, c.queue());
+        }
         if (c.deadLetterQueue() != null && !c.deadLetterQueue().isBlank()) {
-            requirePermission(session, Permission.PUT, c.deadLetterQueue());
+            Response refusal = refuseToWriteTo(session, c.deadLetterQueue());
+            if (refusal != null) {
+                return refusal;
+            }
         }
         manager.defineQueue(new QueueConfig(
                 c.queue(),
@@ -492,7 +583,10 @@ public final class CommandHandler {
      * ahead. Shared by the blocking and the continuation path so the two cannot drift apart.
      */
     private Response refusePut(Session session, Command.Put c) throws IOException {
-        requirePermission(session, Permission.PUT, c.queue());
+        Response unwritable = refuseToWriteTo(session, c.queue());
+        if (unwritable != null) {
+            return unwritable;
+        }
         if (c.txnId() != Command.NO_TRANSACTION && !session.ownsTransaction(c.txnId())) {
             return notYourTransaction(c.txnId());
         }
@@ -506,6 +600,20 @@ public final class CommandHandler {
         // NOT_REPLICATED instead would tell it to retry here, where it will be refused forever.
         requireLeadership("accept a message");
         return refuseIfUnreplicated();
+    }
+
+    /**
+     * Why nothing may be put straight on a subscription's queue, whoever asks.
+     *
+     * <p>A message there was published to the topic, and reached every subscriber that wanted it. One
+     * put there by itself would have passed the selector and the other subscribers by, and could say
+     * of itself that it was published to any topic at all. Refused by the name alone, so that the
+     * answer is no way to find out which subscriptions there are.
+     */
+    public static String notForPuts(String queue) {
+        return "queues beginning with '" + Subscription.QUEUE_PREFIX + "' hold what topic"
+                + " subscriptions are sent, so nothing can be put on " + queue
+                + "; publish to the topic instead";
     }
 
     private static QueueManager.PutOptions putOptions(Command.Put c) {
@@ -570,7 +678,7 @@ public final class CommandHandler {
      * exactly as they do to a message addressed to one queue.
      */
     private Response refusePublish(Session session, Command.Publish c) throws IOException {
-        requirePermission(session, Permission.PUT, c.topic());
+        requireTopicPermission(session, Permission.PUT, c.topic());
         if (c.txnId() != Command.NO_TRANSACTION && !session.ownsTransaction(c.txnId())) {
             return notYourTransaction(c.txnId());
         }
@@ -591,18 +699,18 @@ public final class CommandHandler {
     /**
      * Creates a subscription and tells the client which queue to get from.
      *
-     * <p>{@code CONSUME} on the topic filter, not on the queue the broker is about to make: see
-     * {@link #authorizationSubject}. A caller that may consume {@code orders/#} may subscribe to any
-     * part of it, and the subscription it gets is readable with the ordinary get.
+     * <p>{@code CONSUME} on every topic the filter takes in, not on the queue the broker is about to
+     * make: see {@link #lacksOnQueue}. The subscription it gets is readable with the ordinary get.
      *
      * <p>Creating the same subscription twice is not an error when the second request asks for the
      * same thing. A client that reconnects and re-subscribes is the normal case -- JMS's durable
      * subscriber does exactly that on every connect -- and refusing it would make every reconnection
      * a two-step dance. Asking for a <em>different</em> filter or selector under a name that is
-     * already taken is refused, because that is either a mistake or two subscribers colliding.
+     * already taken is refused, because that is either a mistake or two subscribers colliding. What
+     * the name is taken by is for those to know who could have subscribed to that themselves.
      */
     private Response subscribe(Session session, Command.Subscribe c) throws IOException {
-        requirePermission(session, Permission.CONSUME, c.topicFilter());
+        requireTopicPermission(session, Permission.CONSUME, c.topicFilter());
         TopicFilter filter;
         try {
             filter = TopicFilter.parse(c.topicFilter());
@@ -618,6 +726,13 @@ public final class CommandHandler {
         Optional<Subscription> existing = manager.subscription(c.name());
         if (existing.isPresent()) {
             Subscription already = existing.get();
+            String lacking = already.equals(wanted) ? null : security.policy().lacksOnTopics(
+                    session.principal(), Permission.CONSUME, already.filter().text());
+            if (lacking != null) {
+                Audit.denied(session.sessionId(), session.principal(), Permission.CONSUME, lacking);
+                return new Response.Error(ErrorCode.SUBSCRIPTION_ERROR, "the subscription name "
+                        + c.name() + " is taken; use another name");
+            }
             if (!already.equals(wanted)) {
                 return new Response.Error(ErrorCode.SUBSCRIPTION_ERROR,
                         "subscription " + c.name() + " already exists on " + already.filter().text()
@@ -633,24 +748,48 @@ public final class CommandHandler {
         return new Response.Subscribed(c.name(), wanted.queueName());
     }
 
-    /** Removes a subscription, which is JMS's unsubscribe. */
+    /**
+     * Removes a subscription, which is JMS's unsubscribe.
+     *
+     * <p>The one command that has to look before it can check, because there is no topic to authorize
+     * against for a subscription that is not there. So a caller that may not remove the one it names
+     * is told what it would be told if there were none. The name is often a client id, and the
+     * difference between the two answers would be a way to find out whose there are.
+     */
     private Response unsubscribe(Session session, Command.Unsubscribe c) throws IOException {
         Optional<Subscription> existing = manager.subscription(c.name());
-        if (existing.isEmpty()) {
-            // Checked before the permission on purpose, and this is the one place that order is
-            // right: there is no topic to authorize against for a subscription that is not there,
-            // and the alternative -- authorizing against the raw name -- would refuse a caller who
-            // is allowed to unsubscribe for a reason that has nothing to do with permission.
+        String lacking = existing.isEmpty() ? null : security.policy().lacksOnTopics(
+                session.principal(), Permission.CONSUME, existing.get().filter().text());
+        if (lacking != null) {
+            Audit.denied(session.sessionId(), session.principal(), Permission.CONSUME, lacking);
+        }
+        if (existing.isEmpty() || lacking != null) {
             return new Response.Error(ErrorCode.SUBSCRIPTION_ERROR,
                     "no such subscription: " + c.name());
         }
-        requirePermission(session, Permission.CONSUME, existing.get().filter().text());
         manager.deleteSubscription(c.name());
         return new Response.Ok();
     }
 
+    /**
+     * Why a get that is prepared to wait may not be made at all, or null if it may.
+     *
+     * <p>Asked before it is parked, because a parked one is only looked at when its turn comes. One
+     * behind a consumer that is waiting already would hear nothing until its time was up, which told
+     * somebody with no right to the queue that there is one and that it is being read.
+     */
+    Response refuseGet(Session session, Command.Get c) {
+        return lacksOnQueue(security, manager, session.principal(), Permission.CONSUME, c.queue())
+                == null ? null : handle(session, c);
+    }
+
     private Response get(Session session, Command.Get c) throws IOException {
-        requirePermission(session, Permission.CONSUME, c.queue());
+        HiddenQueueException hidden = null;
+        try {
+            requirePermission(session, Permission.CONSUME, c.queue());
+        } catch (HiddenQueueException e) {
+            hidden = e; // Thrown where take would find that there is no such queue.
+        }
         Selector selector;
         try {
             selector = selector(c.selector());
@@ -659,6 +798,10 @@ public final class CommandHandler {
             // trouble is, which is the only thing anybody can act on, and the code is the one JMS
             // turns into InvalidSelectorException.
             return new Response.Error(ErrorCode.INVALID_SELECTOR, e.getMessage());
+        }
+        if (hidden != null) {
+            requireLeadership("deliver a message");
+            throw hidden;
         }
         Optional<QueueManager.Delivery> taken = manager.take(c.queue(), selector);
         if (taken.isEmpty()) {
@@ -769,7 +912,7 @@ public final class CommandHandler {
      * if it may go ahead. Shared by the blocking and the continuation path so the two cannot drift.
      */
     private Response refuseAck(Session session, Command.Ack c, Optional<Leased> held) {
-        requirePermission(session, Permission.CONSUME, c.queue());
+        requireToSettle(session, c.queue(), held);
         if (c.txnId() != Command.NO_TRANSACTION && !session.ownsTransaction(c.txnId())) {
             return notYourTransaction(c.txnId());
         }
@@ -848,7 +991,7 @@ public final class CommandHandler {
 
     /** What a nack must satisfy before anything is written, or null if it may go ahead. */
     private Response refuseNack(Session session, Command.Nack c, Optional<Leased> held) {
-        requirePermission(session, Permission.CONSUME, c.queue());
+        requireToSettle(session, c.queue(), held);
         return held.isEmpty() ? notYourLease(c.queue(), c.messageId()) : null;
     }
 
@@ -859,8 +1002,8 @@ public final class CommandHandler {
     }
 
     private Response release(Session session, Command.Release c) throws IOException {
-        requirePermission(session, Permission.CONSUME, c.queue());
         Optional<Leased> held = session.leaseOn(c.queue(), c.messageId());
+        requireToSettle(session, c.queue(), held);
         if (held.isEmpty()) {
             return notYourLease(c.queue(), c.messageId());
         }
@@ -977,9 +1120,18 @@ public final class CommandHandler {
             session.removeTransaction(c.txnId());
             return new Response.Error(ErrorCode.LEASE_LAPSED,
                     e.getMessage() + "; it has been rolled back");
+        } catch (IllegalArgumentException e) {
+            long other = manager.preparedAs(c.xid());
+            if (other != 0 && other != c.txnId()) {
+                // The client is told that the branch is taken and not by which transaction.
+                Audit.refused(session.sessionId(), session.remoteAddress(), "transaction " + c.txnId()
+                        + " cannot be prepared as branch " + c.xid().canonical()
+                        + ": transaction " + other + " is");
+            }
+            throw e;
         }
         session.removeTransaction(c.txnId());
-        session.addPreparedBranch(c.xid());
+        session.addPreparedBranch(c.xid(), c.txnId());
         Audit.administered(session.sessionId(), session.principal(), "prepare",
                 Protocol.BROKER_TARGET, "branch " + c.xid().canonical());
         return new Response.Ok();
@@ -1009,11 +1161,16 @@ public final class CommandHandler {
      * operator unblocking a queue by hand. Both decide the fate of work that belongs to somebody
      * else, and both are done by a principal that was given the broker to look after.
      *
+     * <p>A branch identifier is used again once the branch is resolved, and that may have been done by
+     * somebody else without this session hearing of it. What it prepared is therefore known by the
+     * transaction and not by the identifier alone, or it could decide the next one of that name.
+     *
      * <p>Audited either way, with the branch named, because the one question asked after a
      * distributed transaction goes wrong is who decided what and when.
      */
     private Response resolvePrepared(Session session, Xid xid, boolean commit) throws IOException {
-        if (!session.preparedBranch(xid)) {
+        long here = manager.preparedAs(xid);
+        if (here == 0 ? !session.preparedBranch(xid) : !session.preparedBranch(xid, here)) {
             requirePermission(session, Permission.ADMIN, Protocol.BROKER_TARGET);
         }
         requireLeadership(commit ? "commit a prepared transaction"
@@ -1023,9 +1180,9 @@ public final class CommandHandler {
             if (unreplicated != null) {
                 return unreplicated;
             }
-            manager.commitPrepared(xid);
+            manager.commitPrepared(xid, here);
         } else {
-            manager.rollbackPrepared(xid);
+            manager.rollbackPrepared(xid, here);
         }
         session.removePreparedBranch(xid);
         Audit.administered(session.sessionId(), session.principal(),
@@ -1072,8 +1229,8 @@ public final class CommandHandler {
     private Response subscriptionStats(Session session) {
         List<Response.SubscriptionInfo> visible = new ArrayList<>();
         for (Subscription subscription : manager.subscriptions()) {
-            if (!security.policy().isAllowed(session.principal(), Permission.BROWSE,
-                    subscription.filter().text())) {
+            if (security.policy().lacksOnTopics(session.principal(), Permission.BROWSE,
+                    subscription.filter().text()) != null) {
                 continue;
             }
             QueueManager.QueueStats stats =
@@ -1096,8 +1253,8 @@ public final class CommandHandler {
         }
         List<QueueManager.QueueStats> stats = c.isForAllQueues()
                 ? manager.allQueueStats().stream()
-                        .filter(stat -> security.policy()
-                                .isAllowed(session.principal(), Permission.BROWSE, stat.name()))
+                        .filter(stat -> lacksOnQueue(security, manager, session.principal(),
+                                Permission.BROWSE, stat.name()) == null)
                         .toList()
                 : manager.queueStats(c.queue()).map(List::of).orElse(List.of());
 
@@ -1121,7 +1278,7 @@ public final class CommandHandler {
      * consume rights so it can do its job should not be one bug away from emptying the queue.
      */
     private Response purgeQueue(Session session, Command.PurgeQueue c) throws IOException {
-        requirePermission(session, Permission.ADMIN, c.queue());
+        requireAdminOn(session, c.queue(), "purge a queue");
         int removed = manager.purgeQueue(c.queue());
         Audit.administered(session.sessionId(), session.principal(), "purge", c.queue(),
                 removed + " message(s)");
@@ -1130,8 +1287,18 @@ public final class CommandHandler {
         return new Response.Purged(removed);
     }
 
+    /** A broker that is not leading says so before it says whether there is such a queue. */
+    private void requireAdminOn(Session session, String queue, String operation) {
+        try {
+            requirePermission(session, Permission.ADMIN, queue);
+        } catch (HiddenQueueException e) {
+            requireLeadership(operation);
+            throw e;
+        }
+    }
+
     private Response deleteQueue(Session session, Command.DeleteQueue c) throws IOException {
-        requirePermission(session, Permission.ADMIN, c.queue());
+        requireAdminOn(session, c.queue(), "delete a queue");
         int removed = manager.deleteQueue(c.queue());
         Audit.administered(session.sessionId(), session.principal(), "delete", c.queue(),
                 removed + " message(s)");
@@ -1195,11 +1362,14 @@ public final class CommandHandler {
     /**
      * Re-reads the user and policy files.
      *
-     * <p>Sessions already open keep the principal they authenticated as; the new policy applies to
-     * every request from now on, theirs included. An AMQP client makes no requests, only messages
-     * down a link that was attached once, so that listener asks again at each of those. To
-     * re-authenticate live connections would mean disconnecting the clients of a broker whose
-     * operator was trying to change one line of a file.
+     * <p>The new policy applies to every request from now on, those of sessions already open included.
+     * An AMQP client makes no requests, only messages down a link that was attached once, so that
+     * listener asks again at each of those.
+     *
+     * <p>A connection whose user's line has gone from the user file, or says something else now, is
+     * closed: it was let in on the strength of what that line said. Every other one stays up, or
+     * changing one user would disconnect the clients of all of them. See
+     * {@link com.relaymq.server.security.Authenticator#isCurrent}.
      */
     private Response reloadSecurity(Session session) {
         requirePermission(session, Permission.ADMIN, Protocol.BROKER_TARGET);
@@ -1215,8 +1385,12 @@ public final class CommandHandler {
             Audit.refused(session.sessionId(), session.remoteAddress(),
                     "security reload failed: " + e.getMessage());
             return new Response.Error(ErrorCode.INVALID_ARGUMENT,
-                    "the security files were not reloaded and what was in force still is: "
+                    "a security file could not be reloaded, and what was in force from it still is: "
                             + e.getMessage());
+        } finally {
+            // Whatever came of it. The user file is read first, so a mistake in the policy leaves the
+            // new users in force.
+            usersReloaded.run();
         }
         if (!report.reloadedAnything()) {
             return new Response.Error(ErrorCode.INVALID_ARGUMENT,
@@ -1531,6 +1705,19 @@ public final class CommandHandler {
         return new Response.Error(ErrorCode.LEASE_LAPSED,
                 "message " + messageId + " on " + queue + " is not leased to this session;"
                         + " it has gone for redelivery");
+    }
+
+    /**
+     * Whether the user of a session is still the one it was opened for, and an audit line if not; see
+     * {@link UsersReloaded}.
+     */
+    boolean isCurrent(Session session) {
+        if (security.authenticator().isCurrent(session.principal())) {
+            return true;
+        }
+        Audit.refused(session.sessionId(), session.remoteAddress(),
+                UsersReloaded.auditReason(session.principal()));
+        return false;
     }
 
     /**

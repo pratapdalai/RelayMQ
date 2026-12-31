@@ -194,6 +194,94 @@ class QueueAdministrationTest {
     }
 
     @Test
+    @DisplayName("nor under an acknowledgement from it, and nothing is said of anybody else's work")
+    void deleteWaitsForAcknowledgements() throws IOException {
+        try (QueueManager manager = open()) {
+            manager.defineQueue(QueueConfig.persistent(ORDERS));
+            manager.put(ORDERS, bytes("taken"));
+            manager.beginTransaction();
+            long txn = manager.beginTransaction();
+            manager.acknowledge(ORDERS, manager.get(ORDERS).orElseThrow().id(), txn);
+
+            String refused = assertThrows(IllegalStateException.class,
+                    () -> manager.deleteQueue(ORDERS)).getMessage();
+            assertFalse(refused.matches(".*[0-9].*"), refused);
+            manager.commit(txn);
+            assertEquals(0, manager.deleteQueue(ORDERS));
+        }
+    }
+
+    @Test
+    @DisplayName("a transaction that has nothing to do with a queue does not keep it from being deleted")
+    void deleteDoesNotWaitForOtherTransactions() throws IOException {
+        QueueManager manager = open();
+        manager.defineQueue(QueueConfig.persistent(ORDERS));
+        manager.defineQueue(QueueConfig.persistent("OTHER"));
+        manager.put(ORDERS, bytes("unwanted"));
+        manager.beginTransaction();
+        long open = manager.beginTransaction();
+        manager.put("OTHER", bytes("a"), QueueManager.PutOptions.defaults().inTransaction(open));
+        long inDoubt = manager.beginTransaction();
+        manager.put("OTHER", bytes("b"), QueueManager.PutOptions.defaults().inTransaction(inDoubt));
+        com.relaymq.api.txn.Xid branch =
+                new com.relaymq.api.txn.Xid(1, new byte[] {1}, new byte[] {1});
+        manager.prepare(inDoubt, branch);
+
+        assertEquals(1, manager.deleteQueue(ORDERS));
+        assertThrows(IllegalStateException.class, () -> manager.deleteQueue("OTHER"));
+        manager.commit(open);
+        manager.stopAbruptly();
+
+        try (QueueManager reopened = open()) {
+            assertTrue(reopened.queueStats(ORDERS).isEmpty());
+            assertEquals(1, reopened.queueStats("OTHER").orElseThrow().depth());
+            reopened.commitPrepared(branch);
+            assertEquals(2, reopened.queueStats("OTHER").orElseThrow().depth());
+        }
+    }
+
+    @Test
+    @DisplayName("a subscription's queue is not deleted without it, nor given anybody's dead letters")
+    void aSubscriptionsQueueIsItsOwn() throws IOException {
+        try (QueueManager manager = open()) {
+            subscribe(manager);
+            String queue = com.relaymq.core.topic.Subscription.queueNameOf("news");
+            assertThrows(IllegalArgumentException.class, () -> manager.deleteQueue(queue));
+            assertThrows(IllegalArgumentException.class, () -> manager.defineQueue(
+                    new QueueConfig(ORDERS, true, 0, queue, QueueConfig.DEFAULT_VISIBILITY_TIMEOUT)));
+            assertTrue(manager.queueStats(ORDERS).isEmpty());
+            assertEquals(1, manager.publish("prices", bytes("up")).delivered());
+        }
+    }
+
+    @Test
+    @DisplayName("one that an earlier release deleted that way is gone, and stops nobody publishing")
+    void aSubscriptionWhoseQueueWasDeleted() throws IOException {
+        try (QueueManager manager = open()) {
+            subscribe(manager);
+            manager.publish("prices", bytes("up"));
+        }
+        try (WriteAheadLog log = WriteAheadLog.open(tempDir.resolve("wal"),
+                WriteAheadLog.Config.durable())) {
+            log.recover((location, record) -> { });
+            log.append(new com.relaymq.core.wal.LogRecord.QueueDelete(
+                    com.relaymq.core.topic.Subscription.queueNameOf("news")));
+            log.sync();
+        }
+        try (QueueManager manager = open()) {
+            assertEquals(0, manager.publish("prices", bytes("down")).delivered());
+            assertTrue(manager.subscriptions().isEmpty());
+            subscribe(manager);
+            assertEquals(1, manager.publish("prices", bytes("level")).delivered());
+        }
+    }
+
+    private static void subscribe(QueueManager manager) throws IOException {
+        manager.createSubscription(new com.relaymq.core.topic.Subscription("news",
+                com.relaymq.api.topic.TopicFilter.parse("prices"), "", true));
+    }
+
+    @Test
     @DisplayName("deleting a queue that is not there is refused rather than ignored")
     void deletingAnUnknownQueueIsRefused() throws IOException {
         try (QueueManager manager = open()) {

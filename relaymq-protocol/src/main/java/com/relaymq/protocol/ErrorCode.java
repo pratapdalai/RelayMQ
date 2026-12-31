@@ -52,6 +52,9 @@ public enum ErrorCode {
      * <p>One code for every way authentication can fail: an unknown user, a wrong password and a
      * mechanism the broker will not honour are answered identically, because telling them apart
      * would let an attacker enumerate user names without ever guessing a password.
+     *
+     * <p>Also sent, under correlation id 0 and just before the connection is closed, to a client that
+     * was let in and whose user has since been removed from the user file or changed in it.
      */
     AUTHENTICATION_FAILED(11),
 

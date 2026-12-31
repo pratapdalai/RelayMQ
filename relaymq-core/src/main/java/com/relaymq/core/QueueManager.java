@@ -541,6 +541,17 @@ public final class QueueManager implements AutoCloseable {
      */
     private final Map<String, Subscribed> subscriptions = new LinkedHashMap<>();
 
+    /**
+     * The queues of subscriptions that were not durable and have ended, which are only still here
+     * because something on them is out with a consumer. See {@link #retireSubscription}.
+     *
+     * <p>Apart from {@link #queues}, so that nobody finds one by its name. What its messages were
+     * published to went with the subscription, and with it the only thing a right to read them could
+     * be checked against. Whoever holds a delivery from one can still say what became of it: see
+     * {@link #queueOfDelivery}.
+     */
+    private final Map<String, MessageQueue> retired = new LinkedHashMap<>();
+
     /** How many publications were accepted, and what they turned into. */
     private long publications;
     private long publicationCopies;
@@ -801,6 +812,9 @@ public final class QueueManager implements AutoCloseable {
             case LogRecord.QueueDelete delete -> {
                 MessageQueue deleted = queues.remove(delete.queue());
                 forgetClaimsOn(delete.queue());
+                // Up to 0.3.2 a subscription's queue could be deleted from under it, after which
+                // nothing could be published to its topic. A log that says so has it gone altogether.
+                subscriptions.remove(Subscription.subscriptionOfQueue(delete.queue()));
                 if (deleted != null) {
                     counters[0] -= deleted.depth() + deleted.inFlightCount();
                     deleted.clear().forEach(this::unpin);
@@ -909,6 +923,7 @@ public final class QueueManager implements AutoCloseable {
     private void forgetAll() {
         queues.clear();
         subscriptions.clear();
+        retired.clear();
         bodies.clear();
         leaseFloor = nextLease;
         putSequence.clear();
@@ -1297,6 +1312,15 @@ public final class QueueManager implements AutoCloseable {
                         + Subscription.QUEUE_PREFIX + "' are reserved for topic subscriptions, so "
                         + config.name() + " cannot be created; subscribe to the topic instead");
             }
+            if (config.hasDeadLetterQueue()
+                    && Subscription.isSubscriptionQueue(config.deadLetterQueue())) {
+                // What a subscriber is sent comes from its topic and nowhere else. And if the
+                // subscription were removed, the next dead letter would make the queue again, to be
+                // found by whoever subscribed under that name next.
+                throw new IllegalArgumentException("queue names beginning with '"
+                        + Subscription.QUEUE_PREFIX + "' are reserved for topic subscriptions, so "
+                        + config.deadLetterQueue() + " cannot be a dead letter queue");
+            }
             if (queues.containsKey(config.name())) {
                 throw new IllegalStateException("queue " + config.name() + " already exists");
             }
@@ -1339,6 +1363,7 @@ public final class QueueManager implements AutoCloseable {
         synchronized (lock) {
             requireOpen();
             requireLeader("purge a queue");
+            requireQueue(name); // One that is not there is no reason to wait.
             // See deleteQueue: a purge must not land between another thread's append and its apply,
             // or a message replay discards would survive in memory.
             awaitAppliedLog("purge a queue");
@@ -1357,26 +1382,37 @@ public final class QueueManager implements AutoCloseable {
     /**
      * Removes a queue and everything on it.
      *
-     * <p>Refused while a transaction is open, because a transaction may be holding messages on the
-     * queue about to vanish: resolving it afterwards would have to apply changes to a queue that no
-     * longer exists. Waiting for the transactions to finish is a far better answer than inventing a
-     * rule for what a commit against a deleted queue should mean.
+     * <p>Refused while an unresolved transaction has put something on it or acknowledged something
+     * from it: resolving that afterwards would have to apply changes to a queue that no longer
+     * exists. Waiting for the transaction to finish is a far better answer than inventing a rule for
+     * what a commit against a deleted queue should mean. A transaction that has nothing to do with
+     * this queue is no reason to wait, and anybody at all may leave one of those open.
+     *
+     * <p>A subscription's queue goes when the subscription does, and not by itself: what is published
+     * to its topic would have nowhere to go. One with no subscription behind it can be deleted.
      *
      * @return how many messages went with it
-     * @throws IllegalArgumentException if there is no such queue
-     * @throws IllegalStateException    if any transaction is open
+     * @throws IllegalArgumentException if there is no such queue, or it is a subscription's
+     * @throws IllegalStateException    if a transaction involving it is unresolved
      */
     public int deleteQueue(String name) throws IOException {
         synchronized (lock) {
             requireOpen();
             requireLeader("delete a queue");
+            requireQueue(name); // One that is not there is no reason to wait.
             // Before anything else: a put between its append and its apply would otherwise come back
             // after the delete record and leave a message on a queue replay says is gone.
             awaitAppliedLog("delete a queue");
             MessageQueue queue = requireQueue(name);
-            if (transactions.openCount() > 0) {
-                throw new IllegalStateException("cannot delete " + name + " while "
-                        + transactions.openCount() + " transaction(s) are open");
+            if (subscriptions.containsKey(Subscription.subscriptionOfQueue(name))) {
+                throw new IllegalArgumentException(name + " belongs to a topic subscription and"
+                        + " goes when that does; unsubscribe instead");
+            }
+            for (Transaction transaction : transactions.unresolved()) {
+                if (transaction.involves(name)) {
+                    throw new IllegalStateException("cannot delete " + name + " while a transaction"
+                            + " that has used it is unresolved; try again when it has ended");
+                }
             }
             int depth = queue.depth() + queue.inFlightCount();
             if (queue.config().persistent()) {
@@ -2246,7 +2282,8 @@ public final class QueueManager implements AutoCloseable {
      * disk, and a restart finds no trace of either -- which is the whole of the difference between
      * the two, and the reason no second mechanism was needed for it.
      *
-     * @throws IllegalStateException if a subscription of that name already exists
+     * @throws IllegalStateException  if a subscription of that name already exists
+     * @throws QueueInTheWayException if none does, and its queue would be one with other messages on it
      */
     public void createSubscription(Subscription subscription) throws IOException {
         Objects.requireNonNull(subscription, "subscription");
@@ -2261,11 +2298,29 @@ public final class QueueManager implements AutoCloseable {
                         "subscription " + subscription.name() + " already exists");
             }
             String queueName = subscription.queueName();
-            if (queues.containsKey(queueName)) {
-                // Left over from a durable subscription whose delete did not finish, or from a
-                // replay that found the queue and not the routing entry. Adopted rather than
-                // refused: the messages on it belong to this subscription by name, and a refusal
-                // would leave a queue nobody could reach.
+            MessageQueue ending = retired.get(queueName);
+            if (ending != null) {
+                // Of an earlier subscription of this name, which may have been to another topic. A
+                // delivery is known by the name of its queue, so there cannot be two.
+                if (!isDone(ending)) {
+                    throw new QueueInTheWayException("cannot subscribe as " + subscription.name()
+                            + ": the last subscription of that name has ended, and what was delivered"
+                            + " from it is not all settled; try again when it is, or use another"
+                            + " name");
+                }
+                retired.remove(queueName);
+            }
+            MessageQueue there = queues.get(queueName);
+            if (there != null) {
+                // Left by a replay that found the queue and not the routing entry, in which case it
+                // is empty. Anything on it was not sent to this topic: up to 0.3.2 a queue could
+                // have it for its dead letters.
+                if (there.config().persistent() != subscription.durable()
+                        || there.occupancy() > 0) {
+                    throw new QueueInTheWayException("cannot subscribe as " + subscription.name()
+                            + ": there is a queue " + queueName + " that is not this subscription's;"
+                            + " delete it, or use another name");
+                }
                 LOG.fine(() -> "adopting the existing queue " + queueName + " for subscription "
                         + subscription.name());
             } else {
@@ -2339,6 +2394,57 @@ public final class QueueManager implements AutoCloseable {
             }
             subscriptions.remove(name);
             return true;
+        }
+    }
+
+    /**
+     * Ends a subscription that is not durable, because whoever read it has gone.
+     *
+     * <p>Nothing more is sent to it from here on, and what was waiting for it goes. A message that is
+     * out with a consumer stays until something becomes of it: the consumer may have asked for its
+     * deliveries to be kept, and be about to come back for them. The queue goes with the last of
+     * those, at once if there are none and otherwise by {@link #runHousekeeping}.
+     *
+     * <p>Unlike {@link #deleteSubscription} this waits for nothing, so a connection may call it on the
+     * thread its own applies run on. There is nothing to wait for: no record says anything of a
+     * subscription that is not durable, and a copy that is on its way to a queue which has gone is
+     * dropped where it arrives.
+     *
+     * <p>Does nothing if there is no such subscription, which is so once this broker has stopped
+     * leading, or if it is durable.
+     */
+    public void retireSubscription(String name) {
+        synchronized (lock) {
+            Subscribed there = subscriptions.get(name);
+            if (there == null || there.subscription().durable()) {
+                return;
+            }
+            subscriptions.remove(name);
+            String queueName = there.subscription().queueName();
+            dropPutsTo(queueName);
+            MessageQueue queue = queues.remove(queueName);
+            if (!isDone(queue)) {
+                retired.put(queueName, queue);
+            }
+        }
+    }
+
+    /**
+     * Drops what is waiting on a retired queue, and says whether that was the last of it. If not,
+     * something on it is still out. Holds {@code lock}.
+     */
+    private boolean isDone(MessageQueue queue) {
+        for (Message message : queue.snapshotReady()) {
+            queue.discard(message.id());
+            unpin(message.id());
+        }
+        return queue.inFlightCount() == 0;
+    }
+
+    /** How many subscriptions have ended with something of theirs still out. For tests. */
+    int retiredCount() {
+        synchronized (lock) {
+            return retired.size();
         }
     }
 
@@ -2440,10 +2546,11 @@ public final class QueueManager implements AutoCloseable {
      * @param sequence the record that must be durable before any copy may be delivered
      * @param copies   the messages to enqueue, each already addressed to its subscription's queue
      */
-    private record PendingPublish(PublishResult result, long sequence, List<Message> copies) {
+    private record PendingPublish(PublishResult result, long sequence, List<Message> copies,
+                                  List<MessageQueue> onto) {
 
         static PendingPublish settled(PublishResult result) {
-            return new PendingPublish(result, -1, null);
+            return new PendingPublish(result, -1, null, null);
         }
 
         boolean settled() {
@@ -2596,9 +2703,12 @@ public final class QueueManager implements AutoCloseable {
 
             WriteAheadLog.Location written = log.appendLocating(record);
             List<Message> copies = new ArrayList<>(assigned.size());
+            List<MessageQueue> onto = new ArrayList<>(assigned.size());
             for (Map.Entry<Subscription, Long> copy : assigned.entrySet()) {
                 Message message = copyFor(published, copy.getKey(), copy.getValue());
-                if (queues.get(copy.getKey().queueName()).config().persistent()) {
+                MessageQueue queue = queues.get(copy.getKey().queueName());
+                onto.add(queue);
+                if (queue.config().persistent()) {
                     putSequence.put(copy.getValue(), written.sequence());
                     // Offered under this copy's own id: five subscribers to one topic read the body
                     // back five times otherwise, from the same place, for want of a cache entry.
@@ -2608,7 +2718,7 @@ public final class QueueManager implements AutoCloseable {
                 copies.add(message);
             }
             logWritesInFlight++;
-            return new PendingPublish(result, written.sequence(), copies);
+            return new PendingPublish(result, written.sequence(), copies, onto);
         }
     }
 
@@ -2634,17 +2744,18 @@ public final class QueueManager implements AutoCloseable {
     private void completePublish(PendingPublish pending) {
         synchronized (lock) {
             try {
-                for (Message copy : pending.copies()) {
-                    MessageQueue queue = queues.get(copy.queue());
-                    if (queue != null) {
+                for (int i = 0; i < pending.copies().size(); i++) {
+                    Message copy = pending.copies().get(i);
+                    MessageQueue queue = pending.onto().get(i);
+                    if (queues.get(copy.queue()) == queue) {
                         queue.enqueue(copy);
                         fireActivity(copy.queue());
                     } else {
-                        // The subscription was removed between the record and this apply. Replay
-                        // would see the subscription delete after the publication and end with the
-                        // copy gone, so this ends the same way. deleteSubscription drains the
-                        // in-flight writes first, so no test can reach it; see completePut for the
-                        // same guard and the same argument for keeping it.
+                        // The subscription ended between the record and this apply. Only one that is
+                        // not durable can, and the record says nothing of those: deleteSubscription
+                        // waits for the writes in flight, and retireSubscription does not. Asked of
+                        // the queue and not of its name, which the next subscription may have by now
+                        // and be to another topic.
                         unpin(copy.id());
                     }
                 }
@@ -2809,7 +2920,7 @@ public final class QueueManager implements AutoCloseable {
         synchronized (lock) {
             requireOpen();
             requireLeader("acknowledge a message");
-            MessageQueue queue = requireQueue(queueName);
+            MessageQueue queue = requireQueueOfDelivery(queueName);
 
             if (txnId == LogRecord.AUTOCOMMIT) {
                 if (!isHeldUnder(queue, messageId, lease)) {
@@ -2879,7 +2990,7 @@ public final class QueueManager implements AutoCloseable {
     private void completeAcknowledge(PendingAck pending) {
         synchronized (lock) {
             try {
-                MessageQueue queue = queues.get(pending.queueName());
+                MessageQueue queue = queueOfDelivery(pending.queueName());
                 // discard, not acknowledge: exactly what replay does with an Ack record, which is to
                 // remove the message from wherever it sits, so live state and recovered state cannot
                 // disagree. Unpinned only if it was there; see applyRecovered.
@@ -2951,7 +3062,7 @@ public final class QueueManager implements AutoCloseable {
         synchronized (lock) {
             requireOpen();
             requireLeader("hold a delivery");
-            MessageQueue queue = requireQueue(queueName);
+            MessageQueue queue = requireQueueOfDelivery(queueName);
             boolean held = isHeldUnder(queue, messageId, lease)
                     && queue.suspend(messageId, queue.leaseNumber(messageId),
                             clock.millis() + Math.max(0, hold.toMillis()));
@@ -2996,7 +3107,7 @@ public final class QueueManager implements AutoCloseable {
             requireOpen();
             // The leader knows nothing of a hold made here, and may have given the message away.
             requireLeader("resume a delivery");
-            MessageQueue queue = queues.get(queueName);
+            MessageQueue queue = queueOfDelivery(queueName);
             if (queue == null || !isHeldUnder(queue, messageId, lease)) {
                 return Optional.empty();
             }
@@ -3065,6 +3176,9 @@ public final class QueueManager implements AutoCloseable {
         synchronized (lock) {
             int held = 0;
             for (MessageQueue queue : queues.values()) {
+                held += queue.suspendedCount();
+            }
+            for (MessageQueue queue : retired.values()) {
                 held += queue.suspendedCount();
             }
             return held;
@@ -3407,7 +3521,7 @@ public final class QueueManager implements AutoCloseable {
         synchronized (lock) {
             requireOpen();
             requireLeader("return a message");
-            MessageQueue queue = requireQueue(queueName);
+            MessageQueue queue = requireQueueOfDelivery(queueName);
             if (!isHeldUnder(queue, messageId, lease)) {
                 return false;
             }
@@ -3438,7 +3552,7 @@ public final class QueueManager implements AutoCloseable {
         synchronized (lock) {
             requireOpen();
             requireLeader("return a message");
-            MessageQueue queue = requireQueue(queueName);
+            MessageQueue queue = requireQueueOfDelivery(queueName);
             if (!isHeldUnder(queue, messageId, lease)) {
                 return false;
             }
@@ -3506,7 +3620,7 @@ public final class QueueManager implements AutoCloseable {
         synchronized (lock) {
             requireOpen();
             requireLeader("return a message");
-            MessageQueue queue = requireQueue(queueName);
+            MessageQueue queue = requireQueueOfDelivery(queueName);
             if (!isHeldUnder(queue, messageId, lease)) {
                 return new Returned(false, CompletableFuture.completedFuture(null));
             }
@@ -3587,7 +3701,7 @@ public final class QueueManager implements AutoCloseable {
             List<PendingReturn> planned = new ArrayList<>(deliveries.size());
             boolean logged = false;
             for (Leased delivery : deliveries) {
-                MessageQueue queue = queues.get(delivery.queue());
+                MessageQueue queue = queueOfDelivery(delivery.queue());
                 if (queue == null
                         || !isHeldUnder(queue, delivery.messageId(), delivery.lease())) {
                     continue;
@@ -3718,7 +3832,7 @@ public final class QueueManager implements AutoCloseable {
             long sequence = log.append(new LogRecord.TxnCommit(txnId));
             transaction.markDecided();
             for (Transaction.PendingAck ack : transaction.pendingAcks()) {
-                MessageQueue queue = queues.get(ack.queue());
+                MessageQueue queue = queueOfDelivery(ack.queue());
                 if (queue != null) {
                     // Reserved first, for one whose lease ran out while the transaction was open: it
                     // is back among the ready, and would be delivered and could be dead-lettered
@@ -3796,7 +3910,7 @@ public final class QueueManager implements AutoCloseable {
             fireActivity(message.queue());
         }
         for (Transaction.PendingAck ack : transaction.pendingAcks()) {
-            MessageQueue queue = queues.get(ack.queue());
+            MessageQueue queue = queueOfDelivery(ack.queue());
             // discard rather than acknowledge, matching what replay does with the same Ack record:
             // a lease that lapsed while the transaction was open put the message back in the ready
             // set, where acknowledge would not find it and replay would. Unpinned only if it was
@@ -3896,7 +4010,7 @@ public final class QueueManager implements AutoCloseable {
             }
             List<PendingReturn> returns = new ArrayList<>();
             for (Transaction.PendingAck ack : transaction.pendingAcks()) {
-                MessageQueue queue = queues.get(ack.queue());
+                MessageQueue queue = queueOfDelivery(ack.queue());
                 // Null where applyCommitted also checks for it: the queue can have been deleted
                 // under the transaction, and a deleted queue has already handed its messages back.
                 if (queue == null) {
@@ -4038,8 +4152,9 @@ public final class QueueManager implements AutoCloseable {
             Transaction transaction = requireUndecided(txnId);
             Long already = preparedByXid.get(xid);
             if (already != null && already != txnId) {
+                // Not under which number: it is somebody else's.
                 throw new IllegalArgumentException("branch " + xid.canonical()
-                        + " is already prepared as transaction " + already);
+                        + " is already prepared here, by another transaction");
             }
             if (transaction.isPrepared()) {
                 // Nothing to do and, more to the point, nothing to write. A second prepare record
@@ -4054,7 +4169,7 @@ public final class QueueManager implements AutoCloseable {
 
             // All of them looked at before any is taken, so that a refusal changes nothing.
             for (Transaction.PendingAck ack : transaction.pendingAcks()) {
-                MessageQueue queue = queues.get(ack.queue());
+                MessageQueue queue = queueOfDelivery(ack.queue());
                 if (queue != null
                         && queue.isHeldElsewhere(ack.messageId(), ack.lease(), txnId)) {
                     throw new LeaseLostException("transaction " + txnId + " cannot be prepared: the"
@@ -4067,7 +4182,7 @@ public final class QueueManager implements AutoCloseable {
             // lease sweeper handing one of these messages to somebody else, and the window this
             // closes is exactly the one the force opens.
             for (Transaction.PendingAck ack : transaction.pendingAcks()) {
-                MessageQueue queue = queues.get(ack.queue());
+                MessageQueue queue = queueOfDelivery(ack.queue());
                 if (queue != null) {
                     queue.reserve(ack.messageId(), txnId);
                 }
@@ -4116,6 +4231,28 @@ public final class QueueManager implements AutoCloseable {
         rollback(requirePrepared(xid, "roll back"), true);
     }
 
+    /** Commits a branch if it is still that transaction; see {@link #preparedAs}. */
+    public void commitPrepared(Xid xid, long txnId) throws IOException {
+        commit(requirePrepared(xid, txnId, "commit"), true);
+    }
+
+    /** Rolls back a branch if it is still that transaction; see {@link #preparedAs}. */
+    public void rollbackPrepared(Xid xid, long txnId) throws IOException {
+        rollback(requirePrepared(xid, txnId, "roll back"), true);
+    }
+
+    /**
+     * Which transaction a branch in doubt is here, or 0 if there is no such branch.
+     *
+     * <p>A branch identifier is the transaction manager's, and once resolved it can be used again.
+     * This says which use of it is meant.
+     */
+    public long preparedAs(Xid xid) {
+        synchronized (lock) {
+            return preparedByXid.getOrDefault(xid, 0L);
+        }
+    }
+
     /**
      * Refuses to resolve a prepared transaction by its local id.
      *
@@ -4140,13 +4277,17 @@ public final class QueueManager implements AutoCloseable {
     }
 
     private long requirePrepared(Xid xid, String what) {
+        return requirePrepared(xid, preparedAs(xid), what);
+    }
+
+    private long requirePrepared(Xid xid, long expected, String what) {
         synchronized (lock) {
             if (xid == null) {
                 throw new IllegalArgumentException("a branch identifier is required");
             }
             requireLeader(what + " a prepared transaction");
             Long txnId = preparedByXid.get(xid);
-            if (txnId == null) {
+            if (txnId == null || txnId != expected) {
                 // Deliberately the same answer for "never prepared" and "already resolved". A
                 // transaction manager recovering from its own crash asks about branches it may have
                 // already finished, and telling it which of the two it hit would be inventing a
@@ -4215,7 +4356,9 @@ public final class QueueManager implements AutoCloseable {
             long sweptAt = clock.millis();
             List<Swept> swept = new ArrayList<>();
             boolean logged = false;
-            for (MessageQueue queue : List.copyOf(queues.values())) {
+            List<MessageQueue> all = new ArrayList<>(queues.values());
+            all.addAll(retired.values());
+            for (MessageQueue queue : all) {
                 Swept one = planSweep(queue, sweptAt);
                 swept.add(one);
                 logged |= one.logged();
@@ -4227,6 +4370,8 @@ public final class QueueManager implements AutoCloseable {
             for (Swept one : swept) {
                 reclaimed += applySweep(one);
             }
+            // After the sweep, which has just taken back what nobody came back for.
+            retired.values().removeIf(this::isDone);
             return reclaimed;
         }
     }
@@ -4766,7 +4911,23 @@ public final class QueueManager implements AutoCloseable {
     }
 
     private MessageQueue requireQueue(String name) {
+        return required(name, queues.get(name));
+    }
+
+    /**
+     * The queue somebody has a delivery from, or null if there is none. It may be one that nobody can
+     * be given anything more from; see {@link #retired}.
+     */
+    private MessageQueue queueOfDelivery(String name) {
         MessageQueue queue = queues.get(name);
+        return queue != null ? queue : retired.get(name);
+    }
+
+    private MessageQueue requireQueueOfDelivery(String name) {
+        return required(name, queueOfDelivery(name));
+    }
+
+    private static MessageQueue required(String name, MessageQueue queue) {
         if (queue == null) {
             throw new IllegalArgumentException("no such queue: " + name);
         }

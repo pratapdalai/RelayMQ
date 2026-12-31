@@ -14,7 +14,7 @@ JDK 21 and Maven 3.9+. `mvn` and `java` are **not** on `PATH` in a tool shell he
 source the untracked, machine-specific helper first, in the same command:
 
 ```bash
-. ./env.sh && mvn test                 # all 1,937 tests, about 6 minutes; most of it is relaymq-server
+. ./env.sh && mvn test                 # all 1,994 tests, about 6 minutes; most of it is relaymq-server
 . ./env.sh && mvn -pl relaymq-core test    # one module that has no upstream changes to pick up
 
 # One class, or one method, in a module that depends on others. -am builds the upstream modules
@@ -179,6 +179,12 @@ the reserved target `$broker`. Authorization is checked before a queue is looked
 are worded so they cannot be used to probe for queues, transactions or other consumers' leases. An
 AMQP container id and link name are whatever the client says: anything found again by them (a
 subscription, a held delivery) has to be checked for what it is, not for what the attach asked for.
+
+A subscription is authorized by its topic, never by its queue's name alone: `AccessPolicy.lacksOnTopics` for
+a filter, which may take in a topic the rule does not cover (`orders/#` includes `orders`), and
+`CommandHandler.lacksOnQueue` for a queue that may be a subscription's. One the caller may not have is
+answered for exactly as one that is not there, and the audit log has the difference. When a subscription
+ends its topic is gone, so its queue must not be found by name after that (`QueueManager.retired`).
 
 ### Things built on top of queues
 

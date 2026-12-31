@@ -55,6 +55,20 @@ public interface Authenticator {
     }
 
     /**
+     * Whether somebody this let in earlier would still be let in as the same user, with the same
+     * password and to the same roles.
+     *
+     * <p>Asked of the connections that are open after a {@link #reload()}. A connection is
+     * authenticated once and may stay up for months, so without this an account that was taken away
+     * went on working for as long as its owner did not hang up.
+     *
+     * @param principal what {@link #authenticate} returned, itself and not a copy of it
+     */
+    default boolean isCurrent(Principal principal) {
+        return true;
+    }
+
+    /**
      * Accepts every connection as {@link Principal#anonymous()}.
      *
      * <p>For development and for the tests. A password sent to a broker configured this way is

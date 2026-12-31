@@ -1841,7 +1841,8 @@ gate — so every rule in [Security](#security) has an AMQP test of its own.
   destroying the connection. The permission is looked at before the queue is, so a name somebody may
   not use is refused the same whether or not there is a queue behind it. Up to 0.3.1 it was the other
   way round, and the answers told anybody who could sign in which queues exist. Opening the queue of a
-  subscription by its own name takes a rule for that name and one for the topic it holds.
+  subscription by its own name takes a rule for that name and one for the topic it holds, and with the
+  first alone it is answered for as a queue that is not there.
 - **A container id and a link name prove nothing.** They are whatever a client says they are, and
   messages are found again by them: those of a durable subscription, and the deliveries kept for
   [a consumer that asked to be waited for](#the-consuming-direction-a-consumer-that-asks-to-be-waited-for).
@@ -2062,11 +2063,18 @@ A **topic address** is a path: `orders/eu/new`. A **topic filter** is a path tha
 | `orders/eu/new` | `orders/eu/new` | `orders/eu/new/urgent` |
 | `orders/+/new` | `orders/eu/new`, `orders/us/new` | `orders/new`, `orders/eu/eu/new` |
 | `orders/#` | `orders`, `orders/eu`, `orders/eu/new` | `shipping/eu` |
-| `#` | everything | — |
+| `#` | everything not reserved | `$internal/x` |
 
 `orders/#` matching `orders` itself is deliberate and is what the convention says: `#` is "this
 subtree", and a subtree includes its own root. Matching is one walk with no backtracking, because the
 two wildcards cannot both consume variable numbers of levels — `#` is only ever last.
+
+A first level beginning with `$` is reserved, and **a wildcard does not reach it**: `#` and `+/x` are
+delivered nothing published to `$internal/x`, and `$internal/#` is. MQTT has the same rule, and it is
+the one the policy language already had: `consume:*` grants no name beginning with `$`, so a filter that
+took those addresses in would hand over what the rule behind it does not. A rule for such a name is
+matched only as it is written, so a subscription to `$internal/#` takes one that says `$internal/#`, and
+`$internal/*` covers nothing.
 
 A wildcard is legal in a **subscription** and refused in a **publication**. Publishing to
 `orders/+/new` has no meaning the broker could pick: it would have to invent the level. The refusal
@@ -2096,6 +2104,17 @@ So everything already written about queues is true of subscriptions without a wo
 restated — leases, backout counts, priority, expiry, paged bodies, pruning, replication, the
 administration CLI, the metrics. `RelayMQ.SUB.` is reserved: `defineQueue` refuses it, so no
 application can define a queue that a subscription would later collide with.
+
+What is *not* true of an ordinary queue is that its messages came from its topic, and that has to be
+kept. A subscriber believes the topic a copy says it was published to, so nothing else may put one
+there: a `put` to a subscription's queue is refused whatever the policy says, on both protocols, and so
+is naming one as a dead letter queue. The queue also goes with its subscription and not before it —
+`delete` on it is refused and says to unsubscribe, because a subscription whose queue has gone would
+fail every publication that matched it. A setting of that kind in a log an earlier release wrote still
+loads and is still followed. If it names a subscription that has gone, the dead letters make a queue of
+that name, and nobody can subscribe under it while they are there. Once it is drained a durable
+subscription would take it over, and with it whatever is dead-lettered next. So delete it, and delete the
+queue that has the setting, once that is empty, and define it again with an ordinary dead letter queue.
 
 ### One record, however wide the fan-out
 
@@ -2152,15 +2171,26 @@ of a message it declined to copy. A conflicting resubscribe is therefore **refus
 | | Durable | Non-durable |
 |---|---|---|
 | Survives a broker restart | yes | no |
-| Accumulates while nobody is listening | yes | yes, until the broker restarts |
+| Accumulates while nobody is listening | yes | over AMQP, no; otherwise yes, until the broker restarts |
 | Backing queue | persistent | non-persistent |
 | Log records written | `SubscriptionCreate`, then one `Publish` per publication | none |
-| Removed by | `unsubscribe` | `unsubscribe`, or the last consumer detaching |
+| Removed by | `unsubscribe` | `unsubscribe`; over AMQP, its link ending in any way; in JMS, the last consumer that a connection has on it closing |
 
 A publication that matches **only** non-durable subscriptions writes no bytes: the fan-out list is
 empty, so there is no record to write, and the copies are enqueued straight into memory. A
 publication that matches both writes a record naming only the durable ones, and replay therefore
 reconstructs only those — which is what "non-durable" has to mean.
+
+Over AMQP a non-durable subscription belongs to one link, so it ends with it, however that comes about:
+a detach, the end of the session, a closed connection or a dropped one. Up to 0.3.2 only a clean detach
+removed it, and one left behind went on collecting copies in memory with nobody able to read them. It
+stops taking publications at once; its queue goes when the last delivery from it is settled, and until
+then is to be found by nobody but whoever has that delivery, because the topic a right to it would be
+checked against has gone. Each attach
+has a subscription of its own, numbered, because the next link of that name may be to another topic, and
+what came back from the last one would be delivered to it. A native
+client's belongs to a name and not to a connection, since several consumers may share it, so there an
+application that dies without unsubscribing still leaves its subscription until the broker restarts.
 
 `SubscriptionCreate` and `SubscriptionDelete` are auto-committed records, and log pruning re-states
 every durable subscription at the new base, exactly as it re-states queue definitions: a pruned log
@@ -2190,15 +2220,33 @@ in it. A rolled-back publication reaches nobody.
 ### What a subscriber is allowed to do
 
 Authorization is the same gate as for every other command, but it is applied against the **topic
-filter**, not against `RelayMQ.SUB.<name>`. A policy granting `consume` on `orders.*` lets a
-principal subscribe to `orders/#`; it does not need, and should not be given, a rule naming the
-internal queue. The subject a permission check sees is resolved from the subscription when the queue
+filter**, not against `RelayMQ.SUB.<name>`. A policy granting `consume` on `orders/*` lets a
+principal subscribe to `orders/eu` and to `orders/+/new`; it does not need, and should not be given, a
+rule naming the internal queue. The subject a permission check sees is resolved from the subscription when the queue
 is a subscription queue, so `RelayMQ.SUB.*` never appears in a policy file. The one exception is an AMQP
 client that opens such a queue by its own name instead of attaching to the topic, which none has a
 reason to do: that takes a rule for the name as well.
 
-`unsubscribe` checks that the subscription exists *before* it checks permission, deliberately: the
-alternative tells an unauthorized caller whether a name is in use, and the name is often a client id.
+**`orders/#` takes in `orders`, and so needs the right to it.** The filter's text begins with `orders/`, so
+the rule `orders/*` covers the text, and up to 0.3.2 that was all that was asked: somebody allowed
+everything *below* `orders` could read what was published to `orders` itself. A subscription to
+`orders/#` now takes a rule for both, or one that is written `orders/#`, which says what it means:
+
+```
+subscriber:orders/#:consume
+```
+
+A subscription made without that keeps its messages and is refused until the rule is there. The refusal to
+subscribe names what is missing. A get from its queue is told only of the queue, and `unsubscribe` that there
+is no such subscription, for the reason that comes next; the audit log names the topic for all three.
+
+**A subscription somebody may not have is answered for as one that is not there**, by `unsubscribe` and by
+everything that names its queue, on both protocols, and the audit log has the difference. The name is
+often a client id, and an answer that differed would say whether it is in use. What that answer *is*
+depends on the rules for the queue's own name: without one it is "not authorized", which every such name
+gets, and with one, such as `*`, it is "no such queue". A put asks about the name alone and never looks. Subscribing under a name somebody else has cannot be answered
+that way, because it cannot succeed; it says that the name is taken, and what it is taken for only to
+somebody who could read that topic.
 
 ### Two properties the broker adds
 
@@ -2399,7 +2447,7 @@ a record of resolved branches for ever in order to describe them differently.
 | Operation | Who |
 |---|---|
 | `prepare` | the session that owns the transaction — exactly as `commit` is authorized |
-| `commitPrepared` / `rollbackPrepared` | the session that prepared the branch, with no further rights |
+| `commitPrepared` / `rollbackPrepared` | the session that prepared the branch, with no further rights, for as long as it is that branch |
 | ... anybody else | `admin` on `$broker` |
 | `recover` (the list) | `admin` on `$broker` |
 
@@ -2410,6 +2458,10 @@ something else: it is recovery — a transaction manager coming back after its o
 operator unblocking a queue by hand — and it decides the fate of work that belongs to somebody else.
 The list of in-doubt branches is privileged for the same reason: it names distributed transactions
 other people are in the middle of.
+
+The right goes with the transaction, not with its name. An `Xid` is chosen by the client and may be used
+again once its branch is resolved, so a session that remembered only the name could decide a branch
+that somebody else had prepared under it since.
 
 Both halves are audited with the branch named, because the question asked after a distributed
 transaction goes wrong is who decided what, and when.
@@ -2721,7 +2773,8 @@ define NAME              create a queue
 purge NAME               discard every message on a queue
 delete NAME              remove a queue and its messages
 prune                    discard log records recovery no longer reads
-reload-security          re-read the user and policy files
+reload-security          re-read the user and policy files, and disconnect
+                         users whose line has changed
 replication              this broker's role, who it thinks leads, and
                          how its replicas keep up
 promote                  make this broker the leader of a new epoch
@@ -2856,9 +2909,11 @@ needs a watermark: what was put before the record is cleared, and what was put a
 A purge takes the in-flight messages too. A purged queue that still delivers would be a strange
 thing, and the consumer holding one gets the same answer it already gets for a lapsed lease.
 
-`delete` is **refused while any transaction is open**, because a transaction may be holding messages
-on the queue about to vanish. Waiting for it to finish is a far better answer than inventing a rule
-for what a commit against a deleted queue should mean. The refusal says so, and says to try again.
+`delete` is **refused while a transaction that has used the queue is unresolved**, because it may be
+holding messages on the queue about to vanish. Waiting for it to finish is a far better answer than
+inventing a rule for what a commit against a deleted queue should mean. The refusal says so, and says to
+try again. Up to 0.3.2 any transaction would do, on any queue, so one client that kept one open stopped
+every delete in the broker, and the refusal counted other people's transactions out loud.
 
 ### Limits
 
@@ -3151,7 +3206,7 @@ Everything the administration CLI can do, as JSON over HTTP, on a port of its ow
 | `/api/v1/transactions/{xid}/commit` | `POST` | commit one of them |
 | `/api/v1/transactions/{xid}/rollback` | `POST` | roll one of them back |
 | `/api/v1/log/prune` | `POST` | discard log segments nothing still needs |
-| `/api/v1/security/reload` | `POST` | re-read the user file and the policy |
+| `/api/v1/security/reload` | `POST` | re-read the user file and the policy, and disconnect users whose line has changed |
 | `/api/v1/session` | `GET`, `POST`, `DELETE` | the console's own: who is signed in, sign in, sign out |
 
 `PUT /api/v1/queues/{name}` answers `501`. Defining a queue takes more arguments than the others —
@@ -3347,9 +3402,10 @@ a script would send, through the same check, and answers with a cookie:
 | How many | Twenty for each person. The one of theirs longest unused gives way, and never somebody else's: any account can open them, and one that may only look must not be able to sign an administrator out. |
 | When it ends | Signing out; thirty minutes unused; twelve hours however busy; the broker stopping; the user file being re-read. |
 
-**A reload of the user file ends every session, the one that asked for it included.** The file does
-not say what changed in it, and an account that was taken away has to stop working then, and not
-whenever its owner next closes a browser.
+**A reload of the user file ends every session, the one that asked for it included.** An account that was
+taken away has to stop working then, and not whenever its owner next closes a browser. A client's
+connection is looked at by itself, because ending it interrupts an application; ending a session costs a
+person one more sign-in.
 
 **A request is the page's or a script's, never something of both.** The page puts
 `X-RelayMQ-Console` on everything it asks, holding the id of the session it was opened with. With it,
@@ -3420,15 +3476,29 @@ two branches of one distributed transaction can differ in their last few charact
 `reload-security` re-reads the user file and the policy file. Each is all-or-nothing and the two are
 independent, so a broken policy file leaves the old policy in force rather than taking the users
 down with it. A file that no longer parses is refused with its name and line number, and the answer
-says that what was in force still is.
+says that what was in force from it still is. The user file is read first, so a mistake in the policy
+file leaves the new users in force, and whoever they turn out is disconnected all the same.
 
-Sessions already open keep the identity they authenticated as; the new policy governs their next
-request. An AMQP client makes no requests, only messages down a link it attached once, so there it
-governs the next message or settlement, and [closes the link](#security-is-the-same-gate) if that is no
-longer allowed. Re-authenticating live connections would mean disconnecting the clients of a broker whose
-operator was trying to change one line of a file. So a user who has been taken out of the *user* file
-stays connected until they disconnect, with the roles they signed in with: to stop somebody at once, take
-the rights away from their role.
+The new policy governs the next request of every session that is open. An AMQP client makes no requests,
+only messages down a link it attached once, so there it governs the next message or settlement, and
+[closes the link](#security-is-the-same-gate) if that is no longer allowed.
+
+**A user whose line in the user file has gone or changed is disconnected**, on both protocols, and may
+sign in again if there is still something to sign in with. Everybody else's connection is left alone.
+Up to 0.3.2 a session kept the identity it signed in with for as long as it stayed connected, so that
+somebody taken out of the file went on with the roles they had. Any change to the line counts, a new
+password included: a password is often changed because somebody has it who should not.
+
+A native client is told `AUTHENTICATION_FAILED`. An AMQP connection is closed with
+`amqp:connection:forced` and not `amqp:unauthorized-access`, which Qpid's failover takes for the end of the
+matter: a client whose user has only been given another role would have stayed away until somebody
+restarted it. One that may not come back finds that out when it tries.
+
+That reaches the brokers of a cluster too, which sign in to each other as users. Changing the password of
+the user a replica signs in as ends its link, and it cannot return until it is restarted with the new
+one. Add a second user with the same role to the user file of every broker and reload each of them, since any
+of them may lead and all of them are asked for votes. Then move the replicas to it one at a time, and then
+remove the first.
 
 ### Upgrading
 
@@ -3452,7 +3522,9 @@ What has to match what:
 
 [`CHANGELOG.md`](CHANGELOG.md) states, for each release, the log format it writes and the protocol
 versions it speaks. Where neither has changed, as between 0.1.0 and 0.1.1, the releases are
-interchangeable in both directions and none of what follows applies.
+interchangeable in both directions as far as formats go, and what follows about formats does not apply.
+A release may still ask for something else, as 0.3.4 does before [going back](#going-back) from it, and its
+entry there says so.
 
 #### Nothing is migrated
 
@@ -4573,7 +4645,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,937 tests
+mvn test        # 1,994 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4797,7 +4869,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,937 tests, with the weight on the failure cases rather than the happy path. Every suite above
+1,994 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -4930,7 +5002,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `TwoPhaseCommitTest` | the promise, and everything that must stop happening once it is made: a prepared transaction's puts still invisible, its acknowledged message surviving five lease sweeps and a poison limit of one, the branch still in doubt after a `kill -9` while the *open* transaction beside it is discarded, commit and rollback both working after a restart, either resolution surviving the restart after that, a prune on both sides of a restart that must not take away the record the commit needs, a purged branch's records held in the log by nothing but the pin recovery installed for them, a prepared message's id not being handed out twice, a branch forgotten once resolved so a second answer is refused, `rollback(txnId)` refused for a prepared transaction — which is what a disconnect would have done — one branch refused for two transactions, preparing twice writing nothing, and a promoted replica inheriting the doubt |
 | `XidTest` | the branch identifier as a map key, a log field and something an operator types: value equality on all three fields, arrays copied in and out so nobody can rename a prepared branch after the fact, the canonical form round-tripping including an empty branch qualifier and a negative format id, and every malformed text refused with the form quoted back |
 | `LogPruningTest` | the only operation that destroys log records: every test prunes, kills the broker, reopens, and checks what comes back — a live message in the middle of the log, a dead letter target whose define record was dropped, a backout count, an open transaction pinning the log, the numbers of a transaction and a message nothing is left of, a prefix-truncated log still readable |
-| `QueueAdministrationTest` | purge and delete across a kill, in-flight messages, a purge that must not reach forwards, delete refused during a transaction, a reused queue name honouring its *second* definition, and an empty queue reporting no outstanding work however the messages left it |
+| `QueueAdministrationTest` | purge and delete across a kill, in-flight messages, a purge that must not reach forwards, delete refused while a transaction that has used the queue is unresolved and by nobody else's, a subscription's queue that goes only with its subscription and is nobody's dead letter queue, a reused queue name honouring its *second* definition, and an empty queue reporting no outstanding work however the messages left it |
 | `GroupCommitTest` | the write path with several producers on it, which is the one place the lock is let go mid-operation: that forces really are shared rather than one per record, that every put which returned survives a kill, that priority order is indifferent to the order applies land in, and that a purge, a delete or a commit racing concurrent puts leaves memory and replay describing the same queue |
 | `RedeliveryTest` | lapsed leases, acknowledgement after a lapse, poison messages, dead-letter atomicity across a crash, arrival counts that a redelivery must not inflate, and the two counts kept apart: twenty lapses not reaching a redelivery limit of two, either limit dead-lettering, and both surviving a restart along with the limit they are measured against |
 | `FrameCodecTest` | every command and response round-tripped, truncated frames, declared lengths that exceed the frame, one property of every type surviving the wire, an unknown property type code answered as a protocol error rather than an exception, and a get frame from a client older than selectors reading as no selector |
@@ -4970,14 +5042,14 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `JmsListenerTest` | asynchronous delivery, a listener that throws, `start()`/`stop()` gating, closing a blocked receive |
 | `CredentialsTest` | credentials on the wire, an unknown mechanism, an absurd declared length — and that a password is never printed by a command's `toString` |
 | `PasswordHashTest` | salting, the stored cost being honoured after the default changes, a lowered cost refused, every shape of malformed entry failing closed |
-| `AccessPolicyTest` | deny by default, prefix bounds (`SHIP.*` must not reach `SHIPPING`), ambiguous patterns refused, the reserved system principal |
-| `PasswordFileAuthenticatorTest` | an unknown user and a wrong password refused in identical words, reserved names, duplicate users, all-or-nothing reload |
+| `AccessPolicyTest` | deny by default, prefix bounds (`SHIP.*` must not reach `SHIPPING`), ambiguous patterns refused, the reserved system principal, and every topic a filter takes in, its root included |
+| `PasswordFileAuthenticatorTest` | an unknown user and a wrong password refused in identical words, reserved names, duplicate users, all-or-nothing reload, and who is still who they were after one |
 | `SecurityIntegrationTest` | authentication and authorization through a socket: the connection dropped after a refusal, `NOT_AUTHORIZED` before `UNKNOWN_QUEUE`, filtered listing, the dead-letter injection path, a transaction not widening permissions, a subscription authorized against its **topic filter** rather than against the `RelayMQ.SUB.*` queue it is stored in — and the other half of that, a principal who may not consume the topic refused when it names the backing queue directly, so the indirection is not a back door — and every command that bypasses `handle` — a put, an acknowledgement, a commit — refused before `Connect` just as the ones that go through it are |
 | `TlsRefusalTest` | TLS files that are there and cannot be used, one mistake to a test: a wrong password, a forgotten one, one too many, a cipher the JDK does not have, a key in the older form, a damaged one, a chain out of order, a file with no key or no certificate in it, and a key that belongs to another certificate, each refused in a sentence that names the file and never the password |
 | `TlsConnectionTest` | real certificates: a wrong authority refused, a hostname the certificate does not cover refused, plaintext refused by a TLS listener, mutual TLS, re-authentication on reconnect |
 | `JmsSecurityTest` | `createConnection(user, password)` end to end, `JMSSecurityException` for both kinds of refusal, a session surviving a refusal |
 | `ControlPlaneTest` | who may send an administrative command: a consumer that cannot purge, `admin:*` that does not grant `$broker`, a queue that cannot be named `$broker`, a refused purge changing nothing, a policy reload taking effect on a live session, a claimed delivery showing up in the broker's own statistics, because a claim that pins the log and cannot be seen is a support call, and the body cache reported with a put-then-get costing no disk read at all |
-| `PreparedTransactionTest` | two-phase commit as a client sees it, where the session is the part that only exists at this layer: a prepared transaction surviving `onDisconnect` while an open one beside it is rolled back, its reserved message not handed back by that disconnect, its old transaction id naming nothing afterwards, an application with `put` on one queue and no broker rights still able to prepare and commit its own branch, the same application refused on somebody else's branch and on the list, an operator resolving what it left behind, and a 64-byte branch qualifier arriving unmangled |
+| `PreparedTransactionTest` | two-phase commit as a client sees it, where the session is the part that only exists at this layer: a prepared transaction surviving `onDisconnect` while an open one beside it is rolled back, its reserved message not handed back by that disconnect, its old transaction id naming nothing afterwards, an application with `put` on one queue and no broker rights still able to prepare and commit its own branch, the same application refused on somebody else's branch and on the list, an operator resolving what it left behind, a branch identifier used again by somebody else, which is theirs to decide, and a 64-byte branch qualifier arriving unmangled |
 | `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise -- and costing it nothing to do so, six looks at a message whose limit is two with the dead letter queue still empty afterwards -- a prune that removed nothing explaining why, and `info` showing the body cache and its hit rate |
 | `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, only the epoch nobody else saw discarded, two leaders of one epoch told apart, exactly the shared records kept through random histories of two brokers, a follower refusing every client operation, a sender's claims left to the leader so that what a follower holds is only ever what it was sent, and a batch holding a record from a newer release refused whole — not even the records before it written — as a matter of release and not of damage |
 | `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, a replica below the pruned base told where to start again rather than refused, a parked fetch woken by a write, a write concern satisfied on a broker with **one** broker thread, and a commit held open until a replica has it — distinguished from an outright refusal by which of the two messages comes back, so the test cannot pass by the write never happening |
@@ -5004,12 +5076,16 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `AmqpLinkRecoveryTest` | link recovery in the **producing** direction, driven frame by frame because no JMS client can reach it: the default mode settling on the spot and claiming nothing, `second` holding the delivery open, a reattached link being told what arrived, a resend not stored twice, a resend with no body at all still resolved, a closing detach forgetting the claims where a dropped connection keeps them, `durable: 2` answered rather than refused on a source and honoured on a target, a filter this broker does not apply dropped from the attach echo rather than claimed, claims kept apart by link and by container and untouched by a consumer's link of the same name, the claim surviving the broker restarting, and a broker that has stopped leading writing nothing and sending the client elsewhere, whether it settles, closes, reattaches or resends. Plus the three frames that make up AMQP's **unsubscribe**, which no JMS client can be made to send out of order: an attach with no source element at all answered with the node the broker holds rather than with a null terminus — which would read as a refusal and leave the client waiting for the detach a refusal must carry — then a detach that does *not* close leaving the subscription alone, and one that does taking it away |
 | `ClaimGivenUpEarlyTest` | a claim given up before there is one to give up, each asked of the running broker and again after a kill: settled or closed while the message is at the disk, or before its transaction commits, or while a branch is in doubt; the tag used again at once and the second message known by it; the same message sent twice while the first, or the commit of its transaction, is at the disk stored once and answered no sooner; one that never reached the disk no answer for the next |
 | `RemovedSubscriptionTest` | what a removed subscription takes with it: publications still in an open transaction or a branch in doubt, whether or not another subscription has the name by the commit; a branch left with nothing in it still in doubt after a prune; one that stays removed after a prune has taken the record that made it; and two who remove it at once |
+| `RetiredSubscriptionTest` | a subscription that is not durable ending while it is in use: nothing more delivered to it, what is out still settled, its queue going when the last of that is, and whether the next subscription of its name may have the queue |
 | `LeaseOwnershipTest` | whose a delivery is once its lease has run out: every way of settling, returning, holding or resuming a message tried with the number of a delivery that is over, while somebody else has the message; a late one that counts in a transaction because nobody had been given it; and a transaction that cannot be prepared because somebody had |
 | `AmqpLeaseTest` | the same as an AMQP client sees it, two of them on one queue: told `released` for what was too late and `accepted` for the rest of the range, a handle used again by another link, a commit refused because of one message in it, a consumer slower than its prefetch that still gets through its queue, a message it has twice, answered twice in every combination of inside a transaction and out, and ahead of a rollback that is still at the disk; and what links that have closed had been sent, of which a recent one still counts in a transaction and one older than the session remembers does not |
 | `WaitingGetsTest` | a get that stops waiting in the instant its message has been taken: back on the queue at once, with neither count moved |
 | `ReplicaTransactionTest` | a replica with a transaction it has seen only part of: restarted, made to repair its log, and stepped down after preparing it, each followed by the leader's commit or rollback and then by a failover, to see what it really had; one the leader abandoned, before its log was pruned and it went on in a cluster or alone; and logs made by hand, each read by a leader and sent to a replica, in which an epoch is stated in the middle of a transaction, to say which of them is over |
 | `SteppedDownTest` | what a broker still has in hand when it stops leading: a commit and a put held between the disk and the queues while it is told to cut its log back, start it again or add to it, which waits; the cached body of a message it had to give up, under an id the next leader has used; and what was in no log, which goes when another leads and stays when none does: messages, subscriptions, leases, and a branch prepared with nothing in it |
 | `AmqpReloadTest` | a right taken away in use: a consumer, a producer, a publisher and a subscriber each stopped at the next thing they do, one link closed and the connection left, a settlement refused and its message back on the queue; a transaction spoiled by a message refused or a settlement, whichever way it was sent; what was on its way answered before the link is closed, and what is settled after it; what comes after a session or a link has gone: an answer that was at the disk, a link closed over a verdict on more than is remembered, and the client's end for a session this broker ended; a subscription judged by the topic it has now; and a reload that changes nothing changing nothing |
+| `AmqpEndedSubscriptionTest` | the four ways an AMQP subscriber can go, each taking a subscription that is not durable with it and leaving one that is |
+| `TopicRightsTest` | what a rule lets somebody subscribe to, read, publish and remove, natively: a filter wider than its rule, a put past the topic, and refusals that say nothing about what is there |
+| `UsersReloadedTest` | a user file read again while its users are connected, over both protocols: one removed, one changed and one left alone; one that has not signed in yet; a mistake in the policy, which keeps nobody connected; and somebody who removes themselves, answered first |
 | `AmqpClaimOwnershipTest` | whose a claimed delivery is, with two signed-in users who give the same container id, link name and tags: neither one's message swallowed, listed or given up by the other, on one queue or two; a user and queue, or a container id, chosen to read as somebody else's claim; one link name on two queues; a publication never taken for a resend; claims filed as 0.3.2 filed them still answered for, released, and kept to their queue; the claims nobody would give up — sent as settled, or at the disk as the link closes, or as the connection goes — not kept; and a message in several frames keeping the tag of its first and the settlement of any |
 | `AmqpConsumerRecoveryTest` | link recovery in the **consuming** direction, frame by frame for the same reason: a dropped consumer's deliveries kept rather than requeued, a reattach handed the same messages under the same tags with `resume` set and new ids, nothing held under the default expiry policy or any of the other three, a closing detach releasing what a suspending one keeps — including a suspension another connection left under the same link name — the granted hold echoed back and capped, `durable: 2` clamped to 1, resumed deliveries pumped before new ones, a tag never reused while the delivery holding it is open, a hold that ran out not reported and redelivered as new, links kept apart by name and by container, and a pre-settled link having nothing to hold. Plus the hold ending by running out rather than by being detached: in the order production sees it, where the core has already reclaimed the leases and the sweep has only its own record left to clear and nothing to write; in the order it must survive, where the core has not swept yet and the sweep hands twenty deliveries back for one force; and a hold half way through its sixty seconds left exactly where it is |
 | `IdRangesTest` | runs of delivery ids beside a plain set of the same ones, twelve thousand random steps of adding and taking |

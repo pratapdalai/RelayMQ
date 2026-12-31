@@ -136,9 +136,9 @@ public sealed interface LogRecord {
     /**
      * A subscription was created, along with everything needed to route to it.
      *
-     * <p>Durable subscriptions only. A non-durable one lives and dies with its consumer, so writing
-     * it down would mean recovering a subscription whose subscriber cannot possibly still be there,
-     * and then having to work out when to remove it.
+     * <p>Durable subscriptions only. A non-durable one does not survive a restart, and its queue holds
+     * nothing on disk, so writing it down would mean recovering a subscription that has lost what was on
+     * it, and then having to work out when to remove it.
      *
      * <p>The selector is stored as the text the subscriber wrote, not as anything compiled. A log
      * record is a value that has to be readable by a later version of this broker, and the text is

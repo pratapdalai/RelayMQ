@@ -25,8 +25,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * What a removed subscription takes with it, where that is not all on its queue or not all in the log.
  *
- * <p>A queue cannot be deleted while a transaction is open. A subscription can, because its subscriber
- * may be finished with it at any time, so a commit may come to a queue that is no more. And a log
+ * <p>A queue cannot be deleted while a transaction that has used it is unresolved. A subscription can,
+ * because its subscriber may be finished with it at any time, so a commit may come to a queue that is no more. And a log
  * that has been pruned may hold the record that removed a subscription without the one that made it.
  * Either way the broker that is running and the broker that has just started have to agree, and
  * neither may make the queue again.

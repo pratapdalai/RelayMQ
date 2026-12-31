@@ -23,6 +23,11 @@ import java.util.Objects;
  * {@code orders} reachable by no filter that also covered its children, so every such subscriber
  * would have to create two subscriptions and remember why.
  *
+ * <p>Neither stands for a first level that begins with {@code $}. {@code #} does not match
+ * {@code $audit/login}, and {@code $audit/#} does. It is MQTT's rule, and it is here for the reason
+ * a {@code *} in the access policy leaves such names out: they are set apart on purpose, and
+ * somebody who asks for everything has not asked for those.
+ *
  * <p>{@code #} is last or it is refused. A filter such as {@code a/#/b} reads as though it meant
  * "any depth between", which is a thing this does not do, so accepting it and matching something
  * narrower would be the worst of both. One wildcard per level, too: {@code or+ers} is a level whose
@@ -34,7 +39,7 @@ import java.util.Objects;
  */
 public record TopicFilter(List<String> levels) {
 
-    /** The filter that matches every address there is. */
+    /** The filter that matches every address but the reserved ones. */
     public static final TopicFilter ALL = new TopicFilter(List.of(TopicAddress.MANY_LEVELS));
 
     public TopicFilter {
@@ -109,6 +114,10 @@ public record TopicFilter(List<String> levels) {
     public boolean matches(TopicAddress address) {
         Objects.requireNonNull(address, "address");
         List<String> target = address.levels();
+        if (target.get(0).startsWith(TopicAddress.RESERVED_PREFIX)
+                && !levels.get(0).equals(target.get(0))) {
+            return false; // Reserved, and reached only by naming it.
+        }
         for (int i = 0; i < levels.size(); i++) {
             String level = levels.get(i);
             if (level.equals(TopicAddress.MANY_LEVELS)) {

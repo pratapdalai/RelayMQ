@@ -1,5 +1,7 @@
 package com.relaymq.server.security;
 
+import com.relaymq.api.topic.TopicAddress;
+
 import java.io.IOException;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
@@ -39,6 +41,9 @@ import java.util.Set;
 public final class AccessPolicy {
 
     private static final Logger LOG = System.getLogger(AccessPolicy.class.getName());
+
+    /** How a topic filter that takes in everything below a topic, and the topic, ends. */
+    private static final String SUBTREE = TopicAddress.SEPARATOR + TopicAddress.MANY_LEVELS;
 
     /** One line of the policy: a role, the queues it covers, and what it grants on them. */
     public record Rule(String role, QueuePattern queues, Set<Permission> permissions) {
@@ -112,6 +117,39 @@ public final class AccessPolicy {
 
     /** Whether this principal may perform this operation on this queue. */
     public boolean isAllowed(Principal principal, Permission permission, String queue) {
+        return isAllowed(rules, principal, permission, queue);
+    }
+
+    /**
+     * What this principal lacks to perform this operation on everything a topic filter takes in, or
+     * null if it lacks nothing.
+     *
+     * <p>A rule covers names that begin alike, so one that covers the text of {@code orders/+} or
+     * {@code orders/#} covers every topic below {@code orders} as well. What it need not cover is
+     * {@code orders} itself, which {@code orders/#} matches and {@code orders/*} does not. That takes
+     * a rule of its own. Topics that begin with {@code $} are not at issue: a rule without the
+     * {@code $} covers none, and a filter without it matches none.
+     *
+     * <p>A rule that is the filter, written out in full, was written about the filter and needs no
+     * other.
+     *
+     * @return the filter, or the topic at the root of it when that is all that is missing
+     */
+    public String lacksOnTopics(Principal principal, Permission permission, String filter) {
+        List<Rule> inForce = rules; // Once, so that both questions are put to the same policy.
+        if (!isAllowed(inForce, principal, permission, filter)) {
+            return filter;
+        }
+        if (!filter.endsWith(SUBTREE) || inForce.stream().anyMatch(rule ->
+                rule.queues().text().equals(filter) && rule.covers(principal, permission, filter))) {
+            return null;
+        }
+        String root = filter.substring(0, filter.length() - SUBTREE.length());
+        return isAllowed(inForce, principal, permission, root) ? null : root;
+    }
+
+    private boolean isAllowed(List<Rule> rules, Principal principal, Permission permission,
+                              String queue) {
         if (principal.isSystem()) {
             // The broker finishing its own work, such as returning a message that raced a timeout.
             // No authenticator can produce this principal, so this is not a way in.

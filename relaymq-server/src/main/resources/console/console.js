@@ -862,6 +862,7 @@
         task(tasks, 'Prune log', 'Discard log segments nothing still needs.', false,
                 () => write('POST', 'log/prune'));
         task(tasks, 'Reload security', 'Re-read the user file and the access policy.'
+                + ' Clients whose user has been removed or changed are disconnected.'
                 + (signInRequired ? ' Everybody using this console, you included, signs in again.' : ''),
                 false,
                 () => write('POST', 'security/reload'));

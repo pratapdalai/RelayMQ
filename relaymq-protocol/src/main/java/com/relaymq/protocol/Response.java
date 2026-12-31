@@ -11,7 +11,9 @@ import java.util.Objects;
 /**
  * An answer from the server.
  *
- * <p>Exactly one response is sent per command, carrying that command's correlation id. Response
+ * <p>Exactly one response is sent per command, carrying that command's correlation id. The exception
+ * is an {@link Error} about the connection itself, which carries 0 and is the last thing on it: after
+ * a frame that could not be read, or when the client's user has been removed or changed. Response
  * codes have their high bit set, so a frame seen on its own is obviously an answer rather than a
  * request.
  *

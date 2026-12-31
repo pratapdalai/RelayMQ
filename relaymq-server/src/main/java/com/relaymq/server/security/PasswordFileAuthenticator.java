@@ -59,7 +59,18 @@ public final class PasswordFileAuthenticator implements Authenticator {
     /** A hash of a random password, so that an unknown user costs a real derivation. */
     private final String decoyHash;
 
-    private record Entry(String name, String passwordHash, Set<String> roles) {
+    /**
+     * One line of the file.
+     *
+     * @param principal who somebody is that this let in. The same object for as long as the line says
+     *                  the same, which is what {@link #isCurrent} goes by: the password is not in it,
+     *                  so an equal one could be from before the password was changed.
+     */
+    private record Entry(String name, String passwordHash, Principal principal) {
+
+        Entry(String name, String passwordHash, Set<String> roles) {
+            this(name, passwordHash, new Principal(name, roles));
+        }
     }
 
     private PasswordFileAuthenticator(Path file, Map<String, Entry> users) {
@@ -92,6 +103,8 @@ public final class PasswordFileAuthenticator implements Authenticator {
         if (reloaded.isEmpty()) {
             throw new IOException("user file " + file + " defines no users; keeping the current set");
         }
+        Map<String, Entry> before = users;
+        reloaded.replaceAll((name, entry) -> entry.equals(before.get(name)) ? before.get(name) : entry);
         users = reloaded;
         // After the table, not before. Anything watching the generation treats a change as "what I
         // remember may be stale"; publishing that before the new table were readable would invite a
@@ -109,6 +122,12 @@ public final class PasswordFileAuthenticator implements Authenticator {
     @Override
     public long generation() {
         return generation.get();
+    }
+
+    @Override
+    public boolean isCurrent(Principal principal) {
+        Entry entry = users.get(principal.name());
+        return entry != null && entry.principal() == principal;
     }
 
     public int userCount() {
@@ -134,7 +153,7 @@ public final class PasswordFileAuthenticator implements Authenticator {
                         ? "no such user '" + offered.username() + "'"
                         : "wrong password for user '" + offered.username() + "'");
             }
-            return new Principal(entry.name(), entry.roles());
+            return entry.principal();
         } finally {
             Arrays.fill(password, '\0');
         }

@@ -14,8 +14,9 @@ package com.relaymq.client;
  * @param selector     the message selector applied at fan-out, or null when there is none. Null
  *                     rather than an empty string, so that "no selector" and "a selector nobody can
  *                     see" cannot be confused
- * @param durable      whether it accumulates while nobody is attached. A non-durable subscription
- *                     and its backlog go when its subscriber does
+ * @param durable      whether it survives a restart of the broker. A non-durable one and its backlog
+ *                     do not, and go sooner if it is unsubscribed; over AMQP they go with the link
+ *                     that made it
  * @param queue        the queue the broker keeps its messages on
  * @param depth        messages waiting for this subscriber
  * @param inFlight     messages handed to it and not yet acknowledged

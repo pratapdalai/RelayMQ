@@ -127,10 +127,11 @@ class ControlPlaneTest {
     }
 
     @Test
-    @DisplayName("deleting a queue while a transaction is open is refused, and says to try again")
+    @DisplayName("deleting a queue that an open transaction has used is refused, and says to try again")
     void deleteIsRefusedDuringATransaction() {
-        assertInstanceOf(Response.TransactionBegun.class,
-                handler.handle(session, new Command.BeginTransaction()));
+        long open = assertInstanceOf(Response.TransactionBegun.class,
+                handler.handle(session, new Command.BeginTransaction())).txnId();
+        handler.handle(session, new Command.Put(ORDERS, (byte) 4, 0L, open, Map.of(), bytes("one")));
 
         Response response = handler.handle(session, new Command.DeleteQueue(ORDERS));
 
@@ -138,6 +139,16 @@ class ControlPlaneTest {
         // telling the caller "that name is taken" here would be nonsense.
         assertEquals(ErrorCode.INVALID_ARGUMENT, errorCodeOf(response));
         assertTrue(assertInstanceOf(Response.Error.class, response).message().contains("transaction"));
+    }
+
+    @Test
+    @DisplayName("a transaction somebody has open elsewhere is no reason to keep a queue")
+    void deleteDuringSomebodyElsesTransaction() {
+        assertInstanceOf(Response.TransactionBegun.class,
+                handler.handle(session, new Command.BeginTransaction()));
+
+        assertInstanceOf(Response.Purged.class,
+                handler.handle(session, new Command.DeleteQueue(ORDERS)));
     }
 
     @Test

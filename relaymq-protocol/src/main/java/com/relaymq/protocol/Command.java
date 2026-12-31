@@ -223,7 +223,8 @@ public sealed interface Command {
      * @param name        the subscriber's own name for it, unique across the broker
      * @param topicFilter which topics it wants, wildcards allowed
      * @param selector    which of those messages it wants, or empty for all of them
-     * @param durable     whether it outlives the connection that made it
+     * @param durable     whether it survives a restart of the broker. Either kind outlives the
+     *                    connection that made it, and goes on accumulating until {@link Unsubscribe}
      */
     record Subscribe(String name, String topicFilter, String selector, boolean durable)
             implements Command {

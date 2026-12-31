@@ -7,6 +7,8 @@ import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.MultiThreadIoEventLoopGroup;
+import io.netty.channel.group.ChannelGroup;
+import io.netty.channel.group.DefaultChannelGroup;
 import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
@@ -15,6 +17,7 @@ import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import io.netty.util.concurrent.EventExecutorGroup;
+import io.netty.util.concurrent.GlobalEventExecutor;
 
 import com.relaymq.protocol.VersionRange;
 import com.relaymq.server.amqp.AmqpChannelHandler;
@@ -128,6 +131,13 @@ public final class RelayMqServer implements AutoCloseable {
     private final BrokerMetrics brokerMetrics;
     private final ConnectionLimit connections;
 
+    /**
+     * Every connection on either port, from before it can have said anything. A connection that is
+     * being let in while the users are read again is told of that when it has been, and a later one
+     * was let in by the new file.
+     */
+    private final ChannelGroup connected = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
+
     private final long startedAtMillis = System.currentTimeMillis();
 
     private Channel serverChannel;
@@ -162,6 +172,8 @@ public final class RelayMqServer implements AutoCloseable {
         this.connections = new ConnectionLimit(config.maxConnections());
         this.commands = new CommandHandler(manager, config.security(), brokerMetrics, replication,
                 connections, versions);
+        this.commands.whenUsersAreReloaded(() -> connected.forEach(
+                channel -> channel.pipeline().fireUserEventTriggered(UsersReloaded.EVENT)));
         this.acceptors = new MultiThreadIoEventLoopGroup(
                 config.acceptorThreads(), NioIoHandler.newFactory());
         this.ioThreads = new MultiThreadIoEventLoopGroup(
@@ -281,6 +293,7 @@ public final class RelayMqServer implements AutoCloseable {
                         }
                         CommandFrameDecoder decoder =
                                 new CommandFrameDecoder(config.maxFrameBytes(), versions);
+                        connected.add(channel);
                         channel.pipeline()
                                 .addLast("frameDecoder", decoder)
                                 .addLast("frameEncoder", new ResponseFrameEncoder(decoder))
@@ -336,6 +349,7 @@ public final class RelayMqServer implements AutoCloseable {
                         }
                         AmqpFrameDecoder decoder =
                                 new AmqpFrameDecoder(AmqpConnection.MAX_FRAME_SIZE);
+                        connected.add(channel);
                         channel.pipeline()
                                 .addLast("amqpFrameDecoder", decoder)
                                 // On a pool of its own, not the broker pool. An AMQP connection

@@ -34,6 +34,14 @@ public record TopicAddress(List<String> levels) implements Comparable<TopicAddre
     /** Matches the rest of an address, in a filter only, and only last. */
     public static final String MANY_LEVELS = "#";
 
+    /**
+     * What the first level of a reserved topic begins with.
+     *
+     * <p>As with a reserved queue name, such a topic is reached only by writing it out: no wildcard
+     * stands for a first level that begins with this. See {@link TopicFilter#matches}.
+     */
+    public static final String RESERVED_PREFIX = "$";
+
     /** The longest address this broker will carry, in characters. */
     public static final int MAX_LENGTH = 1024;
 

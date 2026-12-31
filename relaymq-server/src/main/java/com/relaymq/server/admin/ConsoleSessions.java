@@ -30,9 +30,9 @@ import java.util.function.LongSupplier;
  *
  * <p>When its owner signs out; when nothing has used it for {@link #IDLE}, or it is
  * {@link #LIFETIME} old however busy it has been; when the broker stops, since none is written down;
- * and when the user file is re-read. That last one ends every session there is, because the file does
- * not say what changed in it, and an account taken away has to stop working at that moment and not
- * whenever its owner next closes a browser.
+ * and when the user file is re-read. An account taken away has to stop working at that moment and not
+ * whenever its owner next closes a browser. That last one ends every session there is, whoever's line
+ * changed: all it costs the others is to sign in again.
  *
  * <h2>What is kept</h2>
  *

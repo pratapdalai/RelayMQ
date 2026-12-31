@@ -314,7 +314,9 @@ class AmqpSecurityInteropTest {
 
         for (boolean consuming : new boolean[] {true, false}) {
             String there = refusalOf("operator", consuming, queue);
-            assertTrue(there.contains("not authorized") && !there.contains("PAYROLL"), there);
+            assertEquals(refusalOf("operator", consuming, queue + "-not"), there.replace(
+                    queue, queue + "-not"), "a rule for the name does not say whether it is there");
+            assertFalse(there.contains("PAYROLL"), there);
         }
 
         try (Connection connection = factory("payroll", "payroll-password").createConnection()) {

@@ -712,10 +712,11 @@ public final class RelayMqClient implements AutoCloseable {
     }
 
     /**
-     * Subscribes for as long as this connection lasts.
+     * Subscribes until {@link #unsubscribe}, or until the broker restarts.
      *
-     * <p>Non-durable: the subscription and everything on it go when the connection does. The name
-     * still has to be unique across the broker while it exists.
+     * <p>Non-durable: the subscription and everything on it are only in the broker's memory. It belongs
+     * to its name and not to this connection, so it goes on collecting messages after the connection has
+     * gone, until somebody unsubscribes. The name has to be unique across the broker while it exists.
      */
     public String subscribe(String name, String topicFilter) {
         return subscribe(name, topicFilter, null, false);
@@ -1063,9 +1064,10 @@ public final class RelayMqClient implements AutoCloseable {
      * Removes a queue and everything on it.
      *
      * @return how many messages went with it
-     * @throws BrokerException with {@link com.relaymq.protocol.ErrorCode#INVALID_ARGUMENT} if any
-     *                         transaction is open on the broker, since one may be holding messages
-     *                         on the queue
+     * @throws BrokerException with {@link com.relaymq.protocol.ErrorCode#INVALID_ARGUMENT} if a
+     *                         transaction that has put something on the queue or acknowledged
+     *                         something from it is still open or in doubt, or if the queue is a topic
+     *                         subscription's, which goes with {@link #unsubscribe}
      */
     public long deleteQueue(String queue) {
         return expect(send(new Command.DeleteQueue(queue)), Response.Purged.class).messagesRemoved();
@@ -1086,8 +1088,9 @@ public final class RelayMqClient implements AutoCloseable {
     /**
      * Has the broker re-read its user and policy files.
      *
-     * <p>Sessions already open keep the identity they authenticated as, and the new policy governs
-     * their next request. Nothing is disconnected.
+     * <p>The new policy governs the next request of every session already open. A connection whose
+     * user's line in the user file has gone or changed, a new password included, is closed; every other
+     * one is left alone. This client's own is no exception, and is closed after it has been answered.
      */
     public void reloadSecurity() {
         expect(send(new Command.ReloadSecurity()), Response.Ok.class);

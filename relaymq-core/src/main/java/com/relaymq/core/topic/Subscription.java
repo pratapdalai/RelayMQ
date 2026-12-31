@@ -32,10 +32,11 @@ import java.util.Objects;
  *
  * <p>A <em>durable</em> subscription outlives the consumer that created it and the broker that
  * holds it: its queue is persistent and its existence is in the log, so a subscriber that
- * disconnects on Friday has Monday's messages waiting. A <em>non-durable</em> one exists only while
- * its consumer does -- its queue holds nothing on disk, and both go when the connection does. The
- * difference is exactly the difference between a persistent and a non-persistent queue, which is
- * why no new mechanism is needed for it.
+ * disconnects on Friday has Monday's messages waiting. A <em>non-durable</em> one is only in memory:
+ * its queue holds nothing on disk, and a restart finds neither. That difference is exactly the
+ * difference between a persistent and a non-persistent queue, which is why no new mechanism is needed
+ * for it. Whether one ends sooner is for whoever made it to say: over AMQP it ends with its link, a
+ * JMS consumer removes it on closing, and over the native protocol it stays until it is unsubscribed.
  *
  * <h2>Who owns the name</h2>
  *
@@ -47,7 +48,7 @@ import java.util.Objects;
  * @param name     unique within the broker; the client's choice
  * @param filter   which topics this subscription wants
  * @param selector the selector text, or empty for all of them
- * @param durable  whether it outlives its consumer and the broker
+ * @param durable  whether it outlives the broker that holds it
  */
 public record Subscription(String name, TopicFilter filter, String selector, boolean durable) {
 

@@ -20,6 +20,62 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
+Take this one if more than one person or team shares a broker. Several of the refusals below should always
+have been there. Four things that worked before no longer do, the last two on a broker without a user file
+or a policy as well:
+
+- **A rule for `orders/*` no longer allows a subscription to `orders/#`.** That filter takes in `orders`
+  itself, which the rule does not cover. Add a rule for `orders`, or, beside the one there is, one for the
+  filter as it is written: `subscriber:orders/#:consume`. The same goes for `browse`, without which the
+  subscription is not listed. Until then a subscription that already exists is refused, and somebody who
+  tries to unsubscribe it is told there is none; it keeps its messages.
+- **`reload-security` disconnects a user whose line in the user file has changed**, and one who is no longer
+  in it. An AMQP connection is closed with `amqp:connection:forced`, so a client that reconnects by itself
+  does, if its user may still sign in. The user that replicas sign in as is disconnected too. To change its
+  password, add a second user to the user file of every broker and reload each, move the replicas to it,
+  then remove the first.
+- **A wildcard at the start of a filter does not match a topic beginning with `$`.** A subscriber that wants
+  those names the first level, as in `$audit/#`, and needs a rule with exactly that text: neither `*` nor
+  `$audit/*` covers it.
+- **Nothing can be put to a `RelayMQ.SUB.` queue** except by publishing to its topic, and such a queue is
+  removed by unsubscribing, not by `delete`. `relaymq-admin` has no command for that. Have a client
+  unsubscribe, or use `DELETE /api/v1/subscriptions/{name}` as a user with `consume` on the topic, or the
+  console, which needs `browse` as well to show it. The last two need a broker started with `--admin-port`
+  and without `--admin-read-only`. A queue that already has one as its dead letter queue goes on using it
+  until it is deleted and defined again, with an ordinary dead letter queue. Do that soon, once the queue is
+  empty, since `delete` takes its messages with it: if there is no subscription of that name, nobody can
+  subscribe under it while the dead letters are there. Drain them and `delete` that queue, which is allowed
+  when it is not a subscription's.
+
+Neither the log format (1) nor the wire protocol (13, and 12 as well) has changed.
+
+### Fixed
+
+- **A subscription could be wider than the right it was made with.** `orders/#` was allowed by a rule for
+  `orders/*`, and `#` by one for `*`, though the first takes in `orders` and the second took in names beginning
+  with `$`.
+- **Somebody removed from the user file stayed signed in** until they disconnected, with the roles they had.
+- **A message could be put straight into somebody's subscription**, with the topic it claimed to come from
+  written by the sender, by a client whose rules covered the queue's name, or by way of a dead letter queue.
+- **An AMQP subscription that is not durable outlived its connection** unless its link was detached first.
+  What was left behind went on collecting messages in memory until the broker was restarted.
+- **One open transaction stopped every queue from being deleted.** Only one that has used the queue does now.
+- **Deleting a subscription's queue broke its topic.** Every publication that matched it then failed.
+  Upgrading mends a topic in that state. The subscription may go with its queue, and is there again once its
+  subscriber subscribes.
+- **A client that had prepared a transaction could decide a later one with the same identifier**, prepared by
+  somebody else.
+- **Refusals said things their reader was not allowed to know**: whether a subscription existed and what it was
+  for, the topic behind a queue's name, the number of somebody else's transaction and how many were open. They
+  no longer do, except that subscribing under a name in use still says that it is taken. Unsubscribing from
+  a subscription somebody may not read is answered `SUBSCRIPTION_ERROR`, as if there were none, and not
+  `NOT_AUTHORIZED`. The audit log has the topic and the transaction's number.
+- **The list of queues went by the name of a subscription's queue and not by its topic.** It now has those whose
+  topic the reader may `browse`, as the list of subscriptions does. A rule for `RelayMQ.SUB.*` shows none.
+- **A consumer with no right to a queue could be left waiting on it.** Behind another that was waiting already, it
+  was refused only when a message came, and if none did it was told that there was no message. It is refused
+  at once.
+
 ## [0.3.3] - 2026-12-30
 
 Take this one if you run a cluster, if clients connect over AMQP, or if a consumer keeps the ids of the
@@ -68,8 +124,9 @@ leader last, as always.
   message from a non-persistent queue could then let a prune delete a persistent one that nobody had
   received. Publications that matched a subscription it should have forgotten failed. A transaction it
   had prepared with nothing in it stopped it from taking over. It now forgets all that when it first hears
-  from another leader, by reading its own log again: **messages on non-persistent queues, and subscriptions
-  that are not durable, do not survive another broker leading**, as they do not survive a restart. A broker
+  from another leader, by reading its own log again: **queues that are not persistent, with what is on them, and
+  subscriptions that are not durable, do not survive another broker leading**, as they do not survive a
+  restart. A broker
   that is elected again with nobody in between keeps them. On a large log the reading takes as long as it
   does at startup. AMQP connections still open to such a broker are closed, with the leader's name in the
   reason. An AMQP consumer that was only waiting used not to be told that it was waiting in the wrong place.

@@ -26,6 +26,7 @@ import java.nio.file.Path;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -96,6 +97,15 @@ class PreparedTransactionTest {
     private Response put(long txnId, String body) {
         return put(handler, session, txnId, body);
     }
+    /** Begins a transaction and prepares it under that name. */
+    private long prepare(CommandHandler on, Session as, String name) {
+        long txn = assertInstanceOf(Response.TransactionBegun.class,
+                on.handle(as, new Command.BeginTransaction())).txnId();
+        assertInstanceOf(Response.Ok.class,
+                on.handle(as, new Command.PrepareTransaction(txn, branch(name))));
+        return txn;
+    }
+
 
     private static Response put(CommandHandler on, Session as, long txnId, String body) {
         return on.handle(as, new Command.Put(ORDERS, (byte) 4, 0L, txnId,
@@ -277,9 +287,43 @@ class PreparedTransactionTest {
         assertEquals(List.of(branch("b")),
                 assertInstanceOf(Response.PreparedTransactions.class,
                         secured.handle(operator, new Command.PreparedTransactions())).branches());
+        // The operator ends the second one's branch, and somebody else uses the name again. That the
+        // second one prepared a branch called that is not a right to decide this one.
+        put(secured, second, prepare(secured, second, "c"), "too late");
+        assertInstanceOf(Response.Ok.class,
+                secured.handle(operator, new Command.RollbackPrepared(branch("c"))));
+        prepare(secured, application, "c");
+        for (Command decided : List.of(new Command.CommitPrepared(branch("c")),
+                new Command.RollbackPrepared(branch("c")))) {
+            assertEquals(ErrorCode.NOT_AUTHORIZED, errorCodeOf(secured.handle(second, decided)));
+        }
+        assertInstanceOf(Response.Ok.class,
+                secured.handle(application, new Command.CommitPrepared(branch("c"))));
+        assertEquals(ErrorCode.UNKNOWN_TRANSACTION, errorCodeOf(
+                secured.handle(second, new Command.CommitPrepared(branch("c")))), "it is over");
+
         assertInstanceOf(Response.Ok.class,
                 secured.handle(operator, new Command.RollbackPrepared(branch("b"))),
                 "an operator resolves what an application left behind");
+    }
+
+    @Test
+    @DisplayName("a branch that is taken: the client hears that, and the operator by what")
+    void aBranchThatIsTaken() {
+        defineOrders();
+        long first = beginTransaction(session);
+        put(first, "order-1");
+        handler.handle(session, new Command.PrepareTransaction(first, branch("a")));
+        Session other = connected();
+        long second = beginTransaction(other);
+        try (LogLines audit = new LogLines(com.relaymq.server.security.Audit.LOGGER_NAME)) {
+            Response.Error refused = assertInstanceOf(Response.Error.class,
+                    handler.handle(other, new Command.PrepareTransaction(second, branch("a"))));
+            assertFalse(refused.message().contains("transaction " + first), refused.message());
+            assertEquals(1, audit.with("refused", "session=" + other.sessionId(),
+                    "transaction " + second + " cannot be prepared", "transaction " + first + " is")
+                    .size(), audit.toString());
+        }
     }
 
     @Test

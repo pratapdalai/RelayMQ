@@ -84,6 +84,35 @@ class PasswordFileAuthenticatorTest {
     }
 
     @Test
+    @DisplayName("somebody let in stays current while their line says the same, and no longer")
+    void whoIsStillCurrent() throws Exception {
+        String alice = entry("alice", "alice-password", "producer");
+        String bob = entry("bob", "bob-password", "consumer");
+        Path file = userFile(alice + "\n" + bob + "\n");
+        PasswordFileAuthenticator authenticator = PasswordFileAuthenticator.load(file);
+        Principal in = authenticator.authenticate(
+                Credentials.password("alice", "alice-password".toCharArray()));
+        assertTrue(authenticator.isCurrent(in));
+
+        Files.writeString(file, "# moved\n" + alice + "\n");
+        authenticator.reload();
+        authenticator.reload();
+        assertTrue(authenticator.isCurrent(in), "only somebody else's line went");
+
+        Files.writeString(file, entry("alice", "alice-password", "producer") + "\n");
+        authenticator.reload();
+        assertFalse(authenticator.isCurrent(in), "another hash is another password, for all it knows");
+        Principal again = authenticator.authenticate(
+                Credentials.password("alice", "alice-password".toCharArray()));
+        assertEquals(in, again, "nothing in who they are says so");
+        assertTrue(authenticator.isCurrent(again));
+
+        Files.writeString(file, bob + "\n");
+        authenticator.reload();
+        assertFalse(authenticator.isCurrent(again));
+    }
+
+    @Test
     @DisplayName("an unknown user and a wrong password are refused identically")
     void refusalsAreIndistinguishable() throws Exception {
         PasswordFileAuthenticator authenticator = PasswordFileAuthenticator.load(

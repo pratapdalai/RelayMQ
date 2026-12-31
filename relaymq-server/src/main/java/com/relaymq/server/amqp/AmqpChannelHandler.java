@@ -7,6 +7,7 @@ import com.relaymq.amqp.transport.Performative;
 import com.relaymq.amqp.transport.PerformativeCodec;
 import com.relaymq.amqp.transport.SaslPerformative;
 import com.relaymq.core.QueueManager;
+import com.relaymq.server.UsersReloaded;
 import com.relaymq.server.InboundBacklog;
 import com.relaymq.server.security.SecurityConfig;
 import io.netty.buffer.ByteBuf;
@@ -213,6 +214,14 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
         }
         heartbeat = ctx.executor().scheduleAtFixedRate(
                 () -> connection.sendHeartbeat(), period, period, TimeUnit.MILLISECONDS);
+    }
+
+    @Override
+    public void userEventTriggered(ChannelHandlerContext ctx, Object event) throws Exception {
+        if (event == UsersReloaded.EVENT && connection != null) {
+            connection.onUsersReloaded();
+        }
+        super.userEventTriggered(ctx, event);
     }
 
     @Override

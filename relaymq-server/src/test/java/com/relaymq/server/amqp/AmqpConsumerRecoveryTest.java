@@ -960,7 +960,12 @@ class AmqpConsumerRecoveryTest {
         assertTrue(delivered().get(0).resumed());
 
         accept(delivered().get(0).transfer().deliveryId().longValue());
-        assertEquals(1, manager.queueStats(queue).orElseThrow().totalAcknowledged());
+        connection.onDisconnect();
+        assertEquals(0, manager.heldDeliveryCount(), "there is nothing left to come back for");
+        connect(CONTAINER);
+        attach(topicSource("orders/eu"));
+        grant(10);
+        assertTrue(delivered().isEmpty(), "it was accepted: " + delivered());
     }
 
     private static Terminus topicSource(String topic) {

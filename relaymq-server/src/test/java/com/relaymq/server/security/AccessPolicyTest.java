@@ -13,6 +13,7 @@ import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -50,6 +51,38 @@ class AccessPolicyTest {
         for (Permission permission : Permission.values()) {
             assertFalse(policy.isAllowed(with("anything"), permission, "ORDERS"));
         }
+    }
+
+    @Test
+    @DisplayName("a filter is covered when every topic it takes in is")
+    void topicsThatAFilterTakesIn() {
+        AccessPolicy policy = AccessPolicy.of(List.of(
+                AccessPolicy.rule("below", "orders/*", Permission.CONSUME),
+                AccessPolicy.rule("root", "orders", Permission.CONSUME),
+                AccessPolicy.rule("written", "orders/#", Permission.CONSUME),
+                AccessPolicy.rule("all", "*", Permission.CONSUME),
+                AccessPolicy.rule("audit", "$audit/#", Permission.CONSUME)));
+
+        assertEquals("orders", policy.lacksOnTopics(with("below"), Permission.CONSUME, "orders/#"));
+        assertEquals("orders/#", policy.lacksOnTopics(with("root"), Permission.CONSUME, "orders/#"));
+        assertNull(policy.lacksOnTopics(with("below", "root"), Permission.CONSUME, "orders/#"));
+        assertNull(policy.lacksOnTopics(with("written"), Permission.CONSUME, "orders/#"));
+        assertNull(policy.lacksOnTopics(with("all"), Permission.CONSUME, "orders/#"));
+        assertNull(policy.lacksOnTopics(with("all"), Permission.CONSUME, "#"));
+        for (String filter : List.of("orders/eu", "orders/+", "orders/+/#", "orders/eu/#")) {
+            assertNull(policy.lacksOnTopics(with("below"), Permission.CONSUME, filter), filter);
+        }
+        // Another's rule that is the filter, and one of theirs that is for something else.
+        assertEquals("orders", policy.lacksOnTopics(with("below", "x"), Permission.CONSUME, "orders/#"));
+        assertEquals("orders/#", policy.lacksOnTopics(with("written"), Permission.PUT, "orders/#"));
+        assertEquals("orders/eu",
+                policy.lacksOnTopics(with("written"), Permission.CONSUME, "orders/eu"));
+
+        assertEquals("$audit/#", policy.lacksOnTopics(with("all"), Permission.CONSUME, "$audit/#"));
+        assertNull(policy.lacksOnTopics(with("audit"), Permission.CONSUME, "$audit/#"));
+        assertNull(AccessPolicy.allowEverything()
+                .lacksOnTopics(with(), Permission.CONSUME, "orders/#"));
+        assertNull(policy.lacksOnTopics(Principal.system(), Permission.CONSUME, "orders/#"));
     }
 
     @Test

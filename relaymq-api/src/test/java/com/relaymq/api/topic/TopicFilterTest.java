@@ -131,6 +131,21 @@ class TopicFilterTest {
         }
 
         @Test
+        @DisplayName("neither wildcard stands for a first level that begins with $")
+        void reserved() {
+            assertFalse(matches("#", "$audit/login"));
+            assertFalse(matches("#", "$audit"));
+            assertFalse(matches("+/login", "$audit/login"));
+            assertFalse(matches("+/#", "$audit/login"));
+            assertTrue(matches("$audit/#", "$audit/login"));
+            assertTrue(matches("$audit/#", "$audit"));
+            assertTrue(matches("$audit/+", "$audit/login"));
+            assertTrue(matches("$audit/login", "$audit/login"));
+            assertTrue(matches("orders/#", "orders/$5"), "only the first level is special");
+            assertTrue(matches("orders/+", "orders/$5"));
+        }
+
+        @Test
         @DisplayName("combines with the one-level wildcard")
         void withOneLevel() {
             assertTrue(matches("orders/+/#", "orders/eu/new/small"));

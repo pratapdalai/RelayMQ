@@ -609,6 +609,80 @@ class AmqpReloadTest {
     }
 
     @Test
+    @DisplayName("a right to what is below a topic does not reach the topic itself through a #")
+    void theRootOfASubtree() throws IOException {
+        allowOnly("app:orders/*:consume");
+        app.receive(0, "in", FramePeer.topic(true, "orders/#", false), 1);
+        String refused = app.last(Performative.Detach.class).error().description();
+        assertTrue(refused.contains("'orders', which 'orders/#' takes in"), refused);
+        assertTrue(manager.subscriptions().isEmpty());
+        app.detach(0, true);
+        app.forget();
+
+        allowOnly("app:orders/*:consume", "app:orders:consume");
+        app.receive(0, "in", FramePeer.topic(true, "orders/#", false), 10);
+        assertEquals(1, manager.subscriptions().size());
+        allowOnly("app:orders/*:consume");
+        manager.publish("orders", new byte[1]);
+        app.wake(manager.subscriptions().get(0).queueName());
+        assertEquals(0, app.received());
+        assertDetached(app, 0, UNAUTHORIZED);
+        assertTrue(manager.subscriptions().isEmpty(), "nobody else can read it");
+    }
+
+    @Test
+    @DisplayName("nothing is sent straight to a subscription's queue, whatever the rights")
+    void sendingPastTheTopic() throws IOException {
+        manager.createSubscription(new Subscription("news", TopicFilter.parse("prices"), "", true));
+        for (String name : List.of("news", "no-such")) {
+            app.sendOn(0, "out", FramePeer.to(Subscription.queueNameOf(name)), false);
+            assertDetached(app, 0, "amqp:not-allowed");
+            app.detach(0, true);
+            app.forget();
+        }
+    }
+
+    @Test
+    @DisplayName("a subscription on a topic that no rule covers is, by its queue's name, not there")
+    void readingWhatNoRuleCovers() throws IOException {
+        manager.createSubscription(new Subscription("theirs", TopicFilter.parse("$audit/#"), "", true));
+        for (String name : List.of("theirs", "no-such")) {
+            app.receive(0, "in", FramePeer.from(Subscription.queueNameOf(name)), 1);
+            assertDetached(app, 0, "amqp:not-found");
+            app.detach(0, true);
+            app.forget();
+        }
+    }
+
+    @Test
+    @DisplayName("a connection whose user was removed is closed, with what it had given back")
+    void aRemovedUser() throws IOException {
+        Path users = tempDir.resolve("users");
+        String hash = com.relaymq.server.security.PasswordHash.hash("password".toCharArray(), 10_000);
+        Files.writeString(users, "app:" + hash + ":app\nother:" + hash + ":app\n");
+        SecurityConfig security = new SecurityConfig(
+                com.relaymq.server.security.PasswordFileAuthenticator.load(users), policy, null, true);
+        manager.put(ORDERS, new byte[1]);
+        FramePeer theirs = new FramePeer(manager, security, links, "theirs", "app");
+        peers.add(theirs);
+        theirs.receive(0, "in", FramePeer.from(ORDERS), 1);
+        assertEquals(1, theirs.received());
+
+        security.reload();
+        theirs.connection.onUsersReloaded();
+        assertFalse(theirs.isClosed(), "the line says what it did");
+
+        Files.writeString(users, "other:" + hash + ":app\n");
+        security.reload();
+        theirs.connection.onUsersReloaded();
+        assertEquals("amqp:connection:forced",
+                theirs.last(Performative.Close.class).error().condition().toString());
+        assertEquals(1, depth(ORDERS));
+        theirs.connection.onUsersReloaded();
+        assertEquals(1, theirs.all(Performative.Close.class).size(), "once");
+    }
+
+    @Test
     @DisplayName("and a subscription that has been removed closes the link that reads it")
     void aSubscriptionRemoved() throws IOException {
         app.receive(0, "in", FramePeer.topic(true, "prices", true), 0);

@@ -223,6 +223,33 @@ class TwoPhaseCommitTest {
         }
     }
 
+    @Test
+    @DisplayName("a branch identifier that is used again is another branch")
+    void theSameNameTwice() throws IOException {
+        try (QueueManager manager = open()) {
+            assertEquals(0, manager.preparedAs(branch("a")));
+            long first = manager.beginTransaction();
+            manager.prepare(first, branch("a"));
+            assertEquals(first, manager.preparedAs(branch("a")));
+
+            long second = manager.beginTransaction();
+            String refused = assertThrows(IllegalArgumentException.class,
+                    () -> manager.prepare(second, branch("a"))).getMessage();
+            assertFalse(refused.matches(".*transaction " + first + "\\b.*"),
+                    "whose it is belongs to somebody else: " + refused);
+
+            manager.rollbackPrepared(branch("a"));
+            manager.prepare(second, branch("a"));
+            assertThrows(IllegalArgumentException.class,
+                    () -> manager.commitPrepared(branch("a"), first));
+            assertThrows(IllegalArgumentException.class,
+                    () -> manager.rollbackPrepared(branch("a"), first));
+            assertEquals(second, manager.preparedAs(branch("a")));
+            manager.commitPrepared(branch("a"), second);
+            assertEquals(0, manager.preparedAs(branch("a")));
+        }
+    }
+
     // ------------------------------------------------------------------------------------------
     // Surviving the broker
     // ------------------------------------------------------------------------------------------
