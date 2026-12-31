@@ -1,8 +1,10 @@
 package com.relaymq.jms;
 
 import com.relaymq.api.PropertyValue;
+import com.relaymq.api.topic.TopicFilter;
 
 import jakarta.jms.Destination;
+import jakarta.jms.InvalidDestinationException;
 import jakarta.jms.JMSException;
 import jakarta.jms.Message;
 import jakarta.jms.MessageFormatException;
@@ -43,6 +45,15 @@ abstract class AbstractJmsMessage implements Message {
     static final String PROPERTY_BODY_TYPE = "RELAYMQ_JMS_BodyType";
     static final String BODY_TYPE_TEXT = "text";
     static final String BODY_TYPE_BYTES = "bytes";
+
+    /**
+     * The topic to reply to, when it is a topic.
+     *
+     * <p>Not {@code JMSReplyTo} with a mark beside it. Every release up to 0.3.4 reads that property as
+     * the name of a queue and would not know the mark, so it would send its answer to whatever queue
+     * had the topic's name. Under a name of its own it finds no reply-to, as it always has.
+     */
+    static final String PROPERTY_REPLY_TO_TOPIC = "RELAYMQ_JMS_ReplyToTopic";
 
     private static final String HEADER_CORRELATION_ID = "JMSCorrelationID";
     private static final String HEADER_REPLY_TO = "JMSReplyTo";
@@ -455,8 +466,12 @@ abstract class AbstractJmsMessage implements Message {
     // Internal plumbing between the message and the session
     // ----------------------------------------------------------------------------------------
 
-    /** The properties as RelayMQ carries them, body-type marker included. */
-    Map<String, PropertyValue> wireProperties() {
+    /**
+     * The properties as RelayMQ carries them, body-type marker included.
+     *
+     * @throws InvalidDestinationException if the reply-to is nothing a receiver could reply to
+     */
+    Map<String, PropertyValue> wireProperties() throws JMSException {
         Map<String, PropertyValue> wire = new LinkedHashMap<>(properties);
         wire.put(PROPERTY_BODY_TYPE, PropertyValue.of(bodyType()));
         wire.put(HEADER_DELIVERY_MODE, PropertyValue.of(deliveryMode));
@@ -466,15 +481,39 @@ abstract class AbstractJmsMessage implements Message {
         if (type != null) {
             wire.put(HEADER_TYPE, PropertyValue.of(type));
         }
-        if (replyTo instanceof jakarta.jms.Queue queue) {
-            try {
-                wire.put(HEADER_REPLY_TO, PropertyValue.of(queue.getQueueName()));
-            } catch (JMSException e) {
-                // A destination that cannot name itself is not one this provider made.
-                throw new IllegalArgumentException("reply-to destination has no queue name", e);
-            }
-        }
+        putReplyTo(wire);
         return wire;
+    }
+
+    /**
+     * Refuses what the receiver would have to ignore. A request whose reply-to was dropped on the way
+     * is one its sender waits for an answer to, and nobody can tell it why none comes.
+     */
+    private void putReplyTo(Map<String, PropertyValue> wire) throws JMSException {
+        switch (replyTo) {
+            case null -> { }
+            case jakarta.jms.Queue queue -> {
+                String name = queue.getQueueName();
+                if (name == null || name.isBlank()) {
+                    throw unusableReplyTo("it is a queue without a name");
+                }
+                wire.put(HEADER_REPLY_TO, PropertyValue.of(name));
+            }
+            case jakarta.jms.Topic topic -> {
+                String name = topic.getTopicName();
+                if (!TopicFilter.isValid(name)) {
+                    throw unusableReplyTo("'" + name + "' does not name a topic");
+                }
+                wire.put(PROPERTY_REPLY_TO_TOPIC, PropertyValue.of(name));
+            }
+            default -> throw unusableReplyTo(
+                    replyTo.getClass().getName() + " is neither a queue nor a topic");
+        }
+    }
+
+    private static InvalidDestinationException unusableReplyTo(String why) {
+        return new InvalidDestinationException(
+                "this message's JMSReplyTo cannot be sent: " + why, JmsSupport.CODE_UNSUPPORTED);
     }
 
     /** Restores headers that travelled as properties, and hides them from the application. */
@@ -503,9 +542,15 @@ abstract class AbstractJmsMessage implements Message {
         if (carriedType != null) {
             type = carriedType;
         }
+        // Anybody who may put to the queue can write these two, and a client that is not this one need
+        // not have checked them. What names nothing is left out: a message without a reply-to can still
+        // be read, and one that cannot be read stops whoever is reading the queue.
         String carriedReplyTo = removeText(HEADER_REPLY_TO);
-        if (carriedReplyTo != null) {
+        String carriedReplyToTopic = removeText(PROPERTY_REPLY_TO_TOPIC);
+        if (carriedReplyTo != null && !carriedReplyTo.isBlank()) {
             replyTo = new RelayMqQueue(carriedReplyTo);
+        } else if (carriedReplyToTopic != null && TopicFilter.isValid(carriedReplyToTopic)) {
+            replyTo = new RelayMqTopic(carriedReplyToTopic);
         }
     }
 

@@ -130,6 +130,12 @@ final class JmsSupport {
                         + " is not a queue", CODE_UNSUPPORTED);
     }
 
+    /** A time so many milliseconds after another, or the end of time if that is further than it goes. */
+    static long addWithoutOverflow(long base, long delta) {
+        long sum = base + delta;
+        return sum < base ? Long.MAX_VALUE : sum;
+    }
+
     /** Runs something that may throw this library's exceptions, rethrowing them as JMS ones. */
     interface BrokerCall<T> {
         T call();

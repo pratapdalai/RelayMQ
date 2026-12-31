@@ -97,6 +97,15 @@ abstract class JmsTestBase {
         return connection;
     }
 
+    /** Ends every connection to the broker and lets their clients back in, losing nothing it holds. */
+    protected void dropEveryConnection() throws Exception {
+        long before = admin.sessionEpoch();
+        server.close();
+        server = RelayMqServer.start(manager, ServerConfig.ephemeral().withPort(port));
+        awaitTrue("the test's own client to be back",
+                () -> admin.isConnected() && admin.sessionEpoch() > before);
+    }
+
     protected void definePersistent(String queue) {
         admin.defineQueue(QueueDefinition.persistent(queue));
     }

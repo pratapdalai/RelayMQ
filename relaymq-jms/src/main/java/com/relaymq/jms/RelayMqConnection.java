@@ -66,6 +66,9 @@ final class RelayMqConnection implements Connection, QueueConnection, jakarta.jm
 
     private volatile boolean started;
     private volatile boolean closed;
+
+    /** Whether the broker has been left as well, which closing does last. */
+    private volatile boolean disconnected;
     private String clientId;
     private boolean clientIdSettable = true;
     private volatile ExceptionListener exceptionListener;
@@ -83,6 +86,16 @@ final class RelayMqConnection implements Connection, QueueConnection, jakarta.jm
 
     void ensureOpen() throws JMSException {
         if (closed) {
+            throw JmsSupport.illegalState("this connection is closed");
+        }
+    }
+
+    /**
+     * Refuses only once the broker has been left, for a listener that is still at work while this
+     * connection closes around it.
+     */
+    void ensureConnected() throws JMSException {
+        if (disconnected) {
             throw JmsSupport.illegalState("this connection is closed");
         }
     }
@@ -229,7 +242,8 @@ final class RelayMqConnection implements Connection, QueueConnection, jakarta.jm
         }
         try {
             current.onException(failure);
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | Error e) {
+            // An Error too: this is called from the threads that deliver, and must not end one.
             LOG.log(Level.ERROR, "exception listener itself failed", e);
         }
     }
@@ -351,6 +365,7 @@ final class RelayMqConnection implements Connection, QueueConnection, jakarta.jm
             }
         }
 
+        disconnected = true;
         try {
             client.close();
         } catch (RuntimeException e) {

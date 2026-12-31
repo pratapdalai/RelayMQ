@@ -20,6 +20,12 @@ public final class ClientChannelHandler extends SimpleChannelInboundHandler<Fram
 
     private static final Logger LOG = Logger.getLogger(ClientChannelHandler.class.getName());
 
+    /**
+     * What the broker answers with when it could not read which request it is answering, or is
+     * answering none. No request is ever sent under it.
+     */
+    private static final int NO_REQUEST = 0;
+
     private final PendingRequests pending;
     private final String broker;
     private final Consumer<Throwable> onDisconnect;
@@ -38,10 +44,10 @@ public final class ClientChannelHandler extends SimpleChannelInboundHandler<Fram
             return;
         }
 
-        // Nothing was waiting for this. The broker answers an unparseable frame with a correlation
-        // id it could not read, so an unmatched error is about the connection rather than any one
-        // request: every caller needs to hear about it.
-        if (envelope.response() instanceof Response.Error error) {
+        // About the connection rather than any one request -- a frame the broker could not read, a
+        // user who may no longer be signed in -- so every caller needs to hear about it.
+        if (envelope.correlationId() == NO_REQUEST
+                && envelope.response() instanceof Response.Error error) {
             ConnectionException failure = new ConnectionException(
                     "broker reported a connection-level error: " + error.errorCode()
                             + ": " + error.message());
@@ -50,9 +56,13 @@ public final class ClientChannelHandler extends SimpleChannelInboundHandler<Fram
             return;
         }
 
-        // An answer to a request whose caller gave up. Dropping it is correct; logging it is how a
-        // persistently slow broker becomes visible rather than merely slow.
-        LOG.fine(() -> "discarding a late answer to request " + envelope.correlationId());
+        // An answer to a request whose caller gave up. Dropping it is correct, and a refusal no less
+        // than any other: it is about that request alone, and the connection has other callers' on
+        // it, and their transactions and leases. Logging it is how a persistently slow broker becomes
+        // visible rather than merely slow.
+        LOG.fine(() -> "discarding a late answer to request " + envelope.correlationId()
+                + (envelope.response() instanceof Response.Error error
+                        ? ": " + error.errorCode() + ": " + error.message() : ""));
     }
 
     @Override

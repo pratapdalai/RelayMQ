@@ -1,8 +1,11 @@
 package com.relaymq.jms;
 
+import com.relaymq.client.RelayMqMessage;
 import jakarta.jms.BytesMessage;
 import jakarta.jms.Connection;
 import jakarta.jms.DeliveryMode;
+import jakarta.jms.Destination;
+import jakarta.jms.InvalidDestinationException;
 import jakarta.jms.InvalidSelectorException;
 import jakarta.jms.JMSException;
 import jakarta.jms.JMSSecurityException;
@@ -13,6 +16,7 @@ import jakarta.jms.MessageProducer;
 import jakarta.jms.Queue;
 import jakarta.jms.Session;
 import jakarta.jms.TextMessage;
+import jakarta.jms.Topic;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -164,6 +168,75 @@ class JmsMessagingTest extends JmsTestBase {
             assertFalse(received.propertyExists(AbstractJmsMessage.PROPERTY_BODY_TYPE),
                     "the provider's own markers must not show up as application properties");
             assertFalse(received.propertyExists("JMSCorrelationID"));
+        }
+    }
+
+    @Test
+    @DisplayName("a reply-to that is a topic comes back as that topic")
+    void replyToATopic() throws Exception {
+        definePersistent("asking");
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Queue queue = session.createQueue("asking");
+            Topic replies = session.createTopic("replies/orders");
+            MessageProducer producer = session.createProducer(queue);
+
+            TextMessage sent = session.createTextMessage("question");
+            sent.setJMSReplyTo(replies);
+            producer.send(sent);
+            Message received = session.createConsumer(queue).receive(5_000);
+            assertNotNull(received);
+            assertEquals(replies, received.getJMSReplyTo());
+            assertFalse(received.getPropertyNames().hasMoreElements(),
+                    "the provider's own markers must not show up as application properties");
+
+            // Passed on as it is, and from another provider's message, it is the same topic still.
+            producer.send(received);
+            ForeignTextMessage foreign = new ForeignTextMessage("question");
+            foreign.setJMSReplyTo((Topic) () -> "replies/orders");
+            producer.send(foreign);
+
+            // What an earlier release reads. It takes JMSReplyTo for the name of a queue, so it has to
+            // find none there rather than one that would send its answer to the wrong place.
+            for (int i = 0; i < 2; i++) {
+                RelayMqMessage wire = admin.get("asking").orElseThrow();
+                assertTrue(wire.property("JMSReplyTo").isEmpty(), wire.properties().toString());
+                assertEquals("replies/orders",
+                        wire.propertyText(AbstractJmsMessage.PROPERTY_REPLY_TO_TOPIC).orElseThrow());
+                admin.acknowledge(wire);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("a reply-to that nobody could answer is refused rather than dropped")
+    void anUnusableReplyToIsRefused() throws Exception {
+        definePersistent("asking");
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            MessageProducer producer = session.createProducer(session.createQueue("asking"));
+            Destination neither = new Destination() { };
+            for (Destination unusable : new Destination[] {(Topic) () -> "a//b", (Topic) () -> null,
+                    (Queue) () -> " ", (Queue) () -> null, neither}) {
+                TextMessage message = session.createTextMessage("question");
+                message.setJMSReplyTo(unusable);
+                assertThrows(InvalidDestinationException.class, () -> producer.send(message));
+            }
+            assertEquals(0, stats("asking").totalEnqueued());
+        }
+    }
+
+    @Test
+    @DisplayName("a time to live too long to add up expires at the end of time and not in the past")
+    void aHugeTimeToLiveDoesNotOverflow() throws Exception {
+        definePersistent("for-ever");
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            MessageProducer producer = session.createProducer(session.createQueue("for-ever"));
+            TextMessage sent = session.createTextMessage("body");
+            producer.setTimeToLive(Long.MAX_VALUE);
+            producer.send(sent);
+            assertEquals(Long.MAX_VALUE, sent.getJMSExpiration());
         }
     }
 

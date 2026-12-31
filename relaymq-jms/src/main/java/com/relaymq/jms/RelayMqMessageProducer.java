@@ -56,7 +56,7 @@ final class RelayMqMessageProducer implements MessageProducer, QueueSender,
         if (closed) {
             throw JmsSupport.illegalState("this producer is closed");
         }
-        session.ensureOpen();
+        session.ensureUsable();
     }
 
     // ----------------------------------------------------------------------------------------
@@ -155,9 +155,7 @@ final class RelayMqMessageProducer implements MessageProducer, QueueSender,
         outgoing.setJMSDeliveryMode(deliveryMode);
         outgoing.setJMSPriority(priority);
         outgoing.setJMSTimestamp(disableTimestamp ? 0L : now);
-        // No later than there is. The broker stops at the same moment; see Deadline there.
-        outgoing.setJMSExpiration(timeToLive == 0 ? 0L
-                : timeToLive > Long.MAX_VALUE - now ? Long.MAX_VALUE : now + timeToLive);
+        outgoing.setJMSExpiration(timeToLive == 0 ? 0L : JmsSupport.addWithoutOverflow(now, timeToLive));
 
         PutOptions base = PutOptions.defaults()
                 .withPriority(priority)

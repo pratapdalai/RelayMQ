@@ -98,6 +98,34 @@ class JmsAcknowledgementTest extends JmsTestBase {
     }
 
     @Test
+    @DisplayName("acknowledge does nothing in a session that acknowledges by itself")
+    void acknowledgeIsIgnoredInTheAutomaticModes() throws Exception {
+        Connection connection = startedConnection();
+        for (int mode : new int[] {Session.AUTO_ACKNOWLEDGE, Session.DUPS_OK_ACKNOWLEDGE}) {
+            String name = "automatic-" + mode;
+            definePersistent(name);
+            try (Session session = connection.createSession(mode)) {
+                Queue queue = session.createQueue(name);
+                CountDownLatch thrown = new CountDownLatch(1);
+                session.createConsumer(queue).setMessageListener(message -> {
+                    try {
+                        message.acknowledge();
+                    } catch (JMSException e) {
+                        throw new AssertionError(e);
+                    }
+                    thrown.countDown();
+                    throw new RuntimeException("and it was not handled after all");
+                });
+                session.createProducer(queue).send(session.createTextMessage("work"));
+                assertTrue(thrown.await(5, TimeUnit.SECONDS), "the listener should have been called");
+
+                assertEquals(1, stats(name).outstanding(),
+                        "only a listener that returns has handled its message");
+            }
+        }
+    }
+
+    @Test
     @DisplayName("one message that came too late does not keep the others from being acknowledged")
     void oneTooLateDoesNotSpoilTheRest() throws Exception {
         defineWithShortLease("short", Duration.ofSeconds(1));

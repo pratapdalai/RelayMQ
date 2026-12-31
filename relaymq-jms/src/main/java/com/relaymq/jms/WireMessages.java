@@ -1,5 +1,6 @@
 package com.relaymq.jms;
 
+import com.relaymq.api.topic.TopicFilter;
 import com.relaymq.client.RelayMqMessage;
 import jakarta.jms.Destination;
 import jakarta.jms.JMSException;
@@ -37,6 +38,9 @@ final class WireMessages {
      * <p>The body type marker decides the class, so a {@code TextMessage} that was sent arrives as a
      * {@code TextMessage}. A message from something other than this provider carries no marker; it
      * becomes a {@code BytesMessage}, which is the reading that loses nothing.
+     *
+     * <p>Nothing a message carries may make this fail. Its properties are whatever somebody allowed to
+     * put to the queue chose to write, and the one it would fail is the consumer.
      */
     static AbstractJmsMessage fromWire(RelayMqMessage wire) throws JMSException {
         String bodyType = wire.propertyText(AbstractJmsMessage.PROPERTY_BODY_TYPE)
@@ -74,10 +78,11 @@ final class WireMessages {
      * own subscription's name. The broker records the topic on each copy for exactly this.
      *
      * <p>Falls back to the queue when the property is not there, which is any message that was put
-     * rather than published.
+     * rather than published, or names no topic, which only a sender can have written.
      */
     private static Destination destinationOf(RelayMqMessage wire) {
         return wire.propertyText(TOPIC_PROPERTY)
+                .filter(TopicFilter::isValid)
                 .<Destination>map(RelayMqTopic::new)
                 .orElseGet(() -> new RelayMqQueue(wire.queue()));
     }

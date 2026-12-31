@@ -200,7 +200,7 @@ final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver, To
             // The specification defines zero as "block indefinitely".
             return receiveUntil(Long.MAX_VALUE);
         }
-        return receiveUntil(addWithoutOverflow(System.currentTimeMillis(), timeoutMillis));
+        return receiveUntil(JmsSupport.addWithoutOverflow(System.currentTimeMillis(), timeoutMillis));
     }
 
     @Override
@@ -245,12 +245,6 @@ final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver, To
                 return deliver(wire.get());
             }
         }
-    }
-
-    /** Guards against a deadline so far ahead that adding the timeout would wrap. */
-    private static long addWithoutOverflow(long base, long delta) {
-        long sum = base + delta;
-        return sum < base ? Long.MAX_VALUE : sum;
     }
 
     private void requireListenerAbsent() throws JMSException {
@@ -310,8 +304,19 @@ final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver, To
      * <p>The acknowledgement in an automatic mode happens after {@code onMessage} returns normally,
      * not before it is called: a listener that throws has not processed the message, and the broker
      * should redeliver it rather than be told it was handled.
+     *
+     * <p>Nothing that goes wrong with one message ends this thread, whatever it is. There would be
+     * nobody to hear of it: the consumer would look as it did, and be given nothing again.
      */
     private void deliveryLoop() {
+        try {
+            deliverUntilStopped();
+        } finally {
+            deliveryThread = null;
+        }
+    }
+
+    private void deliverUntilStopped() {
         while (!closed && !session.isClosed()) {
             MessageListener current = listener;
             if (current == null) {
@@ -330,6 +335,12 @@ final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver, To
                 if (wire.isEmpty()) {
                     continue;
                 }
+                if (closed || !session.beginListening(wire.get())) {
+                    // It came in the last leg, after the close. Whoever closed is owed that nothing is
+                    // delivered from then on, and whoever else reads the queue is owed the message.
+                    JmsSupport.translating(() -> session.client().release(wire.get()));
+                    break;
+                }
                 dispatch(current, wire.get());
             } catch (JMSException e) {
                 if (closed || session.isClosed()) {
@@ -340,33 +351,62 @@ final class RelayMqMessageConsumer implements MessageConsumer, QueueReceiver, To
                 if (!sleepBriefly()) {
                     break;
                 }
-            } catch (RuntimeException e) {
-                LOG.log(Level.ERROR, "delivery thread for queue {0} failed unexpectedly", queue, e);
-                break;
+            } catch (RuntimeException | Error e) {
+                if (closed || session.isClosed()) {
+                    break;
+                }
+                LOG.log(Level.ERROR, "delivery for queue " + queue + " failed unexpectedly", e);
+                session.connection().reportFailure(JmsSupport.toJmsException(
+                        "delivery for queue " + queue + " failed unexpectedly: " + e, e));
+                if (!sleepBriefly()) {
+                    break;
+                }
             }
         }
-        deliveryThread = null;
     }
 
     private void dispatch(MessageListener current, RelayMqMessage wire) throws JMSException {
-        AbstractJmsMessage message = WireMessages.fromWire(wire);
-        message.setAcknowledger(session::acknowledgeAll);
-        session.onDelivered(wire);
+        JMSException lost = null;
+        boolean handled = false;
+        try {
+            AbstractJmsMessage message = WireMessages.fromWire(wire);
+            message.setAcknowledger(session::acknowledgeAll);
+            lost = session.onDelivered(wire);
+            handled = handledBy(current, message, wire);
+        } finally {
+            // The thread is this provider's. Left interrupted by the listener, it would fail at
+            // whatever it waits for next: the acknowledgement of this message, or the next one.
+            Thread.interrupted();
+            session.endListening(wire, handled);
+        }
+        if (lost != null) {
+            // Only now, because an exception listener may well roll back or close, and that should not
+            // take the message out from under the listener that was about to be given it.
+            session.connection().reportFailure(lost);
+        }
+    }
+
+    /**
+     * Calls the listener, and says whether it returned.
+     *
+     * <p>If it did not, it did not handle the message, and the session leaves the lease to lapse and
+     * the message to be redelivered. An {@code Error} is no different in that. It is told to the
+     * exception listener besides, because it is seldom about the message.
+     */
+    private boolean handledBy(MessageListener current, Message message, RelayMqMessage wire) {
         try {
             current.onMessage(message);
+            return true;
         } catch (RuntimeException e) {
-            // The listener did not handle it, so leave the lease to lapse and be redelivered. Told
-            // to the session as well, so that closing the session does not release a message a
-            // listener has already reported failing at.
-            session.onListenerFailure(wire);
-            LOG.log(Level.WARNING,
-                    "message listener for queue {0} threw; message {1} will be redelivered",
-                    queue, wire.id(), e);
-            return;
+            LOG.log(Level.WARNING, "message listener for queue " + queue + " threw; message "
+                    + wire.id() + " will be redelivered", e);
+        } catch (Error e) {
+            LOG.log(Level.ERROR, "message listener for queue " + queue + " threw; message "
+                    + wire.id() + " will be redelivered", e);
+            session.connection().reportFailure(JmsSupport.toJmsException(
+                    "the message listener for queue " + queue + " threw " + e, e));
         }
-        if (isAutomatic()) {
-            session.acknowledgeOne(wire);
-        }
+        return false;
     }
 
     private boolean sleepBriefly() {

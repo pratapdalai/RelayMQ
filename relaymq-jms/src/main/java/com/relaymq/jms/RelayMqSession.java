@@ -8,6 +8,7 @@ import com.relaymq.client.BrokerException;
 import com.relaymq.client.ClientTransaction;
 import com.relaymq.client.RelayMqClient;
 import com.relaymq.client.RelayMqMessage;
+import com.relaymq.client.SessionLostException;
 import jakarta.jms.BytesMessage;
 import jakarta.jms.Destination;
 import jakarta.jms.JMSException;
@@ -29,12 +30,18 @@ import jakarta.jms.TemporaryTopic;
 import jakarta.jms.TextMessage;
 import jakarta.jms.Topic;
 import jakarta.jms.TopicSubscriber;
+import jakarta.jms.TransactionRolledBackException;
 
 import java.io.Serializable;
 import java.lang.System.Logger;
 import java.lang.System.Logger.Level;
 import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 /**
@@ -77,6 +84,24 @@ import java.util.function.Consumer;
  *       failure the application has already reported.
  * </ul>
  *
+ * <h2>Closing under a listener</h2>
+ *
+ * <p>Closing waits for a listener that is in {@code onMessage}, for some seconds and not for ever, and
+ * not at all when it is that listener that is closing. Its message is then left with it, with the
+ * transaction it is part of. What closing would have done with them is done when the listener
+ * returns, and until then the listener may still acknowledge, send and commit, unless it closed the
+ * session itself. Giving the message back at once would have a second consumer do the work the first
+ * is in the middle of.
+ *
+ * <h2>When the connection was lost</h2>
+ *
+ * <p>The broker rolls a session's transaction back as its connection drops, and the client connects
+ * again by itself. The next message then finds the transaction gone. The session goes on in a new one,
+ * but what the application did in the old one is undone and it has not been told, so the next
+ * {@link #commit()} is refused with a {@link TransactionRolledBackException} and everything since is
+ * rolled back with it. Committing the part that is left would tell a listener that commits every so
+ * many messages that all of them were done.
+ *
  * <h2>Threading</h2>
  *
  * <p>The specification restricts a session to one thread at a time, and this class does not lift
@@ -93,10 +118,25 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
     private final int acknowledgeMode;
 
     private final Object lock = new Object();
-    private final List<RelayMqMessage> delivered = new ArrayList<>();
+
+    /** Which message, whichever delivery of it. */
+    private record MessageKey(String queue, long id) {
+        static MessageKey of(RelayMqMessage wire) {
+            return new MessageKey(wire.queue(), wire.id());
+        }
+    }
 
     /**
-     * Delivered messages a listener threw on, which {@link #close()} must not release.
+     * What has been delivered and not settled yet, in the order it was.
+     *
+     * <p>By message rather than by delivery. A message that comes again does so because its last lease
+     * is over, and nothing can be said about that delivery any more. Empty for a transacted session,
+     * whose transaction is what has the messages.
+     */
+    private final Map<MessageKey, RelayMqMessage> delivered = new LinkedHashMap<>();
+
+    /**
+     * Those of them a listener threw on, which {@link #close()} must not release.
      *
      * <p>A listener that throws is the clearest failure report the JMS API has, and the broker's
      * backout count is what bounds it. Those messages are left to their leases exactly as before,
@@ -104,13 +144,37 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
      * about. Kept beside {@code delivered} rather than removed from it, because
      * {@code Message.acknowledge()} on a CLIENT_ACKNOWLEDGE session acknowledges everything the
      * session delivered, and the specification does not carve out the ones a listener failed on.
+     *
+     * <p>For CLIENT_ACKNOWLEDGE alone. In the automatic modes nothing more can be said about a message
+     * once its listener has thrown, so the session forgets it there and then.
      */
-    private final List<RelayMqMessage> listenerFailures = new ArrayList<>();
+    private final Set<MessageKey> listenerFailures = new HashSet<>();
+
+    /** A message whose listener has not returned. */
+    private static final class Listening {
+        final RelayMqMessage wire;
+
+        /** Whether the listener closed the session itself, and so has no more use for it. */
+        volatile boolean closedIt;
+
+        Listening(RelayMqMessage wire) {
+            this.wire = wire;
+        }
+    }
+
+    /** The listeners at work, by the thread each is on. Changed under {@link #lock}. */
+    private final Map<Thread, Listening> listening = new ConcurrentHashMap<>();
     private final List<RelayMqMessageProducer> producers = new ArrayList<>();
     private final List<RelayMqMessageConsumer> consumers = new ArrayList<>();
 
     private ClientTransaction transaction;
-    private boolean closed;
+
+    /** Whether this transaction may no longer be committed, and the application has not been told. */
+    private boolean workLost;
+    private volatile boolean closed;
+
+    /** Whether closing has given back all it is going to, and a listener still at work does the rest. */
+    private boolean givenBack;
 
     RelayMqSession(RelayMqConnection connection, RelayMqClient client,
                   boolean transacted, int acknowledgeMode) {
@@ -135,6 +199,19 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
         connection.ensureOpen();
     }
 
+    /**
+     * The same, but not for a listener in the middle of a message when somebody else closes: what it
+     * needs to finish that message is there until it returns, as the specification has it.
+     */
+    void ensureUsable() throws JMSException {
+        Listening here = listening.get(Thread.currentThread());
+        if (here != null && !here.closedIt) {
+            connection.ensureConnected();
+            return;
+        }
+        ensureOpen();
+    }
+
     // ----------------------------------------------------------------------------------------
     // Transactions
     // ----------------------------------------------------------------------------------------
@@ -152,7 +229,7 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
     /** The open broker transaction, started on first use so an idle session holds none. */
     ClientTransaction currentTransaction() throws JMSException {
         synchronized (lock) {
-            ensureOpen();
+            ensureUsable();
             if (transaction == null) {
                 transaction = JmsSupport.translating(client::beginTransaction);
             }
@@ -163,31 +240,47 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
     @Override
     public void commit() throws JMSException {
         synchronized (lock) {
-            ensureOpen();
+            ensureUsable();
             requireTransacted("commit");
+            if (workLost) {
+                throw refuseToCommitTheRest();
+            }
             if (transaction == null) {
                 // Nothing was sent or consumed; an empty commit is still a valid one.
                 return;
             }
             ClientTransaction open = transaction;
             transaction = null;
-            delivered.clear();
-            listenerFailures.clear();
             JmsSupport.translating(open::commit);
         }
+    }
+
+    /** Rolls back what is left of the transaction, and says why. The next transaction is a whole one. */
+    private JMSException refuseToCommitTheRest() {
+        ClientTransaction rest = transaction;
+        transaction = null;
+        workLost = false;
+        if (rest != null) {
+            rest.close();
+        }
+        return new TransactionRolledBackException(
+                "the connection to the broker was lost, or an answer from it was, in the middle of "
+                        + "this transaction, so not all of it can be committed; all of it has been "
+                        + "rolled back, and its messages will be delivered again",
+                JmsSupport.CODE_SESSION_LOST);
     }
 
     @Override
     public void rollback() throws JMSException {
         synchronized (lock) {
-            ensureOpen();
+            ensureUsable();
             requireTransacted("rollback");
+            workLost = false; // Which is what is being asked for.
             if (transaction == null) {
                 return;
             }
             ClientTransaction open = transaction;
             transaction = null;
-            delivered.clear();
             JmsSupport.translating(open::rollback);
         }
     }
@@ -209,61 +302,162 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
      * <p>Called by a consumer with the message it is about to hand over. For an automatic mode the
      * acknowledgement goes out here, before the application sees the message, because the
      * specification treats a successful {@code receive} as the point of consumption.
+     *
+     * @return the failure, if this is what found the session's transaction gone with an earlier
+     *         connection, and otherwise null. The message is part of a new one either way. The next
+     *         commit says so by itself; this is for a listener's connection to report meanwhile.
      */
-    void onDelivered(RelayMqMessage wire) throws JMSException {
+    JMSException onDelivered(RelayMqMessage wire) throws JMSException {
         synchronized (lock) {
-            switch (acknowledgeMode) {
-                case Session.SESSION_TRANSACTED -> {
-                    ClientTransaction open = currentTransaction();
-                    delivered.add(wire);
-                    JmsSupport.translating(() -> open.acknowledge(wire));
-                }
-                case Session.CLIENT_ACKNOWLEDGE -> delivered.add(wire);
-                default -> delivered.add(wire);
+            if (transacted) {
+                return enlist(wire);
             }
+            MessageKey key = MessageKey.of(wire);
+            delivered.remove(key); // To the end of the line, not in its last delivery's place.
+            delivered.put(key, wire);
+            listenerFailures.remove(key);
+            return null;
+        }
+    }
+
+    /** Acknowledges a message in this session's transaction, or in a new one if that is gone. */
+    private JMSException enlist(RelayMqMessage wire) throws JMSException {
+        JMSException lost = null;
+        if (transaction != null) {
+            ClientTransaction open = transaction;
+            try {
+                JmsSupport.translating(() -> open.acknowledge(wire));
+                return null;
+            } catch (JMSException e) {
+                if (!open.isResolved()) {
+                    // This message's trouble, and the transaction is still there with its work. But
+                    // where no answer came, the message may be in it, and the application is not
+                    // going to be given it: a commit could settle what nobody has seen.
+                    workLost |= !(e.getCause() instanceof BrokerException)
+                            && !(e.getCause() instanceof SessionLostException);
+                    throw e;
+                }
+                transaction = null;
+                workLost = true;
+                lost = e;
+            }
+        }
+        ClientTransaction fresh = currentTransaction();
+        try {
+            JmsSupport.translating(() -> fresh.acknowledge(wire));
+        } catch (JMSException e) {
+            // Nothing is in it, so nothing is lost with it, and no commit need ever hear of it.
+            transaction = null;
+            fresh.close();
+            if (lost != null) {
+                e.addSuppressed(lost);
+            }
+            throw e;
+        }
+        return lost;
+    }
+
+    /**
+     * Notes that this thread is about to give a message to a listener.
+     *
+     * @return false if the session has been closed, in which case it must not be given to one
+     */
+    boolean beginListening(RelayMqMessage wire) {
+        synchronized (lock) {
+            if (closed) {
+                return false;
+            }
+            listening.put(Thread.currentThread(), new Listening(wire));
+            return true;
         }
     }
 
     /**
-     * Notes that a listener threw on a message, so closing does not release it.
+     * Settles what a listener has finished with, as the acknowledge mode has it.
      *
-     * <p>Nothing is sent to the broker: the lease is left to lapse, which is what this provider has
-     * always done with a listener failure and what paces the retries of a message that keeps
-     * failing.
+     * <p>One that threw has nothing sent to the broker for it: the lease is left to lapse, which is
+     * what this provider has always done with a listener failure and what paces the retries of a
+     * message that keeps failing.
+     *
+     * <p>If the session was closed meanwhile without waiting for this, whatever closing left with the
+     * listener is given back here.
+     *
+     * @param handled whether the listener returned, rather than throwing or never being called
      */
-    void onListenerFailure(RelayMqMessage wire) {
+    void endListening(RelayMqMessage wire, boolean handled) throws JMSException {
+        MessageKey key = MessageKey.of(wire);
+        boolean acknowledge = false;
+        boolean release = false;
+        ClientTransaction abandoned = null;
         synchronized (lock) {
-            listenerFailures.add(wire);
+            listening.remove(Thread.currentThread());
+            if (transacted) {
+                if (givenBack && listening.isEmpty()) {
+                    abandoned = transaction;
+                    transaction = null;
+                }
+            } else if (acknowledgeMode != Session.CLIENT_ACKNOWLEDGE) {
+                acknowledge = delivered.remove(key, wire) && handled;
+            } else if (givenBack) {
+                release = delivered.remove(key, wire) && handled;
+            } else if (!handled && wire.equals(delivered.get(key))) {
+                listenerFailures.add(key);
+            }
+        }
+        if (acknowledge) {
+            JmsSupport.translating(() -> client.acknowledge(wire));
+        }
+        if (release) {
+            releaseQuietly(wire);
+        }
+        if (abandoned != null) {
+            abandoned.close();
         }
     }
 
-    /** Acknowledges one message, for the automatic modes. */
+    /** Acknowledges one message as it is received, for the automatic modes. */
     void acknowledgeOne(RelayMqMessage wire) throws JMSException {
         synchronized (lock) {
-            if (!delivered.remove(wire)) {
+            if (!delivered.remove(MessageKey.of(wire), wire)) {
                 return;
             }
         }
         JmsSupport.translating(() -> client.acknowledge(wire));
     }
 
+    /** How many entries this session keeps about messages it has delivered; for tests. */
+    int remembered() {
+        synchronized (lock) {
+            return delivered.size() + listenerFailures.size();
+        }
+    }
+
     /**
      * Acknowledges every message delivered on this session so far.
      *
-     * <p>This is what {@link Message#acknowledge()} does under {@code CLIENT_ACKNOWLEDGE}.
+     * <p>This is what {@link Message#acknowledge()} does under {@code CLIENT_ACKNOWLEDGE}. In every
+     * other mode the specification has it ignored, and that matters where a listener calls it: the
+     * session acknowledges the message when the listener returns, and must not have done so already
+     * if it throws.
      */
     void acknowledgeAll() throws JMSException {
         List<RelayMqMessage> pending;
         synchronized (lock) {
-            ensureOpen();
-            if (transacted) {
-                // The specification says acknowledge() is ignored on a transacted session.
+            ensureUsable();
+            if (acknowledgeMode != Session.CLIENT_ACKNOWLEDGE) {
                 return;
             }
-            pending = List.copyOf(delivered);
-            delivered.clear();
+            pending = takeDelivered();
         }
         settleEach(pending, client::acknowledge);
+    }
+
+    /** Takes everything delivered so far, and all that was noted about it. Called with the lock. */
+    private List<RelayMqMessage> takeDelivered() {
+        List<RelayMqMessage> all = List.copyOf(delivered.values());
+        delivered.clear();
+        listenerFailures.clear();
+        return all;
     }
 
     /**
@@ -297,13 +491,12 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
     public void recover() throws JMSException {
         List<RelayMqMessage> pending;
         synchronized (lock) {
-            ensureOpen();
+            ensureUsable();
             if (transacted) {
                 throw JmsSupport.illegalState(
                         "recover() is not valid on a transacted session; use rollback()");
             }
-            pending = List.copyOf(delivered);
-            delivered.clear();
+            pending = takeDelivered();
         }
         // Handing each lease back makes the broker redeliver at once, rather than after it lapses.
         settleEach(pending, client::negativeAcknowledge);
@@ -316,7 +509,7 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
     @Override
     public MessageProducer createProducer(Destination destination) throws JMSException {
         synchronized (lock) {
-            ensureOpen();
+            ensureUsable();
             RelayMqMessageProducer producer = new RelayMqMessageProducer(this, destination);
             producers.add(producer);
             return producer;
@@ -414,25 +607,25 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
 
     @Override
     public Queue createQueue(String queueName) throws JMSException {
-        ensureOpen();
+        ensureUsable();
         return new RelayMqQueue(queueName);
     }
 
     @Override
     public BytesMessage createBytesMessage() throws JMSException {
-        ensureOpen();
+        ensureUsable();
         return new RelayMqBytesMessage();
     }
 
     @Override
     public TextMessage createTextMessage() throws JMSException {
-        ensureOpen();
+        ensureUsable();
         return new RelayMqTextMessage();
     }
 
     @Override
     public TextMessage createTextMessage(String text) throws JMSException {
-        ensureOpen();
+        ensureUsable();
         return new RelayMqTextMessage(text);
     }
 
@@ -444,7 +637,7 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
      */
     @Override
     public Message createMessage() throws JMSException {
-        ensureOpen();
+        ensureUsable();
         return new RelayMqTextMessage();
     }
 
@@ -456,16 +649,17 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
     public void close() throws JMSException {
         List<RelayMqMessageConsumer> openConsumers;
         List<RelayMqMessageProducer> openProducers;
-        ClientTransaction open;
         synchronized (lock) {
+            Listening here = listening.get(Thread.currentThread());
+            if (here != null) {
+                here.closedIt = true;
+            }
             if (closed) {
                 return;
             }
             closed = true;
             openConsumers = List.copyOf(consumers);
             openProducers = List.copyOf(producers);
-            open = transaction;
-            transaction = null;
         }
 
         // Consumers first: a blocked receive must come back before anything else is torn down.
@@ -481,13 +675,31 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
             producer.close();
         }
 
-        if (open != null && !open.isResolved()) {
-            // An unresolved transaction is rolled back, as closing a session must not commit.
-            try {
-                open.rollback();
-            } catch (RuntimeException e) {
-                // The connection may already be gone, in which case the broker rolls it back for us.
+        // Under one hold of the lock with the note that it has been done, so that a listener returning
+        // at this moment either has what it held dealt with here or deals with it itself.
+        ClientTransaction open = null;
+        List<RelayMqMessage> toRelease = new ArrayList<>();
+        synchronized (lock) {
+            givenBack = true;
+            if (listening.isEmpty()) {
+                open = transaction;
+                transaction = null;
             }
+            Set<MessageKey> withAListener = new HashSet<>();
+            listening.values().forEach(one -> withAListener.add(MessageKey.of(one.wire)));
+            delivered.forEach((key, wire) -> {
+                if (!withAListener.contains(key) && !listenerFailures.contains(key)) {
+                    toRelease.add(wire);
+                }
+            });
+            delivered.keySet().retainAll(withAListener);
+            listenerFailures.clear();
+        }
+
+        if (open != null) {
+            // An unresolved transaction is rolled back, as closing a session must not commit. If the
+            // connection is already gone, the broker has rolled it back for us.
+            open.close();
         }
 
         // Whatever the application still held, handed back without a word against it. Releasing
@@ -495,31 +707,26 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
         // at once instead of a visibility timeout later, and costs them neither count: a session
         // closing is not a consumer reporting that a message is bad.
         //
-        // A transacted session is left out, and that matters for more than tidiness. Its rollback
+        // A transacted session has nothing here, and that matters for more than tidiness. Its rollback
         // just above has already returned the same messages and has said why, so a release could
         // only arrive after they are back on the queue -- by which time another session of this
         // connection may hold one, and to the broker they are all one consumer. Releasing then would
         // take a message away from a session that is working on it.
-        List<RelayMqMessage> toRelease;
-        synchronized (lock) {
-            toRelease = transacted ? List.of() : List.copyOf(delivered);
-            toRelease = toRelease.stream().filter(wire -> !listenerFailures.contains(wire)).toList();
-            delivered.clear();
-            listenerFailures.clear();
-        }
-        for (RelayMqMessage wire : toRelease) {
-            try {
-                client.release(wire);
-            } catch (RuntimeException e) {
-                // The connection may already be gone, in which case the broker returns the message
-                // for us. Closing must not fail over work the broker will redo either way.
-                LOG.log(Level.DEBUG, "releasing message {0} on close failed", wire.id(), e);
-            }
-        }
+        toRelease.forEach(this::releaseQuietly);
         connection.forget(this);
 
         if (firstFailure != null) {
             throw firstFailure;
+        }
+    }
+
+    private void releaseQuietly(RelayMqMessage wire) {
+        try {
+            client.release(wire);
+        } catch (RuntimeException e) {
+            // The connection may already be gone, in which case the broker returns the message
+            // for us. Closing must not fail over work the broker will redo either way.
+            LOG.log(Level.DEBUG, "releasing message " + wire.id() + " on close failed", e);
         }
     }
 
@@ -565,7 +772,7 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
 
     @Override
     public Topic createTopic(String topicName) throws JMSException {
-        ensureOpen();
+        ensureUsable();
         return new RelayMqTopic(topicName);
     }
 
