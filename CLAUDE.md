@@ -153,6 +153,9 @@ that blocks stalls every other connection on that thread.
 - These bugs show up as hangs with no stack trace, and `@Timeout` cannot break them, because the
   log's waits swallow interrupts on purpose. `AppliesAreNotStarvedTest` and
   `ReplicationIntegrationTest` (a leader with a single broker thread) are the regressions.
+- Nothing interrupts a thread that may be at a file: a `FileChannel` closes for good. The one interrupt
+  is in `HttpWorkers`, which runs the admin and metrics ports and cuts off callers who never finish. A
+  handler there calls `answering()` before it touches the broker and `sending()` after.
 
 ### One gate
 

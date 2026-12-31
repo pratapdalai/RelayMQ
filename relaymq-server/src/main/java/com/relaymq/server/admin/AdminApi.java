@@ -80,7 +80,7 @@ public final class AdminApi {
 
     /** What a queue can be created with, as the query string of its {@code PUT} spells it. */
     private static final Set<String> QUEUE_SETTINGS = Set.of("persistent", "maxRedelivery",
-            "maxAbandoned", "deadLetterQueue", "visibilityTimeoutSeconds");
+            "maxAbandoned", "deadLetterQueue", "noDeadLetterQueue", "visibilityTimeoutSeconds");
 
     /** A request that cannot be read, with what is wrong with it in words for whoever sent it. */
     private static final class BadRequestException extends Exception {
@@ -281,8 +281,7 @@ public final class AdminApi {
             command = new Command.DefineQueue(queue, persistent,
                     number(given, "maxRedelivery", 0, 5),
                     number(given, "maxAbandoned", 0, Protocol.DEFAULT_MAX_ABANDONED),
-                    // Given and empty is a queue without one, as it is for the CLI.
-                    given.getOrDefault("deadLetterQueue", persistent ? queue + ".DLQ" : null),
+                    deadLetterQueue(given, persistent ? queue + ".DLQ" : ""),
                     TimeUnit.SECONDS.toMillis(number(given, "visibilityTimeoutSeconds", 1, 30)));
         } catch (BadRequestException e) {
             return error(400, e.getMessage());
@@ -316,6 +315,26 @@ public final class AdminApi {
             }
         }
         return settings;
+    }
+
+    /**
+     * The dead letter queue that was asked for, empty for none.
+     *
+     * <p>To have none has to be said in so many words. A blank name is what a script sends whose variable
+     * is not set, and the queue would throw away every message it gave up on.
+     */
+    private static String deadLetterQueue(Map<String, String> given, String otherwise)
+            throws BadRequestException {
+        String name = given.get("deadLetterQueue");
+        boolean none = flag(given, "noDeadLetterQueue", false);
+        if (name != null && none) {
+            throw new BadRequestException("deadLetterQueue and noDeadLetterQueue contradict each other");
+        }
+        if (name != null && name.isBlank()) {
+            throw new BadRequestException("deadLetterQueue has no queue in it; "
+                    + "noDeadLetterQueue=true is how to have none");
+        }
+        return none ? "" : name != null ? name : otherwise;
     }
 
     private static boolean flag(Map<String, String> given, String name, boolean otherwise)
@@ -370,6 +389,10 @@ public final class AdminApi {
      * perfectly and simply is not the one that may answer it, and a client that reads 503 retries
      * the same address while 409 tells it to go and look up who leads. {@code QUEUE_EXISTS} is one too,
      * and the code in the body tells the two apart.
+     *
+     * <p>{@code STORAGE_FAILURE} is a 500, because nothing was wrong with the request: the disk did not
+     * take it. Not a 503 either, which asks for the same again shortly. A log that has failed a write
+     * takes no more until the broker is restarted.
      */
     private static int statusOf(ErrorCode code) {
         return switch (code) {
@@ -377,7 +400,7 @@ public final class AdminApi {
             case AUTHENTICATION_FAILED -> 401;
             case UNKNOWN_QUEUE -> 404;
             case NOT_LEADER, QUEUE_EXISTS -> 409;
-            case INTERNAL_ERROR -> 500;
+            case INTERNAL_ERROR, STORAGE_FAILURE -> 500;
             default -> 400;
         };
     }

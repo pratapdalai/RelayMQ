@@ -30,6 +30,14 @@ broker that reads one release's bytes as another's.
   application's to repeat: nothing is sent twice, and transactions and messages from before the move are lost
   with a `SessionLostException`, as after any reconnection. A client given one address stays there, as before,
   and so does `relaymq-admin`. Until now a client whose broker had died or stopped leading stayed with it.
+- **A queue can be created over HTTP and in the console.** `PUT /api/v1/queues/{name}` answered `501` until
+  now. It takes `persistent`, `maxRedelivery`, `maxAbandoned`, `deadLetterQueue` and
+  `visibilityTimeoutSeconds` in the query string, all optional, with the defaults `relaymq-admin define` has,
+  and answers `201`. A setting that is unknown, repeated or not understood is refused by name, because a queue
+  keeps the settings it was created with. The console has a *New queue* button on its Queues page wherever
+  writes are allowed.
+- **Creating a queue is written to the audit log**, whichever way it was asked for: `operation=define`, with
+  the settings it was given.
 
 ### Changed
 
@@ -77,6 +85,21 @@ broker that reads one release's bytes as another's.
   timeout was written to the log as none, and the broker refused that when it read it back. It is now one
   millisecond, and any other part of a millisecond is dropped when the queue is made and not only after a
   restart. Only a program using `relaymq-core` directly could ask for one; clients send whole milliseconds.
+- **Purging or deleting a queue in the console could empty another one.** A name in an admin path was decoded
+  twice, the second time as a web form, so a purge of `A+B` purged `A B` and one of `50%25` purged `50%`. The
+  same went for scripts using the API and for unsubscribing. If you have queues or subscriptions whose names
+  contain `+` or `%`, look in the audit log for what a purge or a delete really touched. A path that is not
+  percent-encoded UTF-8 is now answered `400`. A script that wrote a space in a name as `+` has to write
+  `%20`.
+- **A few connections could shut everybody out of the admin and metrics ports.** Four that each sent part of a
+  request and stopped held the admin port, and two the metrics port, for as long as they liked and without a
+  password; the console did not load and `/healthz` did not answer. Callers like that no longer take the place
+  of anybody else, and `/healthz` answers while scrapes are held up by a slow disk.
+- **The broker's memory grew with every non-durable subscription it had ever had**, by a small entry for each
+  that was kept until it was restarted. The same went for any queue a consumer had once waited on.
+- **The admin API blamed the caller when the broker's disk failed.** A purge, a delete or any other change
+  that could not be written was answered `400`, as if the request had been wrong. It is answered `500` now,
+  still with `STORAGE_FAILURE` in the body.
 
 ## [0.3.4] - 2026-12-31
 

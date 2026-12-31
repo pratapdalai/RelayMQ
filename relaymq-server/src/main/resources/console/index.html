@@ -202,8 +202,12 @@
       created.</p>
     <p id="defineProblem" class="problem" role="alert" hidden></p>
     <label for="defineName">Name</label>
+    <!-- The name is part of the address the queue is created at. A browser takes "." and ".." out of an
+         address, however they are encoded, and a blank name leaves nothing there: each asks for a
+         different address, whose refusal says nothing about the name. -->
     <input id="defineName" type="text" autocomplete="off" autocapitalize="none" spellcheck="false"
-           required>
+           required pattern="(?!\s*\.{0,2}\s*$).*"
+           title="Anything but spaces alone, &quot;.&quot; or &quot;..&quot;">
     <label class="choice" for="definePersistent">
       <input id="definePersistent" type="checkbox" checked aria-describedby="definePersistentHint">
       Persistent</label>

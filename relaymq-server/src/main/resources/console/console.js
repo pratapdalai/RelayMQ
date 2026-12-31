@@ -1131,12 +1131,13 @@
      */
     el('defineForm').addEventListener('submit', (event) => {
         event.preventDefault();
+        const deadLetters = el('defineDeadLetters').value.trim();
         const settings = {
             persistent: el('definePersistent').checked,
             maxRedelivery: el('defineRedelivery').value,
             maxAbandoned: el('defineAbandoned').value,
-            deadLetterQueue: el('defineDeadLetters').value.trim(),
-            visibilityTimeoutSeconds: el('defineLease').value
+            visibilityTimeoutSeconds: el('defineLease').value,
+            ...(deadLetters ? {deadLetterQueue: deadLetters} : {noDeadLetterQueue: true})
         };
         showDefineProblem('');
         write('PUT', 'queues/' + encodeURIComponent(el('defineName').value.trim()) + '?'

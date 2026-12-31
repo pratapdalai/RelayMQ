@@ -2816,7 +2816,8 @@ unusable, or insecure, in practice. All are reported as a sentence, not a stack 
 
 Under its own logger name, `com.relaymq.audit`, so it can be routed somewhere with a different
 retention from ordinary operational noise. It records authentications, authentication failures with
-the broker's own specific reason, authorization denials, and refused handshakes. It never takes a
+the broker's own specific reason, authorization denials, refused handshakes, and administration that
+was carried out: a queue created, with its settings, purged or deleted among it. It never takes a
 credential.
 
 ```
@@ -2824,6 +2825,7 @@ INFO    auth ok session=2a04f0cc remote=/127.0.0.1:53892 principal=warehouse rol
 WARNING auth failed session=c2739ad7 remote=/127.0.0.1:53889 reason=wrong password for user 'warehouse'
 WARNING auth failed session=69d758dd remote=/127.0.0.1:53891 reason=no such user 'mallory'
 WARNING denied session=2a04f0cc principal=warehouse permission=admin queue=ORDERS.EU
+INFO    admin session=2a04f0cc principal=admin operation=define target=BILLS outcome=created, persistent, maxRedelivery 5, maxAbandoned 100, lease 30000 ms, dead letters to BILLS.DLQ
 WARNING login limited remote=192.0.2.7 user="admin\nINFO: auth ok" failures=5 wait=1s refused=0
 ```
 
@@ -3285,9 +3287,9 @@ that was deliberately changed — and putting it on a public interface is a deci
 not a default they inherit. It serves no command, reads no request body and has no route that writes
 anything; the worst a request can do is read numbers.
 
-It also runs on its own two threads rather than on the broker's event loops. A scrape must not be
-able to interfere with a put, and the whole argument for exposing metrics is that watching a broker
-should not change it.
+It also runs on threads of its own rather than on the broker's event loops, two scrapes at a time. A
+scrape must not be able to interfere with a put, and the whole argument for exposing metrics is that
+watching a broker should not change it.
 
 ### The administration API
 
@@ -3306,6 +3308,7 @@ Everything the administration CLI can do, as JSON over HTTP, on a port of its ow
 | `/api/v1/queues` | `GET` | every queue, with depth, in flight, held, in doubt and lifetime totals |
 | `/api/v1/queues/{name}` | `GET` | one queue, as the same object the listing holds |
 | `/api/v1/queues/{name}` | `DELETE` | delete the queue and everything on it |
+| `/api/v1/queues/{name}` | `PUT` | create the queue, with its settings in the query string |
 | `/api/v1/queues/{name}/purge` | `POST` | delete every message, keep the queue |
 | `/api/v1/subscriptions` | `GET` | every topic subscription, with its filter and selector |
 | `/api/v1/subscriptions/{name}` | `DELETE` | unsubscribe |
@@ -3319,16 +3322,40 @@ Everything the administration CLI can do, as JSON over HTTP, on a port of its ow
 | `/api/v1/security/reload` | `POST` | re-read the user file and the policy, and disconnect users whose line has changed |
 | `/api/v1/session` | `GET`, `POST`, `DELETE` | the console's own: who is signed in, sign in, sign out |
 
-`PUT /api/v1/queues/{name}` answers `501`. Defining a queue takes more arguments than the others —
-a depth limit, a dead-letter queue, a lease duration — and how they should arrive is not settled;
-answering `501` says so rather than inventing an encoding that would then be the interface.
+`PUT /api/v1/queues/{name}` creates a queue and answers `201`. Its settings are in the query string,
+where every other argument this API takes is in the address and no route but the sign-in reads a
+body:
+
+| Setting | Default | |
+|---|---|---|
+| `persistent` | `true` | `false` keeps its messages in memory only |
+| `maxRedelivery` | `5` | failures a consumer may report before a message is dead-lettered |
+| `maxAbandoned` | `100` | deliveries that may end with nothing said before it is |
+| `deadLetterQueue` | the name and `.DLQ`, or none for a queue in memory | to have none is `noDeadLetterQueue=true`; a blank name is refused, being what a script sends whose variable is not set |
+| `visibilityTimeoutSeconds` | `30` | how long a consumer may hold a message |
+
+These are the CLI's defaults. A setting that is unknown, repeated or not understood is `400` and
+named, since a queue keeps the settings it was created with, and one created without a setting
+somebody misspelled has to be deleted to be put right. A `+` in a value is refused too: half of what
+writes a query string means a space by it and the rest means a plus sign, so write `%20` or `%2B`.
+
+**A name in a path is decoded once.** It used to be decoded twice, by the JDK's `URI` and then by
+`URLDecoder`, which is for HTML forms and reads `+` as a space. The console encoded `A+B` correctly
+and its Purge button emptied `A B`. The path is now split as it was sent and each segment is
+percent-decoded once. Bytes that are not UTF-8 are `400`: a lenient decoder makes the same
+replacement character of all of them, so two names would have become one.
 
 A refusal comes back as the status that means what the refusal means: `403` for a permission the
 principal does not hold, `404` for a queue that does not exist, `409` for a command that reached a
-broker which is not the leader, `400` for a request that was not understood. An API that answered
-`200` with the failure in the body would make every client write its own error handling and make
-every proxy, log and dashboard look as though nothing had gone wrong — and a purge that was refused
-would look exactly like one that happened.
+broker which is not the leader, or for a queue that is already there (`error` in the body says
+which), `400` for a request that was not understood, `500` for a change the disk did not take. That
+last one was `400` until it was noticed that it told whoever asked for a purge that they had asked
+wrongly. It is not `503`, which invites the same request again shortly: a log that has failed a
+write takes nothing more until the broker is restarted.
+
+An API that answered `200` with the failure in the body would make every client write its own error
+handling and make every proxy, log and dashboard look as though nothing had gone wrong — and a purge
+that was refused would look exactly like one that happened.
 
 #### There is one gate, and HTTP queues behind it
 
@@ -3449,6 +3476,28 @@ taken away — whichever path ran the reload, because the counter lives in the u
 in the HTTP layer. Refusals are never remembered: a wrong password costs a derivation every time, and
 counts towards [the limit](#guessing-a-password).
 
+#### Callers who never finish
+
+The JDK's server hands a connection to its executor when the first byte of a request arrives, and
+reads the rest on that thread, for as long as it takes. On a pool of four, four connections that
+each sent half a request, promised a body, or began TLS and stopped were the end of the admin port.
+The metrics port had two threads, and two such connections made `/healthz` look dead. None of them
+needed a password.
+
+`HttpWorkers` runs both ports and has two limits where there was one. As many requests are
+*answered* at once as before, four and two, because that is what costs the broker something. Eight
+times as many may be *on the wire*, arriving or being sent back. When those are all taken as well,
+whoever has kept the broker waiting longest is cut off, once they have had a quarter of a second. So
+nobody is cut off for being slow while there is room, and a client that is slowly reading an answer
+is counted from the last piece it took.
+
+Cutting off is an interrupt, which closes the socket the thread is waiting on. It is the one place
+in this broker that interrupts a thread, and it never does so between a request having arrived and
+its answer being ready, because in between there may be a file under it. The JDK's own
+`sun.net.httpserver.maxReqTime` was not used. It is one number for a whole JVM, read when the first
+server is created, so an application that embeds the broker might never have it, or might have it
+unasked.
+
 ### The console
 
 ```bash
@@ -3458,11 +3507,16 @@ relaymq --data ./relaymq-data --admin-port on
 
 An overview with the broker's totals, two charts and the deepest queues; then a page each for the
 queues, the subscriptions and — when there is one — the cluster or a distributed transaction left in
-doubt, refreshing every five seconds, with a button to purge or delete a queue, unsubscribe, prune the
+doubt, refreshing every five seconds, with a button to create, purge or delete a queue, unsubscribe, prune the
 log, reload security, promote a follower, and commit or roll back a prepared transaction. The bar
 across the top stays in view and says which release this is, whether it uses TLS and asks for a
 password, and whether the numbers below are still being updated. It follows the browser's light or
 dark setting.
+
+The form for a new queue does not take a blank name, `.` or `..`. The name is part of the address
+the queue is created at, and a browser takes the dots out of an address however they are encoded, so
+the refusal that came back was about a different route. The CLI can create a queue called `.` or
+`..`, and the console cannot purge or delete one.
 
 Two of those pages are not offered until they have something in them, and for the same reason: a
 broker that is not replicating and a broker with nothing in doubt are both the normal state, and a
@@ -5195,7 +5249,8 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `RetiredSubscriptionTest` | a subscription that is not durable ending while it is in use: nothing more delivered to it, what is out still settled, its queue going when the last of that is, and whether the next subscription of its name may have the queue |
 | `LeaseOwnershipTest` | whose a delivery is once its lease has run out: every way of settling, returning, holding or resuming a message tried with the number of a delivery that is over, while somebody else has the message; a late one that counts in a transaction because nobody had been given it; and a transaction that cannot be prepared because somebody had |
 | `AmqpLeaseTest` | the same as an AMQP client sees it, two of them on one queue: told `released` for what was too late and `accepted` for the rest of the range, a handle used again by another link, a commit refused because of one message in it, a consumer slower than its prefetch that still gets through its queue, a message it has twice, answered twice in every combination of inside a transaction and out, and ahead of a rollback that is still at the disk; and what links that have closed had been sent, of which a recent one still counts in a transaction and one older than the session remembers does not |
-| `WaitingGetsTest` | a get that stops waiting in the instant its message has been taken: back on the queue at once, with neither count moved |
+| `WaitingGetsTest` | a get that stops waiting in the instant its message has been taken: back on the queue at once, with neither count moved; nothing kept about a queue nobody waits on any more, and a consumer that joins as the last one leaves still found |
+| `HttpWorkersTest` | who is cut off to make room on an HTTP port, and that a request being answered never is, and that a client taking a long answer a piece at a time is not |
 | `ReplicaTransactionTest` | a replica with a transaction it has seen only part of: restarted, made to repair its log, and stepped down after preparing it, each followed by the leader's commit or rollback and then by a failover, to see what it really had; one the leader abandoned, before its log was pruned and it went on in a cluster or alone; and logs made by hand, each read by a leader and sent to a replica, in which an epoch is stated in the middle of a transaction, to say which of them is over |
 | `SteppedDownTest` | what a broker still has in hand when it stops leading: a commit and a put held between the disk and the queues while it is told to cut its log back, start it again or add to it, which waits; the cached body of a message it had to give up, under an id the next leader has used; and what was in no log, which goes when another leads and stays when none does: messages, subscriptions, leases, and a branch prepared with nothing in it |
 | `AmqpReloadTest` | a right taken away in use: a consumer, a producer, a publisher and a subscriber each stopped at the next thing they do, one link closed and the connection left, a settlement refused and its message back on the queue; a transaction spoiled by a message refused or a settlement, whichever way it was sent; what was on its way answered before the link is closed, and what is settled after it; what comes after a session or a link has gone: an answer that was at the disk, a link closed over a verdict on more than is remembered, and the client's end for a session this broker ended; a subscription judged by the topic it has now; and a reload that changes nothing changing nothing |
@@ -5761,7 +5816,8 @@ Availability, specifically:
   shutdown means the log is not flushed. Both background threads (consensus and housekeeping) are
   stopped by a flag and a monitor and joined, never by `interrupt()` or `shutdownNow()`. Any new
   background thread has to follow the same rule; it cost three failures in five stress runs to find
-  the first time.
+  the first time. `HttpWorkers` does interrupt, and only a thread that is waiting for a caller's socket;
+  it takes the lock a handler takes to say that its request has arrived.
 - **A follower does not prune**, so its disk use is bounded only by its leader's, and a leader does
   not fold its replicas' positions into the prune horizon. A replica that is down therefore gets
   pruned past, and repairs itself by reseeding when it returns.
@@ -5832,10 +5888,6 @@ Security, specifically:
 - **The console polls; the broker does not push.** Five requests every five seconds per open page,
   and nothing tells it that a depth changed in between. A queue drained and refilled inside one
   interval is never seen.
-- **Defining a queue over HTTP is not implemented.** `PUT /api/v1/queues/{name}` answers `501`.
-  Defining takes more arguments than the other routes — a depth limit, a dead-letter queue, a lease
-  duration — and how they should arrive is not settled; `501` says so rather than inventing an
-  encoding that would then be the interface. Use the CLI.
 - **The queue depth limit is one number for the whole broker.** There is no per-queue limit, so a
   broker carrying one queue that should hold ten messages and one that should hold ten million has to
   be given the larger. A per-queue limit belongs in the queue's definition, which makes it a log

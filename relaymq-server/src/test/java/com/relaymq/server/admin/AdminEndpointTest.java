@@ -2,6 +2,7 @@ package com.relaymq.server.admin;
 
 import com.relaymq.core.QueueManager;
 import com.relaymq.core.queue.QueueConfig;
+import com.relaymq.core.wal.SyncPolicy;
 import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.protocol.Credentials;
 import com.relaymq.protocol.Protocol;
@@ -57,6 +58,8 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -789,7 +792,7 @@ class AdminEndpointTest {
         assertEquals(201, put("/api/v1/queues/A%2BB%20C?persistent=false").statusCode());
         assertEquals(201, put("/api/v1/queues/BILLS?maxRedelivery=0&maxAbandoned=7&"
                 + "deadLetterQueue=LOST%2BFOUND%20X&visibilityTimeoutSeconds=90").statusCode());
-        assertEquals(201, put("/api/v1/queues/THROWAWAY?deadLetterQueue=").statusCode());
+        assertEquals(201, put("/api/v1/queues/THROWAWAY?noDeadLetterQueue=true").statusCode());
 
         assertFalse(manager.queueStats("A+B C").orElseThrow().persistent());
         assertTrue(audited.stream().anyMatch(line -> line.endsWith("target=\"A+B C\" outcome=created, "
@@ -821,6 +824,10 @@ class AdminEndpointTest {
         // A plus sign in a query is a space to half of what writes one and itself to the rest.
         wrong.put("deadLetterQueue=A+B", "deadLetterQueue");
         wrong.put("deadLetterQueue=%FF", "deadLetterQueue");
+        // What a script sends whose variable is not set.
+        wrong.put("deadLetterQueue=", "noDeadLetterQueue=true");
+        wrong.put("deadLetterQueue=%20", "noDeadLetterQueue=true");
+        wrong.put("deadLetterQueue=X&noDeadLetterQueue=true", "contradict");
 
         for (Map.Entry<String, String> one : wrong.entrySet()) {
             HttpResponse<String> response = put("/api/v1/queues/BILLS?" + one.getKey());
@@ -900,7 +907,53 @@ class AdminEndpointTest {
                 + QueueConfig.DEFAULT_VISIBILITY_TIMEOUT.toSeconds() + "\".*"), page);
     }
 
+    @Test
+    @DisplayName("the form does not send a name that would be the address of something else")
+    void theFormKeepsNamesThatAreNotAddresses() throws Exception {
+        startBroker();
+        String page = get("/", null).body().replaceAll("\\s+", " ");
+        Matcher field = Pattern.compile("<input id=\"defineName\"[^>]* required pattern=\"([^\"]*)\"")
+                .matcher(page);
+        assertTrue(field.find(), page);
+        // Matched against the whole of the field, as the browser does. An empty one is for `required`.
+        Pattern allowed = Pattern.compile(field.group(1));
+
+        for (String name : List.of(" ", "   ", ".", "..", " . ", " ..")) {
+            assertFalse(allowed.matcher(name).matches(), "'" + name + "'");
+        }
+        for (String name : List.of("BILLS", " BILLS ", "A B", "...", ".A", "..A", "A.", "A..", ". .",
+                "ORDERS.NEW", "../A", "A+B", "50%")) {
+            assertTrue(allowed.matcher(name).matches(), "'" + name + "'");
+        }
+    }
+
     // ----------------------------------------------------------------
+
+    @Test
+    @DisplayName("a disk that does not take a change is the broker's fault and not the caller's")
+    void aStorageFailureIsAServerError() throws Exception {
+        // A segment is full with one record in it, so the next record starts another, and there is a
+        // directory where the file for that one has to be made.
+        manager = QueueManager.open(tempDir.resolve("data"), new WriteAheadLog.Config(
+                SyncPolicy.ALWAYS, 21, 1_000), Clock.systemUTC());
+        manager.defineQueue(new QueueConfig(ORDERS, true, 5, null, Duration.ofSeconds(30)));
+        server = RelayMqServer.start(manager, ServerConfig.ephemeral()
+                .withSecurity(security(null))
+                .withAdmin(AdminConfig.on(0).withTransport(AdminConfig.Transport.PLAINTEXT)));
+        Files.createDirectory(tempDir.resolve("data").resolve("wal").resolve(
+                String.format("log-%020d.seg", manager.nextSequence())));
+
+        List<HttpResponse<String>> refused = List.of(
+                put("/api/v1/queues/BILLS"),
+                // And from then on, since the first write that fails is the log's last.
+                post("/api/v1/queues/" + ORDERS + "/purge", "admin:admin-password"));
+
+        for (HttpResponse<String> response : refused) {
+            assertEquals(500, response.statusCode(), response.body());
+            assertTrue(response.body().contains("\"error\":\"STORAGE_FAILURE\""), response.body());
+        }
+        assertTrue(manager.queueStats("BILLS").isEmpty());
+    }
 
     @Test
     @DisplayName("the prefix itself lists what is on offer")
