@@ -95,7 +95,7 @@ public final class ClientTransaction implements AutoCloseable {
     public long put(String queue, byte[] body, PutOptions options) {
         requireUsable();
         return RelayMqClient.expectFor(
-                client.sendForTransaction(RelayMqClient.toPutCommand(queue, body, options, id)),
+                send(RelayMqClient.toPutCommand(queue, body, options, id)),
                 Response.PutAccepted.class).messageId();
     }
 
@@ -112,8 +112,7 @@ public final class ClientTransaction implements AutoCloseable {
         requireUsable();
         com.relaymq.api.topic.TopicAddress.parse(topic);
         return RelayMqClient.expectFor(
-                client.sendForTransaction(
-                        RelayMqClient.toPublishCommand(topic, body, options, id)),
+                send(RelayMqClient.toPublishCommand(topic, body, options, id)),
                 Response.Published.class).delivered();
     }
 
@@ -131,7 +130,7 @@ public final class ClientTransaction implements AutoCloseable {
                     + sessionEpoch);
         }
         RelayMqClient.expectFor(
-                client.sendForTransaction(new Command.Ack(message.queue(), message.id(), id)),
+                send(new Command.Ack(message.queue(), message.id(), id)),
                 Response.Ok.class);
     }
 
@@ -145,7 +144,7 @@ public final class ClientTransaction implements AutoCloseable {
     public void commit() {
         requireUsable();
         resolved = true;
-        RelayMqClient.expectFor(client.sendForTransaction(new Command.CommitTransaction(id)),
+        RelayMqClient.expectFor(send(new Command.CommitTransaction(id)),
                 Response.Ok.class);
     }
 
@@ -173,7 +172,7 @@ public final class ClientTransaction implements AutoCloseable {
         prepared = true;
         resolved = true;
         RelayMqClient.expectFor(
-                client.sendForTransaction(new Command.PrepareTransaction(id, xid)),
+                send(new Command.PrepareTransaction(id, xid)),
                 Response.Ok.class);
     }
 
@@ -181,8 +180,15 @@ public final class ClientTransaction implements AutoCloseable {
     public void rollback() {
         requireUsable();
         resolved = true;
-        RelayMqClient.expectFor(client.sendForTransaction(new Command.RollbackTransaction(id)),
+        RelayMqClient.expectFor(send(new Command.RollbackTransaction(id)),
                 Response.Ok.class);
+    }
+
+    private Response send(Command command) {
+        return client.sendInSession(sessionEpoch, command, current -> {
+            sessionLost = true;
+            return sessionLostFailure(current);
+        });
     }
 
     private void requireUsable() {

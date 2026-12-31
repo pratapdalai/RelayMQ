@@ -4,6 +4,7 @@ import com.relaymq.api.selector.Selector;
 import com.relaymq.api.topic.TopicAddress;
 import com.relaymq.api.topic.TopicFilter;
 
+import com.relaymq.client.ClientConfig.Address;
 import com.relaymq.client.internal.ClientChannelHandler;
 import com.relaymq.client.internal.CommandFrameEncoder;
 import com.relaymq.client.internal.PendingRequests;
@@ -17,6 +18,8 @@ import com.relaymq.protocol.VersionRange;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.EventLoopGroup;
@@ -27,6 +30,8 @@ import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.handler.ssl.SslHandler;
+import io.netty.util.AttributeKey;
+import io.netty.util.concurrent.Future;
 
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLParameters;
@@ -34,7 +39,10 @@ import javax.net.ssl.SSLParameters;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -46,8 +54,10 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongFunction;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.stream.Collectors;
 
 /**
  * A connection to an RelayMQ broker.
@@ -78,6 +88,17 @@ import java.util.logging.Logger;
  * transaction or message raises {@link SessionLostException}. The alternative — committing a
  * transaction that no longer exists, or acknowledging a message another consumer is already working
  * on — fails quietly, which is far worse.
+ *
+ * <h2>Several addresses are one cluster</h2>
+ *
+ * <p>A client given more than one, with {@link ClientConfig#withFailover}, uses the broker that leads.
+ * It asks each as it connects, before anybody is given the connection, and goes round again when the
+ * connection drops or a command is answered {@link ErrorCode#NOT_LEADER}. Nothing is sent a second
+ * time for the caller: the command that was refused is refused, and one whose answer was lost may or
+ * may not have been applied, as {@link ConnectionException} says.
+ *
+ * <p>{@link ErrorCode#NOT_REPLICATED} is no reason to look elsewhere. It comes from the broker that
+ * leads, about a message that is on its disk.
  */
 public final class RelayMqClient implements AutoCloseable {
 
@@ -89,16 +110,77 @@ public final class RelayMqClient implements AutoCloseable {
     /** Kept back from the request timeout, so a parked request is never abandoned at its own deadline. */
     private static final Duration WAIT_HEADROOM = Duration.ofSeconds(2);
 
+    /** How long a connection being left is kept for the answers still due on it. */
+    private static final Duration LEAVING = Duration.ofSeconds(2);
+
+    /** Where a channel keeps its {@link Link}. */
+    private static final AttributeKey<Link> LINK = AttributeKey.valueOf(RelayMqClient.class, "link");
+
+    /**
+     * What belongs to one connection and to no other.
+     *
+     * <p>Its unanswered requests above all. While there was one address there was very nearly one
+     * connection at a time, and they could be the client's. Now one is given up and the next begun at
+     * once, and hearing late that the first had closed must not fail what is waiting on the second.
+     */
+    private static final class Link {
+        private final Address address;
+        private final PendingRequests pending = new PendingRequests();
+
+        /** Which session it is, or was, counted as {@link #sessionEpoch()} does. Zero until in use. */
+        private volatile long epoch;
+
+        /** Null on a plaintext connection. Kept because the pipeline forgets it as it closes. */
+        private volatile SslHandler tls;
+
+        private Link(Address address) {
+            this.address = address;
+        }
+    }
+
+    /** When to stop waiting, for a wait made of several. */
+    private record Deadline(long at, boolean never) {
+
+        /** Each wait takes as long as it is allowed on its own. */
+        private static final Deadline NONE = new Deadline(0, true);
+
+        static Deadline in(Duration time) {
+            return new Deadline(System.nanoTime() + time.toNanos(), false);
+        }
+
+        Duration left() {
+            return Duration.ofNanos(Math.max(0, at - System.nanoTime()));
+        }
+
+        boolean passed() {
+            return !never && left().isZero();
+        }
+
+        /** What is left, but no more than {@code usual}, and always something. */
+        Duration atMost(Duration usual) {
+            if (never) {
+                return usual;
+            }
+            Duration left = left();
+            Duration least = Duration.ofMillis(1);
+            return left.compareTo(least) < 0 ? least : left.compareTo(usual) < 0 ? left : usual;
+        }
+    }
+
     private final ClientConfig config;
+    private final List<Address> addresses;
     private final SslContext tlsContext;
     private final EventLoopGroup group;
     private final ScheduledExecutorService reconnector;
-    private final PendingRequests pending = new PendingRequests();
     private final AtomicInteger correlationIds = new AtomicInteger(1);
     private final AtomicLong sessionEpoch = new AtomicLong();
     private final Object connectionLock = new Object();
 
     private volatile Channel channel;
+
+    /** The broker in use or, between connections, the last one that was. */
+    private volatile Address address;
+
     private volatile String sessionId;
     private volatile OptionalInt protocolVersion = OptionalInt.empty();
     private volatile boolean closed;
@@ -115,6 +197,8 @@ public final class RelayMqClient implements AutoCloseable {
 
     private RelayMqClient(ClientConfig config, VersionRange offered) {
         this.config = config;
+        this.addresses = config.addresses();
+        this.address = addresses.get(0);
         this.offered = offered;
         this.tlsContext = buildTlsContext(config);
         this.group = new MultiThreadIoEventLoopGroup(config.ioThreads(), NioIoHandler.newFactory());
@@ -130,6 +214,13 @@ public final class RelayMqClient implements AutoCloseable {
      *
      * <p>Returns only once the broker has agreed the protocol version, so a client handed back is
      * one that is ready to use.
+     *
+     * <p>Given several addresses, it returns once it has found the one that leads, and goes on looking
+     * for as long as the connect timeout allows: a cluster takes a few seconds to elect a leader.
+     *
+     * @throws BrokerException     if a broker refused the handshake, with the reason it gave
+     * @throws ConnectionException if there was no broker there, or, of several, none that leads. Of
+     *                             several, either names each address and what became of it
      */
     public static RelayMqClient connect(ClientConfig config) {
         return connect(config, VersionRange.SPOKEN);
@@ -151,11 +242,159 @@ public final class RelayMqClient implements AutoCloseable {
     // Connection
     // ----------------------------------------------------------------------------------------
 
+    /** Whether there is a choice of brokers, and so a question of which one leads. */
+    private boolean hasSeveral() {
+        return addresses.size() > 1;
+    }
+
+    /** The first connection, made on the thread that asked for it. */
     private void openConnection() {
+        if (!hasSeveral()) {
+            dial(address, Deadline.NONE);
+            return;
+        }
+        Deadline deadline = Deadline.in(config.connectTimeout());
+        List<Address> asking = new ArrayList<>(addresses);
+        Map<Address, RuntimeException> said = new LinkedHashMap<>();
+        for (int round = 1; !goRound(asking, deadline, said); round++) {
+            // A wrong password is wrong the second time too, and each broker counts how often it has
+            // been told one. So nobody is asked again who has answered for good, and where that is
+            // everybody the caller hears of it now.
+            asking.removeIf(asked -> isFinal(said.get(asked)));
+            Duration pause = pauseAfter(round);
+            if (asking.isEmpty() || deadline.left().compareTo(pause) <= 0) {
+                throw noneOf("found no broker that leads" + (asking.isEmpty() ? ""
+                        : " within " + config.connectTimeout()), said);
+            }
+            try {
+                Thread.sleep(pause.toMillis());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new ConnectionException("interrupted while looking for the broker that leads", e);
+            }
+        }
+    }
+
+    /**
+     * The connection after one that was lost. Each address is asked once, for {@link ReconnectPolicy}
+     * to say when to ask again.
+     */
+    private void reopenConnection() {
+        if (!hasSeveral()) {
+            dial(address, Deadline.NONE);
+            return;
+        }
+        // Beginning with the one after the broker that was in use. Either that one does not lead any
+        // more or something has happened to it, and if it was its machine then asking takes a while.
+        List<Address> asking = new ArrayList<>(addresses);
+        Collections.rotate(asking, -(asking.indexOf(address) + 1));
+        Map<Address, RuntimeException> said = new LinkedHashMap<>();
+        if (!goRound(asking, Deadline.in(config.connectTimeout()), said)) {
+            throw noneOf("found no broker that leads", said);
+        }
+    }
+
+    /**
+     * Tries each address once, in order, until one of them leads.
+     *
+     * <p>Each may take an equal share of the time that is left, since one that does not answer at all,
+     * which is how a machine that is switched off looks, would otherwise use up everybody's.
+     *
+     * @param said what became of each address, to add to
+     * @return whether this client is connected
+     */
+    private boolean goRound(List<Address> asking, Deadline deadline, Map<Address, RuntimeException> said) {
+        for (int i = 0; i < asking.size(); i++) {
+            if (closed) {
+                throw new ConnectionException("the client was closed");
+            }
+            Address asked = asking.get(i);
+            Deadline share = Deadline.in(deadline.left().dividedBy(asking.size() - i));
+            try {
+                dial(asked, share);
+                return true;
+            } catch (RuntimeException e) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw e;
+                }
+                // The shares get smaller. Out of time says less than what this one answered while it
+                // still had some.
+                if (!share.passed() || !said.containsKey(asked)) {
+                    said.put(asked, e);
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * How long to wait between two rounds of a first connection.
+     *
+     * <p>As the reconnect policy backs off, but not to where one long wait would be most of the time
+     * there is, and an election that ended early in it be found out about too late.
+     */
+    private Duration pauseAfter(int round) {
+        ReconnectPolicy policy = config.reconnectPolicy().enabled()
+                ? config.reconnectPolicy() : ReconnectPolicy.defaultPolicy();
+        Duration backoff = policy.backoffFor(round);
+        Duration most = config.connectTimeout().dividedBy(10);
+        if (most.compareTo(policy.initialBackoff()) < 0) {
+            most = policy.initialBackoff();
+        }
+        return backoff.compareTo(most) < 0 ? backoff : most;
+    }
+
+    /** Whether a broker has refused this client for something that asking again will not change. */
+    private static boolean isFinal(RuntimeException answer) {
+        return answer instanceof BrokerException refused && switch (refused.errorCode()) {
+            case AUTHENTICATION_FAILED, TOO_MANY_ATTEMPTS, TLS_REQUIRED, UNSUPPORTED_VERSION -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * What to throw when no address would do, naming each and what became of it.
+     *
+     * <p>If one of them refused this client, it is that refusal with its code, for a caller to act on
+     * as it would with one address. The cause is what that broker said on its own.
+     */
+    private static RelayMqException noneOf(String summary, Map<Address, RuntimeException> said) {
+        StringBuilder message = new StringBuilder(summary);
+        RuntimeException cause = null;
+        BrokerException refusal = null;
+        for (Map.Entry<Address, RuntimeException> each : said.entrySet()) {
+            RuntimeException failure = each.getValue();
+            message.append(cause == null ? ": " : ", ").append(each.getKey()).append(" (")
+                    .append(failure.getMessage());
+            if (failure.getCause() != null && failure.getCause().getMessage() != null) {
+                message.append(": ").append(failure.getCause().getMessage());
+            }
+            message.append(')');
+            if (cause == null) {
+                cause = failure;
+            }
+            if (refusal == null && failure instanceof BrokerException refused
+                    && refused.errorCode() != ErrorCode.NOT_LEADER) {
+                refusal = refused;
+            }
+        }
+        if (refusal == null) {
+            return new ConnectionException(message.toString(), cause);
+        }
+        BrokerException refused = new BrokerException(refusal.errorCode(), message.toString());
+        refused.initCause(refusal);
+        return refused;
+    }
+
+    /** Connects to one broker and begins using it, or leaves nothing of the attempt behind. */
+    private void dial(Address to, Deadline deadline) {
+        Duration patience = deadline.atMost(config.connectTimeout());
+        Link link = new Link(to);
         Bootstrap bootstrap = new Bootstrap()
                 .group(group)
                 .channel(NioSocketChannel.class)
-                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, (int) config.connectTimeout().toMillis())
+                .attr(LINK, link)
+                .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, (int) patience.toMillis())
                 // A request/response protocol must not wait on Nagle's algorithm; that would add
                 // latency to every command.
                 .option(ChannelOption.TCP_NODELAY, true)
@@ -164,59 +403,104 @@ public final class RelayMqClient implements AutoCloseable {
                     @Override
                     protected void initChannel(SocketChannel socketChannel) {
                         if (config.tls() != null) {
-                            socketChannel.pipeline().addLast("tls", newTlsHandler(socketChannel));
+                            link.tls = newTlsHandler(socketChannel, to);
+                            socketChannel.pipeline().addLast("tls", link.tls);
                         }
                         ResponseFrameDecoder decoder = new ResponseFrameDecoder(offered);
                         socketChannel.pipeline()
                                 .addLast("frameDecoder", decoder)
-                                .addLast("frameEncoder", new CommandFrameEncoder(decoder))
-                                .addLast("client", new ClientChannelHandler(
-                                        pending, RelayMqClient.this::onDisconnect));
+                                .addLast("frameEncoder", new CommandFrameEncoder(decoder));
+                        if (hasSeveral() && config.reconnectPolicy().enabled()) {
+                            socketChannel.pipeline().addLast("leader", new LeaderWatch(link));
+                        }
+                        socketChannel.pipeline()
+                                .addLast("client", new ClientChannelHandler(link.pending,
+                                        hasSeveral() ? "the broker at " + to : "the broker",
+                                        cause -> onDisconnect(socketChannel, cause)));
                     }
                 });
 
-        ChannelFuture connectFuture = bootstrap.connect(config.host(), config.port());
-        if (!connectFuture.awaitUninterruptibly(config.connectTimeout().toMillis(), TimeUnit.MILLISECONDS)) {
+        ChannelFuture connectFuture = bootstrap.connect(to.host(), to.port());
+        if (!connectFuture.awaitUninterruptibly(patience.toMillis(), TimeUnit.MILLISECONDS)) {
             connectFuture.cancel(true);
-            throw new ConnectionException("timed out connecting to " + config.host() + ":" + config.port()
-                    + " after " + config.connectTimeout());
+            connectFuture.channel().close();
+            throw new ConnectionException("timed out connecting to " + to + " after " + patience);
         }
         if (!connectFuture.isSuccess()) {
-            throw new ConnectionException("could not connect to " + config.host() + ":" + config.port(),
-                    connectFuture.cause());
+            throw new ConnectionException("could not connect to " + to, connectFuture.cause());
         }
 
         Channel newChannel = connectFuture.channel();
-        // The handshake goes over the new channel directly: the client is not "connected" until the
-        // broker has agreed a version, so it must not go through the normal send path, which waits
-        // for exactly that.
-        Response response;
+        Response.Connected connected;
         try {
-            response = sendOn(newChannel,
-                    new Command.Connect(offered, config.clientId(), config.credentials()));
+            if (hasSeveral() && link.tls != null) {
+                requireTls(link, deadline);
+            }
+            connected = shakeHands(newChannel, deadline);
+            if (hasSeveral()) {
+                requireLeader(newChannel, deadline);
+            }
+            use(newChannel, connected);
         } catch (RuntimeException e) {
-            // Not answered in time, most likely. Left open, the socket would be a connection the
+            // Refused, or not answered in time. Left open, the socket would be a connection the
             // broker goes on holding for a client that has given up on it.
             newChannel.close().awaitUninterruptibly();
             throw e;
         }
+        LOG.fine(() -> "connected to " + to + " as session " + connected.sessionId());
+    }
+
+    /**
+     * Waits for the encryption to be agreed, and says why if it was not.
+     *
+     * <p>Not needed to be safe, since nothing is written until it is. But the connection closes the
+     * moment a certificate is refused, and a handshake begun just after that fails for being on a closed
+     * connection. An account of several brokers is no use if it leaves out which certificate was wrong.
+     */
+    private static void requireTls(Link link, Deadline deadline) {
+        Future<Channel> agreed = link.tls.handshakeFuture();
+        if (!agreed.awaitUninterruptibly(deadline.left().toMillis())) {
+            throw new ConnectionException("timed out agreeing TLS with " + link.address);
+        }
+        if (!agreed.isSuccess()) {
+            throw new ConnectionException("could not agree TLS with " + link.address, agreed.cause());
+        }
+    }
+
+    /**
+     * Agrees a version and proves who this is.
+     *
+     * <p>Over the new channel directly: the client is not "connected" until the broker has agreed a
+     * version, so this must not go through the normal send path, which waits for exactly that.
+     */
+    private Response.Connected shakeHands(Channel newChannel, Deadline deadline) {
+        Response response = sendOn(newChannel,
+                new Command.Connect(offered, config.clientId(), config.credentials()), deadline);
         if (response instanceof Response.Error error) {
-            newChannel.close().awaitUninterruptibly();
             throw new BrokerException(error.errorCode(), "handshake refused: " + error.message());
         }
         if (!(response instanceof Response.Connected connected)) {
-            newChannel.close().awaitUninterruptibly();
             throw new ConnectionException("expected a handshake answer, got " + response);
         }
         if (!offered.includes(connected.protocolVersion())) {
-            newChannel.close().awaitUninterruptibly();
             throw new ConnectionException("the broker answered in protocol version "
                     + connected.protocolVersion() + ", which this client did not offer");
         }
+        return connected;
+    }
 
-        use(newChannel, connected);
-        LOG.fine(() -> "connected to " + config.host() + ":" + config.port()
-                + " as session " + connected.sessionId());
+    /**
+     * Asks a broker whether it leads, by beginning a transaction and rolling it back.
+     *
+     * <p>Only a leader will begin one. It needs no permission, unlike asking for the replication
+     * status, and a transaction with nothing in it writes nothing to the broker's log.
+     *
+     * @throws BrokerException with {@link ErrorCode#NOT_LEADER} if it does not lead
+     */
+    private void requireLeader(Channel newChannel, Deadline deadline) {
+        long txnId = expect(sendOn(newChannel, new Command.BeginTransaction(), deadline),
+                Response.TransactionBegun.class).txnId();
+        expect(sendOn(newChannel, new Command.RollbackTransaction(txnId), deadline), Response.Ok.class);
     }
 
     /**
@@ -232,34 +516,89 @@ public final class RelayMqClient implements AutoCloseable {
                 // be a dead connection nobody was ever told about.
                 throw new ConnectionException("the broker accepted the connection and closed it");
             }
+            Link link = newChannel.attr(LINK).get();
+            // Numbered before it can be found: whoever sends on it goes by the number it has.
+            link.epoch = sessionEpoch.incrementAndGet();
+            address = link.address;
             channel = newChannel;
             sessionId = connected.sessionId();
             protocolVersion = OptionalInt.of(connected.protocolVersion());
             lastFailure = null;
             reported = null;
-            sessionEpoch.incrementAndGet();
             reconnecting = false;
             connectionLock.notifyAll();
         }
     }
 
-    private void onDisconnect(Throwable cause) {
+    private void onDisconnect(Channel gone, Throwable cause) {
+        if (stopUsing(gone)) {
+            LOG.fine(() -> "connection to " + address + " lost (" + cause.getMessage()
+                    + "); reconnecting");
+            scheduleReconnect(1);
+        }
+    }
+
+    /**
+     * Gives up a connection, if it is the one in use.
+     *
+     * <p>It may not be. A connection that never got through its handshake closes too, and belongs to
+     * whoever is making it; and one that has been left for another broker closes after its successor
+     * has taken its place, which it must not take down with it.
+     *
+     * @return whether there is now another to be made, which is for the caller to begin
+     */
+    private boolean stopUsing(Channel gone) {
         synchronized (connectionLock) {
+            if (channel != gone) {
+                return false;
+            }
             channel = null;
             sessionId = null;
             protocolVersion = OptionalInt.empty();
+            reconnecting = !closed && config.reconnectPolicy().enabled();
+            return reconnecting;
         }
-        if (closed || !config.reconnectPolicy().enabled()) {
-            return;
+    }
+
+    /**
+     * Moves the client on when the broker it is using says that it does not lead.
+     *
+     * <p>Every command from now on waits for the next connection. This one is kept for a moment, for
+     * the answers to what had already been sent: a producer with a hundred messages under way is told
+     * of each that it was refused, where closing at once would leave it with ninety-nine that may or
+     * may not have been stored.
+     *
+     * <p>Not there with reconnection turned off, where leaving would only be for nowhere.
+     */
+    private final class LeaderWatch extends ChannelInboundHandlerAdapter {
+
+        private final Link link;
+        private boolean leaving;
+
+        private LeaderWatch(Link link) {
+            this.link = link;
         }
-        synchronized (connectionLock) {
-            if (reconnecting) {
-                return;
+
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object message) {
+            // Moved on before the caller hears of it, so that one that tries again at once does not
+            // do it here.
+            if (!leaving && message instanceof FrameCodec.ResponseEnvelope envelope
+                    && envelope.response() instanceof Response.Error error
+                    && error.errorCode() == ErrorCode.NOT_LEADER
+                    && stopUsing(ctx.channel())) {
+                leaving = true;
+                LOG.fine(() -> link.address + " does not lead (" + error.message()
+                        + "); looking for the broker that does");
+                scheduleReconnect(1);
+                ctx.executor().schedule(() -> ctx.channel().close(),
+                        LEAVING.toMillis(), TimeUnit.MILLISECONDS);
             }
-            reconnecting = true;
+            ctx.fireChannelRead(message);
+            if (leaving && link.pending.outstanding() == 0) {
+                ctx.channel().close();
+            }
         }
-        LOG.fine(() -> "connection lost (" + cause.getMessage() + "); reconnecting");
-        scheduleReconnect(1);
     }
 
     private void scheduleReconnect(int attempt) {
@@ -272,13 +611,12 @@ public final class RelayMqClient implements AutoCloseable {
                 return;
             }
             try {
-                openConnection();
-                LOG.info(() -> "reconnected to " + config.host() + ":" + config.port()
-                        + " after " + attempt + " attempt(s)");
+                reopenConnection();
+                LOG.info(() -> "reconnected to " + address + " after " + attempt + " attempt(s)");
             } catch (RuntimeException e) {
                 boolean news;
                 synchronized (connectionLock) {
-                    BrokerException refused = e instanceof BrokerException b ? b : null;
+                    BrokerException refused = refusalIn(e);
                     news = refused != null && !saysAgain(reported, refused);
                     if (news || refused == null) {
                         reported = refused;
@@ -292,8 +630,8 @@ public final class RelayMqClient implements AutoCloseable {
                     // Still retried: what refuses today may have been upgraded, or put back, by the
                     // next attempt.
                     LOG.log(news ? Level.WARNING : Level.FINE,
-                            () -> "reconnect attempt " + attempt + " to " + config.host() + ":"
-                                    + config.port() + " failed: " + e.getMessage());
+                            () -> "reconnect attempt " + attempt + " to " + brokers() + " failed: "
+                                    + e.getMessage());
                     scheduleReconnect(attempt + 1);
                 } else {
                     LOG.log(Level.WARNING, "giving up reconnecting after " + attempt + " attempt(s)", e);
@@ -304,6 +642,19 @@ public final class RelayMqClient implements AutoCloseable {
                 }
             }
         }, backoff.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * What a broker said in refusing this client, or null if none did.
+     *
+     * <p>Of several, what the one that refused said and not the account of them all, which has a
+     * timeout or a port in it that differs from one round to the next and is not news.
+     */
+    private static BrokerException refusalIn(RuntimeException failure) {
+        if (!(failure instanceof BrokerException refused)) {
+            return null;
+        }
+        return refused.getCause() instanceof BrokerException alone ? alone : refused;
     }
 
     /**
@@ -339,7 +690,7 @@ public final class RelayMqClient implements AutoCloseable {
             return current;
         }
         if (!config.reconnectPolicy().enabled()) {
-            throw new ConnectionException("not connected to " + config.host() + ":" + config.port());
+            throw new ConnectionException("not connected to " + brokers());
         }
 
         long deadline = System.nanoTime() + config.connectTimeout().toNanos();
@@ -360,7 +711,7 @@ public final class RelayMqClient implements AutoCloseable {
             if (reconnected != null && reconnected.isActive()) {
                 return reconnected;
             }
-            String none = "no connection to " + config.host() + ":" + config.port()
+            String none = "no connection to " + brokers()
                     + (reconnecting ? " after waiting " + config.connectTimeout()
                             : ", and no attempt to make one is under way");
             throw lastFailure == null
@@ -370,7 +721,11 @@ public final class RelayMqClient implements AutoCloseable {
         }
     }
 
-    /** Whether there is a usable connection right now. */
+    /** Every address this client may use, for a message. */
+    private String brokers() {
+        return addresses.stream().map(Address::toString).collect(Collectors.joining(", "));
+    }
+
     /**
      * Builds the TLS context once, or returns null for a plaintext client.
      *
@@ -393,8 +748,8 @@ public final class RelayMqClient implements AutoCloseable {
                         tls.clientPrivateKey().toFile(), tls.clientPrivateKeyPassword());
             }
             if (!tls.verifyHostname()) {
-                LOG.warning(() -> "hostname verification is off for " + config.host() + ":"
-                        + config.port() + ": the connection is encrypted but the broker's identity "
+                LOG.warning(() -> "hostname verification is off for " + config.addresses().stream()
+                        .map(Address::toString).collect(Collectors.joining(", ")) + ": the connection is encrypted but the broker's identity "
                         + "is not checked, so any trusted certificate can take its place");
             }
             return builder.build();
@@ -411,10 +766,11 @@ public final class RelayMqClient implements AutoCloseable {
      * it, so without this line the handshake would accept any certificate signed by a trusted
      * authority, for any host at all — the certificate would be valid and would belong to someone
      * else. The host and port are passed to {@code newEngine} so the name is available both for
-     * that check and for SNI.
+     * that check and for SNI. They are those of the broker being dialled, whichever that is: checked
+     * against the first name in the list, the second broker would have to pass for the first.
      */
-    private SslHandler newTlsHandler(SocketChannel channel) {
-        SSLEngine engine = tlsContext.newEngine(channel.alloc(), config.host(), config.port());
+    private SslHandler newTlsHandler(SocketChannel channel, Address to) {
+        SSLEngine engine = tlsContext.newEngine(channel.alloc(), to.host(), to.port());
         if (config.tls().verifyHostname()) {
             SSLParameters parameters = engine.getSSLParameters();
             parameters.setEndpointIdentificationAlgorithm("HTTPS");
@@ -423,6 +779,7 @@ public final class RelayMqClient implements AutoCloseable {
         return new SslHandler(engine);
     }
 
+    /** Whether there is a usable connection right now. */
     public boolean isConnected() {
         Channel current = channel;
         return !closed && current != null && current.isActive();
@@ -475,44 +832,70 @@ public final class RelayMqClient implements AutoCloseable {
     }
 
     private CompletableFuture<Response> sendAsyncOn(Channel target, Command command) {
-        int correlationId = nextCorrelationId();
+        return write(target, nextCorrelationId(), command);
+    }
+
+    private CompletableFuture<Response> write(Channel target, int correlationId, Command command) {
+        PendingRequests pending = target.attr(LINK).get().pending;
         CompletableFuture<Response> answer = pending.register(correlationId);
         target.writeAndFlush(new FrameCodec.CommandEnvelope(correlationId, command))
                 .addListener(write -> {
                     if (!write.isSuccess()) {
                         pending.forget(correlationId);
-                        answer.completeExceptionally(new ConnectionException(
-                                "could not send " + command.getClass().getSimpleName(), write.cause()));
+                        answer.completeExceptionally(new ConnectionException("could not send "
+                                + command.getClass().getSimpleName() + named(" to ", target),
+                                write.cause()));
                     }
                 });
         return answer;
     }
 
     private Response sendOn(Channel target, Command command) {
+        return sendOn(target, command, Deadline.NONE);
+    }
+
+    private Response sendOn(Channel target, Command command, Deadline deadline) {
         int correlationId = nextCorrelationId();
-        CompletableFuture<Response> answer = pending.register(correlationId);
-        target.writeAndFlush(new FrameCodec.CommandEnvelope(correlationId, command))
-                .addListener(write -> {
-                    if (!write.isSuccess()) {
-                        pending.forget(correlationId);
-                        answer.completeExceptionally(new ConnectionException(
-                                "could not send " + command.getClass().getSimpleName(), write.cause()));
-                    }
-                });
-        return await(answer, correlationId, command);
+        CompletableFuture<Response> answer = write(target, correlationId, command);
+        return await(answer, target, correlationId, command, deadline.atMost(config.requestTimeout()));
     }
 
     private Response send(Command command) {
         return sendOn(requireChannel(), command);
     }
 
-    private Response await(CompletableFuture<Response> answer, int correlationId, Command command) {
+    /**
+     * Sends a command about something an earlier session was given, if this is still that session.
+     *
+     * <p>Asked of the connection the command is about to go down, and after waiting for one. The wait
+     * is when sessions change: a transaction begun on the broker that has just stopped leading would
+     * otherwise be committed on the one that leads now, by a number that there may be somebody else's.
+     *
+     * @param lost what to throw if it is not, given the session that this is
+     */
+    Response sendInSession(long epoch, Command command, LongFunction<SessionLostException> lost) {
+        Channel target = requireChannel();
+        long current = target.attr(LINK).get().epoch;
+        if (current != epoch) {
+            throw lost.apply(current);
+        }
+        return sendOn(target, command);
+    }
+
+    /** Which broker, where there is a choice of them and a message would not otherwise say. */
+    private String named(String preposition, Channel target) {
+        return hasSeveral() ? preposition + target.attr(LINK).get().address : "";
+    }
+
+    private Response await(CompletableFuture<Response> answer, Channel target, int correlationId,
+                           Command command, Duration patience) {
+        PendingRequests pending = target.attr(LINK).get().pending;
         try {
-            return answer.get(config.requestTimeout().toMillis(), TimeUnit.MILLISECONDS);
+            return answer.get(patience.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
             pending.forget(correlationId);
             throw new RequestTimeoutException(command.getClass().getSimpleName()
-                    + " was not answered within " + config.requestTimeout()
+                    + " was not answered" + named(" by ", target) + " within " + patience
                     + "; it may or may not have been applied");
         } catch (ExecutionException e) {
             throw unwrap(e.getCause(), command);
@@ -763,11 +1146,7 @@ public final class RelayMqClient implements AutoCloseable {
      */
     public Optional<RelayMqMessage> get(String queue, String selector) {
         Selector.parse(selector);
-        Response response = send(new Command.Get(queue, Command.Get.NO_WAIT, selector));
-        if (response instanceof Response.NoMessage) {
-            return Optional.empty();
-        }
-        return Optional.of(toMessage(expect(response, Response.Delivered.class)));
+        return take(new Command.Get(queue, Command.Get.NO_WAIT, selector));
     }
 
     /**
@@ -833,11 +1212,19 @@ public final class RelayMqClient implements AutoCloseable {
                 config.requestTimeout().toMillis() - WAIT_HEADROOM.toMillis());
         long waitMillis = Math.min(remainingMillis, headroomMillis);
 
-        Response response = send(new Command.Get(queue, waitMillis, selector));
+        return take(new Command.Get(queue, waitMillis, selector));
+    }
+
+    private Optional<RelayMqMessage> take(Command.Get get) {
+        Channel target = requireChannel();
+        Response response = sendOn(target, get);
         if (response instanceof Response.NoMessage) {
             return Optional.empty();
         }
-        return Optional.of(toMessage(expect(response, Response.Delivered.class)));
+        // Marked with the session it was asked for in. By now there may be another, which has never
+        // heard of this message.
+        return Optional.of(toMessage(expect(response, Response.Delivered.class),
+                target.attr(LINK).get().epoch));
     }
 
     /**
@@ -850,7 +1237,8 @@ public final class RelayMqClient implements AutoCloseable {
      */
     public void acknowledge(RelayMqMessage message) {
         requireSameSession(message);
-        expect(send(new Command.Ack(message.queue(), message.id(), Command.NO_TRANSACTION)),
+        expect(sendAbout(message,
+                new Command.Ack(message.queue(), message.id(), Command.NO_TRANSACTION)),
                 Response.Ok.class);
     }
 
@@ -863,7 +1251,8 @@ public final class RelayMqClient implements AutoCloseable {
      */
     public void negativeAcknowledge(RelayMqMessage message) {
         requireSameSession(message);
-        expect(send(new Command.Nack(message.queue(), message.id())), Response.Ok.class);
+        expect(sendAbout(message, new Command.Nack(message.queue(), message.id())),
+                Response.Ok.class);
     }
 
     /**
@@ -881,24 +1270,33 @@ public final class RelayMqClient implements AutoCloseable {
      */
     public void release(RelayMqMessage message) {
         requireSameSession(message);
-        expect(send(new Command.Release(message.queue(), message.id())), Response.Ok.class);
+        expect(sendAbout(message, new Command.Release(message.queue(), message.id())),
+                Response.Ok.class);
     }
 
     private void requireSameSession(RelayMqMessage message) {
         long current = sessionEpoch.get();
         if (message.sessionEpoch() != current) {
-            throw new SessionLostException("message " + message.id() + " on " + message.queue()
-                    + " arrived on an earlier connection (session " + message.sessionEpoch()
-                    + ", now " + current + "); the broker returned it for redelivery when that "
-                    + "connection dropped, so acknowledging it now would acknowledge nothing");
+            throw messageLost(message, current);
         }
     }
 
-    RelayMqMessage toMessage(Response.Delivered delivered) {
+    private Response sendAbout(RelayMqMessage message, Command command) {
+        return sendInSession(message.sessionEpoch(), command, current -> messageLost(message, current));
+    }
+
+    private static SessionLostException messageLost(RelayMqMessage message, long current) {
+        return new SessionLostException("message " + message.id() + " on " + message.queue()
+                + " arrived on an earlier connection (session " + message.sessionEpoch()
+                + ", now " + current + "); the broker returned it for redelivery when that "
+                + "connection dropped, so acknowledging it now would acknowledge nothing");
+    }
+
+    private static RelayMqMessage toMessage(Response.Delivered delivered, long epoch) {
         return new RelayMqMessage(delivered.messageId(), delivered.queue(), delivered.priority(),
                 delivered.enqueueTime(), delivered.expiryTime(), delivered.redeliveryCount(),
                 delivered.abandonedCount(),
-                delivered.properties(), delivered.body(), sessionEpoch.get());
+                delivered.properties(), delivered.body(), epoch);
     }
 
     // ----------------------------------------------------------------------------------------
@@ -912,9 +1310,10 @@ public final class RelayMqClient implements AutoCloseable {
      * resolved, so a transaction cannot be left open by an early return or a thrown exception.
      */
     public ClientTransaction beginTransaction() {
-        Response.TransactionBegun begun = expect(send(new Command.BeginTransaction()),
+        Channel target = requireChannel();
+        Response.TransactionBegun begun = expect(sendOn(target, new Command.BeginTransaction()),
                 Response.TransactionBegun.class);
-        return new ClientTransaction(this, begun.txnId(), sessionEpoch.get());
+        return new ClientTransaction(this, begun.txnId(), target.attr(LINK).get().epoch);
     }
 
     /**
@@ -950,11 +1349,7 @@ public final class RelayMqClient implements AutoCloseable {
                 Response.PreparedTransactions.class).branches();
     }
 
-    // Package-private hooks for ClientTransaction, so transaction state stays in one place.
-
-    Response sendForTransaction(Command command) {
-        return send(command);
-    }
+    // A package-private hook for ClientTransaction, so transaction state stays in one place.
 
     static <T extends Response> T expectFor(Response response, Class<T> expected) {
         return expect(response, expected);
@@ -1210,7 +1605,8 @@ public final class RelayMqClient implements AutoCloseable {
 
     /** How many requests have been sent but not yet answered. */
     public int outstandingRequests() {
-        return pending.outstanding();
+        Channel current = channel;
+        return current == null ? 0 : current.attr(LINK).get().pending.outstanding();
     }
 
     // ----------------------------------------------------------------------------------------
@@ -1233,8 +1629,8 @@ public final class RelayMqClient implements AutoCloseable {
         Channel current = channel;
         if (current != null) {
             current.close().awaitUninterruptibly(2, TimeUnit.SECONDS);
+            current.attr(LINK).get().pending.failAll(new ConnectionException("the client was closed"));
         }
-        pending.failAll(new ConnectionException("the client was closed"));
         shutdownPools();
     }
 
@@ -1245,7 +1641,7 @@ public final class RelayMqClient implements AutoCloseable {
 
     @Override
     public String toString() {
-        return "RelayMqClient[" + config.host() + ":" + config.port()
+        return "RelayMqClient[" + address
                 + ", connected=" + isConnected() + ", session=" + sessionEpoch.get() + "]";
     }
 }

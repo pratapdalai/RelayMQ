@@ -11,7 +11,9 @@ import jakarta.jms.QueueConnection;
 import jakarta.jms.QueueConnectionFactory;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Objects;
+import java.util.stream.Collectors;
 
 /**
  * The entry point: makes JMS connections to an RelayMQ broker.
@@ -38,6 +40,7 @@ public final class RelayMqConnectionFactory implements ConnectionFactory, QueueC
     private final Duration requestTimeout;
     private final Credentials credentials;
     private final ClientTlsConfig tls;
+    private final List<ClientConfig.Address> failover;
 
     /**
      * The name this factory's connections give the broker when nobody has chosen one.
@@ -54,18 +57,20 @@ public final class RelayMqConnectionFactory implements ConnectionFactory, QueueC
 
     public RelayMqConnectionFactory(String host, int port) {
         this(host, port, DEFAULT_CONNECTION_LABEL, Duration.ofSeconds(30),
-                Credentials.anonymous(), null);
+                Credentials.anonymous(), null, List.of());
     }
 
     private RelayMqConnectionFactory(String host, int port, String clientId,
                                     Duration requestTimeout, Credentials credentials,
-                                    ClientTlsConfig tls) {
+                                    ClientTlsConfig tls,
+                                    List<ClientConfig.Address> failover) {
         this.host = Objects.requireNonNull(host, "host");
         this.port = port;
         this.clientId = Objects.requireNonNull(clientId, "clientId");
         this.requestTimeout = Objects.requireNonNull(requestTimeout, "requestTimeout");
         this.credentials = Objects.requireNonNull(credentials, "credentials");
         this.tls = tls;
+        this.failover = List.copyOf(failover);
         if (port < 1 || port > 65535) {
             throw new IllegalArgumentException("port must be 1..65535, got " + port);
         }
@@ -73,12 +78,14 @@ public final class RelayMqConnectionFactory implements ConnectionFactory, QueueC
 
     /** The name this factory's connections give the broker, which the broker logs. */
     public RelayMqConnectionFactory withClientId(String clientId) {
-        return new RelayMqConnectionFactory(host, port, clientId, requestTimeout, credentials, tls);
+        return new RelayMqConnectionFactory(host, port, clientId, requestTimeout, credentials, tls,
+                failover);
     }
 
     /** How long a single broker request may take before it is given up on. */
     public RelayMqConnectionFactory withRequestTimeout(Duration requestTimeout) {
-        return new RelayMqConnectionFactory(host, port, clientId, requestTimeout, credentials, tls);
+        return new RelayMqConnectionFactory(host, port, clientId, requestTimeout, credentials, tls,
+                failover);
     }
 
     /**
@@ -89,7 +96,22 @@ public final class RelayMqConnectionFactory implements ConnectionFactory, QueueC
      */
     public RelayMqConnectionFactory withCredentials(String userName, char[] password) {
         return new RelayMqConnectionFactory(host, port, clientId, requestTimeout,
-                Credentials.password(userName, password), tls);
+                Credentials.password(userName, password), tls, failover);
+    }
+
+    /**
+     * Adds another broker of the same cluster, tried after the ones already here.
+     *
+     * <p>Call it once for each. A connection then uses whichever of them leads and moves when that
+     * changes; see {@link ClientConfig#withFailover(String, int)}. The move is not hidden. What a
+     * session had open is lost as it is when a broker restarts, the call that met it throws, and
+     * nothing is sent a second time.
+     */
+    public RelayMqConnectionFactory withFailover(String host, int port) {
+        // By way of the client's own configuration, so that an address it would refuse is refused
+        // here and not at the first connection.
+        return new RelayMqConnectionFactory(this.host, this.port, clientId, requestTimeout,
+                credentials, tls, config(credentials).withFailover(host, port).failover());
     }
 
     /**
@@ -99,7 +121,8 @@ public final class RelayMqConnectionFactory implements ConnectionFactory, QueueC
      * unencrypted connection rather than accept one it has helped leak.
      */
     public RelayMqConnectionFactory withTls(ClientTlsConfig tls) {
-        return new RelayMqConnectionFactory(host, port, clientId, requestTimeout, credentials, tls);
+        return new RelayMqConnectionFactory(host, port, clientId, requestTimeout, credentials, tls,
+                failover);
     }
 
     @Override
@@ -155,15 +178,20 @@ public final class RelayMqConnectionFactory implements ConnectionFactory, QueueC
         }
     }
 
-    private RelayMqConnection open(Credentials withCredentials) throws JMSException {
+    private ClientConfig config(Credentials withCredentials) {
         ClientConfig config = ClientConfig.of(host, port, clientId)
                 .withRequestTimeout(requestTimeout)
-                .withCredentials(withCredentials);
-        if (tls != null) {
-            config = config.withTls(tls);
+                .withCredentials(withCredentials)
+                .withTls(tls);
+        for (ClientConfig.Address address : failover) {
+            config = config.withFailover(address.host(), address.port());
         }
+        return config;
+    }
+
+    private RelayMqConnection open(Credentials withCredentials) throws JMSException {
         // The JMS client identifier only if one was chosen: see DEFAULT_CONNECTION_LABEL.
-        return new RelayMqConnection(config,
+        return new RelayMqConnection(config(withCredentials),
                 DEFAULT_CONNECTION_LABEL.equals(clientId) ? null : clientId);
     }
 
@@ -198,7 +226,9 @@ public final class RelayMqConnectionFactory implements ConnectionFactory, QueueC
 
     @Override
     public String toString() {
-        return "RelayMqConnectionFactory[" + host + ":" + port + ", clientId=" + clientId
+        return "RelayMqConnectionFactory[" + host + ":" + port
+                + failover.stream().map(address -> ", " + address).collect(Collectors.joining())
+                + ", clientId=" + clientId
                 + ", auth=" + credentials + ", tls=" + (tls == null ? "none" : "on") + "]";
     }
 }

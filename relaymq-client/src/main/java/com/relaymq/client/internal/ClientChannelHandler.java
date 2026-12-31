@@ -21,10 +21,14 @@ public final class ClientChannelHandler extends SimpleChannelInboundHandler<Fram
     private static final Logger LOG = Logger.getLogger(ClientChannelHandler.class.getName());
 
     private final PendingRequests pending;
+    private final String broker;
     private final Consumer<Throwable> onDisconnect;
 
-    public ClientChannelHandler(PendingRequests pending, Consumer<Throwable> onDisconnect) {
+    /** @param broker what to call the other end when saying that it has gone */
+    public ClientChannelHandler(PendingRequests pending, String broker,
+                                Consumer<Throwable> onDisconnect) {
         this.pending = pending;
+        this.broker = broker;
         this.onDisconnect = onDisconnect;
     }
 
@@ -53,7 +57,7 @@ public final class ClientChannelHandler extends SimpleChannelInboundHandler<Fram
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) {
-        ConnectionException failure = new ConnectionException("the connection to the broker closed");
+        ConnectionException failure = new ConnectionException("the connection to " + broker + " closed");
         pending.failAll(failure);
         onDisconnect.accept(failure);
         ctx.fireChannelInactive();
@@ -62,7 +66,7 @@ public final class ClientChannelHandler extends SimpleChannelInboundHandler<Fram
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
         LOG.log(Level.FINE, "connection failed", cause);
-        pending.failAll(new ConnectionException("the connection to the broker failed", cause));
+        pending.failAll(new ConnectionException("the connection to " + broker + " failed", cause));
         ctx.close();
     }
 }

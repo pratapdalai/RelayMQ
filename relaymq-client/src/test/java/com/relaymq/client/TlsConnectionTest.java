@@ -62,6 +62,11 @@ class TlsConnectionTest {
     }
 
     private void start(TlsConfig.ClientCertificates clientCertificates) throws Exception {
+        start(clientCertificates, ServerConfig.LOOPBACK);
+    }
+
+    private void start(TlsConfig.ClientCertificates clientCertificates, String bindAddress)
+            throws Exception {
         Path users = tempDir.resolve("users");
         if (!Files.exists(users)) {
             Files.writeString(users,
@@ -82,7 +87,8 @@ class TlsConnectionTest {
         manager = QueueManager.open(tempDir.resolve("data"), WriteAheadLog.Config.durable(),
                 Clock.systemUTC());
         server = RelayMqServer.start(manager,
-                ServerConfig.ephemeral().withPort(port).withSecurity(security));
+                ServerConfig.ephemeral().withPort(port).withSecurity(security)
+                        .withBindAddress(bindAddress));
     }
 
     @AfterEach
@@ -98,7 +104,11 @@ class TlsConnectionTest {
     }
 
     private ClientConfig trustingConfig() {
-        return ClientConfig.of("localhost", port, "tls-test")
+        return trustingConfig("localhost", port);
+    }
+
+    private ClientConfig trustingConfig(String host, int port) {
+        return ClientConfig.of(host, port, "tls-test")
                 .withConnectTimeout(Duration.ofSeconds(10))
                 .withRequestTimeout(Duration.ofSeconds(10))
                 .withTls(ClientTlsConfig.trusting(certificates.caCertificate()))
@@ -149,6 +159,26 @@ class TlsConnectionTest {
                 byAnotherName.credentials(), byAnotherName.tls());
 
         assertThrows(ConnectionException.class, () -> RelayMqClient.connect(wrongName));
+    }
+
+    @Test
+    @DisplayName("each of several brokers has to be the one at its own address")
+    void theNameCheckedIsTheOneDialled() throws Exception {
+        try (RelayMqClient client = RelayMqClient.connect(
+                trustingConfig("localhost", TestPorts.next()).withFailover("localhost", port))) {
+            client.ping();
+        }
+
+        // Somewhere the certificate does not cover, behind a first name that it does. Checked
+        // against the first, the second would pass for it.
+        server.close();
+        manager.close();
+        start(TlsConfig.ClientCertificates.NONE, "127.0.0.2");
+        ConnectionException refused = assertThrows(ConnectionException.class,
+                () -> RelayMqClient.connect(trustingConfig("localhost", TestPorts.next())
+                        .withFailover("127.0.0.2", port).withConnectTimeout(Duration.ofSeconds(3))));
+        assertTrue(refused.getMessage().contains("could not agree TLS with 127.0.0.2:" + port)
+                && refused.getMessage().contains("subject alternative names"), refused.getMessage());
     }
 
     @Test
