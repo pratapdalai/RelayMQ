@@ -85,8 +85,17 @@ public record Message(
     /** Sentinel {@link #expiryTime} meaning the message is never discarded for age. */
     public static final long NEVER_EXPIRES = 0L;
 
-    /** The property that says which queue a dead-lettered message came from. */
+    /**
+     * The property that says which queue a dead-lettered message came from.
+     *
+     * <p>Only the broker's to say. One in a message that a client sends is dropped, because it is what
+     * has the counts beside it believed: a client could otherwise give a message more attempts than its
+     * queue allows.
+     */
     public static final String SOURCE_QUEUE = "RELAYMQ_SourceQueue";
+
+    private static final String REDELIVERIES_WHEN_MOVED = "RELAYMQ_RedeliveryCount";
+    private static final String ABANDONMENTS_WHEN_MOVED = "RELAYMQ_AbandonedCount";
 
     /**
      * The id of a message that has not been given one.
@@ -235,9 +244,19 @@ public record Message(
      * whereabouts included: a replayed return says what happened to a delivery, not where the
      * message is kept.
      */
-    public Message withCounts(int redeliveries, int abandonments) {
+    public Message withCountsInLog(int redeliveries, int abandonments) {
         return new Message(id, queue, priority, persistent, enqueueTime, expiryTime,
-                redeliveries, abandonments, properties, body, bodyLocation);
+                sinceTheStart(redeliveries, REDELIVERIES_WHEN_MOVED),
+                sinceTheStart(abandonments, ABANDONMENTS_WHEN_MOVED), properties, body, bodyLocation);
+    }
+
+    /**
+     * A count from the log that is less than the message arrived with was begun again at its arrival. Up to
+     * 0.3.4 the abandonments were, and both were for a copy that a client had put back.
+     */
+    private int sinceTheStart(int count, String property) {
+        int whenMoved = countWhenMoved(property);
+        return count < whenMoved ? whenMoved + count : count;
     }
 
     /**
@@ -272,16 +291,38 @@ public record Message(
     public Message movedTo(String targetQueue) {
         Map<String, PropertyValue> annotated = new LinkedHashMap<>(properties);
         annotated.put(SOURCE_QUEUE, PropertyValue.of(queue));
-        annotated.put("RELAYMQ_RedeliveryCount", PropertyValue.of(redeliveryCount));
+        annotated.put(REDELIVERIES_WHEN_MOVED, PropertyValue.of(redeliveryCount));
         // Both counts, because which limit was reached is the first question an operator asks of a
         // message on a dead letter queue: consumers kept failing at it, or consumers kept vanishing
         // while holding it. Those have different causes and different fixes.
-        annotated.put("RELAYMQ_AbandonedCount", PropertyValue.of(abandonedCount));
+        annotated.put(ABANDONMENTS_WHEN_MOVED, PropertyValue.of(abandonedCount));
         // The location is deliberately not carried over. The body is about to be written again,
         // under the dead letter queue's name, and the old record is about to be acknowledged away:
         // pointing at it would be pointing at a record that is no longer this message's.
         return new Message(id, targetQueue, priority, persistent, enqueueTime, expiryTime,
                 redeliveryCount, abandonedCount, annotated, body, null);
+    }
+
+    /** The queue this was dead-lettered from, or null if it was not. */
+    public String sourceQueue() {
+        return properties.get(SOURCE_QUEUE) instanceof PropertyValue.StringValue source
+                ? source.value() : null;
+    }
+
+    /** How often a consumer has reported failure since this reached the queue it is on. */
+    public int redeliveriesHere() {
+        return redeliveryCount - countWhenMoved(REDELIVERIES_WHEN_MOVED);
+    }
+
+    /** How often a delivery has ended with nothing said since this reached the queue it is on. */
+    public int abandonmentsHere() {
+        return abandonedCount - countWhenMoved(ABANDONMENTS_WHEN_MOVED);
+    }
+
+    /** Asked only of a message the broker moved: a client may have a property of the same name. */
+    private int countWhenMoved(String property) {
+        return sourceQueue() != null && properties.get(property) instanceof PropertyValue.IntValue count
+                ? count.value() : 0;
     }
 
     // Records compare array components by reference, which would make two messages with identical

@@ -1387,6 +1387,17 @@ Either limit dead-letters, and a dead-lettered message is annotated with both
 question an operator asks: consumers keep failing at this message, or consumers keep vanishing while
 holding it. Those have different causes and different fixes.
 
+**On a dead letter queue both counts start again.** What the message arrives with is the record of the
+queue that gave up on it, and nothing that happened on this one. It also cannot be moved any further: a
+dead letter queue rarely has one of its own. Up to 0.3.4 the old count was still held against it, so a
+message that had been abandoned a hundred times arrived at its limit, and **the first person to take it from
+the dead letter queue and not answer lost it**: a look that ended in a dropped connection was enough. The
+same went for a rejected message on a dead letter queue somebody had defined. The dead letter queue that the
+broker makes for itself now never gives up on anything, since the only thing it could do is throw it away.
+One that was defined keeps to the limits it was defined with, counted from the message's arrival. The two
+are told apart by their settings: no limit on failures, nowhere to send a message, and the ordinary limit on
+silence is what the broker makes.
+
 **Why the abandonment count exists at all**, rather than returning such a delivery untouched: a
 consumer that crashes on the same message every time it starts would otherwise keep its queue stopped
 for good, and the classic reason to have a backout count in the first place is exactly that message.
@@ -5012,6 +5023,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `QueueAdministrationTest` | purge and delete across a kill, in-flight messages, a purge that must not reach forwards, delete refused while a transaction that has used the queue is unresolved and by nobody else's, a subscription's queue that goes only with its subscription and is nobody's dead letter queue, a reused queue name honouring its *second* definition, and an empty queue reporting no outstanding work however the messages left it |
 | `GroupCommitTest` | the write path with several producers on it, which is the one place the lock is let go mid-operation: that forces really are shared rather than one per record, that every put which returned survives a kill, that priority order is indifferent to the order applies land in, and that a purge, a delete or a commit racing concurrent puts leaves memory and replay describing the same queue |
 | `RedeliveryTest` | lapsed leases, acknowledgement after a lapse, poison messages, dead-letter atomicity across a crash, arrival counts that a redelivery must not inflate, and the two counts kept apart: twenty lapses not reaching a redelivery limit of two, either limit dead-lettering, and both surviving a restart along with the limit they are measured against |
+| `DeadLetterKeptTest` | a dead letter queue losing nothing: a message that arrived at its limit outliving hundreds of looks nobody answered for, a defined one counting from the arrival, both after a restart and from an older log, and no client able to say how often its message has failed |
 | `FrameCodecTest` | every command and response round-tripped, truncated frames, declared lengths that exceed the frame, one property of every type surviving the wire, an unknown property type code answered as a protocol error rather than an exception, and a get frame from a client older than selectors reading as no selector |
 | `ReleasedFramesTest` | 97 frames the published 0.1.0 jars encoded, read by this build and written by it again byte for byte at version 12 |
 | `VersionedFramesTest` | what version 13 changed and nothing else: the frames that differ, each new field where it belongs, an old peer's silence read as format 1, a whole epoch discarded only where that can be said, and bytes left over refused from 13 on |

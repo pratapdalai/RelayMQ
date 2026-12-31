@@ -122,6 +122,10 @@ public final class QueueManager implements AutoCloseable {
                              long txnId, DeliveryKey deliveryKey) {
 
         public PutOptions {
+            if (properties.containsKey(Message.SOURCE_QUEUE)) {
+                properties = new HashMap<>(properties);
+                properties.remove(Message.SOURCE_QUEUE);
+            }
             properties = Map.copyOf(properties);
         }
 
@@ -1265,7 +1269,7 @@ public final class QueueManager implements AutoCloseable {
                         queue.remove(m.id());
                         // Re-seated, not newly arrived: replaying the log must not inflate the
                         // arrival count, or the statistics would change across a restart.
-                        queue.requeue(m.withCounts(
+                        queue.requeue(m.withCountsInLog(
                                 redeliver.redeliveryCount(), redeliver.abandonedCount()));
                     }
                 }
@@ -1293,8 +1297,8 @@ public final class QueueManager implements AutoCloseable {
 
     private static Message toMessage(LogRecord.Put put) {
         return new Message(put.messageId(), put.queue(), put.priority(), true, put.enqueueTime(),
-                put.expiryTime(), put.redeliveryCount(), put.abandonedCount(),
-                put.properties(), put.body());
+                put.expiryTime(), 0, 0, put.properties(), put.body())
+                .withCountsInLog(put.redeliveryCount(), put.abandonedCount());
     }
 
     /** What the last recovery found. Never null once {@link #open} has returned. */
@@ -2090,7 +2094,7 @@ public final class QueueManager implements AutoCloseable {
     private static LogRecord.Put toPutRecord(long txnId, Message message, DeliveryKey key) {
         return new LogRecord.Put(txnId, message.id(), message.queue(), message.priority(),
                 message.enqueueTime(), message.expiryTime(), message.redeliveryCount(),
-                message.properties(), message.bodyNoCopy(), key);
+                message.properties(), message.bodyNoCopy(), key, message.abandonedCount());
     }
 
     // ----------------------------------------------------------------------------------------
@@ -4768,8 +4772,7 @@ public final class QueueManager implements AutoCloseable {
                         "message " + messageId + " is not in flight on " + queue.name()));
         Message retried = advance.apply(delivered);
 
-        if (retried.redeliveryCount() > queue.config().maxRedelivery()
-                || retried.abandonedCount() > queue.config().maxAbandoned()) {
+        if (returnedTooOften(queue.config(), retried)) {
             Message whole = wholeIfReadable(queue, retried);
             if (whole != null) {
                 PendingReturn planned = planDeadLetter(queue, whole);
@@ -4790,6 +4793,26 @@ public final class QueueManager implements AutoCloseable {
             holder = MessageQueue.Holder.lease(nextLease++);
         }
         return new PendingReturn.Requeue(queue, messageId, holder, retried, sequence);
+    }
+
+    /**
+     * Whether a queue gives up on a message.
+     *
+     * <p>What counts is what happened on this queue. A dead letter arrives with the counts it was given
+     * up on for, and held against it again those had the dead letter queue give up on it at the first
+     * look anybody took, which where there is no further queue to move it to is throwing it away.
+     *
+     * <p>A queue that puts up with any number of failures, has nowhere to send a message and has the
+     * ordinary limit on deliveries nobody answered is a dead letter queue this broker made. That limit is
+     * there only because nobody chose it, and it is not kept to: a message given up on there is gone.
+     */
+    private static boolean returnedTooOften(QueueConfig config, Message message) {
+        if (config.maxRedelivery() == Integer.MAX_VALUE && !config.hasDeadLetterQueue()
+                && config.maxAbandoned() == QueueConfig.DEFAULT_MAX_ABANDONED) {
+            return false;
+        }
+        return message.redeliveriesHere() > config.maxRedelivery()
+                || message.abandonmentsHere() > config.maxAbandoned();
     }
 
     /**

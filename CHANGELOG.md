@@ -20,12 +20,22 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
+### Changed
+
+- `RELAYMQ_SourceQueue`, which the broker puts on a dead letter, is dropped from a message that a client sends.
+
 ### Fixed
 
-- **A broker with a message on its dead letter queue could refuse to start** once it had pruned its log, which
-  it does every hour. It said `queue RelayMQ.DEAD.LETTER.QUEUE cannot be its own dead letter queue` and
+- **A broker with a message on its dead letter queue could refuse to start** once it had pruned old records
+  from its log, which it sees to every hour. It said `queue RelayMQ.DEAD.LETTER.QUEUE cannot be its own dead letter queue` and
   stopped. So did a replica that was sent such a log. No message is lost by it: this release starts on that
   data directory as it is. It is in every release up to 0.3.4.
+- **A message could be lost from the dead letter queue by looking at it.** One that had got there by being
+  delivered 100 times with no answer was deleted the first time somebody took it from there and did not answer
+  either, for instance because the connection dropped. So was one that had been rejected, on a dead letter queue
+  that you defined yourself, unless that had a dead letter queue of its own. A message now arrives there with
+  nothing counted against it, and the dead letter queue that the broker makes for itself never deletes any. This
+  is in every release up to 0.3.4.
 
 ## [0.3.4] - 2026-12-31
 

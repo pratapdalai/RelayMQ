@@ -180,6 +180,10 @@ are worded so they cannot be used to probe for queues, transactions or other con
 AMQP container id and link name are whatever the client says: anything found again by them (a
 subscription, a held delivery) has to be checked for what it is, not for what the attach asked for.
 
+Properties the broker writes for itself to act on (`RELAYMQ_SourceQueue`) are dropped from what a client
+sends, in `PutOptions`. A dead-lettered message brings its counts with it, so limits are compared with what
+happened on this queue (`QueueManager.returnedTooOften`).
+
 A subscription is authorized by its topic, never by its queue's name alone: `AccessPolicy.lacksOnTopics` for
 a filter, which may take in a topic the rule does not cover (`orders/#` includes `orders`), and
 `CommandHandler.lacksOnQueue` for a queue that may be a subscription's. One the caller may not have is
