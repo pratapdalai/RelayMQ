@@ -6,7 +6,7 @@
 
   <groupId>com.relaymq</groupId>
   <artifactId>relaymq-parent</artifactId>
-  <version>0.3.3</version>
+  <version>0.3.4</version>
   <packaging>pom</packaging>
 
   <name>RelayMQ</name>

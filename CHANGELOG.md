@@ -20,9 +20,24 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
-Take this one if more than one person or team shares a broker. Several of the refusals below should always
-have been there. Four things that worked before no longer do, the last two on a broker without a user file
-or a policy as well:
+## [0.3.4] - 2026-12-31
+
+Take this one if you run a cluster, if clients connect over AMQP, if a consumer keeps the ids of the
+messages it has had so as to recognise one that is delivered twice, or if more than one person or team
+shares a broker. Messages could be lost, stored or delivered twice, or delivered with the body of another,
+and some rights went further than the policy said or lasted longer. Most of what is below is in every
+release up to 0.3.2.
+
+0.3.3 was tagged and never published: a test that depended on timing stopped its build. Everything that
+was to be in it is here.
+
+Neither the log format (1) nor the wire protocol (13, and 12 as well) has changed since 0.2.0. Upgrading is
+replacing the release and starting it, once you have looked at what follows.
+
+### Before upgrading
+
+Four things that worked before no longer do. The last two apply to a broker without a user file or a policy
+as well:
 
 - **A rule for `orders/*` no longer allows a subscription to `orders/#`.** That filter takes in `orders`
   itself, which the rule does not cover. Add a rule for `orders`, or, beside the one there is, one for the
@@ -47,49 +62,15 @@ or a policy as well:
   subscribe under it while the dead letters are there. Drain them and `delete` that queue, which is allowed
   when it is not a subscription's.
 
-Neither the log format (1) nor the wire protocol (13, and 12 as well) has changed.
+And for a cluster, or for going back:
 
-### Fixed
-
-- **A subscription could be wider than the right it was made with.** `orders/#` was allowed by a rule for
-  `orders/*`, and `#` by one for `*`, though the first takes in `orders` and the second took in names beginning
-  with `$`.
-- **Somebody removed from the user file stayed signed in** until they disconnected, with the roles they had.
-- **A message could be put straight into somebody's subscription**, with the topic it claimed to come from
-  written by the sender, by a client whose rules covered the queue's name, or by way of a dead letter queue.
-- **An AMQP subscription that is not durable outlived its connection** unless its link was detached first.
-  What was left behind went on collecting messages in memory until the broker was restarted.
-- **One open transaction stopped every queue from being deleted.** Only one that has used the queue does now.
-- **Deleting a subscription's queue broke its topic.** Every publication that matched it then failed.
-  Upgrading mends a topic in that state. The subscription may go with its queue, and is there again once its
-  subscriber subscribes.
-- **A client that had prepared a transaction could decide a later one with the same identifier**, prepared by
-  somebody else.
-- **Refusals said things their reader was not allowed to know**: whether a subscription existed and what it was
-  for, the topic behind a queue's name, the number of somebody else's transaction and how many were open. They
-  no longer do, except that subscribing under a name in use still says that it is taken. Unsubscribing from
-  a subscription somebody may not read is answered `SUBSCRIPTION_ERROR`, as if there were none, and not
-  `NOT_AUTHORIZED`. The audit log has the topic and the transaction's number.
-- **The list of queues went by the name of a subscription's queue and not by its topic.** It now has those whose
-  topic the reader may `browse`, as the list of subscriptions does. A rule for `RelayMQ.SUB.*` shows none.
-- **A consumer with no right to a queue could be left waiting on it.** Behind another that was waiting already, it
-  was refused only when a message came, and if none did it was told that there was no message. It is refused
-  at once.
-
-## [0.3.3] - 2026-12-30
-
-Take this one if you run a cluster, if clients connect over AMQP, or if a consumer keeps the ids of the
-messages it has had so as to recognise one that is delivered twice. Messages could be lost, stored or
-delivered twice, or delivered with the body of another, and most of what is below is in every release up
-to 0.3.2.
-
-Neither the log format (1) nor the wire protocol (13, and 12 as well) has changed since 0.2.0. Upgrading is
-replacing the release and starting it. AMQP producers that
-settle in two steps (`rcv-settle-mode: second`) are the one thing to plan for: before **going back** to
-0.3.2 or earlier, have them settle what they have open or close their links, or a delivery resent across
-the change is stored twice. If that was not done, have them attach and close those links before they send
-anything once this release runs again; the README says why, under *Going back*. In a cluster, upgrade the
-leader last, as always.
+- **In a cluster, upgrade the leader last**, as always. Queues that are not persistent, with what is on
+  them, and subscriptions that are not durable, no longer survive another broker leading, as they do not
+  survive a restart. Define such a queue again on the broker that leads.
+- **AMQP producers that settle in two steps** (`rcv-settle-mode: second`) need care before **going back** to
+  0.3.2 or earlier. Have them settle what they have open or close their links, or a delivery resent across
+  the change is stored twice. If that was not done, have them attach and close those links before they send
+  anything once this release runs again; the README says why, under *Going back*.
 
 ### Fixed
 
@@ -200,6 +181,30 @@ leader last, as always.
   run out and left the rest to be delivered again. It acknowledges the rest and then throws.
 - A message past its redelivery limit whose body could not be read stopped the return of expired
   deliveries on every queue. It stays on its own queue, and the log says so.
+- **A subscription could be wider than the right it was made with.** `orders/#` was allowed by a rule for
+  `orders/*`, and `#` by one for `*`, though the first takes in `orders` and the second took in names beginning
+  with `$`.
+- **Somebody removed from the user file stayed signed in** until they disconnected, with the roles they had.
+- **A message could be put straight into somebody's subscription**, with the topic it claimed to come from
+  written by the sender, by a client whose rules covered the queue's name, or by way of a dead letter queue.
+- **An AMQP subscription that is not durable outlived its connection** unless its link was detached first.
+  What was left behind went on collecting messages in memory until the broker was restarted.
+- **One open transaction stopped every queue from being deleted.** Only one that has used the queue does now.
+- **Deleting a subscription's queue broke its topic.** Every publication that matched it then failed.
+  Upgrading mends a topic in that state. The subscription may go with its queue, and is there again once its
+  subscriber subscribes.
+- **A client that had prepared a transaction could decide a later one with the same identifier**, prepared by
+  somebody else.
+- **Refusals said things their reader was not allowed to know**: whether a subscription existed and what it was
+  for, the topic behind a queue's name, the number of somebody else's transaction and how many were open. They
+  no longer do, except that subscribing under a name in use still says that it is taken. Unsubscribing from
+  a subscription somebody may not read is answered `SUBSCRIPTION_ERROR`, as if there were none, and not
+  `NOT_AUTHORIZED`. The audit log has the topic and the transaction's number.
+- **The list of queues went by the name of a subscription's queue and not by its topic.** It now has those whose
+  topic the reader may `browse`, as the list of subscriptions does. A rule for `RelayMQ.SUB.*` shows none.
+- **A consumer with no right to a queue could be left waiting on it.** Behind another that was waiting already, it
+  was refused only when a message came, and if none did it was told that there was no message. It is refused
+  at once.
 
 ## [0.3.2] - 2026-12-30
 
