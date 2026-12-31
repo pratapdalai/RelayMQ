@@ -106,6 +106,20 @@ abstract class JmsTestBase {
                 () -> admin.isConnected() && admin.sessionEpoch() > before);
     }
 
+    /**
+     * Stops the broker as a kill would, and starts another on what that left on the disk. It has none
+     * of the leases, and says of no message that it was ever delivered.
+     */
+    protected void killAndRestartBroker() throws Exception {
+        long before = admin.sessionEpoch();
+        manager.stopAbruptly();
+        server.close();
+        manager = QueueManager.open(dataDirectory, WriteAheadLog.Config.durable(), Clock.systemUTC());
+        server = RelayMqServer.start(manager, ServerConfig.ephemeral().withPort(port));
+        awaitTrue("the test's own client to be back",
+                () -> admin.isConnected() && admin.sessionEpoch() > before);
+    }
+
     protected void definePersistent(String queue) {
         admin.defineQueue(QueueDefinition.persistent(queue));
     }

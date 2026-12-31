@@ -88,10 +88,11 @@ import java.util.function.Consumer;
  *
  * <p>Closing waits for a listener that is in {@code onMessage}, for some seconds and not for ever, and
  * not at all when it is that listener that is closing. Its message is then left with it, with the
- * transaction it is part of. What closing would have done with them is done when the listener
- * returns, and until then the listener may still acknowledge, send and commit, unless it closed the
- * session itself. Giving the message back at once would have a second consumer do the work the first
- * is in the middle of.
+ * transaction it is part of, or with whatever else {@link Message#acknowledge()} would cover. What
+ * closing would have done with them is done when the last listener returns, and until then a listener
+ * may still acknowledge, send and commit, unless it closed the session itself. Giving the message back
+ * at once would have a second consumer do the work the first is in the middle of, and giving back the
+ * ones before it would have the listener told that it had acknowledged them.
  *
  * <h2>When the connection was lost</h2>
  *
@@ -164,7 +165,6 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
 
     /** The listeners at work, by the thread each is on. Changed under {@link #lock}. */
     private final Map<Thread, Listening> listening = new ConcurrentHashMap<>();
-    private final List<RelayMqMessageProducer> producers = new ArrayList<>();
     private final List<RelayMqMessageConsumer> consumers = new ArrayList<>();
 
     private ClientTransaction transaction;
@@ -173,8 +173,8 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
     private boolean workLost;
     private volatile boolean closed;
 
-    /** Whether closing has given back all it is going to, and a listener still at work does the rest. */
-    private boolean givenBack;
+    /** Whether closing has come to its end, so that what is left is for the last listener to give back. */
+    private boolean leftToListeners;
 
     RelayMqSession(RelayMqConnection connection, RelayMqClient client,
                   boolean transacted, int acknowledgeMode) {
@@ -379,46 +379,68 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
      * what this provider has always done with a listener failure and what paces the retries of a
      * message that keeps failing.
      *
-     * <p>If the session was closed meanwhile without waiting for this, whatever closing left with the
-     * listener is given back here.
+     * <p>If the session was closed meanwhile without waiting for this, the last listener to return
+     * gives back here whatever closing left.
+     *
+     * <p>By delivery and not by equality, which cannot tell two of them apart where the broker lost
+     * its leases in between. The entry may by now be another listener's.
      *
      * @param handled whether the listener returned, rather than throwing or never being called
      */
     void endListening(RelayMqMessage wire, boolean handled) throws JMSException {
-        MessageKey key = MessageKey.of(wire);
         boolean acknowledge = false;
-        boolean release = false;
+        boolean last;
         ClientTransaction abandoned = null;
+        List<RelayMqMessage> toRelease = List.of();
         synchronized (lock) {
             listening.remove(Thread.currentThread());
-            if (transacted) {
-                if (givenBack && listening.isEmpty()) {
-                    abandoned = transaction;
-                    transaction = null;
-                }
-            } else if (acknowledgeMode != Session.CLIENT_ACKNOWLEDGE) {
-                acknowledge = delivered.remove(key, wire) && handled;
-            } else if (givenBack) {
-                release = delivered.remove(key, wire) && handled;
-            } else if (!handled && wire.equals(delivered.get(key))) {
-                listenerFailures.add(key);
+            if (!transacted && acknowledgeMode != Session.CLIENT_ACKNOWLEDGE) {
+                acknowledge = forgetDelivery(wire) && handled;
+            } else if (!handled && delivered.get(MessageKey.of(wire)) == wire) {
+                listenerFailures.add(MessageKey.of(wire));
+            }
+            last = leftToListeners && listening.isEmpty();
+            if (last) {
+                abandoned = transaction;
+                transaction = null;
+                toRelease = takeToGiveBack();
             }
         }
-        if (acknowledge) {
-            JmsSupport.translating(() -> client.acknowledge(wire));
+        try {
+            if (acknowledge) {
+                JmsSupport.translating(() -> client.acknowledge(wire));
+            }
+            toRelease.forEach(this::releaseQuietly);
+            if (abandoned != null) {
+                abandoned.close();
+            }
+        } finally {
+            if (last) {
+                connection.forget(this);
+            }
+            connection.listenerReturned();
         }
-        if (release) {
-            releaseQuietly(wire);
+    }
+
+    /** Forgets this delivery, and says whether it was still the message's latest. Called with the lock. */
+    private boolean forgetDelivery(RelayMqMessage wire) {
+        MessageKey key = MessageKey.of(wire);
+        if (delivered.get(key) != wire) {
+            return false;
         }
-        if (abandoned != null) {
-            abandoned.close();
-        }
+        delivered.remove(key);
+        return true;
+    }
+
+    /** Whether the calling thread is in one of this session's listeners. */
+    boolean isListeningHere() {
+        return listening.containsKey(Thread.currentThread());
     }
 
     /** Acknowledges one message as it is received, for the automatic modes. */
     void acknowledgeOne(RelayMqMessage wire) throws JMSException {
         synchronized (lock) {
-            if (!delivered.remove(MessageKey.of(wire), wire)) {
+            if (!forgetDelivery(wire)) {
                 return;
             }
         }
@@ -510,9 +532,7 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
     public MessageProducer createProducer(Destination destination) throws JMSException {
         synchronized (lock) {
             ensureUsable();
-            RelayMqMessageProducer producer = new RelayMqMessageProducer(this, destination);
-            producers.add(producer);
-            return producer;
+            return new RelayMqMessageProducer(this, destination);
         }
     }
 
@@ -589,12 +609,6 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
                 "auto-" + java.util.UUID.randomUUID(), selector, noLocal, false, false);
     }
 
-    void forget(RelayMqMessageProducer producer) {
-        synchronized (lock) {
-            producers.remove(producer);
-        }
-    }
-
     void forget(RelayMqMessageConsumer consumer) {
         synchronized (lock) {
             consumers.remove(consumer);
@@ -648,7 +662,6 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
     @Override
     public void close() throws JMSException {
         List<RelayMqMessageConsumer> openConsumers;
-        List<RelayMqMessageProducer> openProducers;
         synchronized (lock) {
             Listening here = listening.get(Thread.currentThread());
             if (here != null) {
@@ -659,7 +672,6 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
             }
             closed = true;
             openConsumers = List.copyOf(consumers);
-            openProducers = List.copyOf(producers);
         }
 
         // Consumers first: a blocked receive must come back before anything else is torn down.
@@ -671,29 +683,20 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
                 firstFailure = firstFailure == null ? e : firstFailure;
             }
         }
-        for (RelayMqMessageProducer producer : openProducers) {
-            producer.close();
-        }
 
         // Under one hold of the lock with the note that it has been done, so that a listener returning
         // at this moment either has what it held dealt with here or deals with it itself.
+        boolean finished;
         ClientTransaction open = null;
-        List<RelayMqMessage> toRelease = new ArrayList<>();
+        List<RelayMqMessage> toRelease = List.of();
         synchronized (lock) {
-            givenBack = true;
-            if (listening.isEmpty()) {
+            leftToListeners = true;
+            finished = listening.isEmpty();
+            if (finished) {
                 open = transaction;
                 transaction = null;
+                toRelease = takeToGiveBack();
             }
-            Set<MessageKey> withAListener = new HashSet<>();
-            listening.values().forEach(one -> withAListener.add(MessageKey.of(one.wire)));
-            delivered.forEach((key, wire) -> {
-                if (!withAListener.contains(key) && !listenerFailures.contains(key)) {
-                    toRelease.add(wire);
-                }
-            });
-            delivered.keySet().retainAll(withAListener);
-            listenerFailures.clear();
         }
 
         if (open != null) {
@@ -713,11 +716,44 @@ final class RelayMqSession implements Session, QueueSession, jakarta.jms.TopicSe
         // connection may hold one, and to the broker they are all one consumer. Releasing then would
         // take a message away from a session that is working on it.
         toRelease.forEach(this::releaseQuietly);
-        connection.forget(this);
+        if (finished) {
+            // Otherwise the connection has still to know of the listener, which may close it too.
+            connection.forget(this);
+        }
 
         if (firstFailure != null) {
             throw firstFailure;
         }
+    }
+
+    /**
+     * Gives back what no listener is working on, as the connection is about to leave the broker under
+     * one that has not returned. The broker would return these too, and count it against them.
+     */
+    void connectionLeaving() {
+        List<RelayMqMessage> toRelease;
+        synchronized (lock) {
+            toRelease = takeToGiveBack();
+        }
+        toRelease.forEach(this::releaseQuietly);
+    }
+
+    /**
+     * Takes what may be given back, which is neither a message a listener has nor one it threw on. The
+     * latter is forgotten, and left to its lease. Called with the lock.
+     */
+    private List<RelayMqMessage> takeToGiveBack() {
+        Set<MessageKey> withAListener = new HashSet<>();
+        listening.values().forEach(one -> withAListener.add(MessageKey.of(one.wire)));
+        List<RelayMqMessage> toRelease = new ArrayList<>();
+        delivered.forEach((key, wire) -> {
+            if (!withAListener.contains(key) && !listenerFailures.contains(key)) {
+                toRelease.add(wire);
+            }
+        });
+        delivered.keySet().retainAll(withAListener);
+        listenerFailures.clear();
+        return toRelease;
     }
 
     private void releaseQuietly(RelayMqMessage wire) {

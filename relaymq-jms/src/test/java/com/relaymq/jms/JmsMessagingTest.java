@@ -217,7 +217,8 @@ class JmsMessagingTest extends JmsTestBase {
             MessageProducer producer = session.createProducer(session.createQueue("asking"));
             Destination neither = new Destination() { };
             for (Destination unusable : new Destination[] {(Topic) () -> "a//b", (Topic) () -> null,
-                    (Queue) () -> " ", (Queue) () -> null, neither}) {
+                    (Topic) () -> "a#b", session.createTopic("replies/#"),
+                    session.createTopic("replies/+/mine"), (Queue) () -> " ", (Queue) () -> null, neither}) {
                 TextMessage message = session.createTextMessage("question");
                 message.setJMSReplyTo(unusable);
                 assertThrows(InvalidDestinationException.class, () -> producer.send(message));

@@ -501,14 +501,22 @@ abstract class AbstractJmsMessage implements Message {
             }
             case jakarta.jms.Topic topic -> {
                 String name = topic.getTopicName();
-                if (!TopicFilter.isValid(name)) {
-                    throw unusableReplyTo("'" + name + "' does not name a topic");
+                if (!namesOneTopic(name)) {
+                    throw unusableReplyTo("'" + name + "' does not name one topic");
                 }
                 wire.put(PROPERTY_REPLY_TO_TOPIC, PropertyValue.of(name));
             }
             default -> throw unusableReplyTo(
                     replyTo.getClass().getName() + " is neither a queue nor a topic");
         }
+    }
+
+    /**
+     * Whether a reply could be published to this. A {@code Topic} may also be what a consumer asks
+     * for, and nothing can be published to a wildcard.
+     */
+    private static boolean namesOneTopic(String name) {
+        return TopicFilter.isValid(name) && TopicFilter.parse(name).isExact();
     }
 
     private static InvalidDestinationException unusableReplyTo(String why) {
@@ -549,7 +557,7 @@ abstract class AbstractJmsMessage implements Message {
         String carriedReplyToTopic = removeText(PROPERTY_REPLY_TO_TOPIC);
         if (carriedReplyTo != null && !carriedReplyTo.isBlank()) {
             replyTo = new RelayMqQueue(carriedReplyTo);
-        } else if (carriedReplyToTopic != null && TopicFilter.isValid(carriedReplyToTopic)) {
+        } else if (carriedReplyToTopic != null && namesOneTopic(carriedReplyToTopic)) {
             replyTo = new RelayMqTopic(carriedReplyToTopic);
         }
     }

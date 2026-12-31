@@ -100,6 +100,38 @@ broker that reads one release's bytes as another's.
 - **The admin API blamed the caller when the broker's disk failed.** A purge, a delete or any other change
   that could not be written was answered `400`, as if the request had been wrong. It is answered `500` now,
   still with `STORAGE_FAILURE` in the body.
+- **A refusal that came late closed the connection for everybody on it.** A client whose request had timed out
+  took the broker's answer, if it was an error such as `NOT_REPLICATED` or `QUEUE_FULL`, for one about the
+  connection. Every other request on it failed, its transactions were rolled back and its messages went to
+  other consumers. Such an answer is now logged and dropped.
+- **A JMS listener in a transacted session received nothing more after a reconnection** that came between two
+  messages of one transaction. The session went on with a transaction the broker had rolled back. It now goes
+  on in a new one, and the next `commit()` throws `TransactionRolledBackException`, once, with the error code
+  `RelayMQ-SESSION-LOST`: what was done before the connection was lost is undone, what was done since is
+  rolled back with it, and the messages are delivered again. The `ExceptionListener` is told as well.
+  `rollback()` is accepted and starts afresh.
+- **A message could stop a JMS listener for good.** One with a `RELAYMQ_Topic` property that names no topic,
+  or a blank `JMSReplyTo`, ended the listener's thread with a line in the log and nothing else, so anybody who
+  may put to a queue could stop its listeners one after another. Such a message is now delivered, with the
+  queue as its destination or without a reply-to. An `Error` thrown by a listener no longer ends its thread
+  either, and is passed to the `ExceptionListener`.
+- **Closing a JMS session gave a message to another consumer while a listener was still working on it**, if
+  the listener took more than about six seconds or closed the session itself. The message now stays with the
+  listener and is settled when it returns. While somebody else is closing the session, a listener may still
+  acknowledge, send and commit. Closing the *connection* from elsewhere still gives the message back after the
+  wait; a listener may close its own, and the connection to the broker then ends when it has returned.
+- **`Message.acknowledge()` acknowledged a message in `AUTO_ACKNOWLEDGE` and `DUPS_OK_ACKNOWLEDGE` sessions**,
+  where JMS says it is ignored. A listener that called it and then threw lost the message instead of having it
+  delivered again.
+- **A JMS session kept every message its listener failed on until it was closed**, body and all, once for each
+  delivery.
+- **A `JMSReplyTo` that names a topic was dropped without a word.** It now arrives as that topic. A client of
+  an earlier release finds no reply-to on such a message, as before. A reply-to that is no queue or topic
+  RelayMQ could send to, a topic filter with a wildcard among them, is refused with
+  `InvalidDestinationException` when the message is sent.
+- **After a broker was killed, a message delivered again to another listener of the same JMS session could be
+  settled for the wrong one.** The listener that had it first acknowledged the second delivery, or reported
+  its own failure against it.
 
 ## [0.3.4] - 2026-12-31
 

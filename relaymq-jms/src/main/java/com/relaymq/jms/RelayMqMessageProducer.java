@@ -366,13 +366,13 @@ final class RelayMqMessageProducer implements MessageProducer, QueueSender,
         return 0;
     }
 
+    /**
+     * Refuses further sends. Nothing of a producer's is at the broker, so a session that closes leaves
+     * its producers alone: each asks the session anyway, which knows who may still send.
+     */
     @Override
     public void close() {
-        if (closed) {
-            return;
-        }
         closed = true;
-        session.forget(this);
     }
 
     // ----------------------------------------------------------------------------------------

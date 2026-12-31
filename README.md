@@ -1066,6 +1066,11 @@ refused  stale ack: message 3 on ORDERS arrived on an earlier connection (sessio
 The alternative — committing a transaction that no longer exists, or acknowledging a message another
 consumer is already working on — fails silently, which is far worse than a `SessionLostException`.
 
+An error answer names the request it is about, and one whose caller has stopped waiting is logged
+and dropped. Only an error under correlation id 0, which no request is ever sent under, is about the
+connection itself. Up to 0.3.4 any error nobody was waiting for closed the connection, so a put that
+timed out just before its `NOT_REPLICATED` came cost every other thread its transactions and leases.
+
 ### Following the leader
 
 ```java
@@ -1195,6 +1200,12 @@ sessions, `AUTO_ACKNOWLEDGE`, `CLIENT_ACKNOWLEDGE` and `DUPS_OK_ACKNOWLEDGE`, sy
 `receive()`, `MessageListener`, `start()`/`stop()` gating, `recover()`, message selectors, and
 messages copied in from another provider.
 
+`JMSReplyTo` may be a queue or a topic. A topic travels in a property of its own,
+`RELAYMQ_JMS_ReplyToTopic`, and not as `JMSReplyTo` with a mark beside it: releases up to 0.3.4 read
+that property as a queue's name and would send their answer to whatever queue had the topic's name.
+They find no reply-to, as they always have. A destination that could not be replied to is refused at
+the send.
+
 Topics too: `createTopic`, publish and subscribe, wildcard topic filters, durable subscriptions that
 accumulate across connections and restarts, shared durable and shared non-durable subscriptions,
 `unsubscribe`, per-subscription selectors, and the pre-2.0 `TopicConnectionFactory` /
@@ -1234,7 +1245,7 @@ acknowledge mode becomes a policy for when that acknowledgement is sent:
 | Mode | When the broker is told |
 |---|---|
 | `AUTO_ACKNOWLEDGE`, `DUPS_OK_ACKNOWLEDGE` | As the message is handed over: on return from `receive`, or after `onMessage` returns normally. A listener that throws does not acknowledge, so the message is redelivered. |
-| `CLIENT_ACKNOWLEDGE` | On `Message.acknowledge()`, which settles every message the session has delivered — not just that one. |
+| `CLIENT_ACKNOWLEDGE` | On `Message.acknowledge()`, which settles every message the session has delivered — not just that one. In every other mode the call is ignored, as JMS says. |
 | `SESSION_TRANSACTED` | On `commit()`. `rollback()` returns the messages for redelivery with their backout counts advanced. |
 
 Closing a non-transacted session **releases** whatever it still held: the messages go back on their
@@ -1245,6 +1256,17 @@ returned those messages and said why. And one a listener threw on, which is the 
 report the JMS API has — those are left to their leases, so that closing cannot quietly withdraw a
 failure the application already reported.
 
+Closing waits about six seconds for a listener that is in `onMessage`, and not at all when it is
+that listener that is closing. After that its message is left with it, and so is the transaction the
+message is in: they are settled when the listener returns, as its mode has it. Until then a listener
+that did not close the session itself may still acknowledge, send and commit. Giving the message
+back under the listener would have a second consumer do the same work at the same time. A message
+that arrives after the close goes back to its queue without reaching the listener.
+
+A listener may close its own connection. The connection to the broker then stays open until the last
+listener that called `close()` has returned and its message is settled, so one that closes and never
+returns keeps it open.
+
 In every mode the lease is the limit. An application that holds a message past the queue's
 visibility timeout will see it redelivered and its late acknowledgement refused; that is the
 broker's contract and this provider does not hide it. When `Message.acknowledge()` covers several and
@@ -1253,6 +1275,25 @@ one of them is too late, the others are still acknowledged before it throws.
 An indefinite `receive()` is made of bounded waits of five seconds, so that `close()` can bring a
 blocked receive back — the broker cannot cancel a request it has already parked. Closing therefore
 returns a blocked `receive()` within five seconds at worst.
+
+### When the connection is lost in a transaction
+
+The broker rolls the transaction back as the connection drops, and the client connects again by
+itself. A listener that commits every ten messages may then have been given four of them in a
+transaction that is gone. The session goes on in a new one, so that messages keep coming, but the
+next `commit()` is refused with `TransactionRolledBackException` (error code `RelayMQ-SESSION-LOST`)
+and rolls back what came after the loss as well. Committing the six that are left would tell the
+application that all ten were done. All ten are delivered again. The `ExceptionListener` hears of
+the loss once, when it is found; `rollback()` simply starts afresh.
+
+The same is done when a delivery's acknowledgement is not answered. The broker may have put the
+message in the transaction, and the application was never given it, so a commit could settle a
+message nobody has seen.
+
+Nothing that goes wrong with one message ends a listener's thread. Properties are whatever a sender
+wrote, so a topic or a reply-to that names nothing is left out rather than thrown on, and any other
+failure, an `Error` from the listener included, goes to the `ExceptionListener` and the next message
+is fetched.
 
 ## AMQP 1.0
 
@@ -5957,9 +5998,13 @@ Security, specifically:
   and the work on it is done twice. Preparing the transaction is refused instead.
 - `Connection.stop()` does not wait for a listener already inside `onMessage` to return before it
   reports the connection stopped.
+- `Connection.close()` waits about six seconds for each busy listener and then ends the connection,
+  and the broker gives back whatever was still being worked on. Closing only the session leaves it
+  with the listener, and so does a listener that closes its own connection.
 - The provider has not been run against the Jakarta Messaging TCK; the suites here are our own.
-- A replicated broker has no JMS-visible notion of failover: a client whose broker is promoted away
-  reconnects as a new session, and `RelayMqConnectionFactory` takes one address, not a list.
+- A JMS session does not survive a failover. The connection finds the new leader by itself, given
+  [every broker's address](#following-the-leader), and what was not acknowledged or committed by
+  then is delivered again.
 
 ## Licence
 

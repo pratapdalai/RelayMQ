@@ -5,6 +5,7 @@ import jakarta.jms.Connection;
 import jakarta.jms.JMSException;
 import jakarta.jms.Message;
 import jakarta.jms.MessageConsumer;
+import jakarta.jms.MessageListener;
 import jakarta.jms.Queue;
 import jakarta.jms.Session;
 import jakarta.jms.TextMessage;
@@ -41,6 +42,8 @@ class JmsListenerFailureTest extends JmsTestBase {
         admin.put(QUEUE, "reply-to".getBytes(), carrying("JMSReplyTo", " "));
         admin.put(QUEUE, "reply-to topic".getBytes(),
                 carrying(AbstractJmsMessage.PROPERTY_REPLY_TO_TOPIC, "a//b"));
+        admin.put(QUEUE, "reply-to every topic".getBytes(),
+                carrying(AbstractJmsMessage.PROPERTY_REPLY_TO_TOPIC, "replies/#"));
     }
 
     @Test
@@ -56,12 +59,12 @@ class JmsListenerFailureTest extends JmsTestBase {
         Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
         session.createConsumer(session.createQueue(QUEUE)).setMessageListener(received::add);
 
-        awaitTrue("all four to be delivered", () -> received.size() == 4);
+        awaitTrue("all five to be delivered", () -> received.size() == 5);
         for (Message message : received) {
             assertEquals(new RelayMqQueue(QUEUE), message.getJMSDestination());
             assertNull(message.getJMSReplyTo());
         }
-        awaitTrue("all four to be settled", () -> stats(QUEUE).outstanding() == 0);
+        awaitTrue("all five to be settled", () -> stats(QUEUE).outstanding() == 0);
         assertEquals(List.of(), reported);
     }
 
@@ -73,7 +76,7 @@ class JmsListenerFailureTest extends JmsTestBase {
         putWhatCannotBeRead();
         Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE);
         MessageConsumer consumer = session.createConsumer(session.createQueue(QUEUE));
-        for (int i = 0; i < 4; i++) {
+        for (int i = 0; i < 5; i++) {
             assertNotNull(consumer.receive(5_000));
         }
         assertEquals(0, stats(QUEUE).outstanding());
@@ -217,6 +220,70 @@ class JmsListenerFailureTest extends JmsTestBase {
         assertEquals(0, session.remembered());
         assertEquals("good", admin.get(QUEUE).orElseThrow().bodyAsString());
         assertEquals(0, stats(QUEUE).depth(), "the other is still under the lease it failed in");
+    }
+
+    /**
+     * One message that two of a session's listeners are given: the second by a broker that lost the
+     * first one's lease, and so says of it exactly what it said before.
+     */
+    private final class GivenTwice {
+        final Connection connection = startedConnection();
+        final RelayMqSession session;
+        final CountDownLatch firstMayGoOn = new CountDownLatch(1);
+        final CountDownLatch secondMayGoOn = new CountDownLatch(1);
+
+        GivenTwice(int mode, boolean firstFails) throws Exception {
+            definePersistent(QUEUE);
+            session = (RelayMqSession) connection.createSession(mode);
+            AtomicInteger calls = new AtomicInteger();
+            MessageListener listener = message -> {
+                boolean first = calls.incrementAndGet() == 1;
+                try {
+                    (first ? firstMayGoOn : secondMayGoOn).await();
+                } catch (InterruptedException e) {
+                    throw new RuntimeException(e);
+                }
+                if (first && firstFails) {
+                    throw new RuntimeException("this listener cannot handle it");
+                }
+            };
+            session.createConsumer(session.createQueue(QUEUE)).setMessageListener(listener);
+            session.createConsumer(session.createQueue(QUEUE)).setMessageListener(listener);
+            admin.put(QUEUE, "work");
+            awaitTrue("the first to have it", () -> calls.get() == 1);
+
+            killAndRestartBroker();
+            awaitTrue("the second to have it", () -> calls.get() == 2);
+        }
+
+        void letTheFirstReturn() {
+            assertEquals(0, session.client().outstandingRequests());
+            firstMayGoOn.countDown();
+            awaitTrue("the first to be waiting for another message",
+                    () -> session.client().outstandingRequests() == 1);
+            assertEquals(1, stats(QUEUE).inFlight(), "it is the second one's now");
+        }
+    }
+
+    @Test
+    @DisplayName("a message delivered again after a crash is settled by the listener that has it now")
+    void theLatestDeliveryIsTheOneSettled() throws Exception {
+        GivenTwice given = new GivenTwice(Session.AUTO_ACKNOWLEDGE, false);
+        given.letTheFirstReturn();
+        given.secondMayGoOn.countDown();
+        awaitTrue("the second to have settled it", () -> stats(QUEUE).outstanding() == 0);
+    }
+
+    @Test
+    @DisplayName("a listener that fails on a delivery that is over says nothing of the next one")
+    void aFailureOnAnEarlierDeliveryIsNotTheLatestOnes() throws Exception {
+        GivenTwice given = new GivenTwice(Session.CLIENT_ACKNOWLEDGE, true);
+        given.letTheFirstReturn();
+        given.secondMayGoOn.countDown();
+        awaitTrue("the second to have returned",
+                () -> given.session.client().outstandingRequests() == 2);
+        given.session.close();
+        assertEquals(1, stats(QUEUE).depth(), "given back, for nobody failed on this delivery");
     }
 
     private static String text(Message message) {

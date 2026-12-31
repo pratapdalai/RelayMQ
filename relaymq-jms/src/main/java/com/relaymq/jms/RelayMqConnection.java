@@ -36,6 +36,12 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>A connection begins stopped, so an application can create consumers and set listeners before
  * any message is delivered. {@link #start()} releases delivery; {@link #stop()} holds it again.
  * While stopped, a blocking receive waits rather than returning, and listeners are not called.
+ *
+ * <h2>Closing from a listener</h2>
+ *
+ * <p>A listener may close the connection it was called by. The message it has is still settled when it
+ * returns, as the specification has it, and there has to be a broker to settle it with, so the
+ * connection to the broker is given up only then.
  */
 final class RelayMqConnection implements Connection, QueueConnection, jakarta.jms.TopicConnection {
 
@@ -69,6 +75,16 @@ final class RelayMqConnection implements Connection, QueueConnection, jakarta.jm
 
     /** Whether the broker has been left as well, which closing does last. */
     private volatile boolean disconnected;
+
+    /** Whether closing has done all but leave the broker. Guarded by {@link #lock}. */
+    private boolean readyToLeave;
+
+    /**
+     * The threads in a listener that has closed this connection and not returned. The broker is left
+     * once there are none. Guarded by {@link #lock}.
+     */
+    private final java.util.Set<Thread> closingFromListeners = new java.util.HashSet<>();
+
     private String clientId;
     private boolean clientIdSettable = true;
     private volatile ExceptionListener exceptionListener;
@@ -342,12 +358,23 @@ final class RelayMqConnection implements Connection, QueueConnection, jakarta.jm
     @Override
     public void close() throws JMSException {
         List<RelayMqSession> openSessions;
+        RelayMqSession own;
+        boolean alreadyClosed;
         synchronized (lock) {
-            if (closed) {
-                return;
-            }
-            closed = true;
             openSessions = List.copyOf(sessions);
+            own = openSessions.stream()
+                    .filter(RelayMqSession::isListeningHere).findFirst().orElse(null);
+            if (own != null) {
+                closingFromListeners.add(Thread.currentThread());
+            }
+            alreadyClosed = closed;
+            closed = true;
+        }
+        if (alreadyClosed) {
+            if (own != null) {
+                own.close(); // Whoever was first may be waiting for this listener, or not be there yet.
+            }
+            return;
         }
 
         synchronized (startLock) {
@@ -365,9 +392,11 @@ final class RelayMqConnection implements Connection, QueueConnection, jakarta.jm
             }
         }
 
-        disconnected = true;
+        synchronized (lock) {
+            readyToLeave = true;
+        }
         try {
-            client.close();
+            leaveBrokerIfDone();
         } catch (RuntimeException e) {
             if (firstFailure == null) {
                 firstFailure = JmsSupport.toJmsException("failed to close the broker connection", e);
@@ -377,6 +406,34 @@ final class RelayMqConnection implements Connection, QueueConnection, jakarta.jm
         if (firstFailure != null) {
             throw firstFailure;
         }
+    }
+
+    /** Notes that a listener on this thread has returned, and that its message has been settled. */
+    void listenerReturned() {
+        synchronized (lock) {
+            if (!closingFromListeners.remove(Thread.currentThread())) {
+                return;
+            }
+        }
+        try {
+            leaveBrokerIfDone();
+        } catch (RuntimeException e) {
+            LOG.log(Level.WARNING, "failed to close the broker connection", e);
+        }
+    }
+
+    /** Leaves the broker, unless closing has more to do or a listener that closed has not returned. */
+    private void leaveBrokerIfDone() {
+        List<RelayMqSession> withListeners;
+        synchronized (lock) {
+            if (!readyToLeave || !closingFromListeners.isEmpty() || disconnected) {
+                return;
+            }
+            disconnected = true;
+            withListeners = List.copyOf(sessions);
+        }
+        withListeners.forEach(RelayMqSession::connectionLeaving);
+        client.close();
     }
 
     // ----------------------------------------------------------------------------------------
