@@ -188,4 +188,45 @@ class ReplicaRegistryTest {
         assertTrue(registry.isReplicated(10));
         assertTrue(registry.acceptingWrites());
     }
+
+    @Test
+    @DisplayName("whether a write waits at all follows the membership, whatever was configured")
+    void whetherAWriteWaitsFollowsTheMembership() {
+        // Configured with nobody to wait for: a cluster founded with one broker, or one that joined.
+        ReplicaRegistry registry = new ReplicaRegistry(0, LEASE_MILLIS);
+        assertFalse(registry.needsReplicas(), "a broker on its own");
+
+        Membership one = Membership.of(List.of(broker("broker-1", 7001)));
+        registry.useMembership(one, "broker-1");
+        assertFalse(registry.needsReplicas(), "a cluster of one is a majority by itself");
+        assertEquals(0, registry.minimumReplicas());
+
+        Membership two = one.with(broker("broker-2", 7002));
+        registry.useMembership(one.jointWith(two), "broker-1");
+        assertTrue(registry.needsReplicas(), "from the moment that the change begins");
+        registry.useMembership(two, "broker-1");
+        assertTrue(registry.needsReplicas());
+        assertEquals(1, registry.minimumReplicas());
+        registry.useMembership(FOUR, "broker-1");
+        assertEquals(2, registry.minimumReplicas(), "three of four");
+
+        registry.useMembership(one, "broker-1");
+        assertFalse(registry.needsReplicas(), "and it stops when the others have been removed");
+    }
+
+    @Test
+    @DisplayName("a cluster of one that this broker has left is not a majority of this broker")
+    void aClusterThisBrokerHasLeftNeedsItsMember() {
+        ReplicaRegistry registry = new ReplicaRegistry(0, LEASE_MILLIS);
+        registry.useMembership(Membership.of(List.of(broker("broker-2", 7002))), "broker-1");
+        assertTrue(registry.needsReplicas());
+    }
+
+    @Test
+    @DisplayName("with no membership it is the number that was configured")
+    void withoutAMembershipItIsTheConfiguredNumber() {
+        ReplicaRegistry registry = new ReplicaRegistry(2, LEASE_MILLIS);
+        assertTrue(registry.needsReplicas());
+        assertEquals(2, registry.minimumReplicas());
+    }
 }

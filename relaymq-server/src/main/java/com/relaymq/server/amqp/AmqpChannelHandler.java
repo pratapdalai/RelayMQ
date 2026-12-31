@@ -9,6 +9,7 @@ import com.relaymq.amqp.transport.SaslPerformative;
 import com.relaymq.core.QueueManager;
 import com.relaymq.server.UsersReloaded;
 import com.relaymq.server.InboundBacklog;
+import com.relaymq.server.replication.WriteConcern;
 import com.relaymq.server.security.SecurityConfig;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
@@ -71,6 +72,7 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
     private final AmqpLinkRegistry suspendedLinks;
     private final Executor blocking;
     private final com.relaymq.server.ConnectionLimit connections;
+    private final WriteConcern writeConcern;
 
     private AmqpConnection connection;
     private QueueManager.ActivityListener activityListener;
@@ -93,17 +95,21 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
                               AmqpFrameDecoder decoder, boolean encrypted,
                               AmqpLinkRegistry suspendedLinks, Executor blocking) {
         this(manager, security, decoder, encrypted, suspendedLinks, blocking,
-                com.relaymq.server.ConnectionLimit.unlimited());
+                com.relaymq.server.ConnectionLimit.unlimited(), WriteConcern.none());
     }
 
     /**
      * @param connections the broker-wide count of connected clients, shared with the native
      *                    listener so that one ceiling covers both ports
+     * @param writeConcern the broker's one wait for replicas, shared with the native listener so that
+     *                     being told "accepted" means the same on both ports
      */
     public AmqpChannelHandler(QueueManager manager, SecurityConfig security,
                               AmqpFrameDecoder decoder, boolean encrypted,
                               AmqpLinkRegistry suspendedLinks, Executor blocking,
-                              com.relaymq.server.ConnectionLimit connections) {
+                              com.relaymq.server.ConnectionLimit connections,
+                              WriteConcern writeConcern) {
+        this.writeConcern = Objects.requireNonNull(writeConcern, "writeConcern");
         this.connections = Objects.requireNonNull(connections, "connections");
         this.manager = manager;
         this.security = security;
@@ -119,7 +125,7 @@ public final class AmqpChannelHandler extends ChannelInboundHandlerAdapter {
         // continuation is handed back to.
         connection = new AmqpConnection(manager, security, new NettyOutput(ctx, decoder), encrypted,
                 String.valueOf(ctx.channel().remoteAddress()), suspendedLinks, ctx.executor(),
-                blocking);
+                blocking, writeConcern);
         connection.limitConnections(connections);
 
         activityListener = new QueueManager.ActivityListener() {

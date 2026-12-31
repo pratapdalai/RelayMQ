@@ -248,12 +248,12 @@ public final class RelayMqServer implements AutoCloseable {
             }
             // Last of all, and for the same reason: the admin API answers questions about a broker,
             // so it should not be answering them before that broker has finished starting. It is
-            // given the one CommandHandler every client's commands go through, which is what makes
+            // given the one dispatcher every client's commands go through, which is what makes
             // an action taken from a console indistinguishable -- in policy, in leadership and in
             // the audit log -- from the same action taken over the wire.
             if (config.isAdminEnabled()) {
                 server.admin = AdminEndpoint.start(config.bindAddress(), config.admin(),
-                        config.security(), server.commands);
+                        config.security(), server.dispatcher::answer);
             }
         } catch (InterruptedException | IOException | RuntimeException e) {
             server.closeAdmin();
@@ -365,7 +365,8 @@ public final class RelayMqServer implements AutoCloseable {
                                                 // design allows to block. A connection's applies go
                                                 // to its own AMQP thread, so a call that waits for
                                                 // them must be made from anywhere but there.
-                                                brokerThreads, connections));
+                                                brokerThreads, connections,
+                                                dispatcher.writeConcern()));
                     }
                 });
 

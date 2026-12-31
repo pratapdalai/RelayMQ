@@ -38,6 +38,7 @@ import com.relaymq.protocol.Credentials;
 import com.relaymq.server.CommandHandler;
 import com.relaymq.server.LogText;
 import com.relaymq.server.UsersReloaded;
+import com.relaymq.server.replication.WriteConcern;
 import com.relaymq.server.security.AccessPolicy;
 import com.relaymq.server.security.AuthenticationException;
 import com.relaymq.server.security.Audit;
@@ -99,6 +100,20 @@ import java.util.logging.Logger;
  * not: a slow consumer exerts backpressure by simply not granting more. For a producer it means
  * this broker grants a fixed window and tops it up as each message becomes durable, so a producer
  * can have several writes in flight but not an unbounded number.
+ *
+ * <h2>What "accepted" waits for</h2>
+ *
+ * <p>The disk, and then the replicas, where this broker has any to wait for: the same wait, from the
+ * same {@link WriteConcern}, that holds the answer to a native put. It is a continuation like the one
+ * for the disk, and is run on this connection's thread like it. It is waited for once per promise: a
+ * transfer inside a transaction is accepted into the transaction and promises nothing, so the discharge
+ * waits for it; one that was sent as settled has nobody to tell.
+ *
+ * <p>When the wait does not end well the message is on one disk and may or may not last. The sender is
+ * told {@code modified} with {@code delivery-failed}, which is AMQP's "this did not go through, and it
+ * may be tried again". Not {@code rejected}, which says that the message is no good and is what makes a
+ * client drop it, and not {@code released}, which promises that nothing was done with it. A discharge
+ * has no such answer. See {@link SessionState#leaveInDoubt}.
  *
  * <h2>Transactions</h2>
  *
@@ -250,6 +265,9 @@ public final class AmqpConnection {
      */
     private final Executor blocking;
 
+    /** What an accepted waits for once the disk has what was sent; see the class comment. */
+    private final WriteConcern writeConcern;
+
     private Principal principal;
 
     /** The broker-wide ceiling on connected clients, shared with the native listener. */
@@ -320,6 +338,17 @@ public final class AmqpConnection {
     public AmqpConnection(QueueManager manager, SecurityConfig security, Output out,
                           boolean encrypted, String remoteAddress, AmqpLinkRegistry links,
                           Executor self, Executor blocking) {
+        this(manager, security, out, encrypted, remoteAddress, links, self, blocking,
+                WriteConcern.none());
+    }
+
+    /**
+     * @param writeConcern the broker's one wait for replicas. The rest is as above, which is for a
+     *                     connection to a broker that has none
+     */
+    public AmqpConnection(QueueManager manager, SecurityConfig security, Output out,
+                          boolean encrypted, String remoteAddress, AmqpLinkRegistry links,
+                          Executor self, Executor blocking, WriteConcern writeConcern) {
         this.manager = manager;
         this.security = security;
         this.out = out;
@@ -328,10 +357,12 @@ public final class AmqpConnection {
         this.suspendedLinks = links;
         this.self = Objects.requireNonNull(self, "self");
         this.blocking = Objects.requireNonNull(blocking, "blocking");
+        this.writeConcern = Objects.requireNonNull(writeConcern, "writeConcern");
     }
 
     /**
-     * How many writes this connection has at the disk and has not finished answering.
+     * How many writes this connection has at the disk, or with the replicas, and has not finished
+     * answering.
      *
      * <p>Counted on this connection's own thread, incremented when a write is registered and
      * decremented when its continuation has run, so it is exact rather than a sample. Exists so a
@@ -368,8 +399,10 @@ public final class AmqpConnection {
         // the right thread. Kept anyway, for two reasons. Nothing in that class's contract promises
         // it -- it is an implementation detail of how a write is scheduled, and this class's
         // thread-confinement is not something to rest on an implementation detail of another. And
-        // there is one case where it does not hold: when this executor refuses the apply because the
-        // broker is shutting down, the failure is completed on the log's forcing thread. Then this
+        // there are two cases where it does not hold. An answer that waited for replicas comes from
+        // the thread that serves one of them, or the one that counts the time. And when this
+        // executor refuses the apply because the broker is shutting down, the failure is completed
+        // on the log's forcing thread. Then this
         // execute throws there, the answer is dropped, and the link state is left alone -- which is
         // the right outcome, because a shutting-down broker touching link state from the forcing
         // thread is worse than a client not hearing about a write it will have to ask about anyway.
@@ -389,6 +422,10 @@ public final class AmqpConnection {
             }
         });
     }
+
+    /** What {@link WriteConcern} gives for a write that has no replicas to wait for, or has them. */
+    private static final CompletableFuture<WriteConcern.Outcome> ON_REPLICAS =
+            WriteConcern.none().beforeWriting().kept();
 
     /** A wait that is already over, for the branches that write nothing or force nothing. */
     private static final CompletableFuture<Void> COMPLETED = CompletableFuture.completedFuture(null);
@@ -953,6 +990,27 @@ public final class AmqpConnection {
         closeWithError(AmqpError.of(AmqpError.CONNECTION_FORCED,
                 new NotLeaderException("go on with this connection",
                         manager.replicationState().leaderId()).getMessage()));
+    }
+
+    /**
+     * Closes this connection because the leadership that its answers were waiting on has ended.
+     *
+     * <p>What was sent may be in the log of whoever leads next and may have been discarded. Nobody here
+     * will ever know, and AMQP has a way to say exactly that: the connection goes and the deliveries
+     * were never settled. A client that reconnects by itself then sends them again, to the broker named
+     * here, which no outcome on a delivery would have made it do. The connection was not going to be of
+     * any more use; see {@link #onForgotten}.
+     */
+    private void leadershipEnded(long epoch) {
+        for (SessionState session : sessions.values()) {
+            session.leaveCommitsInDoubt(epoch);
+        }
+        String leader = manager.replicationState().leaderId();
+        closeWithError(AmqpError.of(AmqpError.CONNECTION_FORCED, "this broker stopped leading epoch "
+                + epoch + " before enough replicas had what was sent on this connection, so it has not "
+                + "been accepted and may have been discarded; send it again to "
+                + (leader == null || leader.isBlank()
+                        ? "whichever broker leads now" : "the leader, " + leader)));
     }
 
     /** Closes the connection if its user is no longer who it was when the connection was made. */
@@ -1706,9 +1764,13 @@ public final class AmqpConnection {
          * not be sent again; a tag missing from it never landed, and must be.
          *
          * <p>Every entry's state is {@code accepted}, because this broker only holds a claim for a
-         * delivery it took. There is no middle state to report: it stored the message or it did not.
+         * delivery it took -- unless its replicas have yet to catch up. Then there is no state, which is
+         * how AMQP says that the outcome is not known. The sender resumes the delivery to find out, and
+         * the answer to that waits as the first would have. Which claims the replicas are short of is not
+         * known here, so it is all or none.
          */
         private Map<Object, Object> heldDeliveries(LinkState link) {
+            WriteConcern.Promise promise = writeConcern.beforeWriting();
             List<DeliveryKey> held = new ArrayList<>(
                     manager.unsettledDeliveries(claimant(link), link.name, link.queue));
             if (claimantBefore() != null) {
@@ -1717,6 +1779,7 @@ public final class AmqpConnection {
             if (held.isEmpty()) {
                 return null;
             }
+            Object state = promise.isKept() ? DeliveryState.ACCEPTED : null;
             Map<Object, Object> map = new LinkedHashMap<>();
             for (DeliveryKey key : held) {
                 if (map.size() >= MAX_UNSETTLED_IN_ATTACH) {
@@ -1725,7 +1788,7 @@ public final class AmqpConnection {
                     link.incompleteUnsettled = true;
                     break;
                 }
-                map.put(new Binary(key.tag()), DeliveryState.ACCEPTED);
+                map.put(new Binary(key.tag()), state);
             }
             LOG.fine(() -> "link '" + link.name + "' of container '" + containerId + "' resumed with "
                     + map.size() + " delivery/deliveries already held");
@@ -2231,6 +2294,8 @@ public final class AmqpConnection {
 
         private void store(LinkState link, ByteBuf assembled, long deliveryId, boolean presettled,
                            Object state, Binary tag, boolean resume) throws IOException {
+            // Before looking whether it is here already, as well as before writing it.
+            WriteConcern.Promise promise = writeConcern.beforeWriting();
             DeliveryKey claimed = claimOf(link, tag);
             if (claimed != null) {
                 OptionalLong already = alreadyHere(link, claimed);
@@ -2247,7 +2312,21 @@ public final class AmqpConnection {
                         return;
                     }
                     link.awaitingSettlement.put(deliveryId, claimed);
-                    settle(deliveryId, presettled, DeliveryState.ACCEPTED, false);
+                    // Being here is not enough to be told so. The sender may be asking again because
+                    // the replicas did not have it the first time, and they may not have it now.
+                    CompletableFuture<WriteConcern.Outcome> kept = promise.kept();
+                    if (kept.isDone()) {
+                        answerStored(link, deliveryId, false, DeliveryState.ACCEPTED, false,
+                                kept.join(), promise);
+                        return;
+                    }
+                    noteWriteInFlight();
+                    link.unanswered++;
+                    kept.thenAccept(outcome -> continueOnOwnThread(() -> {
+                        link.unanswered--;
+                        answerStored(link, deliveryId, false, DeliveryState.ACCEPTED, false,
+                                outcome, promise);
+                    }));
                     return;
                 }
                 if (resume) {
@@ -2261,6 +2340,18 @@ public final class AmqpConnection {
             // A delivery sent as settled is one its sender has given up already. A claim on it would
             // never be released, and would answer for the next message under the same tag.
             DeliveryKey claim = presettled ? null : claimed;
+
+            // Asked before anything is written, so that a leader without its replicas says so at once
+            // and has nothing to be unsure about. Of a sender that will hear it: one that sent this
+            // settled is promised nothing, and is better served by one disk than by none.
+            String unreplicated = presettled ? null : writeConcern.refusal();
+            if (unreplicated != null) {
+                // As for a full queue, below, and for the same reason: nothing is wrong with the
+                // message or the link, and it can be sent again once there is a replica to take it.
+                refuse(deliveryId, false, state,
+                        AmqpError.of(AmqpError.RESOURCE_LIMIT_EXCEEDED, unreplicated));
+                return;
+            }
 
             byte[] encoded = new byte[assembled.readableBytes()];
             assembled.getBytes(assembled.readerIndex(), encoded);
@@ -2349,9 +2440,13 @@ public final class AmqpConnection {
             Object outcome = txnId == null
                     ? DeliveryState.ACCEPTED
                     : Transactions.transactionalState(txnId, DeliveryState.ACCEPTED);
+            // The replicas are waited for where being told means that the message will last. Accepted
+            // into a transaction it lasts if the transaction does, and the discharge waits for that.
+            boolean promises = !presettled && txnId == null;
             noteWriteInFlight();
             link.unanswered++;
-            accepted.whenComplete((id, failure) -> continueOnOwnThread(() -> {
+            accepted.thenCompose(id -> promises ? promise.kept() : ON_REPLICAS)
+                    .whenComplete((replicated, failure) -> continueOnOwnThread(() -> {
                 link.unanswered--;
                 if (failure != null) {
                     // The record did not reach the disk, so the message did not happen. Said as a
@@ -2365,14 +2460,44 @@ public final class AmqpConnection {
                     detachIfAnswered(link);
                     return;
                 }
-                // Accepted only now, and now is once the record is on the disk -- the same line the
-                // blocking put drew by returning, crossed by the same thread that would have been
-                // waiting at it. Inside a transaction the outcome is wrapped in the transactional
-                // state, which is how the client is told the broker took the message *into the
-                // transaction* rather than onto the queue, provisional until the discharge.
-                settle(deliveryId, presettled, outcome, !senderSettles(link, tag));
-                detachIfAnswered(link);
+                // Accepted only now, and now is once the record is on the disk and on the replicas
+                // it was to reach -- the same line a native put is answered at. Inside a
+                // transaction the outcome is wrapped in the transactional state, which is how the
+                // client is told the broker took the message *into the transaction* rather than onto
+                // the queue, provisional until the discharge.
+                answerStored(link, deliveryId, presettled, outcome, !senderSettles(link, tag),
+                        replicated, promise);
             }));
+        }
+
+        /**
+         * Tells a sender what became of a message that is on this broker's disk.
+         *
+         * <p>If the replicas did not have it in time, a sender that settles its own deliveries is left
+         * to: the claim stands, so what it sends again under the same tag is recognised, and not stored
+         * twice. Any other sender may well store it twice, as when its connection drops.
+         *
+         * @param settled whether this ends the delivery, as in {@link #settle(long, boolean, Object,
+         *                boolean)}
+         */
+        private void answerStored(LinkState link, long deliveryId, boolean presettled, Object state,
+                                  boolean settled, WriteConcern.Outcome outcome,
+                                  WriteConcern.Promise promise) {
+            switch (outcome) {
+                case REPLICATED -> settle(deliveryId, presettled, state, settled);
+                case TIMED_OUT -> {
+                    // The outcome has no room for a reason, so this is where to look for it.
+                    LOG.fine(() -> "a message on link '" + link.name + "' of container '" + containerId
+                            + "' is on this broker's disk but did not reach the replicas it needs in "
+                            + "time; its sender is told to try again");
+                    settle(deliveryId, presettled, DeliveryState.modified(true, false, null), settled);
+                }
+                case LEADERSHIP_ENDED -> {
+                    leadershipEnded(promise.epoch());
+                    return;
+                }
+            }
+            detachIfAnswered(link);
         }
 
         /** Refuses a message, and what it was part of if its sender will not hear that. */
@@ -2514,7 +2639,7 @@ public final class AmqpConnection {
             }
             switch (request) {
                 case Transactions.Declare declare -> declare(declare, deliveryId);
-                case Transactions.Discharge discharge -> discharge(discharge, deliveryId);
+                case Transactions.Discharge discharge -> discharge(link, discharge, deliveryId);
             }
         }
 
@@ -2541,7 +2666,7 @@ public final class AmqpConnection {
             settle(deliveryId, false, Transactions.declared(txnId));
         }
 
-        private void discharge(Transactions.Discharge discharge, long deliveryId)
+        private void discharge(LinkState link, Transactions.Discharge discharge, long deliveryId)
                 throws IOException {
             Declared declared = transactions.remove(discharge.txnId());
             if (declared == null) {
@@ -2552,6 +2677,12 @@ public final class AmqpConnection {
                 return;
             }
             long open = declared.txnId;
+            if (!discharge.isFail() && declared.spoiled == null) {
+                // A leader without its replicas does not commit. The native port leaves such a
+                // transaction open to be tried again; AMQP has no such answer, since a client told that
+                // its commit was refused takes the transaction for rolled back. So it is.
+                declared.spoiled = writeConcern.refusal();
+            }
             if (discharge.isFail() || declared.spoiled != null) {
                 // A client that asked for the commit is told it was rolled back. One of the messages
                 // it accepted was not its to accept, or one that it sent was not taken, so committing
@@ -2591,6 +2722,7 @@ public final class AmqpConnection {
                 return;
             }
 
+            WriteConcern.Promise promise = writeConcern.beforeWriting();
             CompletableFuture<Void> committed;
             try {
                 committed = manager.commitAsync(open, self);
@@ -2602,19 +2734,67 @@ public final class AmqpConnection {
                 return;
             }
             noteWriteInFlight();
-            committed.whenComplete((ignored, failure) -> continueOnOwnThread(() -> {
+            link.unanswered++;
+            committed.thenCompose(ignored -> promise.kept())
+                    .whenComplete((outcome, failure) -> continueOnOwnThread(() -> {
+                if (outcome == WriteConcern.Outcome.LEADERSHIP_ENDED) {
+                    leadershipEnded(promise.epoch()); // Which says so of this commit too.
+                    return;
+                }
+                link.unanswered--;
                 if (failure != null) {
                     reject(deliveryId, false, AmqpError.of(Transactions.ROLLBACK,
                             "the commit record did not reach the disk, so the transaction did not "
                                     + "commit: " + rootMessage(failure)));
+                    detachIfAnswered(link);
                     return;
                 }
-                // Accepted, not 'declared': what is being accepted here is the discharge message,
-                // and for a commit it is accepted only once the commit record is forced. The
-                // transaction's puts become visible and its acknowledgements take effect at that
-                // same instant, so this frame and that moment are the same moment.
-                settle(deliveryId, false, DeliveryState.ACCEPTED);
+                if (outcome == WriteConcern.Outcome.TIMED_OUT) {
+                    leaveInDoubt(link);
+                } else {
+                    // Accepted, not 'declared': what is being accepted here is the discharge message,
+                    // and for a commit it is accepted only once the commit record is forced, and is
+                    // on the replicas it was to reach. The transaction's puts became visible and its
+                    // acknowledgements took effect as it was forced.
+                    settle(deliveryId, false, DeliveryState.ACCEPTED);
+                }
+                detachIfAnswered(link);
             }));
+        }
+
+        /**
+         * Closes a coordinator over a commit whose outcome is not known, instead of answering it.
+         *
+         * <p>There is no outcome for the discharge that says so. Accepted is a yes. A rejection means
+         * that the transaction was rolled back, and Qpid's client reports it as that whatever the
+         * condition on it; and it takes {@code modified} and {@code released}, which are not answers to a
+         * discharge at all, for a yes. Detaching the coordinator with an error is what the specification
+         * has for one that cannot reject, and Qpid's client then fails the commit without saying that
+         * anything was rolled back. It attaches another coordinator for the next transaction.
+         */
+        private void leaveInDoubt(LinkState link) {
+            detachWithError(link, AmqpError.of(AmqpError.INTERNAL_ERROR,
+                    "the transaction is committed on this broker's disk but that did not reach the "
+                            + "replicas it needs in time, so the commit is not acknowledged and may "
+                            + "yet be lost; look for what it did before doing it again"));
+        }
+
+        /**
+         * Says the same for every commit that is still waiting, before the connection is closed.
+         *
+         * <p>The close by itself would do for most. But Qpid's client, when it is one that reconnects by
+         * itself, reports a commit that was cut off by its connection as rolled back.
+         */
+        private void leaveCommitsInDoubt(long epoch) {
+            for (LinkState link : links.values()) {
+                if (link.isCoordinator && link.unanswered > 0) {
+                    say(new Performative.Detach(UInt.of(link.handle), Boolean.TRUE,
+                            AmqpError.of(AmqpError.INTERNAL_ERROR, "this broker stopped leading epoch "
+                                    + epoch + " before enough replicas had the commit, so it is not "
+                                    + "known whether the transaction committed; look for what it did "
+                                    + "before doing it again")));
+                }
+            }
         }
 
         /**
@@ -2725,8 +2905,8 @@ public final class AmqpConnection {
         /**
          * Says that a link is closed, once everything it sent before that has had its answer.
          *
-         * <p>A client told first would take what is still at the disk for refused along with the rest,
-         * and might send it again.
+         * <p>A client told first would take what is still at the disk, or on its way to the replicas, for
+         * refused along with the rest, and might send it again.
          */
         private void detachIfAnswered(LinkState link) {
             if (link.unanswered == 0) {

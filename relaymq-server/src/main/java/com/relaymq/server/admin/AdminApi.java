@@ -6,7 +6,6 @@ import com.relaymq.protocol.Command;
 import com.relaymq.protocol.ErrorCode;
 import com.relaymq.protocol.Protocol;
 import com.relaymq.protocol.Response;
-import com.relaymq.server.CommandHandler;
 import com.relaymq.server.Session;
 
 import java.io.ByteArrayOutputStream;
@@ -20,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 
 /**
  * The administration API: every route is a command this broker already answers.
@@ -28,7 +28,9 @@ import java.util.concurrent.TimeUnit;
  *
  * <p>This does not touch {@link com.relaymq.core.QueueManager}. It builds a {@link Command}, marks a
  * {@link Session} with the principal the request authenticated as, and hands both to the same
- * {@link CommandHandler#handle} the wire protocol uses.
+ * dispatcher the wire protocol uses. The dispatcher and not the handler behind it, which it was up to
+ * 0.3.4: what waits for replicas is the dispatcher, so a branch committed here was said to be
+ * committed when only one disk knew.
  *
  * <p>That is the whole design, and it is worth saying why, because calling the manager directly
  * would be less code. Every administrative command carries more than its own work: a permission
@@ -58,15 +60,16 @@ public final class AdminApi {
     /** Everything lives under one prefix, so a proxy can route or refuse the whole API at once. */
     public static final String PREFIX = "/api/v1/";
 
-    private final CommandHandler commands;
+    private final BiFunction<Session, Command, Response> commands;
     private final AdminConfig.Access access;
 
     /**
-     * @param commands the one dispatcher every client's commands go through
+     * @param commands the one dispatcher every client's commands go through. It may take as long as a
+     *                 write waits for its replicas, on the thread that is answering the request
      * @param access   whether this deployment offers the writing half, which the index reports so
      *                 that a console does not show buttons for routes the endpoint will refuse
      */
-    public AdminApi(CommandHandler commands, AdminConfig.Access access) {
+    public AdminApi(BiFunction<Session, Command, Response> commands, AdminConfig.Access access) {
         this.commands = commands;
         this.access = access;
     }
@@ -373,7 +376,7 @@ public final class AdminApi {
     }
 
     private Result dispatch(Command command, Session session) {
-        Response response = commands.handle(session, command);
+        Response response = commands.apply(session, command);
         if (response instanceof Response.Error failed) {
             return new Result(statusOf(failed.errorCode()),
                     Json.object("error", Json.string(failed.errorCode().name()),
@@ -393,6 +396,9 @@ public final class AdminApi {
      * <p>{@code STORAGE_FAILURE} is a 500, because nothing was wrong with the request: the disk did not
      * take it. Not a 503 either, which asks for the same again shortly. A log that has failed a write
      * takes no more until the broker is restarted.
+     *
+     * <p>{@code NOT_REPLICATED} is the 503: the request was right, and the same broker may well be able
+     * to answer it shortly. A 400 would say that nothing had been done, which is not known.
      */
     private static int statusOf(ErrorCode code) {
         return switch (code) {
@@ -400,6 +406,7 @@ public final class AdminApi {
             case AUTHENTICATION_FAILED -> 401;
             case UNKNOWN_QUEUE -> 404;
             case NOT_LEADER, QUEUE_EXISTS -> 409;
+            case NOT_REPLICATED -> 503;
             case INTERNAL_ERROR, STORAGE_FAILURE -> 500;
             default -> 400;
         };

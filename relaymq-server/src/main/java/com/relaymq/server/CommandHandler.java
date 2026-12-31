@@ -1184,11 +1184,14 @@ public final class CommandHandler {
         }
         requireLeadership(commit ? "commit a prepared transaction"
                 : "roll back a prepared transaction");
+        // A rollback as well, unlike that of an ordinary transaction. One of those is rolled back by
+        // whoever leads next whether or not it hears of it, and a prepared one is in doubt again, with
+        // its messages out of reach and a transaction manager that has forgotten it.
+        Response unreplicated = refuseIfUnreplicated();
+        if (unreplicated != null) {
+            return unreplicated;
+        }
         if (commit) {
-            Response unreplicated = refuseIfUnreplicated();
-            if (unreplicated != null) {
-                return unreplicated;
-            }
             manager.commitPrepared(xid, here);
         } else {
             manager.rollbackPrepared(xid, here);
@@ -1664,10 +1667,8 @@ public final class CommandHandler {
      * @return the refusal, or null if the write may go ahead
      */
     private Response refuseIfUnreplicated() {
-        if (replication.acceptingWrites()) {
-            return null;
-        }
-        return new Response.Error(ErrorCode.NOT_REPLICATED, replication.unreplicatedMessage());
+        String why = replication.refusal();
+        return why == null ? null : new Response.Error(ErrorCode.NOT_REPLICATED, why);
     }
 
     /** The replication layer this handler was built with, for the dispatcher's write concern. */

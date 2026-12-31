@@ -109,8 +109,10 @@ public final class ReplicaRegistry {
      * alternative is a write that waits for a majority that no longer exists.
      */
     public void useMembership(Membership membership, String leaderId) {
-        this.membership = membership == null ? Membership.NONE : membership;
+        // The name first: a cluster of this broker alone is a majority only once it is known which
+        // broker this is.
         this.leaderId = leaderId == null ? "" : leaderId;
+        this.membership = membership == null ? Membership.NONE : membership;
         releaseSatisfiedWaiters();
     }
 
@@ -385,8 +387,27 @@ public final class ReplicaRegistry {
         return lowest;
     }
 
+    /**
+     * Whether a write needs anybody but this leader to hold it, by the rule in force now.
+     *
+     * <p>Not what was configured. A cluster founded with one broker, and a broker that was started to
+     * join one, were configured with nobody to wait for, and either may lead a cluster of three. A
+     * cluster of one is a majority by itself and waits for nothing.
+     */
+    public boolean needsReplicas() {
+        Membership cluster = membership;
+        return cluster.isEmpty() ? minimumReplicas > 0 : !cluster.isDecidedBy(Set.of(leaderId));
+    }
+
+    /**
+     * How many replicas a write must reach, for telling somebody.
+     *
+     * <p>In a cluster this follows the membership and not the configuration, and which replicas matters
+     * as well as how many: see {@link Membership#quorum}.
+     */
     public int minimumReplicas() {
-        return minimumReplicas;
+        Membership cluster = membership;
+        return cluster.isEmpty() ? minimumReplicas : cluster.quorum() - 1;
     }
 
     /** Every replica's position, for reporting. Sorted by name so the output is stable. */

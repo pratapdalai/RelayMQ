@@ -16,6 +16,7 @@ import com.relaymq.amqp.transport.PerformativeCodec;
 import com.relaymq.amqp.transport.SaslPerformative;
 import com.relaymq.amqp.transport.Terminus;
 import com.relaymq.core.QueueManager;
+import com.relaymq.server.replication.WriteConcern;
 import com.relaymq.server.security.SecurityConfig;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
@@ -45,8 +46,14 @@ final class FramePeer implements AmqpConnection.Output {
     /** Signs in as whoever {@code security} makes of the password, and begins a session. */
     FramePeer(QueueManager manager, SecurityConfig security, AmqpLinkRegistry links,
               String connectionId, String container) {
+        this(manager, security, links, connectionId, container, WriteConcern.none());
+    }
+
+    /** The same of a broker whose answers wait for replicas. */
+    FramePeer(QueueManager manager, SecurityConfig security, AmqpLinkRegistry links,
+              String connectionId, String container, WriteConcern writeConcern) {
         connection = new AmqpConnection(manager, security, this, false, connectionId, links, thread,
-                Runnable::run);
+                Runnable::run, writeConcern);
         connection.onProtocolHeader(AmqpFraming.SASL_PROTOCOL_HEADER);
         connection.onSaslPerformative(new SaslPerformative.Init(Symbol.of("PLAIN"),
                 binary("\0" + container + "\0password"), null));

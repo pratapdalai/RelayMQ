@@ -1,10 +1,12 @@
 package com.relaymq.server;
 
+import com.relaymq.api.txn.Xid;
 import com.relaymq.core.QueueManager;
 import com.relaymq.protocol.Command;
 import com.relaymq.protocol.ErrorCode;
 import com.relaymq.protocol.Response;
 import com.relaymq.server.replication.ReplicationService;
+import com.relaymq.server.replication.WriteConcern;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -18,10 +20,9 @@ import java.util.function.Supplier;
 /**
  * Routes a command either to an immediate answer or to a parked one.
  *
- * <p>Five commands are not answered on the spot: a waiting {@code Get}, a waiting replica fetch,
- * and the three writes -- a {@code Put}, an {@code Ack} and a {@code CommitTransaction} -- each
- * answered when its record is on the disk, and after replicas have it where that is promised.
- * Everything else is a lookup, so this exists to keep {@link CommandHandler} free of the asynchrony
+ * <p>What is not answered on the spot is a waiting {@code Get}, a waiting replica fetch, and the
+ * writes: those are answered when the record is on the disk, and after replicas have it where that is
+ * promised. Everything else is a lookup, so this exists to keep {@link CommandHandler} free of the asynchrony
  * those cases need. That handler stays a plain command-in, response-out function, which is
  * what makes it testable without a socket or a clock.
  *
@@ -41,6 +42,7 @@ final class CommandDispatcher implements AutoCloseable {
     private final Executor applies;
     private final ScheduledExecutorService timeouts;
     private final long maxWaitMillis;
+    private final WriteConcern writeConcern;
 
     /**
      * @param workers broker threads, which may block on a disk: where a parked request is retried
@@ -59,12 +61,28 @@ final class CommandDispatcher implements AutoCloseable {
         this.applies = applies;
         this.timeouts = timeouts;
         this.maxWaitMillis = maxWaitMillis;
+        this.writeConcern = new WriteConcern(manager, replication, timeouts);
         this.waiting = new WaitingGets(
                 (session, queue, selector) -> commands.handle(session,
                         new Command.Get(queue, Command.Get.NO_WAIT, selector)),
                 this::returnMessage,
                 workers, timeouts, maxWaitMillis);
         manager.addActivityListener(waiting);
+    }
+
+    /** The wait for replicas, for the listener that does not send its writes through here. */
+    WriteConcern writeConcern() {
+        return writeConcern;
+    }
+
+    /**
+     * Answers a command on the thread that asks, however long that takes.
+     *
+     * <p>For the admin API and for nothing else. Its threads are its own and serve one request each, so
+     * one that waits keeps nobody's connection waiting; a broker thread must never be in here.
+     */
+    Response answer(Session session, Command command) {
+        return dispatch(session, command).join();
     }
 
     /** Answers a command, perhaps later. */
@@ -97,6 +115,13 @@ final class CommandDispatcher implements AutoCloseable {
         if (command instanceof Command.CommitTransaction commit) {
             return whenReplicated(commit, () -> commands.commitAsync(session, commit, applies));
         }
+        // The three of a two-phase commit are forced on this thread, which is one thread for the length
+        // of one force. The replicas are another matter: a thread that waited for those could be the
+        // one their fetches arrive on.
+        if (command instanceof Command.PrepareTransaction || branchResolvedBy(command) != null) {
+            return whenReplicated(command,
+                    () -> CompletableFuture.completedFuture(commands.handle(session, command)));
+        }
         // Not a disk force but a pair of them, each followed by a wait for a majority. It answers
         // when the cluster has actually changed, which is the only answer worth giving an operator,
         // and it holds no broker thread meanwhile -- the change runs on a thread of its own and this
@@ -111,88 +136,117 @@ final class CommandDispatcher implements AutoCloseable {
      * Holds a written answer until enough replicas have it, where that command's acknowledgement
      * promises as much.
      *
-     * <p>Chained on to a continuation rather than wrapped around a blocking write, which is why the
-     * sequence is read when the answer arrives: by then the record is on this broker's disk, so the
-     * log's next sequence is at or past it and waiting through it waits for at least this write.
-     *
-     * <p>The epoch is read before the write is made. Whatever number its record has means that record
-     * only while this broker goes on leading the epoch it was written in.
+     * <p>Chained on to a continuation rather than wrapped around a blocking write. What the wait is
+     * and how it can end is {@link WriteConcern}, which the AMQP listener has the same one of; this
+     * says which commands it is for and what the client is told.
      */
     private CompletableFuture<Response> whenReplicated(Command command,
                                                        Supplier<CompletableFuture<Response>> write) {
-        if (!replication.writeConcernApplies() || !needsReplicas(command)) {
+        if (!needsReplicas(command)) {
             return write.get();
         }
-        long epoch = manager.epoch();
-        return write.get().thenCompose(response -> awaitReplicas(response, epoch));
+        WriteConcern.Promise promise = writeConcern.beforeWriting();
+        if (promise.asksForNothing()) {
+            return write.get();
+        }
+        return write.get().thenCompose(response -> saysYes(command, response)
+                ? promise.kept().thenApply(outcome -> switch (outcome) {
+                    case REPLICATED -> response;
+                    case TIMED_OUT -> notInTime(command);
+                    case LEADERSHIP_ENDED -> leadershipEnded(command, promise.epoch());
+                })
+                : CompletableFuture.completedFuture(response));
     }
 
     /**
      * Whether this command's acknowledgement is a promise that replicas hold the write.
      *
-     * <p>Puts outside a transaction, and commits. Not acknowledgements: an acknowledgement that does
-     * not reach a replica means the message comes back after a failover, which at-least-once delivery
-     * already allows for, and making every ack wait for a network round trip would double the cost of
-     * consuming for a guarantee nobody was given. Not queue definitions either: a replica cannot
-     * receive a message without having received the definition that precedes it in the log, so
-     * definitions catch up on their own.
+     * <p>Puts outside a transaction, commits, and all three commands of a two-phase commit. Not
+     * acknowledgements: an acknowledgement that does not reach a replica means the message comes back
+     * after a failover, which at-least-once delivery already allows for, and making every ack wait for
+     * a network round trip would double the cost of consuming for a guarantee nobody was given. Not
+     * queue definitions either: a replica cannot receive a message without having received the
+     * definition that precedes it in the log, so definitions catch up on their own.
+     *
+     * <p>A prepare is the promise that most depends on it. Whoever is told "prepared" goes on to commit
+     * the other half somewhere else, and a leader that then died took this half with it. Rolling a
+     * prepared branch back is held as well, although rolling back an ordinary transaction is not. That
+     * one is rolled back by the next leader whether or not it ever hears of it, and a prepared one that
+     * it has not heard the end of is in doubt, with nobody left who knows the answer.
      */
     private static boolean needsReplicas(Command command) {
         return (command instanceof Command.Put put && put.txnId() == Command.NO_TRANSACTION)
                 || (command instanceof Command.Publish publish
                         && publish.txnId() == Command.NO_TRANSACTION)
-                || command instanceof Command.CommitTransaction;
+                || command instanceof Command.CommitTransaction
+                || command instanceof Command.PrepareTransaction
+                || branchResolvedBy(command) != null;
+    }
+
+    /** The prepared branch a command commits or rolls back, or null if that is not what it does. */
+    private static Xid branchResolvedBy(Command command) {
+        return switch (command) {
+            case Command.CommitPrepared c -> c.xid();
+            case Command.RollbackPrepared c -> c.xid();
+            default -> null;
+        };
     }
 
     /**
-     * Holds an answer the broker has already written until enough replicas hold it too.
+     * Whether an answer tells the client that something is done.
      *
-     * <p>Registered before the check, not after, so a replica's position advancing between the two
-     * is caught rather than missed. The write itself is already on this broker's disk by then; a
-     * timeout here means the client was not told it happened, not that it did not happen, and the
-     * client is right to retry.
-     *
-     * <p>Whether this broker still leads is asked last. If it does, then the log has not been cut
-     * back since the write, no other leader's records are in it, and the positions that were just
-     * counted were reported to this leadership. If it stops leading later, the registry says so.
+     * <p>An error does not, with one exception. "There is no such branch in doubt" is how a
+     * transaction manager that asks a second time learns that the first time worked, and it has to be
+     * as true after a failover as the first answer would have been.
      */
-    private CompletableFuture<Response> awaitReplicas(Response response, long epoch) {
-        if (response instanceof Response.Error) {
-            return CompletableFuture.completedFuture(response);
-        }
-
-        long sequence = manager.nextSequence();
-        CompletableFuture<Response> answer = new CompletableFuture<>();
-        Runnable replicated = () -> answer.complete(response);
-        replication.awaitReplication(sequence, replicated,
-                () -> answer.complete(leadershipEnded(epoch)));
-        boolean alreadyThere = replication.isReplicated(sequence);
-        if (!manager.leadsEpoch(epoch)) {
-            replication.cancelReplicationWait(replicated);
-            return CompletableFuture.completedFuture(leadershipEnded(epoch));
-        }
-        if (alreadyThere) {
-            replication.cancelReplicationWait(replicated);
-            return CompletableFuture.completedFuture(response);
-        }
-        ScheduledFuture<?> timeout = timeouts.schedule(
-                () -> answer.complete(new Response.Error(
-                        ErrorCode.NOT_REPLICATED,
-                        "the write is on this broker's disk but did not reach the replicas it needs "
-                                + "in time, so it has not been acknowledged; retry it")),
-                replication.writeConcernTimeoutMillis(), TimeUnit.MILLISECONDS);
-        answer.whenComplete((ignored, failure) -> {
-            timeout.cancel(false);
-            replication.cancelReplicationWait(replicated);
-        });
-        return answer;
+    private static boolean saysYes(Command command, Response response) {
+        return !(response instanceof Response.Error error)
+                || (branchResolvedBy(command) != null
+                        && error.errorCode() == ErrorCode.UNKNOWN_TRANSACTION);
     }
 
-    private static Response leadershipEnded(long epoch) {
-        return new Response.Error(ErrorCode.NOT_REPLICATED,
-                "this broker stopped leading epoch " + epoch + " before enough replicas had the "
-                        + "write, so it has not been acknowledged and may have been discarded; "
-                        + "retry it");
+    /**
+     * What a client is told of a write that is on this broker's disk and did not reach its replicas in
+     * time. Not that it did not happen: a client that may retry is right to, and one that prepared a
+     * branch has to know that there is one.
+     */
+    private static Response notInTime(Command command) {
+        Xid resolved = branchResolvedBy(command);
+        String why;
+        if (command instanceof Command.PrepareTransaction prepare) {
+            why = "branch " + prepare.xid().canonical() + " is prepared on this broker's disk but did "
+                    + "not reach the replicas it needs in time, so the prepare has not been "
+                    + "acknowledged; the branch stays in doubt until it is committed or rolled back "
+                    + "by that name";
+        } else if (resolved != null) {
+            why = "branch " + resolved.canonical() + " is no longer in doubt on this broker's disk, "
+                    + "but that did not reach the replicas it needs in time, so it has not been "
+                    + "acknowledged and the branch may be in doubt again after a failover; send the "
+                    + "same request again, until the answer is that there is no such branch";
+        } else {
+            why = "the write is on this broker's disk but did not reach the replicas it needs in "
+                    + "time, so it has not been acknowledged; retry it";
+        }
+        return new Response.Error(ErrorCode.NOT_REPLICATED, why);
+    }
+
+    private static Response leadershipEnded(Command command, long epoch) {
+        String stopped = "this broker stopped leading epoch " + epoch + " before enough replicas had ";
+        Xid resolved = branchResolvedBy(command);
+        String why;
+        if (command instanceof Command.PrepareTransaction prepare) {
+            why = stopped + "the prepare, so it has not been acknowledged; branch "
+                    + prepare.xid().canonical() + " is in doubt or has been discarded, and the broker "
+                    + "that leads now can list the ones in doubt";
+        } else if (resolved != null) {
+            why = stopped + "the outcome of branch " + resolved.canonical() + ", so it has not been "
+                    + "acknowledged and the branch may still be in doubt; send the same request to "
+                    + "the broker that leads now";
+        } else {
+            why = stopped + "the write, so it has not been acknowledged and may have been discarded; "
+                    + "retry it";
+        }
+        return new Response.Error(ErrorCode.NOT_REPLICATED, why);
     }
 
     /**

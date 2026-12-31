@@ -1,7 +1,8 @@
 package com.relaymq.server.admin;
 
 import com.relaymq.api.json.Json;
-import com.relaymq.server.CommandHandler;
+import com.relaymq.protocol.Command;
+import com.relaymq.protocol.Response;
 import com.relaymq.server.HttpWorkers;
 import com.relaymq.server.Session;
 import com.relaymq.server.security.Audit;
@@ -30,6 +31,7 @@ import java.time.Clock;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiFunction;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -49,9 +51,9 @@ import java.util.logging.Logger;
  *       asking: the operator withheld the write half from everybody. Signing in and out are not
  *       writes in that sense, since a console that may only be looked at has to be signed in to.
  *   <li>Who is this? {@link AdminAuthentication}, against the broker's own user store.
- *   <li>What may they do? {@link AdminApi}, which dispatches through
- *       {@link CommandHandler#handle} so the policy check, the leadership check and the audit entry
- *       are the ones every other client gets.
+ *   <li>What may they do? {@link AdminApi}, which goes through the dispatcher the wire
+ *       protocol uses, so the policy check, the leadership check, the wait for replicas and the
+ *       audit entry are the ones every other client gets.
  * </ol>
  *
  * <h2>Reads and writes are split by HTTP method, not by a list of routes</h2>
@@ -148,7 +150,8 @@ public final class AdminEndpoint implements AutoCloseable {
      * @param commands    the one dispatcher every client's commands go through
      */
     public static AdminEndpoint start(String bindAddress, AdminConfig config,
-                                      SecurityConfig security, CommandHandler commands)
+                                      SecurityConfig security,
+                                      BiFunction<Session, Command, Response> commands)
             throws IOException {
         AdminApi api = new AdminApi(commands, config.access());
         // Read now rather than per request, so a jar packaged without its console is a broker that

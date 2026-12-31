@@ -29,8 +29,10 @@ import java.util.logging.Logger;
  * <h2>Write concern</h2>
  *
  * <p>A leader configured with {@code minimumReplicas > 0} does not acknowledge a persistent write
- * until that many replicas hold it. That is the whole point of running replicas: an acknowledgement
+ * until that many replicas hold it, and one that was elected waits for a majority of its cluster.
+ * That is the whole point of running replicas: an acknowledgement
  * that only one machine has seen is an acknowledgement that machine's disk can take with it. The
+ * wait itself is {@link WriteConcern}, the same for every protocol. The
  * cost is latency — a put waits for a network round trip to a replica's {@code fsync} — and the
  * honest trade is stated in the README rather than hidden behind a default.
  */
@@ -306,9 +308,19 @@ public final class ReplicationService implements AutoCloseable {
         return registry.acceptingWrites();
     }
 
-    /** Whether writes on this broker have to reach replicas before they are acknowledged. */
+    /**
+     * Whether writes on this broker have to reach replicas before they are acknowledged.
+     *
+     * <p>Asked of the membership in force and not of the configuration, so the answer can change while
+     * the broker runs: see {@link ReplicaRegistry#needsReplicas}.
+     */
     public boolean writeConcernApplies() {
-        return registry.minimumReplicas() > 0;
+        return registry.needsReplicas();
+    }
+
+    /** Whether they do or might come to, because this broker is in a cluster that can be added to. */
+    boolean mayEverNeedReplicas() {
+        return config.electsItsLeader() || writeConcernApplies();
     }
 
     /** Whether the write ending at {@code sequence} has reached the replicas it needs. */
@@ -318,7 +330,8 @@ public final class ReplicationService implements AutoCloseable {
 
     /**
      * Registers {@code onReplicated} to run when that write reaches its replicas, or
-     * {@code onAbandoned} if this broker stops leading first.
+     * {@code onAbandoned} if this broker stops leading first. A client's write goes through
+     * {@link WriteConcern}, which knows in what order to ask the rest.
      */
     public void awaitReplication(long sequence, Runnable onReplicated, Runnable onAbandoned) {
         registry.awaitReplication(sequence, onReplicated, onAbandoned);
@@ -334,8 +347,11 @@ public final class ReplicationService implements AutoCloseable {
         return WRITE_CONCERN_TIMEOUT_MILLIS;
     }
 
-    /** Explains, for a client, why a write was refused. */
-    public String unreplicatedMessage() {
+    /** Why a write may not be attempted now, for a client, or null if it may. */
+    public String refusal() {
+        if (acceptingWrites()) {
+            return null;
+        }
         return "this broker requires " + registry.minimumReplicas()
                 + " replica(s) to hold a write before acknowledging it, and "
                 + registry.inContact() + " are in contact; "
