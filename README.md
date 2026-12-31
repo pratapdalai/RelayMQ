@@ -345,6 +345,37 @@ Leases are deliberately **not** logged. A delivery attempt is not durable state,
 would double the write cost of every message for no guarantee gained. A message that was in flight
 at the moment of a crash simply returns to the ready set.
 
+#### One broker to a directory
+
+Opening a directory is not only reading it: recovery cuts off a torn final frame and writes the last
+segment again, and a frame another broker is part-way through writing looks torn. All of that happens
+before a port is bound, so a second broker started by mistake on the same directory used to do its
+damage first and be refused its port afterwards. `DataDirectoryLock` is taken before the log or the
+consensus file is recovered, and held until both are closed.
+
+It is the operating system's lock on an empty file named `lock`, and the file itself says nothing by
+being there. A process that is killed gives the lock up, so there is nothing to clean up after a
+crash; and the file is never deleted, because between one broker's delete and another's create two
+could each hold a lock on a file of that name. Where a file system has no locks to give, that is
+logged and the broker starts, as it always did there. The file is not part of the log format, whose
+version it did not raise: no release reads it, and one from before it is neither kept out nor keeps
+anybody out. A directory refused for a newer log format is left without one, as it was found.
+
+Two things about file locks shaped it. On Linux the lock belongs to the process, and closing *any*
+channel on the file gives it up, so what this process holds is written down and asked first, and a
+second attempt from inside it never opens the file. It is written down among the system properties,
+because a static field belongs to a class loader and two applications in one container have one each;
+and under the file system's own number for the directory, which a symbolic link and a second mount
+both lead to. A number is given out again once its directory is deleted, so an entry whose path leads
+nowhere any more counts for nothing.
+
+On Windows a locked range cannot be read by anybody else, and with the whole file locked `cp` of a
+running broker's directory stopped there; what is locked is one byte far past the end of it. Windows
+has no such number to give for a directory, and there its path does, since closing a channel on
+Windows gives up that channel's lock alone. The first version used the real path. Windows works that
+out by listing every directory on the way down, and a broker with rights to its own directory and to
+none above it no longer started.
+
 ### Durability knob
 
 `SyncPolicy` is the one place durability trades against throughput, so it is explicit rather than a
@@ -962,7 +993,8 @@ top of those for JMS. Nothing is shaded, so the client can be taken without the 
 
 It exits with status 3 when a write to its log has failed and it has to be
 [started again](#a-write-the-disk-refuses), so run it under something that restarts it. A command line,
-a data directory or a TLS file it will not start with is status 2, and the reason in a sentence.
+a TLS file or a data directory it will not start with, one that
+[another broker is using](#one-broker-to-a-directory) included, is status 2, and the reason in a sentence.
 
 Every default is the one that cannot lose a message or expose a queue by accident. Binding beyond
 loopback is **refused** unless `--users` and `--policy` are given; see [Security](#security) for the
@@ -1811,6 +1843,11 @@ message down the byte-for-byte path are: a footer, delivery annotations, an `amq
 more than one kind of body section, a map-, list- or array-valued property, and a property named
 like one of the broker's own fields.
 
+A header's `ttl` is 32 bits of milliseconds, a little over seven weeks, and a message from another
+protocol can have longer to live than that. Then the field is left out and not cut down to what fits:
+a receiver may count a `ttl` for itself, or pass the message on with it, and told less than the truth
+it would throw away a message this broker holds to be live.
+
 The test of a projection is not that it round-trips something. It is that it round-trips byte for
 byte what the peer sent, or declines — because a projection that is *nearly* right is how a footer
 checksum comes to fail at the far end of a chain of three brokers, with nothing in any log to say
@@ -2400,12 +2437,22 @@ back, not `kill -9`, not an idle week. A broker that could lose a prepared trans
 broker whose "yes" meant nothing, and the transaction manager that believed it would have committed
 the database's half of a transaction this broker then discarded.
 
-Three things follow, and each of them is a cost somewhere:
+Four things follow, and each of them is a cost somewhere:
 
 **The record is forced before the answer leaves.** Exactly as a commit is. A transaction manager told
 "prepared" may immediately commit another resource manager's branch on the strength of it, so the
 promise has to be on the disk first. A prepare therefore costs the same `fsync` a commit costs, and a
 distributed transaction costs two of them where a local one costs one.
+
+**The name is taken before the record is written.** The broker's lock is let go of for the length of
+that force, and the branch used to be registered only after it. A second transaction prepared under
+the same name meanwhile was told "prepared" as well; the name then led to whichever finished last, and
+the other held its messages with nobody able to say how it ended. The name is now reserved first, a
+second asker is refused at once, and it is given back if the disk refuses the record. Until the force
+is done the branch is neither listed nor resolvable, because nothing has been promised yet. The
+refusal carries the number of the transaction that has the name, found under the same lock, for the
+audit log and not for the client. Asked for afterwards there was no answer, because a prepare still at
+the disk is not listed.
 
 **The acknowledged messages come out of circulation.** An acknowledgement inside an *open*
 transaction leaves its message in flight under the lease of the consumer that acknowledged it, and a
@@ -5061,7 +5108,10 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `PagedBodyTest` | that the log really is the message store: an enqueued persistent message holding no body, two hundred 64 KiB messages draining correctly against a 1 MiB cache, bodies found in a segment that is no longer the active one, a restart loading none of them, the ordinary drain-at-once case never reading the disk at all, a byte flipped mid-segment under a running broker reported rather than delivered, a dead-lettered message keeping its body and being repointed at its *new* record so the old segment can go, a transactional put paged the same way, a non-persistent queue keeping its own bodies, and a waiting body pinning its segment against a prune |
 | `BodyCacheTest` | the accelerator on its own, where every case is a way of losing track of bytes: the budget held under load, eviction in access order, a body too large to admit refused rather than evicting everything, replacing a body not counting it twice, forgetting releasing exactly what it held, a zero budget holding nothing, and a negative one refused |
 | `QueueManagerTest` | put/get/acknowledge, priority and FIFO ordering, transaction visibility, expiry |
-| `RecoveryTest` | every test kills the broker with `stopAbruptly()` — no clean shutdown, nothing forced on the way out |
+| `RecoveryTest` | every test kills the broker with `stopAbruptly()` — no clean shutdown, nothing forced on the way out, and a visibility timeout too short for the log to hold |
+| `DataDirectoryLockTest` | one broker to a directory: a second refused with nothing in the directory changed, by either name for it, from a process of its own and from a second application in one container; a killed broker being no obstacle, nor one nobody closed whose directory is gone; the lock let go of by every way of stopping and every start that fails; no lock file added to a directory refused for a newer format; a file system without locks, a broker with no right to list what is above its directory, and an interrupted thread |
+| `LongTimeToLiveTest` | a time to live or a visibility timeout too long to count, on the leader, on a replica promoted after it, and after a restart |
+| `PreparedTwiceAtOnceTest` | one branch name asked for by a second transaction while the first is held at the disk with it, the refusal naming the transaction that has it, and the name given back when the disk refuses |
 | `TwoPhaseCommitTest` | the promise, and everything that must stop happening once it is made: a prepared transaction's puts still invisible, its acknowledged message surviving five lease sweeps and a poison limit of one, the branch still in doubt after a `kill -9` while the *open* transaction beside it is discarded, commit and rollback both working after a restart, either resolution surviving the restart after that, a prune on both sides of a restart that must not take away the record the commit needs, a purged branch's records held in the log by nothing but the pin recovery installed for them, a prepared message's id not being handed out twice, a branch forgotten once resolved so a second answer is refused, `rollback(txnId)` refused for a prepared transaction — which is what a disconnect would have done — one branch refused for two transactions, preparing twice writing nothing, and a promoted replica inheriting the doubt |
 | `XidTest` | the branch identifier as a map key, a log field and something an operator types: value equality on all three fields, arrays copied in and out so nobody can rename a prepared branch after the fact, the canonical form round-tripping including an empty branch qualifier and a negative format id, and every malformed text refused with the form quoted back |
 | `LogPruningTest` | the only operation that destroys log records: every test prunes, kills the broker, reopens, and checks what comes back — a live message in the middle of the log, a dead letter target whose define record was dropped, a backout count, an open transaction pinning the log, the numbers of a transaction and a message nothing is left of, a prefix-truncated log still readable |
@@ -5084,7 +5134,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `JmsTopicTest` | the JMS mapping, which is where subscriptions get complicated: publish and subscribe, fan-out to two subscribers, nothing kept for a subscriber that arrives later, the destination being the topic rather than the backing queue, durable accumulation across two connections, a non-durable subscription ending with its consumer, the client-id requirement and client-id scoping, a second consumer on an unshared subscription refused, a shared durable subscription splitting its messages, `createDurableSubscriber` and `createDurableConsumer` reaching the same subscription, `unsubscribe` refused with a consumer attached, `noLocal` refused, a subscriber name containing `|` refused, the pre-2.0 topic interfaces, a transactional publish invisible until commit and a rolled-back one reaching nobody, an unshared and a shared durable subscription of the same name staying two subscriptions because the kind is part of the composed name — and the bug that was found by writing it: an asynchronous `MessageListener` created with a selector being handed every message, because the listener's poll loop was the one get path that did not pass the selector |
 | `JmsPropertyTypeTest` | the specification's property conversion table, with no broker: an `int` that reads as an `int`, a `long`, a `float`, a `double` and a `String` but not as a `short` or a `boolean`, a `long` that cannot be read as an `int`, and a string that still parses into any numeric type it fits — the direction that kept working |
 | `CommandHandlerTest` | one command at a time, with no Netty in the way -- including what each way of returning a message costs it (a nack a backout, a release neither count) and who may say it: every settlement refused from a session that was handed the message by nobody, refused again once the lease has lapsed, and refused identically whether the message is held elsewhere or never existed |
-| `LauncherTest` | the two command-line flags that take a number with a unit attached, because a flag read wrongly misconfigures a broker in production rather than failing in a build: megabytes read as megabytes and not overflowing, `--body-cache 0` accepted — the setting that proves the cache is not load-bearing — where `--prune-period 0` is refused in favour of spelling `off`, and every refusal quoting back what was typed. And that a broker whose log has failed stops, from a thread that holds none of the locks the shutdown needs |
+| `LauncherTest` | the two command-line flags that take a number with a unit attached, because a flag read wrongly misconfigures a broker in production rather than failing in a build: megabytes read as megabytes and not overflowing, `--body-cache 0` accepted — the setting that proves the cache is not load-bearing — where `--prune-period 0` is refused in favour of spelling `off`, and every refusal quoting back what was typed. And that a broker whose log has failed stops, from a thread that holds none of the locks the shutdown needs. And that a second broker on a data directory, in a process of its own, says so in a sentence and exits with status 2 |
 | `PutConcurrencyTest` | the same thing over a socket against a broker with **one** broker thread: five hundred pipelined puts all at the disk at once -- sent while the committer is held, with a ping behind them that must be answered first and exactly one force for the lot afterwards, because a blocking put on one thread could have one at the disk at a time and neither the clock nor a ratio of forces is a fair witness on a fast disk -- a ping and a queue-stats answered from behind two hundred puts, eight connections sharing the one thread, refusals still refused, and every acknowledged put still on the disk after a kill |
 | `SessionTest` | what one connection remembers it is holding, tested directly because the broker-wide message id counter means no sequence of commands can present a session with the same id on two queues — plus eight threads using one session at once, and a transaction resolved on one thread while another works, which is the pair that fails every run against the unlocked version this class used to be |
 | `HandshakeTest` | what a connection settles first: the newest version in common for eight pairs of ranges, a refusal that names both, two hundred guesses in one write tried once, nothing behind a refusal carried out, the reason still readable by a client that goes on sending, a refused client that stays hung up on after five seconds in the clear and over TLS, what it had leased given back at once and not then, and a client that reads no answers not read from, and owed every one of them when it does |

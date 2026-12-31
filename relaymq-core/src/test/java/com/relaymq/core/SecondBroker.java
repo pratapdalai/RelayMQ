@@ -6,6 +6,9 @@ import com.relaymq.core.queue.QueueConfig;
 import java.io.File;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.lang.reflect.Method;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
@@ -81,6 +84,39 @@ final class SecondBroker implements AutoCloseable {
     @Override
     public void close() throws InterruptedException {
         kill();
+    }
+
+    /**
+     * What a second application in this process is told when it asks for the directory: the same
+     * classes over again, in a class loader of their own, as two applications in one container have
+     * them.
+     *
+     * <p>The file system it asks has no locks, so that a refusal can only have come from what the
+     * process knows. On Linux, asking the system is what would lose the first one its lock.
+     */
+    static String saidByAnotherApplication(Path directory) throws Exception {
+        List<String> places = classPath();
+        URL[] urls = new URL[places.size()];
+        for (int i = 0; i < urls.length; i++) {
+            urls[i] = Path.of(places.get(i)).toUri().toURL();
+        }
+        try (URLClassLoader application =
+                     new URLClassLoader(urls, ClassLoader.getPlatformClassLoader())) {
+            Method take = application.loadClass(SecondBroker.class.getName())
+                    .getDeclaredMethod("takeWithoutLocks", Path.class);
+            take.setAccessible(true);
+            return (String) take.invoke(null, directory);
+        }
+    }
+
+    private static String takeWithoutLocks(Path directory) {
+        try (DataDirectoryLock ignored = DataDirectoryLock.acquire(directory, channel -> {
+            throw new IOException("No locks available");
+        })) {
+            return OPENED;
+        } catch (IOException e) {
+            return e.getMessage();
+        }
     }
 
     /** Asked of the classes themselves, since a build tool may hide its class path in a jar. */

@@ -83,6 +83,30 @@ class RecoveryTest {
     }
 
     @Test
+    @DisplayName("a visibility timeout under a millisecond is one, before the restart and after it")
+    void aTimeoutTooShortForTheLogSurvivesACrash() throws IOException {
+        QueueManager first = open();
+        first.defineQueue(new QueueConfig(ORDERS, true, 5, null, Duration.ofNanos(1)));
+        first.put(ORDERS, bytes("order-1"));
+        assertHeldForAMillisecond(first);
+        first.stopAbruptly();
+
+        try (QueueManager second = open()) {
+            assertHeldForAMillisecond(second);
+        }
+        // Nor is there a part of a millisecond more before than after.
+        assertEquals(Duration.ofMillis(1), new QueueConfig(ORDERS, true, 5, null,
+                Duration.ofNanos(1_999_999)).visibilityTimeout());
+    }
+
+    private void assertHeldForAMillisecond(QueueManager manager) throws IOException {
+        assertTrue(manager.get(ORDERS).isPresent());
+        assertEquals(0, manager.runHousekeeping(), "it has only just been given");
+        clock.advance(Duration.ofMillis(1));
+        assertEquals(1, manager.runHousekeeping());
+    }
+
+    @Test
     @DisplayName("a message acknowledged before the crash does not come back")
     void acknowledgedMessagesDoNotReturn() throws IOException {
         QueueManager first = open();

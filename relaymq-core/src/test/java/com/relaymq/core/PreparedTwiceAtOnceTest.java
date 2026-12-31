@@ -69,10 +69,10 @@ class PreparedTwiceAtOnceTest {
         }, task -> new Thread(task, "prepares-" + txn).start());
     }
 
-    private static void assertRefused(CompletableFuture<Void> prepare) {
+    private static void assertRefused(CompletableFuture<Void> prepare, long holder) {
         Throwable cause = assertThrows(ExecutionException.class,
                 () -> prepare.get(10, TimeUnit.SECONDS)).getCause();
-        assertInstanceOf(IllegalArgumentException.class, cause);
+        assertEquals(holder, assertInstanceOf(BranchTakenException.class, cause).holder());
         assertTrue(cause.getMessage().contains(BRANCH.canonical()), cause.getMessage());
     }
 
@@ -88,8 +88,8 @@ class PreparedTwiceAtOnceTest {
             CompletableFuture<Void> atTheDisk = preparing(manager, first, BRANCH);
             try {
                 disk.awaitReached();
-                assertRefused(preparing(manager, logged, BRANCH));
-                assertRefused(preparing(manager, unlogged, BRANCH));
+                assertRefused(preparing(manager, logged, BRANCH), first);
+                assertRefused(preparing(manager, unlogged, BRANCH), first);
 
                 // Being prepared is not having been: there is nothing to list yet, or to end.
                 assertEquals(List.of(), manager.preparedTransactions());
@@ -99,6 +99,7 @@ class PreparedTwiceAtOnceTest {
             }
             atTheDisk.get(10, TimeUnit.SECONDS);
             assertEquals(List.of(BRANCH), manager.preparedTransactions());
+            assertRefused(preparing(manager, logged, BRANCH), first);
 
             // The refusal took nothing from the others, and the name is free once it is resolved.
             manager.prepare(unlogged, ANOTHER);

@@ -1,7 +1,9 @@
 package com.relaymq.server;
 
 import com.relaymq.api.txn.Xid;
+import com.relaymq.core.HeldForce;
 import com.relaymq.core.QueueManager;
+import com.relaymq.core.wal.HeldDisk;
 import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.protocol.Command;
 import com.relaymq.protocol.Credentials;
@@ -24,6 +26,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -324,6 +328,31 @@ class PreparedTransactionTest {
                     "transaction " + second + " cannot be prepared", "transaction " + first + " is")
                     .size(), audit.toString());
         }
+    }
+
+    @Test
+    @DisplayName("a branch that is taken by a prepare still at the disk: the same is said to both")
+    void aBranchThatIsBeingTaken() throws Exception {
+        defineOrders();
+        long first = beginTransaction(session);
+        put(first, "order-1");
+        Session other = connected();
+        long second = beginTransaction(other);
+        CompletableFuture<Response> preparing;
+        try (LogLines audit = new LogLines(com.relaymq.server.security.Audit.LOGGER_NAME);
+             HeldDisk disk = HeldForce.of(manager)) {
+            preparing = CompletableFuture.supplyAsync(
+                    () -> handler.handle(session, new Command.PrepareTransaction(first, branch("a"))),
+                    task -> new Thread(task, "prepares-first").start());
+            disk.awaitReached();
+            Response.Error refused = assertInstanceOf(Response.Error.class,
+                    handler.handle(other, new Command.PrepareTransaction(second, branch("a"))));
+            assertFalse(refused.message().contains("transaction " + first), refused.message());
+            assertEquals(1, audit.with("refused", "session=" + other.sessionId(),
+                    "transaction " + second + " cannot be prepared", "transaction " + first + " is")
+                    .size(), audit.toString());
+        }
+        assertInstanceOf(Response.Ok.class, preparing.get(20, TimeUnit.SECONDS));
     }
 
     @Test

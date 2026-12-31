@@ -5,6 +5,7 @@ import com.relaymq.api.selector.SelectorException;
 import com.relaymq.api.topic.TopicException;
 import com.relaymq.api.topic.TopicFilter;
 
+import com.relaymq.core.BranchTakenException;
 import com.relaymq.core.LeaseLostException;
 import com.relaymq.core.MessageTooLargeException;
 import com.relaymq.core.NotLeaderException;
@@ -1120,14 +1121,11 @@ public final class CommandHandler {
             session.removeTransaction(c.txnId());
             return new Response.Error(ErrorCode.LEASE_LAPSED,
                     e.getMessage() + "; it has been rolled back");
-        } catch (IllegalArgumentException e) {
-            long other = manager.preparedAs(c.xid());
-            if (other != 0 && other != c.txnId()) {
-                // The client is told that the branch is taken and not by which transaction.
-                Audit.refused(session.sessionId(), session.remoteAddress(), "transaction " + c.txnId()
-                        + " cannot be prepared as branch " + c.xid().canonical()
-                        + ": transaction " + other + " is");
-            }
+        } catch (BranchTakenException e) {
+            // The client is told that the branch is taken and not by which transaction.
+            Audit.refused(session.sessionId(), session.remoteAddress(), "transaction " + c.txnId()
+                    + " cannot be prepared as branch " + c.xid().canonical()
+                    + ": transaction " + e.holder() + " is");
             throw e;
         }
         session.removeTransaction(c.txnId());

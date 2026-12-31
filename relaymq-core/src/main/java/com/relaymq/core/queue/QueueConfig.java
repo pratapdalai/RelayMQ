@@ -49,9 +49,6 @@ public record QueueConfig(
     public static final int DEFAULT_MAX_ABANDONED = 100;
     public static final Duration DEFAULT_VISIBILITY_TIMEOUT = Duration.ofSeconds(30);
 
-    /** The longest timeout the log can hold, which is in milliseconds. */
-    private static final Duration LONGEST_VISIBILITY_TIMEOUT = Duration.ofMillis(Long.MAX_VALUE);
-
     public QueueConfig {
         Objects.requireNonNull(name, "name");
         Objects.requireNonNull(visibilityTimeout, "visibilityTimeout");
@@ -68,10 +65,10 @@ public record QueueConfig(
             throw new IllegalArgumentException(
                     "visibilityTimeout must be positive, got " + visibilityTimeout);
         }
-        if (visibilityTimeout.compareTo(LONGEST_VISIBILITY_TIMEOUT) > 0) {
-            // Here and not as it is logged, so that the queue is what it will be after a restart.
-            visibilityTimeout = LONGEST_VISIBILITY_TIMEOUT;
-        }
+        // To what the log can hold, which is whole milliseconds and so many of them. Here and not as it
+        // is logged, so that the queue is what it will be after a restart. At least one: less than that
+        // was logged as none, which is refused above, and by a broker reading its own log as well.
+        visibilityTimeout = Duration.ofMillis(Math.max(1, Deadline.millisOf(visibilityTimeout)));
         if (name.equals(deadLetterQueue)) {
             throw new IllegalArgumentException(
                     "queue " + name + " cannot be its own dead letter queue, which would loop forever");

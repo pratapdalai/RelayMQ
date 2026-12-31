@@ -55,6 +55,28 @@ broker that reads one release's bytes as another's.
   `SessionLostException`.** It used to be sent on the new connection, where the broker normally answered
   that it knew no such transaction or lease. A transaction there could have had the same number, and would
   have been committed or rolled back in its place.
+- **Two brokers can no longer be started on one data directory.** The second used to run its recovery there
+  before it found its port taken, and could cut off a record the first was in the middle of writing. It is now
+  refused before it changes anything, says `another broker is using the data directory ...`, and exits with
+  status 2. The directory gains an empty file named `lock`, which is not part of the log format and can be
+  copied or left behind freely: what counts is the operating system's lock on it, which goes with the process,
+  so a broker that was killed leaves nothing to clean up. On a file system that has no locks the broker logs a
+  warning and starts. A release before this one takes no lock, so it is neither kept out nor keeps this one out.
+- **A very long time to live no longer expires a message at once.** One near the largest number there is, which
+  is how some clients say "for ever", wrapped round to a moment in the past: the message was acknowledged and
+  then discarded. It now never expires. A visibility timeout that long had the same fault, and its messages were
+  handed to a second consumer at the next sweep. In JMS, `getJMSExpiration()` on the message just sent was
+  negative.
+- **Over AMQP, a time to live of more than about seven weeks is no longer sent as a short one.** The header's
+  `ttl` has 32 bits and the rest was cut off, so a receiver could be told that a message good for a year had a
+  moment left. Such a message now goes out without a `ttl`; the broker still expires it when its time comes.
+- **Two transactions prepared at the same moment under one branch identifier are no longer both told that they
+  are prepared.** The second is refused, as it always was when the first had finished. Before, one of the two was
+  left holding its messages with no way to commit it or roll it back.
+- **A queue whose visibility timeout is under a millisecond no longer keeps the broker from starting.** Such a
+  timeout was written to the log as none, and the broker refused that when it read it back. It is now one
+  millisecond, and any other part of a millisecond is dropped when the queue is made and not only after a
+  restart. Only a program using `relaymq-core` directly could ask for one; clients send whole milliseconds.
 
 ## [0.3.4] - 2026-12-31
 

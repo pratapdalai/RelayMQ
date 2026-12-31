@@ -11,6 +11,9 @@ import com.relaymq.core.wal.WriteAheadLog;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
@@ -20,6 +23,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryPermission;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
 import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
@@ -33,6 +40,7 @@ import java.util.logging.Logger;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -133,6 +141,82 @@ class DataDirectoryLockTest {
                 assertEquals(refusal(), second.said());
             }
             assertEquals(0, first.queueStats(ORDERS).orElseThrow().depth());
+        }
+    }
+
+    @Test
+    @DisplayName("a second application in one container is refused before it has opened the file")
+    void anotherApplicationIsRefused() throws Exception {
+        try (QueueManager first = open()) {
+            assertEquals(refusal(), SecondBroker.saidByAnotherApplication(directory));
+            try (SecondBroker second = new SecondBroker(directory)) {
+                assertEquals(refusal(), second.said());
+            }
+        }
+        assertEquals("opened", SecondBroker.saidByAnotherApplication(directory));
+        assertNobodyHasIt();
+    }
+
+    @Test
+    @DisplayName("one directory by two paths, neither of which says so, is still one directory")
+    @DisabledOnOs(value = OS.WINDOWS, disabledReason = "the system may be asked there, and it knows")
+    void anotherPathIsTheSameDirectory() throws Exception {
+        Path data = Files.createDirectory(directory.resolve("data"));
+        Path link = Files.createSymbolicLink(directory.resolve("link"), data);
+        try (DataDirectoryLock held = DataDirectoryLock.acquire(link)) {
+            assertThisProcessKnows(data);
+        }
+        DataDirectoryLock.acquire(data).close();
+    }
+
+    @Test
+    @DisplayName("a broker nobody closed does not keep whatever has its deleted directory's number next")
+    void aDeletedDirectoryIsNotHeld() throws Exception {
+        String held;
+        try (DataDirectoryLock ignored = DataDirectoryLock.acquire(directory)) {
+            held = System.getProperties().stringPropertyNames().stream()
+                    .filter(name -> name.startsWith(DataDirectoryLock.class.getName()))
+                    .filter(name -> directory.toAbsolutePath().normalize().toString()
+                            .equals(System.getProperty(name)))
+                    .findFirst().orElseThrow();
+        }
+        System.setProperty(held, directory.resolve("deleted").toString());
+        try (DataDirectoryLock next = DataDirectoryLock.acquire(directory)) {
+            assertThisProcessKnows(directory);
+        }
+        assertNull(System.getProperty(held));
+
+        // And the other way round: closed at last, it lets go of nothing that is somebody else's by now.
+        DataDirectoryLock late = DataDirectoryLock.acquire(directory);
+        System.setProperty(held, directory.resolve("wal/..").toString());
+        try {
+            Files.createDirectory(directory.resolve("wal"));
+            late.close();
+            assertThrows(IOException.class, () -> DataDirectoryLock.acquire(directory));
+        } finally {
+            System.clearProperty(held);
+        }
+    }
+
+    @Test
+    @DisplayName("a broker with no right to list what is above its directory starts")
+    @EnabledOnOs(value = OS.WINDOWS, disabledReason = "only there does finding a real path list them")
+    void whatIsAboveNeedNotBeListed() throws Exception {
+        Path data = Files.createDirectory(directory.resolve("data"));
+        AclFileAttributeView above = Files.getFileAttributeView(directory, AclFileAttributeView.class);
+        List<AclEntry> before = above.getAcl();
+        List<AclEntry> unlisted = new ArrayList<>(before);
+        unlisted.add(0, AclEntry.newBuilder().setType(AclEntryType.DENY).setPrincipal(above.getOwner())
+                .setPermissions(AclEntryPermission.LIST_DIRECTORY).build());
+        above.setAcl(unlisted);
+        try {
+            assertThrows(IOException.class, () -> Files.newDirectoryStream(directory).close());
+            try (QueueManager manager = QueueManager.open(data)) {
+                manager.defineQueue(QueueConfig.persistent(ORDERS));
+                assertThrows(IOException.class, () -> QueueManager.open(data));
+            }
+        } finally {
+            above.setAcl(before);
         }
     }
 

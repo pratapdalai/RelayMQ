@@ -4174,8 +4174,9 @@ public final class QueueManager implements AutoCloseable {
      *
      * @param txnId the transaction to prepare, which must be open
      * @param xid   the branch name, which must not already name a prepared transaction here
-     * @throws IllegalArgumentException if there is no such open transaction, or the branch is
-     *                                  already prepared under a different transaction
+     * @throws IllegalArgumentException if there is no such open transaction
+     * @throws BranchTakenException     if the branch is prepared, or being prepared, under a different
+     *                                  transaction
      * @throws LeaseLostException       if somebody else has a message it acknowledged. Nothing has been
      *                                  written; all that is left for the transaction is to roll back
      */
@@ -4220,9 +4221,8 @@ public final class QueueManager implements AutoCloseable {
             Transaction transaction = requireUndecided(txnId);
             Long already = preparedByXid.get(xid);
             if (already != null && already != txnId) {
-                // Not under which number: it is somebody else's.
-                throw new IllegalArgumentException("branch " + xid.canonical()
-                        + " is already prepared here, by another transaction");
+                throw new BranchTakenException("branch " + xid.canonical()
+                        + " is already prepared here, by another transaction", already);
             }
             if (transaction.isPrepared()) {
                 // Nothing to do and, more to the point, nothing to write. A second prepare record
@@ -4234,11 +4234,12 @@ public final class QueueManager implements AutoCloseable {
                 }
                 return new PendingPrepare(txnId, xid, -1);
             }
-            if (preparing.containsKey(xid)) {
+            Long underWay = preparing.get(xid);
+            if (underWay != null) {
                 // Refused and not made to wait for the answer. Whichever way that goes, this is a
                 // transaction manager with one name for two transactions.
-                throw new IllegalArgumentException("branch " + xid.canonical()
-                        + " is already being prepared here, by another transaction");
+                throw new BranchTakenException("branch " + xid.canonical()
+                        + " is already being prepared here, by another transaction", underWay);
             }
 
             // All of them looked at before any is taken, so that a refusal changes nothing.

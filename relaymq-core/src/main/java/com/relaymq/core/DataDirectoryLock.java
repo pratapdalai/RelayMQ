@@ -4,10 +4,11 @@ import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.util.Properties;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -54,13 +55,17 @@ final class DataDirectoryLock implements AutoCloseable {
     private static final long LOCKED_BYTE = 1L << 30;
 
     /**
-     * The directories held by this process, which are asked about before the file is opened.
+     * Begins the name of the system property that says this process holds a directory, which is asked
+     * for before the file is opened. The rest is {@link #nameOf}.
      *
      * <p>The system's lock belongs to the process, and on Linux closing <em>any</em> channel on the
      * file gives it up. A second attempt from here that opened the file, was refused and closed it
      * again would leave the first broker holding nothing.
+     *
+     * <p>Among the system properties because those are the process's too. A static field belongs to a
+     * class loader, and two applications in one container that each bring this class have one each.
      */
-    private static final Set<Path> HELD = ConcurrentHashMap.newKeySet();
+    private static final String HELD = DataDirectoryLock.class.getName() + ".held.";
 
     /** How the lock is asked for. Replaced only by a test, to be a file system that has none. */
     @FunctionalInterface
@@ -73,11 +78,15 @@ final class DataDirectoryLock implements AutoCloseable {
     }
 
     private final Path directory;
+    private final String held;
+    private final String path;
     private final FileChannel channel;
     private boolean released;
 
-    private DataDirectoryLock(Path directory, FileChannel channel) {
+    private DataDirectoryLock(Path directory, String held, String path, FileChannel channel) {
         this.directory = directory;
+        this.held = held;
+        this.path = path;
         this.channel = channel;
     }
 
@@ -95,21 +104,21 @@ final class DataDirectoryLock implements AutoCloseable {
     }
 
     static DataDirectoryLock acquire(Path directory, Locking locking) throws IOException {
-        // By its real path, so that one directory under two names is still one directory.
-        Path real = directory.toRealPath();
-        if (!HELD.add(real)) {
+        String held = HELD + nameOf(directory);
+        String path = directory.toAbsolutePath().toString();
+        if (!hold(held, path)) {
             throw inUse(directory);
         }
         FileChannel channel = null;
         boolean acquired = false;
         try {
-            channel = FileChannel.open(real.resolve(FILE_NAME),
+            channel = FileChannel.open(directory.resolve(FILE_NAME),
                     StandardOpenOption.CREATE, StandardOpenOption.WRITE);
             if (!tryLock(channel, directory, locking)) {
                 throw inUse(directory);
             }
             acquired = true;
-            return new DataDirectoryLock(real, channel);
+            return new DataDirectoryLock(directory, held, path, channel);
         } finally {
             if (!acquired) {
                 try {
@@ -117,10 +126,44 @@ final class DataDirectoryLock implements AutoCloseable {
                         channel.close();
                     }
                 } finally {
-                    HELD.remove(real);
+                    System.getProperties().remove(held, path);
                 }
             }
         }
+    }
+
+    /**
+     * Has this process hold a directory, unless it does already.
+     *
+     * <p>A file system gives the number of a directory that was deleted to one made later, and a broker
+     * that nobody closed never says that it is done with the first. So a name whose path leads nowhere
+     * any more is free, and what is let go of is only ever the name together with its own path.
+     */
+    private static boolean hold(String held, String path) {
+        Properties process = System.getProperties();
+        String holder = (String) process.putIfAbsent(held, path);
+        return holder == null
+                || Files.notExists(Path.of(holder)) && process.replace(held, holder, path);
+    }
+
+    /**
+     * One name for a directory, by whichever path it was reached.
+     *
+     * <p>That is the file system's own number for it where there is one, which a symbolic link and a
+     * second mount both lead to. Windows has none to give, and there it is the path. A second path to
+     * the same directory is then a name nobody holds, and nothing is lost by it: what closing a
+     * channel gives up on Windows is that channel's lock alone, so the system may be asked.
+     *
+     * <p>Not {@link Path#toRealPath}, which on Windows lists every directory on the way down. A broker
+     * may have been given rights to its own directory and to none above it.
+     */
+    private static String nameOf(Path directory) throws IOException {
+        Object number = Files.readAttributes(directory, BasicFileAttributes.class).fileKey();
+        return number != null ? number.toString() : pathOf(directory);
+    }
+
+    private static String pathOf(Path directory) {
+        return directory.toAbsolutePath().normalize().toString();
     }
 
     /** Whether this process may go on: it has the lock, or there is no such thing here. */
@@ -128,18 +171,17 @@ final class DataDirectoryLock implements AutoCloseable {
         try {
             return locking.tryLock(channel) != null;
         } catch (OverlappingFileLockException e) {
-            return false; // This process has it, by some way that HELD does not know of.
+            return false; // This process has it, by another path on Windows; see nameOf.
         } catch (IOException | UnsupportedOperationException e) {
             LOG.log(Level.WARNING, e, () -> "the file system holding the data directory "
-                    + directory.toAbsolutePath().normalize() + " cannot lock a file (" + e.getMessage()
+                    + pathOf(directory) + " cannot lock a file (" + e.getMessage()
                     + "), so nothing will stop a second broker from being started on it");
             return true;
         }
     }
 
     private static IOException inUse(Path directory) {
-        return new IOException("another broker is using the data directory "
-                + directory.toAbsolutePath().normalize());
+        return new IOException("another broker is using the data directory " + pathOf(directory));
     }
 
     /**
@@ -159,7 +201,7 @@ final class DataDirectoryLock implements AutoCloseable {
         } catch (IOException e) {
             LOG.log(Level.WARNING, e, () -> "could not close " + directory.resolve(FILE_NAME));
         } finally {
-            HELD.remove(directory);
+            System.getProperties().remove(held, path);
         }
     }
 }
