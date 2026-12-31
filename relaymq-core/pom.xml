@@ -7,7 +7,7 @@
   <parent>
     <groupId>com.relaymq</groupId>
     <artifactId>relaymq-parent</artifactId>
-    <version>0.3.4</version>
+    <version>0.4.0-SNAPSHOT</version>
   </parent>
 
   <artifactId>relaymq-core</artifactId>
