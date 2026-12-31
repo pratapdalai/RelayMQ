@@ -20,6 +20,13 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A broker with a message on its dead letter queue could refuse to start** once it had pruned its log, which
+  it does every hour. It said `queue RelayMQ.DEAD.LETTER.QUEUE cannot be its own dead letter queue` and
+  stopped. So did a replica that was sent such a log. No message is lost by it: this release starts on that
+  data directory as it is. It is in every release up to 0.3.4.
+
 ## [0.3.4] - 2026-12-31
 
 Take this one if you run a cluster, if clients connect over AMQP, if a consumer keeps the ids of the

@@ -2876,6 +2876,13 @@ Three properties make it safe to lose power in the middle of a prune:
   may have voted in a later one before it was started by itself. Said here, that one would read as a
   leadership beginning, and [what was open across the prune would go](#a-follower-decides-nothing).
 
+Until a define arrives, the queue it is about is made up from what a queue has by default. **One queue
+cannot have the defaults**: the dead letter queue the broker makes for itself, whose own dead letter queue
+would then be itself. Up to 0.3.4 that was tried all the same, and refused in the middle of recovery. A
+broker that had pruned its log and was stopped with a message waiting on `RelayMQ.DEAD.LETTER.QUEUE` did
+not start again, and said `queue RelayMQ.DEAD.LETTER.QUEUE cannot be its own dead letter queue`. Nothing was
+lost by it: the log is whole, and a release that has this put right starts on it as it stands.
+
 The cost is a handful of small records per prune. The alternative is a broker that forgets its dead
 letter targets the first time it tidies up.
 

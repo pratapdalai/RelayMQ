@@ -186,6 +186,47 @@ class LogPruningTest {
     }
 
     @Test
+    @DisplayName("a dead letter outlives the definition of the queue it is on")
+    void deadLettersSurviveAPrune() throws IOException {
+        QueueManager manager = open();
+        manager.defineQueue(new QueueConfig(
+                ORDERS, true, 0, QueueConfig.DEFAULT_DEAD_LETTER_QUEUE, Duration.ofSeconds(30)));
+        manager.defineQueue(QueueConfig.persistent(CHURN));
+        // The first dead letter has the broker make the queue, whose definition goes with it.
+        deadLetter(manager, "the first");
+        assertEquals(List.of("the first"), acknowledgeAll(manager));
+        churn(manager, 40);
+        deadLetter(manager, "the one that stays");
+        churn(manager, 40);
+
+        QueueManager.PruneReport report = manager.pruneLog();
+        manager.stopAbruptly();
+        assertTrue(report.segmentsRemoved() > 0, "nothing was removed");
+
+        try (QueueManager reopened = open()) {
+            assertEquals(List.of("the one that stays"), acknowledgeAll(reopened));
+        }
+    }
+
+    /** Has a message on ORDERS given up on at its first failure. */
+    private static void deadLetter(QueueManager manager, String body) throws IOException {
+        manager.put(ORDERS, bytes(body));
+        assertTrue(manager.negativeAcknowledge(ORDERS, manager.get(ORDERS).orElseThrow().id()));
+    }
+
+    /** Takes everything there is off the dead letter queue. */
+    private static List<String> acknowledgeAll(QueueManager manager) throws IOException {
+        List<String> bodies = new ArrayList<>();
+        Optional<Message> next;
+        while ((next = manager.get(QueueConfig.DEFAULT_DEAD_LETTER_QUEUE)).isPresent()) {
+            bodies.add(text(next.get()));
+            assertTrue(manager.acknowledge(
+                    QueueConfig.DEFAULT_DEAD_LETTER_QUEUE, next.get().id()));
+        }
+        return bodies;
+    }
+
+    @Test
     @DisplayName("a backout count is not reset by pruning")
     void redeliveryCountSurvivesAPrune() throws IOException {
         QueueManager manager = open();

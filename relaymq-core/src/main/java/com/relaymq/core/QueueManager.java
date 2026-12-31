@@ -1074,10 +1074,24 @@ public final class QueueManager implements AutoCloseable {
         if (queue == null) {
             // The same decision applyRecovered makes for a put with no define: losing a queue's
             // settings is recoverable, losing a message that was acknowledged as persistent is not.
-            queue = new MessageQueue(QueueConfig.persistent(name));
+            queue = undefinedQueue(name);
             queues.put(name, queue);
         }
         return queue;
+    }
+
+    /**
+     * A queue that a record puts a message on before the log has said how it was defined. A pruned log
+     * says so at its end.
+     *
+     * <p>The dead letter queue that the others have by default cannot have itself, and asking for that
+     * would stop the broker from starting. Until it is defined it is what {@link #planDeadLetter} makes.
+     */
+    private static MessageQueue undefinedQueue(String name) {
+        return new MessageQueue(name.equals(QueueConfig.DEFAULT_DEAD_LETTER_QUEUE)
+                ? new QueueConfig(name, true, Integer.MAX_VALUE, null,
+                        QueueConfig.DEFAULT_VISIBILITY_TIMEOUT)
+                : QueueConfig.persistent(name));
     }
 
     /**
@@ -1160,7 +1174,7 @@ public final class QueueManager implements AutoCloseable {
                     // A put for a queue with no define record. Rather than drop the message, rebuild
                     // the queue with defaults: losing a queue's settings is recoverable, losing a
                     // message that was acknowledged as persistent is not.
-                    queue = new MessageQueue(QueueConfig.persistent(put.queue()));
+                    queue = undefinedQueue(put.queue());
                     queues.put(put.queue(), queue);
                 }
                 if (queue.findReady(put.messageId()).filter(m -> movedTwice(m, put)).isPresent()) {
