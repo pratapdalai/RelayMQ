@@ -50,6 +50,34 @@ class LauncherTest {
     }
 
     @Test
+    @DisplayName("a second broker on a data directory says so in a sentence and exits with status 2")
+    void aSecondBrokerIsRefused() throws Exception {
+        try (var manager = com.relaymq.core.QueueManager.open(tempDir,
+                com.relaymq.core.wal.WriteAheadLog.Config.durable(), java.time.Clock.systemUTC())) {
+            // A process, because exiting is what is being asked about.
+            Process second = new ProcessBuilder(
+                    java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                    "-Xmx128m", "-Dstderr.encoding=UTF-8",
+                    "-cp", System.getProperty("java.class.path"),
+                    Launcher.class.getName(), "--data", tempDir.toString(),
+                    "--port", Integer.toString(TestPorts.next()), "--amqp-port", "off")
+                    .redirectErrorStream(true)
+                    .redirectOutput(tempDir.resolve("said").toFile()).start();
+            try {
+                assertTrue(second.waitFor(60, java.util.concurrent.TimeUnit.SECONDS),
+                        "it was not refused, and is running on the first one's log");
+                assertEquals(java.util.List.of("relaymq: another broker is using the data directory "
+                                + tempDir.toAbsolutePath().normalize()),
+                        java.nio.file.Files.readAllLines(tempDir.resolve("said")));
+                assertEquals(2, second.exitValue());
+            } finally {
+                second.destroyForcibly().waitFor();
+            }
+            assertEquals(java.util.Set.of(), manager.queueNames());
+        }
+    }
+
+    @Test
     @DisplayName("the broker's own console cannot be given a line by whoever it is logging about")
     void theConsoleIsOneLineToAMessage() throws Exception {
         var root = java.util.logging.Logger.getLogger("");

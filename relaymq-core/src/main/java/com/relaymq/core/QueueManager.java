@@ -6,6 +6,7 @@ import com.relaymq.api.topic.TopicAddress;
 import com.relaymq.api.topic.TopicFilter;
 
 import com.relaymq.core.queue.BodyCache;
+import com.relaymq.core.queue.Deadline;
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.MessageQueue;
 import com.relaymq.core.queue.MessageFields;
@@ -491,6 +492,18 @@ public final class QueueManager implements AutoCloseable {
     private final Map<Xid, Long> preparedByXid = new LinkedHashMap<>();
 
     /**
+     * Branches whose prepare is on its way to the disk, and the transaction each is for.
+     *
+     * <p>Taken before the record is written, because the lock is let go of for the length of the force
+     * and {@link #preparedByXid} has the branch only afterwards. A second transaction asking for the
+     * same name in between was promised it as well, and then one of the two could not be reached.
+     *
+     * <p>Apart from {@link #preparedByXid}, since nothing here has been promised yet: a branch in this
+     * map can be neither listed nor resolved. Whoever put it here takes it away.
+     */
+    private final Map<Xid, Long> preparing = new HashMap<>();
+
+    /**
      * Records of transactions that were prepared, held through recovery.
      *
      * <p>The sibling of {@link #uncommitted}, and the difference between them is the whole of what
@@ -608,6 +621,9 @@ public final class QueueManager implements AutoCloseable {
     /** The vote and epoch floor this broker must remember across a crash. */
     private ConsensusState consensus;
 
+    /** What keeps another broker out of {@link #dataDirectory}, from {@link #open} until it is closed. */
+    private DataDirectoryLock directoryLock;
+
     private QueueManager(Path dataDirectory, WriteAheadLog log, Clock clock, long bodyCacheBytes) {
         this.dataDirectory = dataDirectory;
         this.log = log;
@@ -620,6 +636,9 @@ public final class QueueManager implements AutoCloseable {
      *
      * <p>Returns only once recovery is complete, so a caller that gets a queue manager back is
      * holding one whose queues already reflect every committed change from before the last stop.
+     *
+     * @throws IOException if another broker is using the directory, among other reasons; see
+     *                     {@link DataDirectoryLock}
      */
     public static QueueManager open(Path dataDirectory, WriteAheadLog.Config walConfig, Clock clock)
             throws IOException {
@@ -670,13 +689,22 @@ public final class QueueManager implements AutoCloseable {
         QueueManager manager = new QueueManager(dataDirectory, log, clock, bodyCacheBytes);
         manager.role = role;
         try {
+            if (!Files.exists(dataDirectory.resolve(DataDirectoryLock.FILE_NAME))) {
+                // A directory in a newer log format is left as it was found, so that is asked before
+                // there is a file more in it. Without the lock, but this only reads, and where there
+                // is no file nobody has it locked. Recovery asks again, and that is what decides.
+                log.refuseUnreadableFormat();
+            }
+            manager.directoryLock = DataDirectoryLock.acquire(dataDirectory);
             manager.consensus = ConsensusState.open(dataDirectory);
             manager.recover();
-        } catch (IOException | RuntimeException e) {
+        } catch (IOException | RuntimeException | Error e) {
             try {
                 log.close();
-            } catch (IOException closing) {
+            } catch (IOException | RuntimeException closing) {
                 e.addSuppressed(closing);
+            } finally {
+                manager.unlockDirectory();
             }
             if (log.hasFailed()) {
                 throw new LogWriteFailedException(e);
@@ -684,6 +712,13 @@ public final class QueueManager implements AutoCloseable {
             throw e;
         }
         return manager;
+    }
+
+    /** Lets another broker have the data directory. Last, when nothing more is written to it. */
+    private void unlockDirectory() {
+        if (directoryLock != null) {
+            directoryLock.close();
+        }
     }
 
     /** Opens with the system clock and assured-delivery log settings. */
@@ -1719,7 +1754,7 @@ public final class QueueManager implements AutoCloseable {
             long now = clock.millis();
             long expiry = options.timeToLive().isZero() || options.timeToLive().isNegative()
                     ? Message.NEVER_EXPIRES
-                    : now + options.timeToLive().toMillis();
+                    : Deadline.after(now, options.timeToLive());
 
             message = new Message(nextMessageId++, queueName, options.priority(),
                     queue.config().persistent(), now, expiry, 0, 0, options.properties(), body);
@@ -2621,7 +2656,7 @@ public final class QueueManager implements AutoCloseable {
             long now = clock.millis();
             long expiry = options.timeToLive().isZero() || options.timeToLive().isNegative()
                     ? Message.NEVER_EXPIRES
-                    : now + options.timeToLive().toMillis();
+                    : Deadline.after(now, options.timeToLive());
 
             // The message as published: a real message with real properties and no id, which is what
             // every subscription's selector is asked about. It is never enqueued and never logged in
@@ -3092,7 +3127,7 @@ public final class QueueManager implements AutoCloseable {
             MessageQueue queue = requireQueueOfDelivery(queueName);
             boolean held = isHeldUnder(queue, messageId, lease)
                     && queue.suspend(messageId, queue.leaseNumber(messageId),
-                            clock.millis() + Math.max(0, hold.toMillis()));
+                            Deadline.after(clock.millis(), Math.max(0, Deadline.millisOf(hold))));
             if (held) {
                 LOG.fine(() -> "holding message " + messageId + " on " + queueName + " for "
                         + hold.toSeconds() + "s in case its consumer comes back");
@@ -3140,7 +3175,7 @@ public final class QueueManager implements AutoCloseable {
             }
             long number = nextLease;
             Optional<Message> held = queue.resumeSuspended(messageId, queue.leaseNumber(messageId),
-                    clock.millis(), queue.config().visibilityTimeout().toMillis(), number);
+                    clock.millis(), queue.config().visibilityTimeoutMillis(), number);
             if (held.isEmpty()) {
                 return Optional.empty();
             }
@@ -4156,6 +4191,12 @@ public final class QueueManager implements AutoCloseable {
                 // the prepare record on restart is the one outcome that cannot be repaired. Holding
                 // them costs a rollback, which the transaction manager will ask for anyway once the
                 // prepare comes back a failure.
+                //
+                // The name is given back. That is not a promise to anybody: a log that has failed
+                // takes no other prepare, and what this one left in it is settled by the restart.
+                synchronized (lock) {
+                    preparing.remove(xid, txnId);
+                }
                 abortLoggedWrite();
                 throw e;
             }
@@ -4193,6 +4234,12 @@ public final class QueueManager implements AutoCloseable {
                 }
                 return new PendingPrepare(txnId, xid, -1);
             }
+            if (preparing.containsKey(xid)) {
+                // Refused and not made to wait for the answer. Whichever way that goes, this is a
+                // transaction manager with one name for two transactions.
+                throw new IllegalArgumentException("branch " + xid.canonical()
+                        + " is already being prepared here, by another transaction");
+            }
 
             // All of them looked at before any is taken, so that a refusal changes nothing.
             for (Transaction.PendingAck ack : transaction.pendingAcks()) {
@@ -4215,9 +4262,15 @@ public final class QueueManager implements AutoCloseable {
                 }
             }
 
+            preparing.put(xid, txnId);
             long sequence = -1;
             if (transaction.hasLoggedWork()) {
-                sequence = log.append(new LogRecord.TxnPrepare(txnId, xid));
+                try {
+                    sequence = log.append(new LogRecord.TxnPrepare(txnId, xid));
+                } catch (IOException | RuntimeException | Error e) {
+                    preparing.remove(xid);
+                    throw e;
+                }
                 logWritesInFlight++;
             }
             // Until that is applied nothing may be added and nobody else may end it, this broker
@@ -4236,6 +4289,7 @@ public final class QueueManager implements AutoCloseable {
                 }
                 preparedByXid.put(pending.xid(), pending.txnId());
             } finally {
+                preparing.remove(pending.xid(), pending.txnId());
                 if (pending.needsForce()) {
                     finishLogWrite();
                 }
@@ -5882,7 +5936,11 @@ public final class QueueManager implements AutoCloseable {
                 // Whatever became of that. A log left open keeps its file from being moved, and
                 // its threads from ending.
                 closed = true;
-                log.close();
+                try {
+                    log.close();
+                } finally {
+                    unlockDirectory();
+                }
             }
         }
     }
@@ -5905,7 +5963,11 @@ public final class QueueManager implements AutoCloseable {
                 return;
             }
             closed = true;
-            log.closeAbruptly();
+            try {
+                log.closeAbruptly();
+            } finally {
+                unlockDirectory();
+            }
         }
     }
 

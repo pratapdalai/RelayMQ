@@ -269,7 +269,7 @@ public final class MessageQueue {
         if (next == null) {
             return Optional.empty();
         }
-        leaseReady(next, nowMillis + leaseMillis, number);
+        leaseReady(next, Deadline.after(nowMillis, leaseMillis), number);
         return Optional.of(next);
     }
 
@@ -287,7 +287,7 @@ public final class MessageQueue {
         if (waiting == null) {
             return false;
         }
-        leaseReady(waiting, nowMillis + leaseMillis, number);
+        leaseReady(waiting, Deadline.after(nowMillis, leaseMillis), number);
         return true;
     }
 
@@ -542,7 +542,7 @@ public final class MessageQueue {
             return Optional.empty();
         }
         Lease lease = unlease(messageId);
-        lease(new Lease(lease.message(), nowMillis + leaseMillis, false, freshNumber));
+        lease(new Lease(lease.message(), Deadline.after(nowMillis, leaseMillis), false, freshNumber));
         return Optional.of(lease.message());
     }
 

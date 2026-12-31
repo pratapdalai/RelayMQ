@@ -98,6 +98,9 @@ public final class AmqpMessageMapping {
     private static final String REPLY_TO_GROUP_ID = "amqp.reply-to-group-id";
     private static final String FIRST_ACQUIRER = "amqp.first-acquirer";
 
+    /** The most milliseconds a header's ttl can say, being 32 bits without a sign: seven weeks. */
+    private static final long LONGEST_TTL = 0xFFFF_FFFFL;
+
     private static final String BODY_DATA = "data";
     private static final String BODY_TEXT = "text";
     private static final String BODY_BINARY = "binary";
@@ -405,6 +408,13 @@ public final class AmqpMessageMapping {
         long ttl = message.expiryTime() == Message.NEVER_EXPIRES
                 ? 0
                 : Math.max(1, message.expiryTime() - message.enqueueTime());
+        if (ttl > LONGEST_TTL) {
+            // Left out, not cut down to what fits. A receiver may count a ttl for itself, from when
+            // the message reaches it, and throw the message away or pass it on with that ttl; told
+            // seven weeks of a message good for a year, it would lose one this broker holds to be
+            // live. Without one it has no reason to, and this broker still expires what it has kept.
+            ttl = 0;
+        }
         AmqpMessage.Header header = new AmqpMessage.Header(
                 message.persistent() ? Boolean.TRUE : null,
                 message.priority() == Message.DEFAULT_PRIORITY

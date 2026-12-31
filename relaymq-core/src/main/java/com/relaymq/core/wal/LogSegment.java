@@ -290,6 +290,18 @@ public final class LogSegment implements AutoCloseable {
     private record Header(int formatVersion, long baseSequence) {
     }
 
+    /**
+     * Throws if the segment's header names a format that a build writing {@code writeVersion} does not
+     * read. Opened for reading, so a segment is not created or changed by asking.
+     */
+    static void refuseUnreadableFormat(Path path, int writeVersion) throws IOException {
+        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.READ)) {
+            verifyHeader(path, channel, writeVersion);
+        } catch (CorruptLogException e) {
+            // No format to speak of. Whether that is damage is a question for whoever replays it.
+        }
+    }
+
     private static Header verifyHeader(Path path, FileChannel channel, int writeVersion)
             throws IOException {
         if (channel.size() < HEADER_BYTES) {

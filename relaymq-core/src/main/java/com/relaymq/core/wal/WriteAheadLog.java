@@ -446,6 +446,19 @@ public final class WriteAheadLog implements AutoCloseable {
     }
 
     /**
+     * Throws if any segment is in a format this build does not read, having written nothing at all.
+     *
+     * <p>{@link #recover} asks the same first, and is what decides. This is for a caller about to do
+     * something to the directory before that, which must not be done to one that is then refused.
+     * Anything else wrong with a segment is left for recovery to find.
+     */
+    public synchronized void refuseUnreadableFormat() throws IOException {
+        for (Path path : listSegments()) {
+            LogSegment.refuseUnreadableFormat(path, formatVersion);
+        }
+    }
+
+    /**
      * Where a record sits in the log, which is enough to read it back without scanning for it.
      *
      * <p>The sequence alone is not. Finding a record by sequence means walking a segment's frames

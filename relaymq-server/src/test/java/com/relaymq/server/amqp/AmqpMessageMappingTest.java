@@ -26,6 +26,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -315,5 +316,39 @@ class AmqpMessageMappingTest {
                 asAmqp.dataBody(),
                 "a body of bytes and nothing else is a data section; there is no other reading");
         assertEquals("native", asAmqp.applicationProperties().get("source"));
+    }
+
+    private static AmqpMessage.Header headerOf(long enqueued, long expires) {
+        return decode(AmqpMessageMapping.toWire(new Message(1L, "ORDERS", Message.DEFAULT_PRIORITY,
+                true, enqueued, expires, 0, 0, Map.of(), new byte[] {1}))).headerOrEmpty();
+    }
+
+    @Test
+    @DisplayName("a time to live too long for the header is left out, not cut to its low bits")
+    void aLongTimeToLiveIsNotAShortOne() {
+        long now = 1_700_000_000_000L;
+        long longest = 0xFFFF_FFFFL;
+        assertEquals(longest, headerOf(now, now + longest).timeToLiveMillis().longValue(),
+                "as much as the header can say is said");
+        // Cut to 32 bits these three were nought, one millisecond, and seven weeks less one.
+        assertNull(headerOf(now, now + longest + 1).timeToLiveMillis());
+        assertNull(headerOf(now, now + longest + 2).timeToLiveMillis());
+        assertNull(headerOf(now, Long.MAX_VALUE).timeToLiveMillis());
+
+        assertEquals(1, headerOf(now, now + 1).timeToLiveMillis().longValue());
+        assertNull(headerOf(now, Message.NEVER_EXPIRES).timeToLiveMillis());
+    }
+
+    @Test
+    @DisplayName("the longest time to live an AMQP sender can ask for is stored and sent on whole")
+    void theLongestTimeToLiveArrives() {
+        AmqpMessage sent = new AmqpMessage(new AmqpMessage.Header(null, null,
+                UInt.of(0xFFFF_FFFFL), null, null), null, null, null, null,
+                List.of(data("body")), null);
+        byte[] encoded = encode(sent);
+        assertEquals(java.time.Duration.ofMillis(0xFFFF_FFFFL),
+                AmqpMessageMapping.toStored(encoded, decode(encoded)).timeToLive(),
+                "read without a sign");
+        assertEquals(0xFFFF_FFFFL, through(sent, 0).headerOrEmpty().timeToLiveMillis().longValue());
     }
 }

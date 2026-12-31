@@ -49,6 +49,9 @@ public record QueueConfig(
     public static final int DEFAULT_MAX_ABANDONED = 100;
     public static final Duration DEFAULT_VISIBILITY_TIMEOUT = Duration.ofSeconds(30);
 
+    /** The longest timeout the log can hold, which is in milliseconds. */
+    private static final Duration LONGEST_VISIBILITY_TIMEOUT = Duration.ofMillis(Long.MAX_VALUE);
+
     public QueueConfig {
         Objects.requireNonNull(name, "name");
         Objects.requireNonNull(visibilityTimeout, "visibilityTimeout");
@@ -64,6 +67,10 @@ public record QueueConfig(
         if (visibilityTimeout.isNegative() || visibilityTimeout.isZero()) {
             throw new IllegalArgumentException(
                     "visibilityTimeout must be positive, got " + visibilityTimeout);
+        }
+        if (visibilityTimeout.compareTo(LONGEST_VISIBILITY_TIMEOUT) > 0) {
+            // Here and not as it is logged, so that the queue is what it will be after a restart.
+            visibilityTimeout = LONGEST_VISIBILITY_TIMEOUT;
         }
         if (name.equals(deadLetterQueue)) {
             throw new IllegalArgumentException(

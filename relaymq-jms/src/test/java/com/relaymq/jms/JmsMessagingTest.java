@@ -118,6 +118,23 @@ class JmsMessagingTest extends JmsTestBase {
     }
 
     @Test
+    @DisplayName("a time to live too long to count is no expiration in the past, and the message arrives")
+    void aVeryLongTimeToLive() throws Exception {
+        definePersistent("for-ever");
+        Connection connection = startedConnection();
+        try (Session session = connection.createSession(Session.AUTO_ACKNOWLEDGE)) {
+            Queue queue = session.createQueue("for-ever");
+            TextMessage sent = session.createTextMessage("body");
+            session.createProducer(queue).send(sent, DeliveryMode.PERSISTENT, 4, Long.MAX_VALUE);
+            assertEquals(Long.MAX_VALUE, sent.getJMSExpiration());
+
+            Message received = session.createConsumer(queue).receive(5_000);
+            assertNotNull(received, "it was accepted, and must not have expired as it arrived");
+            assertEquals(Long.MAX_VALUE, received.getJMSExpiration());
+        }
+    }
+
+    @Test
     @DisplayName("properties and the headers that travel as properties come back")
     void propertiesRoundTrip() throws Exception {
         definePersistent("props");

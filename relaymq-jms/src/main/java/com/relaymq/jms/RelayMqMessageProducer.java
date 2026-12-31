@@ -155,7 +155,9 @@ final class RelayMqMessageProducer implements MessageProducer, QueueSender,
         outgoing.setJMSDeliveryMode(deliveryMode);
         outgoing.setJMSPriority(priority);
         outgoing.setJMSTimestamp(disableTimestamp ? 0L : now);
-        outgoing.setJMSExpiration(timeToLive == 0 ? 0L : now + timeToLive);
+        // No later than there is. The broker stops at the same moment; see Deadline there.
+        outgoing.setJMSExpiration(timeToLive == 0 ? 0L
+                : timeToLive > Long.MAX_VALUE - now ? Long.MAX_VALUE : now + timeToLive);
 
         PutOptions base = PutOptions.defaults()
                 .withPriority(priority)
