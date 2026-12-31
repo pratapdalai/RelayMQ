@@ -2,6 +2,7 @@ package com.relaymq.server.admin;
 
 import com.relaymq.api.json.Json;
 import com.relaymq.server.CommandHandler;
+import com.relaymq.server.HttpWorkers;
 import com.relaymq.server.Session;
 import com.relaymq.server.security.Audit;
 import com.relaymq.server.security.Authenticator;
@@ -29,9 +30,6 @@ import java.time.Clock;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -86,11 +84,11 @@ import java.util.logging.Logger;
  *
  * <h2>Threads</h2>
  *
- * <p>Four, named, daemon, and not the broker's event loops. A console that hangs must cost a console
- * and nothing else. Four rather than the metrics endpoint's two because a console issues several
- * requests at once to fill a page, and because an authenticating request may spend 95&nbsp;ms in a
- * key derivation -- see {@link AdminAuthentication} -- which is long enough that a two-thread pool
- * would queue visibly.
+ * <p>Its own, and not the broker's event loops. A console that hangs must cost a console and nothing
+ * else. Four requests are answered at once rather than the metrics endpoint's two because a console
+ * issues several to fill a page, and because an authenticating request may spend 95&nbsp;ms in a key
+ * derivation -- see {@link AdminAuthentication} -- which is long enough that two would queue visibly.
+ * Requests that are still arriving are not counted among the four; see {@link HttpWorkers}.
  */
 public final class AdminEndpoint implements AutoCloseable {
 
@@ -133,9 +131,9 @@ public final class AdminEndpoint implements AutoCloseable {
     private static final int MAX_IGNORED_BODY = 64 * 1024;
 
     private final HttpServer http;
-    private final ExecutorService workers;
+    private final HttpWorkers workers;
 
-    private AdminEndpoint(HttpServer http, ExecutorService workers) {
+    private AdminEndpoint(HttpServer http, HttpWorkers workers) {
         this.http = http;
         this.workers = workers;
     }
@@ -165,13 +163,9 @@ public final class AdminEndpoint implements AutoCloseable {
         InetSocketAddress address = new InetSocketAddress(bindAddress, config.port());
         HttpServer http = config.transport() == AdminConfig.Transport.TLS
                 ? https(address, security.tls())
-                : HttpServer.create(address, 0);
+                : HttpServer.create(address, HttpWorkers.BACKLOG);
 
-        ExecutorService workers = Executors.newFixedThreadPool(4, runnable -> {
-            Thread thread = new Thread(runnable, "relaymq-admin");
-            thread.setDaemon(true);
-            return thread;
-        });
+        HttpWorkers workers = new HttpWorkers("relaymq-admin", 4);
         http.setExecutor(workers);
         // A name of this broker's own, made at each start. A browser does not keep the cookies of two
         // ports apart, so two brokers behind one host name would otherwise sign each other's people
@@ -190,7 +184,8 @@ public final class AdminEndpoint implements AutoCloseable {
                     // and the first route that listed only GET would answer 405 to a request HTTP
                     // says it must serve.
                     String routed = "HEAD".equals(method) ? "GET" : method;
-                    AdminApi.Result result = api.handle(routed, request.getRequestURI().getPath(),
+                    // Raw, so that a name is decoded once and after the path has been split.
+                    AdminApi.Result result = api.handle(routed, request.getRequestURI().getRawPath(),
                             request.getRequestURI().getRawQuery(), session);
                     respond(request, result.status(), result.json(), false);
                 }));
@@ -256,7 +251,7 @@ public final class AdminEndpoint implements AutoCloseable {
         } catch (Exception e) {
             throw new IOException("could not set up TLS for the admin API from " + tls, e);
         }
-        HttpsServer https = HttpsServer.create(address, 0);
+        HttpsServer https = HttpsServer.create(address, HttpWorkers.BACKLOG);
         SSLContext configured = context;
         https.setHttpsConfigurator(new HttpsConfigurator(configured) {
             @Override
@@ -372,8 +367,9 @@ public final class AdminEndpoint implements AutoCloseable {
         return config.transport() == AdminConfig.Transport.TLS ? "https://" : "http://";
     }
 
-    private static void serve(HttpExchange exchange, Gate gate, Route route) {
+    private static void serve(HttpExchange exchange, Gate gate, Route route) throws IOException {
         answer(exchange, (request, method) -> {
+            HttpWorkers.answering();
             boolean signingIn = SESSION.equals(request.getRequestURI().getPath());
 
             // Signing in and out change nothing the broker keeps, and a console that may only be
@@ -482,12 +478,24 @@ public final class AdminEndpoint implements AutoCloseable {
                 "session", Json.string(signedIn == null ? null : signedIn.id()));
     }
 
-    /** Drains a request, answers it, and closes it whatever happened. */
-    private static void answer(HttpExchange exchange, Page page) {
+    /**
+     * Drains a request, answers it, and closes it whatever happened.
+     *
+     * @throws IOException if there was nobody to answer. Thrown on rather than kept, because it is what
+     *                     has the JDK's server forget the connection: one whose handler returns having
+     *                     sent nothing is closed and stays in its tables until the broker stops.
+     */
+    private static void answer(HttpExchange exchange, Page page) throws IOException {
         try {
             drain(exchange);
             page.answer(exchange, exchange.getRequestMethod().toUpperCase(java.util.Locale.ROOT));
         } catch (IOException | RuntimeException e) {
+            if (HttpWorkers.wasCutOff()) {
+                // Not a fault, and not worth a line each: how many there are is up to whoever is
+                // opening them.
+                LOG.log(Level.FINE, "cut off a caller that had stopped, to make room", e);
+                throw e;
+            }
             // A 500 with a body that says nothing. The exception goes to the broker's log, where an
             // operator can read it; a stack trace in an HTTP response is a description of the
             // software's insides handed to whoever asked.
@@ -497,6 +505,7 @@ public final class AdminEndpoint implements AutoCloseable {
                 respond(exchange, 500, error("the broker could not answer this request"), false);
             } catch (IOException ignored) {
                 // The client is gone, or the response was already begun. Nothing left to say.
+                throw e;
             }
         } finally {
             exchange.close();
@@ -564,10 +573,11 @@ public final class AdminEndpoint implements AutoCloseable {
         boolean head = "HEAD".equalsIgnoreCase(exchange.getRequestMethod());
         // -1 for HEAD, for the reason MetricsEndpoint records at length: the JDK's server suppresses
         // the body either way and logs a warning per request if given a length.
+        HttpWorkers.sending();
         exchange.sendResponseHeaders(status, head ? -1 : bytes.length);
         if (!head) {
             try (OutputStream out = exchange.getResponseBody()) {
-                out.write(bytes);
+                HttpWorkers.send(out, bytes);
             }
         }
     }
@@ -582,16 +592,6 @@ public final class AdminEndpoint implements AutoCloseable {
         // No grace period, as with the metrics endpoint: a request in flight is worth nothing once
         // the broker is stopping, and waiting on one is waiting for somebody's read timeout.
         http.stop(0);
-        workers.shutdown();
-        try {
-            if (!workers.awaitTermination(2, TimeUnit.SECONDS)) {
-                // Never interrupted. These threads call into the command handler, which reaches the
-                // queue manager and therefore a FileChannel -- and interrupting a thread inside one
-                // closes it permanently. That rule has no exceptions in this broker.
-                LOG.warning("admin API threads did not stop within two seconds");
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+        workers.close();
     }
 }

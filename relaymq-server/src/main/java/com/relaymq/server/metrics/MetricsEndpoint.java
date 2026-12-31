@@ -1,5 +1,6 @@
 package com.relaymq.server.metrics;
 
+import com.relaymq.server.HttpWorkers;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 
@@ -7,9 +8,6 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -23,7 +21,7 @@ import java.util.logging.Logger;
  *
  * <p>Netty is already a dependency and this could have been a channel on the existing acceptor
  * group. It is not, for one reason: a scrape must never be able to interfere with the broker. On
- * its own two-thread pool, a metrics endpoint that hangs -- a stuck disk inside {@code logStats},
+ * threads of its own, a metrics endpoint that hangs -- a stuck disk inside {@code logStats},
  * say -- costs a scrape and nothing else. Sharing the broker's event loops would put a monitoring
  * request on the same threads as a producer's put, and the whole argument for exposing metrics is
  * that watching the broker should not change it.
@@ -46,9 +44,9 @@ public final class MetricsEndpoint implements AutoCloseable {
     public static final String HEALTH_PATH = "/healthz";
 
     private final HttpServer http;
-    private final ExecutorService workers;
+    private final HttpWorkers workers;
 
-    private MetricsEndpoint(HttpServer http, ExecutorService workers) {
+    private MetricsEndpoint(HttpServer http, HttpWorkers workers) {
         this.http = http;
         this.workers = workers;
     }
@@ -61,15 +59,12 @@ public final class MetricsEndpoint implements AutoCloseable {
      */
     public static MetricsEndpoint start(String bindAddress, int port, PrometheusExporter exporter)
             throws IOException {
-        HttpServer http = HttpServer.create(new InetSocketAddress(bindAddress, port), 0);
-        // Two threads, named, daemon. Two because a scrape is rare and cheap and the only reason for
-        // a second is so that one slow scrape does not queue the next; daemon so that a broker that
-        // has otherwise finished is not held open by a port nobody is scraping.
-        ExecutorService workers = Executors.newFixedThreadPool(2, runnable -> {
-            Thread thread = new Thread(runnable, "relaymq-metrics");
-            thread.setDaemon(true);
-            return thread;
-        });
+        HttpServer http = HttpServer.create(new InetSocketAddress(bindAddress, port),
+                HttpWorkers.BACKLOG);
+        // Two scrapes at once. A scrape is rare and cheap, and the only reason for a second is so that
+        // one slow scrape does not queue the next. Callers who never finish asking are not counted
+        // among them, which HttpWorkers is about: this port answers people who have proved nothing.
+        HttpWorkers workers = new HttpWorkers("relaymq-metrics", 2);
         http.setExecutor(workers);
         http.createContext(METRICS_PATH, exchange -> serve(exchange, exporter));
         http.createContext(HEALTH_PATH, exchange -> respond(exchange, 200, "text/plain; charset=utf-8",
@@ -95,6 +90,9 @@ public final class MetricsEndpoint implements AutoCloseable {
             respond(exchange, 405, "text/plain; charset=utf-8", "only GET\n");
             return;
         }
+        // The other paths touch nothing and so do not wait for a turn: whether the process is up is
+        // still answered while two scrapes are held by a disk.
+        HttpWorkers.answering();
         String body;
         try {
             body = exporter.render();
@@ -126,10 +124,11 @@ public final class MetricsEndpoint implements AutoCloseable {
         // request. The header can be forced by setting it by hand first, and then the warning is the
         // library saying not to. A scraper issues GET; an endpoint that logged a warning per HEAD to
         // supply a header nothing reads would be the worse trade.
+        HttpWorkers.sending();
         exchange.sendResponseHeaders(status, head ? -1 : bytes.length);
         if (!head) {
             try (OutputStream out = exchange.getResponseBody()) {
-                out.write(bytes);
+                HttpWorkers.send(out, bytes);
             }
         } else {
             exchange.close();
@@ -146,17 +145,6 @@ public final class MetricsEndpoint implements AutoCloseable {
         // No delay: a scrape in flight is worth nothing to anybody once the broker is stopping, and
         // a shutdown that waits on one is a shutdown that waits for a scraper's read timeout.
         http.stop(0);
-        workers.shutdown();
-        try {
-            if (!workers.awaitTermination(2, TimeUnit.SECONDS)) {
-                // Not interrupted beyond this. These threads touch the log only through atomics and
-                // snapshot methods, so none of them holds a FileChannel -- but the rule in this
-                // broker is that nothing interrupts a thread that might, and an exception for
-                // "probably safe" is how that rule stops being a rule.
-                LOG.warning("metrics threads did not stop within two seconds");
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
+        workers.close();
     }
 }

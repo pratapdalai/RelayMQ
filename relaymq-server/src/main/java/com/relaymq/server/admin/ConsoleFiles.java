@@ -1,5 +1,6 @@
 package com.relaymq.server.admin;
 
+import com.relaymq.server.HttpWorkers;
 import com.sun.net.httpserver.HttpExchange;
 
 import java.io.IOException;
@@ -184,7 +185,7 @@ final class ConsoleFiles {
         exchange.sendResponseHeaders(200, head ? -1 : resource.bytes().length);
         if (!head) {
             try (OutputStream out = exchange.getResponseBody()) {
-                out.write(resource.bytes());
+                HttpWorkers.send(out, resource.bytes());
             }
         }
         return true;

@@ -117,6 +117,7 @@ input {
     font: inherit;
 }
 input:disabled { opacity: 0.6; cursor: not-allowed; }
+input[type="checkbox"] { width: auto; margin: 0; accent-color: var(--accent); }
 
 /* -------------------------------------------------------------- the frame */
 
@@ -253,6 +254,7 @@ nav .count.warn {
 
 .tools { display: flex; align-items: center; gap: 0.6rem 1rem; flex-wrap: wrap; }
 .tools input { width: min(20rem, 100%); }
+.tools .primary { margin-left: auto; }
 
 /* For somebody listening to the page rather than looking at it. */
 .unseen {
@@ -490,6 +492,12 @@ dialog::backdrop { background: rgb(10 16 30 / 55%); }
 dialog h2 { font-size: 1.1rem; overflow-wrap: anywhere; }
 #askBody p { margin-top: 0.6rem; color: var(--muted); overflow-wrap: anywhere; }
 #askBody p:first-child { color: var(--text); font-weight: 600; }
+
+#defineForm { display: grid; gap: 0.3rem; }
+#defineForm label { margin-top: 0.7rem; font-weight: 600; }
+#defineForm .choice { display: flex; align-items: center; gap: 0.5rem; }
+#defineForm .problem { margin-top: 0.7rem; }
+#defineForm label ~ .muted { font-size: 0.85rem; }
 
 .answers { display: flex; justify-content: flex-end; gap: 0.6rem; margin-top: 1.4rem; }
 

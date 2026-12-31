@@ -35,6 +35,28 @@ import java.util.logging.Logger;
  *
  * <p>Waiters are registered <em>before</em> the first attempt is made, so a message arriving in the
  * instant between registering and asking wakes the waiter rather than being missed.
+ *
+ * <h2>A queue is here only while somebody waits on it</h2>
+ *
+ * <p>Every non-durable subscription has a queue with a name of its own, so an entry kept for each name
+ * ever waited on is one for each subscriber the broker has ever had. An entry goes when its last waiter
+ * does, and what must not happen is that somebody joins a deque in the instant it is taken out of the
+ * map: no activity would find them, and they would hang until their wait ran out. Two rules see to it:
+ *
+ * <ol>
+ *   <li>An entry is taken out only by {@link #remove}, which every waiter comes to however its wait
+ *       ended, holding the deque's lock, once the deque is empty.
+ *   <li>A waiter is added only by {@link #register}, holding the same lock, once the map has been seen
+ *       to hold that very deque. If it does not, the deque is one that has gone, and the current one is
+ *       looked up again.
+ * </ol>
+ *
+ * <p>So a deque that has gone is empty for ever, and one with a waiter in it is in the map for as long
+ * as the waiter is in it. A pass that arrives at a deque that has gone, having looked it up a moment
+ * before, finds nobody, and has not missed anybody: whoever is on the queue by now registered after that
+ * pass was asked for, so after the message that asked for it could be taken, and registering is followed
+ * by a pass of its own. Two passes can be running for one queue at such a moment, and they still never
+ * overlap, because the one with the deque that has gone has nobody to deliver to.
  */
 final class WaitingGets implements QueueManager.ActivityListener, AutoCloseable {
 
@@ -67,8 +89,8 @@ final class WaitingGets implements QueueManager.ActivityListener, AutoCloseable 
         void give(Session session, String queue, long messageId);
     }
 
-    // Queue entries are never removed, only emptied: there are few queues, and keeping the deque
-    // identity stable is what lets it double as that queue's lock.
+    // The deque is also its queue's lock. Entries are made in register and taken out in remove, and
+    // nowhere else; the class comment has why.
     private final Map<String, Deque<Waiter>> waitersByQueue = new ConcurrentHashMap<>();
 
     private final Delivery delivery;
@@ -97,10 +119,7 @@ final class WaitingGets implements QueueManager.ActivityListener, AutoCloseable 
         CompletableFuture<Response> answer = new CompletableFuture<>();
         Waiter waiter = new Waiter(session, get.queue(), get.selector(), answer);
 
-        Deque<Waiter> queue = waitersFor(get.queue());
-        synchronized (queue) {
-            queue.addLast(waiter);
-        }
+        register(waiter);
 
         ScheduledFuture<?> timeout = timeouts.schedule(
                 () -> answer.complete(new Response.NoMessage()), waitMillis, TimeUnit.MILLISECONDS);
@@ -147,7 +166,10 @@ final class WaitingGets implements QueueManager.ActivityListener, AutoCloseable 
      * Gives messages to whoever is waiting, oldest waiter first, until one or the other runs out.
      */
     private void drain(String queue) {
-        Deque<Waiter> waiters = waitersFor(queue);
+        Deque<Waiter> waiters = waitersByQueue.get(queue);
+        if (waiters == null) {
+            return;   // everybody has gone since this was asked for
+        }
         synchronized (waiters) {
             // Restarted after every successful delivery, because the deque has changed and the
             // oldest waiter is again the one with first claim.
@@ -229,6 +251,8 @@ final class WaitingGets implements QueueManager.ActivityListener, AutoCloseable 
      * message to arrive, which would then have to wait out a lease before anyone else could have it.
      */
     void cancelFor(Session session) {
+        // Whoever was parked before this began is found, in whichever deque they are: theirs has been in
+        // the map since before the walk started, and stays there while they are in it.
         for (Deque<Waiter> waiters : waitersByQueue.values()) {
             List<Waiter> owned = new ArrayList<>();
             synchronized (waiters) {
@@ -252,11 +276,34 @@ final class WaitingGets implements QueueManager.ActivityListener, AutoCloseable 
         synchronized (waiters) {
             // Identity, not equality: two consumers on one queue are otherwise indistinguishable.
             waiters.removeIf(parked -> parked == waiter);
+            if (waiters.isEmpty()) {
+                // This deque and no other: it may have gone already, between being looked up and being
+                // locked, and been replaced by one with somebody in it.
+                waitersByQueue.remove(waiter.queue(), waiters);
+            }
         }
     }
 
-    private Deque<Waiter> waitersFor(String queue) {
-        return waitersByQueue.computeIfAbsent(queue, name -> new ArrayDeque<>());
+    /** Parks a waiter where every later pass will find it. */
+    private void register(Waiter waiter) {
+        while (true) {
+            Deque<Waiter> waiters = waitersByQueue.computeIfAbsent(waiter.queue(),
+                    name -> new ArrayDeque<>());
+            synchronized (waiters) {
+                // Asked again, now that nobody can take it out: it may have gone between being looked
+                // up and being locked. Each time round means that somebody else's waiter has left, so
+                // this is not a wait for anything.
+                if (waitersByQueue.get(waiter.queue()) == waiters) {
+                    waiters.addLast(waiter);
+                    return;
+                }
+            }
+        }
+    }
+
+    /** How many queues this is keeping anything about. */
+    int queueCount() {
+        return waitersByQueue.size();
     }
 
     /** How many requests are parked, across every queue. */

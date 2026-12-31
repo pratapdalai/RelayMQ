@@ -4,11 +4,22 @@ import com.relaymq.api.json.Json;
 import com.relaymq.api.txn.Xid;
 import com.relaymq.protocol.Command;
 import com.relaymq.protocol.ErrorCode;
+import com.relaymq.protocol.Protocol;
 import com.relaymq.protocol.Response;
 import com.relaymq.server.CommandHandler;
 import com.relaymq.server.Session;
 
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
 
 /**
  * The administration API: every route is a command this broker already answers.
@@ -67,11 +78,22 @@ public final class AdminApi {
     /** Whether a route changes anything, which is what a read-only deployment withholds. */
     public enum Access { READ, WRITE }
 
+    /** What a queue can be created with, as the query string of its {@code PUT} spells it. */
+    private static final Set<String> QUEUE_SETTINGS = Set.of("persistent", "maxRedelivery",
+            "maxAbandoned", "deadLetterQueue", "visibilityTimeoutSeconds");
+
+    /** A request that cannot be read, with what is wrong with it in words for whoever sent it. */
+    private static final class BadRequestException extends Exception {
+        BadRequestException(String message) {
+            super(message, null, false, false);
+        }
+    }
+
     /**
      * Answers one request.
      *
      * @param method the HTTP method, upper case
-     * @param path   the path, including {@link #PREFIX}
+     * @param path   the path as it was sent, still percent-encoded, including {@link #PREFIX}
      * @param query  the raw query string, or null
      * @param session a session already marked with the authenticated principal
      */
@@ -79,8 +101,12 @@ public final class AdminApi {
         if (!path.startsWith(PREFIX)) {
             return error(404, "no such path: " + path);
         }
-        String route = path.substring(PREFIX.length());
-        List<String> segments = segmentsOf(route);
+        List<String> segments;
+        try {
+            segments = segmentsOf(path.substring(PREFIX.length()));
+        } catch (BadRequestException e) {
+            return error(400, e.getMessage());
+        }
         if (segments.isEmpty()) {
             return only(method, "GET", () -> new Result(200, index()));
         }
@@ -96,16 +122,56 @@ public final class AdminApi {
         };
     }
 
-    private static List<String> segmentsOf(String route) {
-        List<String> segments = new java.util.ArrayList<>();
+    private static List<String> segmentsOf(String route) throws BadRequestException {
+        List<String> segments = new ArrayList<>();
         for (String segment : route.split("/", -1)) {
             if (!segment.isEmpty()) {
                 // Decoded per segment, after the split: decoding first would let an encoded '/' in a
                 // queue name invent a path segment that was never sent.
-                segments.add(java.net.URLDecoder.decode(segment, java.nio.charset.StandardCharsets.UTF_8));
+                segments.add(decode(segment, "the path"));
             }
         }
         return segments;
+    }
+
+    /**
+     * Undoes percent-encoding, once.
+     *
+     * <p>Not {@link java.net.URLDecoder}, which is for what an HTML form sends and reads a plus sign as
+     * a space. A route that deletes things has to be about the queue that was named and not one with a
+     * name like it, so nothing here is guessed at either: bytes that are not UTF-8, which a lenient
+     * decoder makes the same replacement character of, are refused, and so is a character that should
+     * have been encoded and was not.
+     *
+     * @param what what the text is, for the refusal to say
+     */
+    private static String decode(String text, String what) throws BadRequestException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream(text.length());
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '%') {
+                if (i + 2 >= text.length() || !HexFormat.isHexDigit(text.charAt(i + 1))
+                        || !HexFormat.isHexDigit(text.charAt(i + 2))) {
+                    throw notEncoded(what);
+                }
+                bytes.write(HexFormat.fromHexDigits(text, i + 1, i + 3));
+                i += 2;
+            } else if (c > ' ' && c < 0x7F) {
+                bytes.write(c);
+            } else {
+                throw notEncoded(what);
+            }
+        }
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                    .decode(ByteBuffer.wrap(bytes.toByteArray())).toString();
+        } catch (CharacterCodingException e) {
+            throw notEncoded(what);
+        }
+    }
+
+    private static BadRequestException notEncoded(String what) {
+        return new BadRequestException(what + " is not percent-encoded UTF-8");
     }
 
     private Result queues(String method, List<String> segments, String query, Session session) {
@@ -198,8 +264,89 @@ public final class AdminApi {
         return error(404, "security answers only " + PREFIX + "security/reload");
     }
 
+    /**
+     * Creates a queue, with whatever settings the query string gives and the CLI's defaults for the
+     * rest.
+     *
+     * <p>In the query string because every other argument this API takes is in the address, and no route
+     * reads a body. What cannot be understood is refused by name rather than passed over: a queue keeps
+     * the settings it was created with, so one created without a setting somebody misspelled has to be
+     * deleted to be put right.
+     */
     private Result define(String queue, String query, Session session) {
-        return error(501, "defining a queue over HTTP is not implemented yet");
+        Command.DefineQueue command;
+        try {
+            Map<String, String> given = settingsOf(query);
+            boolean persistent = flag(given, "persistent", true);
+            command = new Command.DefineQueue(queue, persistent,
+                    number(given, "maxRedelivery", 0, 5),
+                    number(given, "maxAbandoned", 0, Protocol.DEFAULT_MAX_ABANDONED),
+                    // Given and empty is a queue without one, as it is for the CLI.
+                    given.getOrDefault("deadLetterQueue", persistent ? queue + ".DLQ" : null),
+                    TimeUnit.SECONDS.toMillis(number(given, "visibilityTimeoutSeconds", 1, 30)));
+        } catch (BadRequestException e) {
+            return error(400, e.getMessage());
+        }
+        Result result = dispatch(command, session);
+        return result.status() == 200 ? new Result(201, result.json()) : result;
+    }
+
+    private static Map<String, String> settingsOf(String query) throws BadRequestException {
+        Map<String, String> settings = new HashMap<>();
+        for (String setting : query == null ? new String[0] : query.split("&")) {
+            if (setting.isEmpty()) {
+                continue;
+            }
+            int equals = setting.indexOf('=');
+            String name = decode(equals < 0 ? setting : setting.substring(0, equals),
+                    "the name of a setting");
+            String value = equals < 0 ? "" : setting.substring(equals + 1);
+            if (!QUEUE_SETTINGS.contains(name)) {
+                throw new BadRequestException("there is no setting called '" + name
+                        + "'; a queue has " + String.join(", ", QUEUE_SETTINGS.stream().sorted().toList()));
+            }
+            if (value.indexOf('+') >= 0) {
+                // Half of what writes a query string means a space by it and the rest means a plus
+                // sign, and nothing in the request says which. In a path there is no such custom.
+                throw new BadRequestException(name + " has a '+' in it, which can be read two ways; "
+                        + "write %2B for a plus sign and %20 for a space");
+            }
+            if (settings.put(name, decode(value, name)) != null) {
+                throw new BadRequestException(name + " was given more than once");
+            }
+        }
+        return settings;
+    }
+
+    private static boolean flag(Map<String, String> given, String name, boolean otherwise)
+            throws BadRequestException {
+        String value = given.get(name);
+        if (value == null) {
+            return otherwise;
+        }
+        return switch (value) {
+            case "true" -> true;
+            case "false" -> false;
+            default -> throw new BadRequestException(name + " is true or false, not '" + value + "'");
+        };
+    }
+
+    private static int number(Map<String, String> given, String name, int least, int otherwise)
+            throws BadRequestException {
+        String value = given.get(name);
+        if (value == null) {
+            return otherwise;
+        }
+        try {
+            int number = Integer.parseInt(value);
+            if (number >= least) {
+                return number;
+            }
+        } catch (NumberFormatException e) {
+            // Said below, along with a number that is out of range.
+        }
+        throw new BadRequestException(name + " is a whole number from " + least + " to "
+                + Integer.MAX_VALUE + ", not '" + value + "'");
     }
 
     private Result only(String method, String allowed, java.util.function.Supplier<Result> route) {
@@ -221,14 +368,15 @@ public final class AdminApi {
      *
      * <p>{@code NOT_LEADER} is a 409 rather than a 503: the request reached a broker that is working
      * perfectly and simply is not the one that may answer it, and a client that reads 503 retries
-     * the same address while 409 tells it to go and look up who leads.
+     * the same address while 409 tells it to go and look up who leads. {@code QUEUE_EXISTS} is one too,
+     * and the code in the body tells the two apart.
      */
     private static int statusOf(ErrorCode code) {
         return switch (code) {
             case NOT_AUTHORIZED -> 403;
             case AUTHENTICATION_FAILED -> 401;
             case UNKNOWN_QUEUE -> 404;
-            case NOT_LEADER -> 409;
+            case NOT_LEADER, QUEUE_EXISTS -> 409;
             case INTERNAL_ERROR -> 500;
             default -> 400;
         };

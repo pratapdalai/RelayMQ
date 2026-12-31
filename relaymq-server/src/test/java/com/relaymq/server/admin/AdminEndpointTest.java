@@ -7,8 +7,12 @@ import com.relaymq.protocol.Credentials;
 import com.relaymq.protocol.Protocol;
 import com.relaymq.server.RelayMqServer;
 import com.relaymq.server.ServerConfig;
+import com.relaymq.server.TestPorts;
+import com.relaymq.server.UnfinishedRequests;
+import com.relaymq.server.replication.ReplicationConfig;
 import com.relaymq.server.security.AccessPolicy;
 import com.relaymq.server.security.Audit;
+import com.relaymq.server.security.AuthenticationException;
 import com.relaymq.server.security.Authenticator;
 import com.relaymq.server.security.PasswordFileAuthenticator;
 import com.relaymq.server.security.PasswordHash;
@@ -27,6 +31,7 @@ import javax.net.ssl.TrustManagerFactory;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -43,7 +48,11 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
@@ -583,6 +592,315 @@ class AdminEndpointTest {
         assertEquals(200, response.statusCode(), response.body());
         assertEquals(0, manager.queueStats(ORDERS).orElseThrow().depth());
     }
+
+    // ---------------------------------------------------------------- callers that never finish
+
+    private static final Duration PATIENCE = Duration.ofSeconds(20);
+
+    private int statusOf(HttpClient client, String target, String credentials) throws Exception {
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(target)).timeout(PATIENCE);
+        if (credentials != null) {
+            request.header("Authorization", "Basic " + Base64.getEncoder()
+                    .encodeToString(credentials.getBytes(StandardCharsets.UTF_8)));
+        }
+        return client.send(request.build(), HttpResponse.BodyHandlers.ofString()).statusCode();
+    }
+
+    @Test
+    @DisplayName("callers that never finish their headers keep nobody else out")
+    void unfinishedHeadersHoldNothingUp() throws Exception {
+        startBroker();
+        try (UnfinishedRequests callers = new UnfinishedRequests()) {
+            callers.open(server.adminPort(), 80, "GET / HTTP/1.1\r\nHost: a");
+
+            assertEquals(200, statusOf(HttpClient.newHttpClient(), url("/"), null));
+            assertEquals(200, statusOf(HttpClient.newHttpClient(), url("/api/v1/queues"),
+                    "admin:admin-password"));
+        }
+    }
+
+    @Test
+    @DisplayName("nor do callers that promise a body and never send it")
+    void unfinishedBodiesHoldNothingUp() throws Exception {
+        startBroker();
+        try (UnfinishedRequests callers = new UnfinishedRequests()) {
+            callers.open(server.adminPort(), 80,
+                    "POST /api/v1/log/prune HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n");
+
+            assertEquals(200, statusOf(HttpClient.newHttpClient(), url("/"), null));
+            assertEquals(200, statusOf(HttpClient.newHttpClient(), url("/api/v1/queues"),
+                    "admin:admin-password"));
+        }
+    }
+
+    @Test
+    @DisplayName("nor do callers that never finish starting TLS")
+    void unfinishedHandshakesHoldNothingUp() throws Exception {
+        TestCertificates.Issued issued = TestCertificates.issue(tempDir.resolve("pki"));
+        startBroker(AdminConfig.on(0),
+                TlsConfig.of(issued.serverCertificate(), issued.serverKey()));
+        HttpClient client = HttpClient.newBuilder().sslContext(trusting(issued.caCertificate())).build();
+        try (UnfinishedRequests callers = new UnfinishedRequests()) {
+            callers.open(server.adminPort(), 80, "\u0016\u0003\u0001");
+
+            assertEquals(200, statusOf(client,
+                    "https://localhost:" + server.adminPort() + "/api/v1/queues",
+                    "admin:admin-password"));
+        }
+    }
+
+    @Test
+    @DisplayName("an answer that takes its time is not what makes way for them")
+    void aSlowAnswerIsLeftAlone() throws Exception {
+        CountDownLatch asked = new CountDownLatch(1);
+        CountDownLatch letGo = new CountDownLatch(1);
+        Authenticator slow = credentials -> {
+            asked.countDown();
+            try {
+                letGo.await();
+            } catch (InterruptedException e) {
+                throw new AuthenticationException("interrupted, with a file perhaps under it");
+            }
+            return new Principal("admin", Set.of("admin"));
+        };
+        manager = QueueManager.open(tempDir.resolve("data"), WriteAheadLog.Config.durable(),
+                Clock.systemUTC());
+        server = RelayMqServer.start(manager, ServerConfig.ephemeral()
+                .withSecurity(new SecurityConfig(slow, security(null).policy(), null, true))
+                .withAdmin(AdminConfig.on(0).withTransport(AdminConfig.Transport.PLAINTEXT)));
+        CompletableFuture<HttpResponse<String>> answer = HttpClient.newHttpClient().sendAsync(
+                HttpRequest.newBuilder(URI.create(url("/api/v1/queues")))
+                        .header("Authorization", "Basic YTpi").build(),
+                HttpResponse.BodyHandlers.ofString());
+        asked.await();
+        try (UnfinishedRequests callers = new UnfinishedRequests()) {
+            callers.open(server.adminPort(), 80, "GET / HTTP/1.1\r\nHost: a");
+            // Which takes making room, and nobody has been here longer than the one being answered.
+            assertEquals(200, statusOf(HttpClient.newHttpClient(), url("/"), null));
+            assertFalse(answer.isDone());
+            letGo.countDown();
+
+            assertEquals(200, answer.get(20, TimeUnit.SECONDS).statusCode());
+        }
+    }
+
+    // ---------------------------------------------------------------- names in a path
+
+    /** A request as its bytes, for what a client library would put right or refuse to send. */
+    private String raw(String method, String target) throws Exception {
+        try (Socket socket = new Socket("127.0.0.1", server.adminPort())) {
+            socket.getOutputStream().write((method + " " + target + " HTTP/1.1\r\nHost: a\r\n"
+                    + "Connection: close\r\nAuthorization: Basic " + Base64.getEncoder().encodeToString(
+                            "admin:admin-password".getBytes(StandardCharsets.UTF_8))
+                    + "\r\n\r\n").getBytes(StandardCharsets.UTF_8));
+            return new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
+    @Test
+    @DisplayName("a purge empties the queue it names and not one with a name like it")
+    void aNameIsDecodedOnce() throws Exception {
+        startBroker();
+        // What the page sends for each name, and the name that used to be read out of it.
+        Map<String, String> misread = Map.of("A+B", "A B", "50%25", "50%", "C%2BD", "C+D");
+        for (Map.Entry<String, String> name : misread.entrySet()) {
+            for (String queue : List.of(name.getKey(), name.getValue())) {
+                if (manager.queueStats(queue).isEmpty()) {
+                    manager.defineQueue(new QueueConfig(queue, true, 5, null, Duration.ofSeconds(30)));
+                }
+                manager.put(queue, "a message".getBytes(StandardCharsets.UTF_8));
+            }
+        }
+
+        for (Map.Entry<String, String> name : misread.entrySet()) {
+            String asThePageWritesIt = name.getKey().replace("%", "%25").replace("+", "%2B");
+            assertEquals(200, post("/api/v1/queues/" + asThePageWritesIt + "/purge",
+                    "admin:admin-password").statusCode(), name.getKey());
+            assertEquals(0, manager.queueStats(name.getKey()).orElseThrow().depth(), name.getKey());
+            assertEquals(1, manager.queueStats(name.getValue()).orElseThrow().depth(), name.getValue());
+        }
+    }
+
+    @Test
+    @DisplayName("a plus sign in a path is a plus sign, whether or not it was encoded")
+    void aPlusIsNotASpace() throws Exception {
+        startBroker();
+        manager.defineQueue(QueueConfig.persistent("A B"));
+        manager.defineQueue(QueueConfig.persistent("A+B"));
+
+        assertEquals(200, send("DELETE", "", "admin:admin-password", HttpClient.newHttpClient(),
+                url("/api/v1/queues/A+B")).statusCode());
+
+        assertTrue(manager.queueStats("A+B").isEmpty());
+        assertTrue(manager.queueStats("A B").isPresent());
+    }
+
+    @Test
+    @DisplayName("a slash in a name does not make another segment of the path")
+    void aSlashStaysInItsName() throws Exception {
+        startBroker();
+        manager.defineQueue(QueueConfig.persistent("orders/purge"));
+
+        assertEquals(200, get("/api/v1/queues/orders%2Fpurge", "admin:admin-password").statusCode());
+        assertEquals(405, get("/api/v1/queues/orders/purge", "admin:admin-password").statusCode());
+    }
+
+    @Test
+    @DisplayName("a path that is not percent-encoded UTF-8 is refused rather than guessed at")
+    void aMalformedPathIsRefused() throws Exception {
+        startBroker();
+        // What a lenient decoder makes of a byte that is not UTF-8.
+        manager.defineQueue(QueueConfig.persistent("A\uFFFD"));
+
+        for (String name : List.of("A%FF", "A%zz", "A%2", "A\u00e9")) {
+            String answer = raw("DELETE", "/api/v1/queues/" + name);
+            assertTrue(answer.startsWith("HTTP/1.1 400 "), name + ": " + answer);
+        }
+        assertTrue(manager.queueStats("A\uFFFD").isPresent());
+    }
+
+    // ---------------------------------------------------------------- creating a queue
+
+    private HttpResponse<String> put(String path) throws Exception {
+        return send("PUT", path, "admin:admin-password", HttpClient.newHttpClient(), url(path));
+    }
+
+    @Test
+    @DisplayName("a queue is created with the settings the CLI would give it, and the log says so")
+    void createsAQueue() throws Exception {
+        startBroker();
+        List<String> audited = captureAudit();
+
+        HttpResponse<String> response = put("/api/v1/queues/BILLS");
+
+        assertEquals(201, response.statusCode(), response.body());
+        assertTrue(manager.queueStats("BILLS").orElseThrow().persistent());
+        assertTrue(audited.stream().anyMatch(line -> line.endsWith("principal=admin operation=define "
+                + "target=BILLS outcome=created, persistent, maxRedelivery 5, maxAbandoned 100, "
+                + "lease 30000 ms, dead letters to BILLS.DLQ")), audited.toString());
+    }
+
+    @Test
+    @DisplayName("every setting can be given, and one held in memory has no dead letter queue unasked")
+    void createsAQueueAsAsked() throws Exception {
+        startBroker();
+        List<String> audited = captureAudit();
+
+        assertEquals(201, put("/api/v1/queues/A%2BB%20C?persistent=false").statusCode());
+        assertEquals(201, put("/api/v1/queues/BILLS?maxRedelivery=0&maxAbandoned=7&"
+                + "deadLetterQueue=LOST%2BFOUND%20X&visibilityTimeoutSeconds=90").statusCode());
+        assertEquals(201, put("/api/v1/queues/THROWAWAY?deadLetterQueue=").statusCode());
+
+        assertFalse(manager.queueStats("A+B C").orElseThrow().persistent());
+        assertTrue(audited.stream().anyMatch(line -> line.endsWith("target=\"A+B C\" outcome=created, "
+                + "in memory, maxRedelivery 5, maxAbandoned 100, lease 30000 ms, no dead letter queue")),
+                audited.toString());
+        assertTrue(audited.stream().anyMatch(line -> line.endsWith("target=BILLS outcome=created, "
+                + "persistent, maxRedelivery 0, maxAbandoned 7, lease 90000 ms, "
+                + "dead letters to \"LOST+FOUND X\"")), audited.toString());
+        assertTrue(audited.stream().anyMatch(line -> line.contains("target=THROWAWAY ")
+                && line.endsWith("no dead letter queue")), audited.toString());
+    }
+
+    @Test
+    @DisplayName("a setting that is unknown, repeated or not understood is refused by name")
+    void refusesASettingItCannotRead() throws Exception {
+        startBroker();
+        Map<String, String> wrong = new java.util.LinkedHashMap<>();
+        wrong.put("maxDepth=5", "maxDepth");
+        wrong.put("maxredelivery=5", "maxredelivery");
+        wrong.put("persistent=true&persistent=false", "persistent");
+        wrong.put("persistent=yes", "persistent");
+        wrong.put("persistent", "persistent");
+        wrong.put("maxRedelivery=five", "maxRedelivery");
+        wrong.put("maxRedelivery=-1", "maxRedelivery");
+        wrong.put("maxAbandoned=2147483648", "maxAbandoned");
+        wrong.put("maxAbandoned=", "maxAbandoned");
+        wrong.put("visibilityTimeoutSeconds=0", "visibilityTimeoutSeconds");
+        wrong.put("visibilityTimeoutSeconds=1.5", "visibilityTimeoutSeconds");
+        // A plus sign in a query is a space to half of what writes one and itself to the rest.
+        wrong.put("deadLetterQueue=A+B", "deadLetterQueue");
+        wrong.put("deadLetterQueue=%FF", "deadLetterQueue");
+
+        for (Map.Entry<String, String> one : wrong.entrySet()) {
+            HttpResponse<String> response = put("/api/v1/queues/BILLS?" + one.getKey());
+            assertEquals(400, response.statusCode(), one.getKey());
+            assertTrue(response.body().contains(one.getValue()), one.getKey() + ": " + response.body());
+        }
+        assertEquals(400, put("/api/v1/queues/BILLS?deadLetterQueue=BILLS").statusCode());
+        assertEquals(400, put("/api/v1/queues/%20").statusCode());
+        assertTrue(manager.queueStats("BILLS").isEmpty());
+    }
+
+    @Test
+    @DisplayName("a queue that is already there is a conflict, is left as it was, and is not logged")
+    void refusesASecondQueueOfTheName() throws Exception {
+        startBroker();
+        List<String> audited = captureAudit();
+
+        HttpResponse<String> response = put("/api/v1/queues/" + ORDERS + "?persistent=false");
+
+        assertEquals(409, response.statusCode());
+        assertTrue(response.body().contains("QUEUE_EXISTS"), response.body());
+        assertTrue(manager.queueStats(ORDERS).orElseThrow().persistent());
+        assertTrue(audited.stream().noneMatch(line -> line.contains("operation=define")),
+                audited.toString());
+    }
+
+    @Test
+    @DisplayName("creating a queue takes the permission it takes on the wire, and a writable endpoint")
+    void creatingAQueueIsAnAdministratorsAct() throws Exception {
+        startBroker(AdminConfig.on(0).withTransport(AdminConfig.Transport.PLAINTEXT), null);
+        String path = "/api/v1/queues/BILLS";
+        assertEquals(403, send("PUT", path, "watcher:watcher-password", HttpClient.newHttpClient(),
+                url(path)).statusCode());
+        server.close();
+        server = RelayMqServer.start(manager, ServerConfig.ephemeral()
+                .withSecurity(security(null))
+                .withAdmin(AdminConfig.on(0)
+                        .withTransport(AdminConfig.Transport.PLAINTEXT).readOnly()));
+        HttpResponse<String> readOnly = put(path);
+
+        assertEquals(403, readOnly.statusCode());
+        assertTrue(readOnly.body().contains("read-only"), readOnly.body());
+        assertTrue(manager.queueStats("BILLS").isEmpty());
+    }
+
+    @Test
+    @DisplayName("a broker that is not leading does not create one, and says why")
+    void aFollowerCreatesNothing() throws Exception {
+        manager = QueueManager.open(tempDir.resolve("data"), WriteAheadLog.Config.durable(),
+                Clock.systemUTC());
+        server = RelayMqServer.start(manager, ServerConfig.ephemeral()
+                .withSecurity(security(null))
+                .withReplication(ReplicationConfig.follower("replica", "127.0.0.1", TestPorts.next()))
+                .withAdmin(AdminConfig.on(0).withTransport(AdminConfig.Transport.PLAINTEXT)));
+
+        HttpResponse<String> response = put("/api/v1/queues/BILLS");
+
+        // The status a name that is taken has as well, so the page goes by the code beside it.
+        assertEquals(409, response.statusCode());
+        assertTrue(response.body().contains("\"error\":\"NOT_LEADER\""), response.body());
+        assertTrue(manager.queueStats("BILLS").isEmpty());
+    }
+
+    @Test
+    @DisplayName("the form in the console starts from the settings the API would use")
+    void theFormHasTheSameDefaults() throws Exception {
+        startBroker();
+
+        String page = get("/", null).body().replaceAll("\\s+", " ");
+
+        assertTrue(page.contains("<input id=\"definePersistent\" type=\"checkbox\" checked"), page);
+        assertTrue(page.matches(".*<input id=\"defineRedelivery\"[^>]* value=\""
+                + QueueConfig.DEFAULT_MAX_REDELIVERY + "\".*"), page);
+        assertTrue(page.matches(".*<input id=\"defineAbandoned\"[^>]* value=\""
+                + Protocol.DEFAULT_MAX_ABANDONED + "\".*"), page);
+        assertTrue(page.matches(".*<input id=\"defineLease\"[^>]* value=\""
+                + QueueConfig.DEFAULT_VISIBILITY_TIMEOUT.toSeconds() + "\".*"), page);
+    }
+
+    // ----------------------------------------------------------------
 
     @Test
     @DisplayName("the prefix itself lists what is on offer")

@@ -4,6 +4,7 @@ import com.relaymq.core.QueueManager;
 import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.server.RelayMqServer;
 import com.relaymq.server.ServerConfig;
+import com.relaymq.server.UnfinishedRequests;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.TestInstance;
@@ -12,6 +13,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.ConnectException;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -20,6 +22,9 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -154,6 +159,62 @@ class MetricsEndpointTest {
         // No assertion on Content-Length. It is absent on HEAD, and deliberately: see the comment in
         // MetricsEndpoint.respond. Asserting its absence would be asserting a JDK behaviour rather
         // than anything this broker decides.
+    }
+
+    @Test
+    @DisplayName("callers that never finish what they ask do not make the broker look dead")
+    void unfinishedRequestsHoldNothingUp() throws Exception {
+        try (UnfinishedRequests callers = new UnfinishedRequests()) {
+            callers.open(server.metricsPort(), 40, "GET /healthz HTTP/1.1\r\nHost: a");
+
+            assertEquals("ok\n", get(MetricsEndpoint.HEALTH_PATH).body());
+            assertEquals(200, get(MetricsEndpoint.METRICS_PATH).statusCode());
+        }
+    }
+
+    @Test
+    @DisplayName("scrapes that are held up do not stop the broker saying that it is up")
+    void heldScrapesDoNotHideTheBroker() throws Exception {
+        manager.defineQueue(QueueConfig.persistent("HELD"));
+        CountDownLatch holding = new CountDownLatch(1);
+        CountDownLatch letGo = new CountDownLatch(1);
+        // Called with the queue manager's lock held, which a scrape needs.
+        QueueManager.ActivityListener listener = queue -> {
+            holding.countDown();
+            try {
+                letGo.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+        manager.addActivityListener(listener);
+        try (UnfinishedRequests callers = new UnfinishedRequests()) {
+            CompletableFuture<Long> put = CompletableFuture.supplyAsync(() -> {
+                try {
+                    return manager.put("HELD", new byte[1]);
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+            });
+            holding.await();
+            // As many as are answered at once.
+            callers.open(server.metricsPort(), 2, "GET /metrics HTTP/1.1\r\nHost: a\r\n\r\n");
+            HttpRequest scrape = HttpRequest.newBuilder().uri(URI.create("http://127.0.0.1:"
+                    + server.metricsPort() + MetricsEndpoint.METRICS_PATH)).build();
+            CompletableFuture<HttpResponse<String>> scraped =
+                    client.sendAsync(scrape, HttpResponse.BodyHandlers.ofString());
+            callers.open(server.metricsPort(), 40, "GET /healthz HTTP/1.1\r\nHost: a");
+
+            assertEquals("ok\n", get(MetricsEndpoint.HEALTH_PATH).body());
+            assertFalse(scraped.isDone());
+
+            letGo.countDown();
+            assertEquals(200, scraped.get(20, TimeUnit.SECONDS).statusCode(), "late, and not cut off");
+            put.join();
+        } finally {
+            letGo.countDown();
+            manager.removeActivityListener(listener);
+        }
     }
 
     @Test

@@ -23,9 +23,13 @@ import java.time.ZoneId;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -35,12 +39,11 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * A waiting get that gives up in the instant its message is found, and one that is left with a broker
- * that stops leading.
+ * A waiting get that gives up in the instant its message is found, one that is left with a broker that
+ * stops leading, and what is kept about a queue once nobody is waiting on it.
  *
  * <p>The rest of what a waiting get does is in {@code LongPollTest}, over a socket. These are what no
- * client can bring about when a test wants it: that a message has been taken off the queue and there is
- * no longer anybody to give it to, and that the queue has been looked at and nobody will look again.
+ * client can bring about when a test wants it, or see.
  */
 @Timeout(60)
 class WaitingGetsTest {
@@ -180,6 +183,124 @@ class WaitingGetsTest {
             dispatcher.close();
         } finally {
             timeouts.shutdownNow();
+        }
+    }
+
+    // ------------------------------------------------- queues nobody is waiting on any more
+
+    /** Waiting gets over queues that hold what a test puts in them, with the passes left to the test. */
+    private static final class Queues implements AutoCloseable {
+
+        final Map<String, Deque<Long>> messages = new ConcurrentHashMap<>();
+        final BlockingQueue<Runnable> passes = new LinkedBlockingQueue<>();
+        final Timeouts timeouts = new Timeouts();
+        /** Done once, in the middle of a pass that is about to look for a message. */
+        volatile Runnable whileLooking;
+        final WaitingGets waiting = new WaitingGets(this::take, (session, queue, id) -> { },
+                passes::add, timeouts, 60_000);
+
+        private Response take(Session session, String queue, String selector) {
+            Runnable now = whileLooking;
+            whileLooking = null;
+            if (now != null) {
+                now.run();
+            }
+            Long id = messages.getOrDefault(queue, new ArrayDeque<>()).poll();
+            return id == null ? new Response.NoMessage() : new Response.Delivered(id, queue, (byte) 4,
+                    0L, 0L, 0, 0, Map.of(), new byte[0]);
+        }
+
+        void put(String queue, long id) {
+            messages.computeIfAbsent(queue, name -> new ArrayDeque<>()).add(id);
+            waiting.onQueueActivity(queue);
+        }
+
+        void runPasses() {
+            for (Runnable pass = passes.poll(); pass != null; pass = passes.poll()) {
+                pass.run();
+            }
+        }
+
+        @Override
+        public void close() {
+            waiting.close();
+            timeouts.shutdownNow();
+        }
+    }
+
+    private static Command.Get waitOn(String queue) {
+        return new Command.Get(queue, 30_000, "");
+    }
+
+    @Test
+    @DisplayName("nothing is kept about a queue once nobody waits on it, however the waiting ended")
+    void aQueueNobodyWaitsOnIsForgotten() throws Exception {
+        try (Queues queues = new Queues()) {
+            CompletableFuture<Response> served = queues.waiting.await(new Session(), waitOn("SERVED"));
+            queues.runPasses();
+            assertEquals(1, queues.waiting.queueCount());
+            queues.put("SERVED", 1);
+            queues.runPasses();
+            assertInstanceOf(Response.Delivered.class, served.join());
+            assertEquals(0, queues.waiting.queueCount(), "served");
+
+            CompletableFuture<Response> tired = queues.waiting.await(new Session(), waitOn("TIRED"));
+            queues.timeouts.timeout.call();
+            assertEquals(new Response.NoMessage(), tired.join());
+            assertEquals(0, queues.waiting.queueCount(), "gave up");
+
+            Session gone = new Session();
+            CompletableFuture<Response> first = queues.waiting.await(gone, waitOn("SHARED"));
+            CompletableFuture<Response> second = queues.waiting.await(new Session(), waitOn("SHARED"));
+            queues.waiting.cancelFor(gone);
+            assertTrue(first.isDone());
+            assertEquals(1, queues.waiting.queueCount(), "somebody else is still there");
+            assertEquals(1, queues.waiting.parkedCount());
+            queues.put("SHARED", 2);
+            queues.runPasses();
+            assertInstanceOf(Response.Delivered.class, second.join());
+            assertEquals(0, queues.waiting.queueCount(), "disconnected");
+
+            queues.put("NOBODY", 3);
+            queues.runPasses();
+            assertEquals(0, queues.waiting.queueCount(), "never waited on");
+        }
+        try (Queues queues = new Queues()) {
+            queues.waiting.await(new Session(), waitOn("CLOSED"));
+            queues.waiting.close();
+            queues.runPasses();
+            assertEquals(0, queues.waiting.queueCount(), "closed, with a pass still to come");
+        }
+    }
+
+    @Test
+    @DisplayName("a consumer that joins a queue as its last one leaves is still found by the next message")
+    void joiningAsTheLastOneLeaves() throws Exception {
+        try (Queues queues = new Queues()) {
+            CompletableFuture<Response> leaving = queues.waiting.await(new Session(), waitOn(ORDERS));
+            CompletableFuture<CompletableFuture<Response>> joining = new CompletableFuture<>();
+            queues.messages.put(ORDERS, new ArrayDeque<>(List.of(1L)));
+            Thread joiner = Thread.ofPlatform().daemon().unstarted(() ->
+                    joining.complete(queues.waiting.await(new Session(), waitOn(ORDERS))));
+            // The pass that serves the last one has the queue's lock. The next has looked the queue up
+            // and is waiting for that lock, and by the time it has it the queue has been forgotten.
+            queues.whileLooking = () -> {
+                joiner.start();
+                while (joiner.getState() != Thread.State.BLOCKED) {
+                    Thread.onSpinWait();
+                }
+            };
+            queues.passes.take().run();
+            assertInstanceOf(Response.Delivered.class, leaving.join());
+
+            CompletableFuture<Response> joined = joining.join();
+            assertEquals(1, queues.waiting.parkedCount());
+            queues.put(ORDERS, 2);
+            queues.runPasses();
+
+            assertTrue(joined.isDone(), "told of the message, rather than left until its wait ran out");
+            assertInstanceOf(Response.Delivered.class, joined.join());
+            assertEquals(0, queues.waiting.queueCount());
         }
     }
 }

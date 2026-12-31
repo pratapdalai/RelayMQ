@@ -519,6 +519,17 @@ public final class CommandHandler {
                 c.maxAbandoned(),
                 c.deadLetterQueue(),
                 Duration.ofMillis(c.visibilityTimeoutMillis())));
+        // Only ever for a queue that was not there: the manager refuses a name that is taken, whatever
+        // settings come with it, and that refusal changed nothing and is not logged. The settings are
+        // here because they are for good, and nothing else the broker shows says what they are.
+        boolean deadLetters = c.deadLetterQueue() != null && !c.deadLetterQueue().isBlank();
+        Audit.administered(session.sessionId(), session.principal(), "define", c.queue(),
+                "created, " + (c.persistent() ? "persistent" : "in memory")
+                        + ", maxRedelivery " + c.maxRedelivery()
+                        + ", maxAbandoned " + c.maxAbandoned()
+                        + ", lease " + c.visibilityTimeoutMillis() + " ms, "
+                        + (deadLetters ? "dead letters to " + LogText.value(c.deadLetterQueue())
+                                : "no dead letter queue"));
         return new Response.Ok();
     }
 

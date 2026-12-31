@@ -174,11 +174,8 @@
         if (status === 403 && !message) {
             return 'this deployment does not allow that';
         }
-        if (status === 409) {
+        if (status === 409 && body && body.error === 'NOT_LEADER') {
             return message ? message + ' (ask the leader instead)' : 'this broker is not the leader';
-        }
-        if (status === 501) {
-            return message || 'the broker does not implement that yet';
         }
         return message || ('the broker answered ' + status);
     }
@@ -315,8 +312,10 @@
      * person decides from should be the broker's, not this page's memory of them.
      *
      * @param done what to do once the broker has done it, before the page is refreshed
+     * @param told what to do with a failure in place of putting it in the banner, for a form that is
+     *             still open over it; answers whether it did
      */
-    async function write(method, path, done) {
+    async function write(method, path, done, told) {
         if (writing) {
             return;
         }
@@ -332,7 +331,9 @@
                 done();
             }
         } catch (failed) {
-            refused = failed.message;
+            if (!told || !told(failed)) {
+                refused = failed.message;
+            }
             outcome = failed.status === 0
                 ? 'There was no answer to the last thing you asked for, which may have been done. '
                 : failed.status === 401 ? 'The last thing you asked for was not done. '
@@ -422,6 +423,7 @@
         const wanted = el('queueFilter').value.trim().toLowerCase();
         const shown = own.filter((queue) => queue.queue.toLowerCase().includes(wanted));
 
+        el('newQueue').hidden = !writesAllowed;
         el('queueCount').textContent = count(own.length);
         // Said whenever the table is not all there is, so that a filter somebody forgot, or a queue
         // listed on another page, is never taken for a queue that has gone.
@@ -1084,6 +1086,74 @@
     window.addEventListener('resize', renderCharts);
 
     el('queueFilter').addEventListener('input', renderQueues);
+
+    // ----------------------------------------------------------- a new queue
+
+    /** Whether somebody has said where dead letters go, after which the name no longer decides it. */
+    let deadLettersChosen = false;
+
+    /** What the broker would choose, shown before it is chosen: there is no changing it afterwards. */
+    function suggestDeadLetters() {
+        if (!deadLettersChosen) {
+            const name = el('defineName').value.trim();
+            el('defineDeadLetters').value = name && el('definePersistent').checked
+                ? name + '.DLQ' : '';
+        }
+    }
+
+    function showDefineProblem(text) {
+        el('defineProblem').textContent = text;
+        el('defineProblem').hidden = text.length === 0;
+    }
+
+    el('defineName').addEventListener('input', suggestDeadLetters);
+    el('definePersistent').addEventListener('change', suggestDeadLetters);
+    el('defineDeadLetters').addEventListener('input', () => {
+        deadLettersChosen = true;
+    });
+
+    el('newQueue').addEventListener('click', () => {
+        el('defineForm').reset();
+        deadLettersChosen = false;
+        showDefineProblem('');
+        el('define').showModal();
+        el('defineName').focus();
+    });
+
+    el('defineNo').addEventListener('click', () => el('define').close());
+
+    /**
+     * Sends every setting, those nobody touched included, so that what is created is what was on the
+     * screen.
+     *
+     * <p>A refusal is shown in the form, which stays as it was filled in. If it was put away before the
+     * answer came, the banner has it instead.
+     */
+    el('defineForm').addEventListener('submit', (event) => {
+        event.preventDefault();
+        const settings = {
+            persistent: el('definePersistent').checked,
+            maxRedelivery: el('defineRedelivery').value,
+            maxAbandoned: el('defineAbandoned').value,
+            deadLetterQueue: el('defineDeadLetters').value.trim(),
+            visibilityTimeoutSeconds: el('defineLease').value
+        };
+        showDefineProblem('');
+        write('PUT', 'queues/' + encodeURIComponent(el('defineName').value.trim()) + '?'
+                + Object.entries(settings).map(([name, value]) =>
+                    name + '=' + encodeURIComponent(value)).join('&'),
+            () => el('define').close(),
+            (failed) => {
+                if (!el('define').open) {
+                    return false;
+                }
+                showDefineProblem(failed.status === 0
+                    ? failed.message + '; the queue may have been created all the same'
+                    : failed.message);
+                el('defineName').focus();
+                return true;
+            });
+    });
 
     // ------------------------------------------------------------ signing in
 

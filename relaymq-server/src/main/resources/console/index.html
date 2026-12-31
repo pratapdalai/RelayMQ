@@ -114,6 +114,7 @@
           <input id="queueFilter" type="search" placeholder="Find a queue" autocomplete="off"
                  spellcheck="false">
           <p id="queueNote" class="muted"></p>
+          <button id="newQueue" type="button" class="primary" data-action hidden>New queue</button>
         </div>
         <div class="panel scroll">
           <table id="queues">
@@ -191,6 +192,48 @@
     <button id="askNo" type="button">Cancel</button>
     <button id="askYes" type="button" class="solid"></button>
   </div>
+</dialog>
+
+<!-- The values here are the ones the broker would use for a setting it was not given. -->
+<dialog id="define" aria-labelledby="defineTitle" aria-describedby="defineNote">
+  <form id="defineForm">
+    <h2 id="defineTitle">New queue</h2>
+    <p id="defineNote" class="muted">These settings cannot be changed once the queue has been
+      created.</p>
+    <p id="defineProblem" class="problem" role="alert" hidden></p>
+    <label for="defineName">Name</label>
+    <input id="defineName" type="text" autocomplete="off" autocapitalize="none" spellcheck="false"
+           required>
+    <label class="choice" for="definePersistent">
+      <input id="definePersistent" type="checkbox" checked aria-describedby="definePersistentHint">
+      Persistent</label>
+    <p id="definePersistentHint" class="muted">Messages are written to disk and survive a restart.
+      Without this they are kept in memory only.</p>
+    <label for="defineDeadLetters">Dead letter queue</label>
+    <input id="defineDeadLetters" type="text" autocomplete="off" autocapitalize="none"
+           spellcheck="false" aria-describedby="defineDeadLettersHint">
+    <p id="defineDeadLettersHint" class="muted">Where a message goes once it has been given up on. If
+      this is left empty, it is discarded.</p>
+    <label for="defineRedelivery">Failures allowed</label>
+    <input id="defineRedelivery" type="number" min="0" max="2147483647" step="1" value="5" required
+           aria-describedby="defineRedeliveryHint">
+    <p id="defineRedeliveryHint" class="muted">How often a consumer may report that it failed before a
+      message is given up on.</p>
+    <label for="defineAbandoned">Unanswered deliveries allowed</label>
+    <input id="defineAbandoned" type="number" min="0" max="2147483647" step="1" value="100" required
+           aria-describedby="defineAbandonedHint">
+    <p id="defineAbandonedHint" class="muted">How often a delivery may end with nothing said, because
+      the consumer disconnected or took too long.</p>
+    <label for="defineLease">Time to acknowledge, in seconds</label>
+    <input id="defineLease" type="number" min="1" max="2147483647" step="1" value="30" required
+           aria-describedby="defineLeaseHint">
+    <p id="defineLeaseHint" class="muted">How long a consumer may hold a message before it is offered
+      to another.</p>
+    <div class="answers">
+      <button id="defineNo" type="button">Cancel</button>
+      <button id="defineYes" type="submit" class="primary" data-action>Create queue</button>
+    </div>
+  </form>
 </dialog>
 
 <noscript><p class="problem">The console needs JavaScript. Everything it shows is also in
