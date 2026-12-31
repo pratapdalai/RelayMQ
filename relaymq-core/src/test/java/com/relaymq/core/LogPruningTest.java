@@ -462,4 +462,38 @@ class LogPruningTest {
             assertEquals(1, again.queueStats(ORDERS).orElseThrow().depth());
         }
     }
+
+    @Test
+    @DisplayName("a log that never said which epoch it is in is given the one its broker has voted in")
+    void inAnEpochWithALogThatNamesNone() throws IOException {
+        QueueManager alone = open();
+        alone.defineQueue(QueueConfig.persistent(ORDERS));
+        alone.put(ORDERS, bytes("held"));
+        alone.recordVote(3, "another");
+        assertEquals(0, alone.lastEpoch(), "or this shows nothing");
+        alone.pruneLog();
+        alone.stopAbruptly();
+
+        try (QueueManager again = open()) {
+            assertEquals(3, again.lastEpoch(), "none is what a log says that cannot be dated");
+            assertEquals(List.of("held"), drain(again, ORDERS));
+        }
+    }
+
+    @Test
+    @DisplayName("nor does it have the log end in an epoch that its broker only voted in")
+    void aPruneSaysTheEpochOfTheLog() throws IOException {
+        QueueManager voter = open();
+        long led = voter.beginEpoch("itself");
+        voter.defineQueue(QueueConfig.persistent(ORDERS));
+        voter.recordVote(led + 1, "another");
+        voter.pruneLog();
+        voter.stopAbruptly();
+
+        try (QueueManager again = open()) {
+            assertEquals(led + 1, again.epoch(), "it has not forgotten the vote");
+            assertEquals(led, again.lastEpoch(), "and has no record from that epoch");
+            assertEquals("itself", again.lastLeader());
+        }
+    }
 }

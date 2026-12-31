@@ -4645,7 +4645,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 1,994 tests
+mvn test        # 2,025 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -4869,7 +4869,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-1,994 tests, with the weight on the failure cases rather than the happy path. Every suite above
+2,025 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see

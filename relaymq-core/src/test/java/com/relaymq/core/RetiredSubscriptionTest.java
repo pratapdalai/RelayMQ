@@ -261,6 +261,7 @@ class RetiredSubscriptionTest {
         manager.abandonAll(List.of(out.leased()));
         subscribe("mine", "weather", false);
         assertEquals(0, manager.queueStats(QUEUE).orElseThrow().depth(), "without waiting for a sweep");
+        assertEquals(0, manager.retiredCount(), "and the last one's queue is not kept beside it");
         manager.publish("weather", new byte[] {3});
         manager.runHousekeeping();
         assertArrayEquals(new byte[] {3}, take().message().body(), "it is nobody's leftover now");
@@ -300,7 +301,11 @@ class RetiredSubscriptionTest {
         assertEquals(1, manager.queueStats(QUEUE).orElseThrow().depth(), "kept, wherever it went");
 
         assertThrows(IllegalStateException.class, () -> subscribe("mine", true));
-        assertEquals(1, manager.deleteQueue(QUEUE), "it is no subscription's, so it can be deleted");
+        Delivery dead = take();
+        assertTrue(manager.acknowledge(dead.leased(), 0));
+        assertThrows(QueueInTheWayException.class, () -> subscribe("mine", false),
+                "it is persistent, and what this one is sent is not to be");
+        assertEquals(0, manager.deleteQueue(QUEUE), "it is no subscription's, so it can be deleted");
         subscribe("mine", true);
         assertEquals(1, publish(2));
     }

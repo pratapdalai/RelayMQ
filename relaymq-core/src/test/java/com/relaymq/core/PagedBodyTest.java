@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -22,6 +23,8 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -198,6 +201,46 @@ class PagedBodyTest {
             assertEquals(100, stats.hits());
             // And the bodies of acknowledged messages are not still sitting in the budget.
             assertEquals(0, stats.bytes(), "acknowledged bodies must be let go: " + stats);
+        }
+    }
+
+    @Test
+    @DisplayName("a body read for a message that has gone meanwhile is not kept")
+    void aBodyReadTooLateIsNotCached() throws Exception {
+        byte[] sent = payload(4, 2048);
+        long id;
+        try (QueueManager manager = openWithCache(1024 * 1024)) {
+            manager.defineQueue(QueueConfig.persistent(ORDERS));
+            id = manager.put(ORDERS, sent);
+        }
+
+        // Opened again, so that the cache is empty and the delivery has to go to the log.
+        WriteAheadLog log = WriteAheadLog.open(tempDir.resolve("wal"),
+                WriteAheadLog.Config.durable());
+        try (QueueManager manager = QueueManager.open(tempDir, log, clock,
+                ReplicationRole.LEADER, 1024 * 1024)) {
+            CompletableFuture<Message> reading;
+            // A read begins by asking the log where the record is, and needs this monitor for it. So
+            // the consumer has the message and not its body for as long as this is held.
+            synchronized (log) {
+                reading = CompletableFuture.supplyAsync(() -> {
+                    try {
+                        return manager.get(ORDERS).orElseThrow();
+                    } catch (IOException e) {
+                        throw new UncheckedIOException(e);
+                    }
+                });
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+                while (manager.queueStats(ORDERS).orElseThrow().inFlight() == 0) {
+                    assertTrue(System.nanoTime() < deadline, "the message was never taken");
+                    Thread.onSpinWait();
+                }
+                assertTrue(manager.acknowledge(ORDERS, id));
+            }
+            assertArrayEquals(sent, reading.get(10, TimeUnit.SECONDS).body());
+            assertEquals(1, manager.bodyCacheStats().misses(), "so the read happened");
+            assertEquals(0, manager.bodyCacheStats().count(),
+                    "nobody will ask for it again, and its id may come to be another message's");
         }
     }
 

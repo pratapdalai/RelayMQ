@@ -6,6 +6,7 @@ import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.core.wal.DeliveryKey;
 import com.relaymq.core.wal.LogRecord;
+import com.relaymq.core.wal.RecordCodec;
 import com.relaymq.core.wal.WriteAheadLog;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -248,6 +249,38 @@ class ReplicaTransactionTest {
     }
 
     @Test
+    @DisplayName("and the one that used it again goes on across an epoch that was only restated")
+    void usedAgainAndThenRestated() throws IOException {
+        LogRecord began = new LogRecord.EpochBegin(4, "itself");
+        LogRecord next = new LogRecord.EpochBegin(6, "itself");
+        LogRecord said = new LogRecord.EpochBegin(8, "itself");
+        assertLeft("used-again-and-restated", List.of(2), 0, putIn(9, 1), began, next, putIn(9, 2),
+                said, new LogRecord.TxnCommit(9));
+    }
+
+    @Test
+    @DisplayName("and is still over when the replica reads its log again")
+    void anEpochReadAgain() throws IOException {
+        List<byte[]> sent = new ArrayList<>();
+        for (LogRecord record : List.<LogRecord>of(
+                new LogRecord.QueueDefine(ORDERS, 5, 100, "", 30_000), FIRST, putIn(9, 1),
+                new LogRecord.EpochBegin(4, "itself"), new LogRecord.EpochBegin(6, "itself"),
+                putIn(9, 2), new LogRecord.TxnCommit(9))) {
+            sent.add(RecordCodec.encode(record));
+        }
+        follower.applyReplicated(6, 0, sent);
+        long last = follower.nextSequence() - 1;
+        assertEquals(1, follower.repairDivergence(6, last));
+        follower.applyReplicated(6, last, sent.subList(sent.size() - 1, sent.size()));
+
+        try (QueueManager next = failOver()) {
+            assertEquals(1, depth(next));
+            assertEquals(2, next.get(ORDERS).orElseThrow().body()[0]);
+            assertEquals(0, next.unsettledDeliveryCount());
+        }
+    }
+
+    @Test
     @DisplayName("and so is what a broker by itself left open, before there was any epoch")
     void beforeAnyEpoch() throws IOException {
         LogRecord next = new LogRecord.EpochBegin(2, "itself");
@@ -258,6 +291,33 @@ class ReplicaTransactionTest {
                 new LogRecord.TxnCommit(9)));
         assertLeft("alone-pruned-twice", List.of(1, 2), 1, List.of(putIn(9, 1), next, next,
                 putIn(9, 2), new LogRecord.TxnCommit(9)));
+    }
+
+    @Test
+    @DisplayName("a replica that reads its log a second time finds the same transactions in it")
+    void readASecondTime() throws IOException {
+        Path made = here.resolve("read-again");
+        try (WriteAheadLog log = WriteAheadLog.open(made.resolve("wal"),
+                WriteAheadLog.Config.durable())) {
+            log.recover((location, record) -> {
+            });
+            log.append(new LogRecord.QueueDefine(ORDERS, 5, 100, "", 30_000));
+            // The epoch was said in the middle of the transaction, and is the first this log has.
+            log.append(putIn(9, 1));
+            log.append(new LogRecord.EpochBegin(2, "itself"));
+            log.append(new LogRecord.TxnCommit(9));
+            log.append(putIn(LogRecord.AUTOCOMMIT, 2));
+            log.sync();
+        }
+        try (QueueManager itself = open(made, ReplicationRole.LEADER);
+             QueueManager replica = open(there.resolve("read-again"), ReplicationRole.FOLLOWER)) {
+            replica.applyReplicated(itself.epoch(), 0,
+                    itself.readReplicationRecords(0, 64, 1 << 20));
+            assertEquals(2, depth(replica));
+
+            assertEquals(1, replica.repairDivergence(itself.epoch(), replica.nextSequence() - 1));
+            assertEquals(1, depth(replica), "what was committed is in what is left of its log");
+        }
     }
 
     @Test
@@ -384,6 +444,29 @@ class ReplicaTransactionTest {
             assertEquals(1, back.redeliveryCount(), "the rollback counted against it here as well");
             assertTrue(next.get(ORDERS).isEmpty());
             assertEquals(0, next.unsettledDeliveryCount());
+        }
+    }
+
+    @Test
+    @DisplayName("a commit that was cut away does not vouch for a branch that has its number")
+    void committedUnderTheSameNumber() throws IOException {
+        replicate();
+        long agreed = follower.nextSequence();
+        long mine = leader.beginTransaction();
+        leader.put(ORDERS, new byte[] {1}, PutOptions.defaults().inTransaction(mine));
+        leader.commit(mine);
+        swap();
+        assertTrue(follower.repairDivergence(leader.epoch(), agreed) > 0);
+        long theirs = leader.beginTransaction();
+        assertEquals(mine, theirs, "or this shows nothing");
+        leader.put(ORDERS, new byte[] {2},
+                PutOptions.defaults().inTransaction(theirs).forDelivery(T1));
+        leader.prepare(theirs, BRANCH);
+        replicate();
+
+        try (QueueManager next = failOver()) {
+            next.put(ORDERS, new byte[] {2}, PutOptions.defaults().forDelivery(T1));
+            assertEquals(1, depth(next), "the one in doubt may yet be rolled back, so this is stored");
         }
     }
 

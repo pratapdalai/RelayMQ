@@ -311,6 +311,35 @@ class ClaimGivenUpEarlyTest {
     }
 
     @Test
+    @DisplayName("and not answered because its put is on the disk, if the commit is not")
+    void sentAgainWithOnlyThePutOnTheDisk() throws Exception {
+        QueueManager manager = open();
+        try {
+            long txn = manager.beginTransaction();
+            long first = manager.put(ORDERS, bytes("one"), claimed(T1).inTransaction(txn));
+            Gate gate = new Gate();
+            HeldCommitter held = new HeldCommitter(gate);
+            CompletableFuture<Long> other = manager.putAsync(ORDERS, bytes("other"),
+                    PutOptions.defaults(), held);
+            held.awaitHeld(); // Whose force took the put before it along.
+            CompletableFuture<Void> commit = manager.commitAsync(txn, gate);
+            CompletableFuture<Long> again =
+                    manager.putAsync(ORDERS, bytes("one"), claimed(T1), gate);
+
+            assertFalse(again.isDone(), "nobody knows yet that it was committed");
+            held.release();
+            finish(gate, other);
+            assertEquals(first, finish(gate, again));
+            while (!commit.isDone()) {
+                gate.runNext();
+            }
+            assertEquals(2, depth(manager));
+        } finally {
+            manager.stopAbruptly();
+        }
+    }
+
+    @Test
     @DisplayName("and one settled while its transaction commits leaves its tag to the next message")
     void settledDuringTheCommit() throws Exception {
         QueueManager manager = open();

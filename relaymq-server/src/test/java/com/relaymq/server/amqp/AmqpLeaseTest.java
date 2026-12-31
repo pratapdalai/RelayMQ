@@ -170,6 +170,21 @@ class AmqpLeaseTest {
     }
 
     @Test
+    @DisplayName("a range that takes in one settled before is not too late for that one")
+    void aRangeOverOneSettledBefore() throws IOException {
+        put(2);
+        FramePeer first = connect("first");
+        first.receive(0, "in", FramePeer.from(ORDERS), 2);
+        assertEquals(2, first.received());
+
+        first.answer(0, 0, DeliveryState.ACCEPTED);
+        first.answer(0, 1, DeliveryState.ACCEPTED);
+        assertEquals(List.of("0-0 accepted", "0-1 accepted"), first.settled());
+        assertEquals(0, inFlight());
+        assertEquals(0, depth(ORDERS));
+    }
+
+    @Test
     @DisplayName("a transaction with a message accepted too late cannot be committed")
     void acceptedTooLateInATransaction() throws IOException {
         put(1);
@@ -189,6 +204,25 @@ class AmqpLeaseTest {
         assertEquals(0, depth(SHIPPED), "or the shipment goes out twice");
         assertEquals(1, inFlight());
         assertEquals(0, manager.openTransactionCount());
+    }
+
+    @Test
+    @DisplayName("a transaction the broker no longer has is not taken for a queue that was removed")
+    void acceptedInATransactionThatIsGone() throws IOException {
+        put(1);
+        FramePeer first = connect("first");
+        Binary txn = first.begin(0);
+        first.receive(1, "in", FramePeer.from(ORDERS), 1);
+        assertEquals(1, first.received());
+        // Standing down rolls back what was open, and nobody else led before it did again.
+        manager.demote("");
+        manager.promote("itself");
+        assertEquals(0, manager.openTransactionCount());
+
+        first.answer(0, 0, Transactions.transactionalState(txn, DeliveryState.ACCEPTED));
+        assertEquals(List.of(), first.settled(), "the queue is there, so that is not what is wrong");
+        assertEquals(AmqpError.INTERNAL_ERROR,
+                first.last(Performative.Close.class).error().condition());
     }
 
     @Test
@@ -342,6 +376,21 @@ class AmqpLeaseTest {
     }
 
     @Test
+    @DisplayName("what was said in a transaction that was rolled back is no answer for the later delivery")
+    void acceptedOnItsOwnAfterARollback() throws IOException {
+        FramePeer slow = withTwoOfOne();
+        Binary one = slow.begin(0);
+        slow.answer(0, 0, Transactions.transactionalState(one, DeliveryState.ACCEPTED));
+        slow.discharge(0, one, true);
+        assertEquals(1, depth(ORDERS));
+
+        slow.answer(1, 1, DeliveryState.ACCEPTED);
+        assertEquals("1-1 released", slow.settled().get(slow.settled().size() - 1),
+                "it is waiting for whoever comes next, so it was not accepted");
+        assertEquals(1, depth(ORDERS));
+    }
+
+    @Test
     @DisplayName("a message sent a third time since is not taken for one that has been answered")
     void sentAgainSince() throws IOException {
         FramePeer slow = withTwoOfOne();
@@ -394,6 +443,17 @@ class AmqpLeaseTest {
     }
 
     @Test
+    @DisplayName("and that one goes back when its link is closed")
+    void givenBackAndThenClosed() throws IOException {
+        FramePeer slow = withTwoOfOne();
+        slow.answer(0, 0, DeliveryState.RELEASED);
+        assertEquals(1, inFlight(), "the later one is still its own");
+        slow.detach(9, true);
+        assertEquals(1, depth(ORDERS), "at once, and not when its lease runs out");
+        assertEquals(0, inFlight());
+    }
+
+    @Test
     @DisplayName("what closed links had been sent is remembered as far as several of them, and no further")
     void consumersThatComeAndGo() throws IOException {
         manager.defineQueue(new QueueConfig("BUSY", false, 5, 1_000_000, null, LEASE));
@@ -425,5 +485,32 @@ class AmqpLeaseTest {
         assertEquals("501-1023 released", peer.settled().get(2));
         assertEquals("rejected amqp:transaction:rollback", FramePeer.name(peer.commit(3, third)));
         assertEquals(1_023, depth("BUSY"));
+    }
+
+    @Test
+    @DisplayName("and one it had finished with by then is not among those it is too late for")
+    void finishedWithBeforeItWasForgotten() throws IOException {
+        manager.defineQueue(new QueueConfig("BUSY", false, 5, 1_000_000, null, LEASE));
+        for (int i = 0; i < 1_024; i++) {
+            manager.put("BUSY", new byte[] {1});
+        }
+        FramePeer peer = connect("busy");
+        peer.receive(0, "in", FramePeer.from("BUSY"), 1_024);
+        peer.detach(0, true);
+        Binary txn = peer.begin(1);
+        peer.answer(0, 0, Transactions.transactionalState(txn, DeliveryState.ACCEPTED));
+        assertEquals("accepted", FramePeer.name(peer.commit(1, txn)));
+        assertEquals(1_023, depth("BUSY"));
+        for (int link = 0; link < 4; link++) {
+            peer.receive(0, "in-" + link, FramePeer.from("BUSY"), 1_023);
+            peer.detach(0, true);
+        }
+        assertEquals(1_024 + 4 * 1_023, peer.received());
+
+        peer.forget();
+        peer.answer(1, 1, DeliveryState.ACCEPTED);
+        assertEquals(List.of("1-1 released"), peer.settled(), "or this shows nothing");
+        peer.answer(0, 0, DeliveryState.ACCEPTED);
+        assertEquals("0-0 accepted", peer.settled().get(1), "it was, and that was committed");
     }
 }

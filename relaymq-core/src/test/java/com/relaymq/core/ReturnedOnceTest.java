@@ -303,6 +303,23 @@ class ReturnedOnceTest {
     }
 
     @Test
+    @DisplayName("held for a consumer, and given back to be tried again: held until that has taken effect")
+    void aHeldDeliveryThatIsGivenBack() throws Exception {
+        QueueManager manager = open();
+        try {
+            long id = deliverOne(manager, new QueueConfig(ORDERS, true, 5, DEAD, LEASE));
+            assertTrue(manager.holdDelivery(ORDERS, id, LEASE));
+            manager.negativeAcknowledgeAsync(ORDERS, id, gate);
+            assertEquals(1, manager.heldDeliveryCount(), "in flight, and still with nobody");
+            gate.runExactly(1);
+            assertEquals(0, manager.heldDeliveryCount());
+            assertEquals(1, depth(manager, ORDERS));
+        } finally {
+            manager.stopAbruptly();
+        }
+    }
+
+    @Test
     @DisplayName("prepared, and rolled back by its branch from two sides at once")
     void aBranchRolledBackTwiceAtOnce() throws Exception {
         // Straight at the queue, because the core's own rollback of a branch waits for the disk on

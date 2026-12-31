@@ -205,6 +205,23 @@ class CommandHandlerTest {
     }
 
     @Test
+    @DisplayName("a message taken back before it was sent is not this session's to settle")
+    void takenBackUnsent() throws IOException {
+        connectAndDefineOrders();
+        long messageId = ((Response.PutAccepted) handler.handle(session,
+                new Command.Put(ORDERS, (byte) 4, 0L, 0L, Map.of(), bytes("order-1")))).messageId();
+        long txn = ((Response.TransactionBegun) handler.handle(session,
+                new Command.BeginTransaction())).txnId();
+        handler.handle(session, Command.Get.immediate(ORDERS));
+        handler.takeBackUnsent(session, ORDERS, messageId);
+
+        assertEquals(0, session.leaseCount(), "the session no longer holds it");
+        assertEquals(ErrorCode.LEASE_LAPSED,
+                errorCodeOf(handler.handle(session, new Command.Ack(ORDERS, messageId, txn))));
+        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth());
+    }
+
+    @Test
     @DisplayName("a nack reports a failure where a release does not")
     void nackAndReleaseDifferInWhatTheyCount() {
         connectAndDefineOrders();

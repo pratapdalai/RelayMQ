@@ -155,6 +155,21 @@ class AmqpEndedSubscriptionTest {
     }
 
     @Test
+    @DisplayName("and can be settled while they are kept, though the subscription has gone")
+    void settledWhileItIsKept() throws IOException {
+        FramePeer app = connect();
+        app.receive(0, "in", keptTopic(), 1);
+        publish(1);
+        app.detach(0, false);
+        assertEquals(1, manager.heldDeliveryCount());
+        assertTrue(manager.subscriptions().isEmpty());
+
+        app.answer(0, 0, DeliveryState.ACCEPTED);
+        assertEquals(List.of("0-0 accepted"), app.settled());
+        assertEquals(0, manager.heldDeliveryCount());
+    }
+
+    @Test
     @DisplayName("and go when nobody comes back for them")
     void doesNotComeBack() throws IOException {
         FramePeer app = connect();

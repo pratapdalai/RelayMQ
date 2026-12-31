@@ -233,6 +233,22 @@ class LeaseOwnershipTest {
     }
 
     @Test
+    @DisplayName("nor from one that was given it after it had been handed back by its id")
+    void lateAndHandedBack() throws IOException {
+        long id = manager.put(ORDERS, new byte[] {1});
+        Leased a = take();
+        lapse();
+        manager.runHousekeeping();
+        long txn = manager.beginTransaction();
+        assertTrue(manager.acknowledge(a, txn));
+        assertTrue(manager.release(ORDERS, id));
+        Leased b = take();
+        manager.rollback(txn);
+        assertEquals(1, inFlight(), "b still has it");
+        assertTrue(manager.acknowledge(b, 0));
+    }
+
+    @Test
     @DisplayName("acknowledged by the second delivery in a transaction that had the first")
     void acknowledgedAgainUnderANewLease() throws IOException {
         manager.put(ORDERS, new byte[] {1});
@@ -342,6 +358,18 @@ class LeaseOwnershipTest {
         assertFalse(manager.release(before));
         assertTrue(manager.resumeDelivery(before).isEmpty());
         assertTrue(manager.acknowledge(after, 0));
+    }
+
+    @Test
+    @DisplayName("a delivery that is held for one consumer is not handed to the one that had it before")
+    void heldForTheNextConsumer() throws IOException {
+        manager.put(ORDERS, new byte[] {1});
+        Leased a = take();
+        lapse();
+        Leased b = take();
+        assertTrue(manager.holdDelivery(b, Duration.ofMinutes(5)));
+        assertTrue(manager.resumeDelivery(a).isEmpty());
+        assertEquals(b.messageId(), manager.resumeDelivery(b).orElseThrow().message().id());
     }
 
     @Test

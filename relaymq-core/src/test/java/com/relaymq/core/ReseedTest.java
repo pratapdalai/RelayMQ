@@ -232,6 +232,23 @@ class ReseedTest {
     }
 
     @Test
+    @DisplayName("a broker pruned with nothing in its log since a reseed says the epoch it is in itself")
+    void prunedWithNothingInItsLog() throws IOException {
+        try (QueueManager follower = open(followerDirectory, ReplicationRole.FOLLOWER)) {
+            follower.reseedFrom(5, 100, 3);
+        }
+        // Started by itself before it had been sent anything.
+        try (QueueManager alone = open(followerDirectory, ReplicationRole.LEADER)) {
+            assertEquals(100, alone.nextSequence());
+            alone.pruneLog();
+        }
+        try (QueueManager again = open(followerDirectory, ReplicationRole.FOLLOWER)) {
+            assertEquals(5, again.lastEpoch(),
+                    "the floor is about records it does not have, and this one is its own");
+        }
+    }
+
+    @Test
     @DisplayName("a reseed leaves the broker able to be checked against the leader again")
     void aReseededBrokerAgreesWithTheLeader() throws IOException {
         try (QueueManager leader = prunedLeader(200);

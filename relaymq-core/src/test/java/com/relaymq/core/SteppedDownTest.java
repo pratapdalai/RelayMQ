@@ -6,6 +6,8 @@ import com.relaymq.core.QueueManager.PutOptions;
 import com.relaymq.core.queue.Message;
 import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.core.topic.Subscription;
+import com.relaymq.core.wal.CorruptLogException;
+import com.relaymq.core.wal.DeliveryKey;
 import com.relaymq.core.wal.WriteAheadLog;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -14,6 +16,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -22,6 +26,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -188,6 +193,31 @@ class SteppedDownTest {
     }
 
     @Test
+    @DisplayName("it reads its log again once, and not for every batch it is sent after that")
+    void readAgainOnlyOnce() throws IOException {
+        AtomicInteger forgotten = new AtomicInteger();
+        first.addActivityListener(new QueueManager.ActivityListener() {
+            @Override
+            public void onQueueActivity(String queue) {
+            }
+
+            @Override
+            public void onForgotten() {
+                forgotten.incrementAndGet();
+            }
+        });
+        replicate(first, second);
+        secondTakesOver();
+        assertEquals(0, forgotten.get(), "it may be the next to lead");
+        for (int i = 0; i < 3; i++) {
+            second.put(ORDERS, new byte[] {1});
+            replicate(second, first);
+            assertEquals(1, forgotten.get(), "after batch " + i);
+        }
+        assertEquals(3, first.queueStats(ORDERS).orElseThrow().depth());
+    }
+
+    @Test
     @DisplayName("nor is a subscription left without its queue by a repair or a reseed")
     void aSubscriptionWithoutItsQueue() throws IOException {
         replicate(first, second);
@@ -261,6 +291,34 @@ class SteppedDownTest {
     }
 
     @Test
+    @DisplayName("a broker that could not read its log to follow reads it again before it leads")
+    void aRebuildThatFailed() throws IOException {
+        long kept = first.put(ORDERS, new byte[] {1});
+        replicate(first, second);
+        secondTakesOver();
+        damageOrMendTheFirstRecord();
+        assertThrows(CorruptLogException.class, () -> replicate(second, first));
+
+        damageOrMendTheFirstRecord();
+        firstTakesOver();
+        assertEquals(List.of(kept), waiting(first), "it had let go of everything to read it again");
+    }
+
+    /** Turns over one byte of the first record in the first broker's log. Twice is not at all. */
+    private void damageOrMendTheFirstRecord() throws IOException {
+        try (var segments = Files.newDirectoryStream(here.resolve("wal"), "*.seg")) {
+            Path only = segments.iterator().next();
+            try (RandomAccessFile file = new RandomAccessFile(only.toFile(), "rw")) {
+                long at = 20 + 8; // Past the segment's header, and the length and checksum.
+                file.seek(at);
+                int was = file.read();
+                file.seek(at);
+                file.write(was ^ 0xFF);
+            }
+        }
+    }
+
+    @Test
     @DisplayName("the body of a message that was cut away is not that of the next one with its id")
     void aBodyThatIsCutAway() throws IOException {
         replicate(first, second);
@@ -289,5 +347,51 @@ class SteppedDownTest {
         replicate(second, first);
         firstTakesOver();
         assertEquals(2, first.get(ORDERS).orElseThrow().body()[0]);
+    }
+
+    @Test
+    @DisplayName("a message that was cut away does not hold the log back from being pruned")
+    void aPinThatIsCutAway() throws IOException {
+        first.put(ORDERS, new byte[] {1});
+        replicate(first, second);
+        long agreed = first.nextSequence();
+        first.put(ORDERS, new byte[] {2});
+        assertEquals(2, first.logStats().liveMessages());
+        secondTakesOver();
+
+        first.repairDivergence(second.epoch(), agreed);
+        assertEquals(1, first.logStats().liveMessages(), "the one that both of them have");
+    }
+
+    @Test
+    @DisplayName("message ids go on from what the log has, as they would after a restart")
+    void idsAfterARepair() throws IOException {
+        long kept = first.put(ORDERS, new byte[] {1});
+        replicate(first, second);
+        long agreed = first.nextSequence();
+        first.put(ORDERS, new byte[] {2});
+        secondTakesOver();
+
+        first.repairDivergence(second.epoch(), agreed);
+        replicate(second, first);
+        firstTakesOver();
+        assertEquals(kept + 1, first.put(ORDERS, new byte[] {3}));
+    }
+
+    @Test
+    @DisplayName("a sender whose message was cut away can send it again")
+    void aClaimThatIsCutAway() throws IOException {
+        replicate(first, second);
+        long agreed = first.nextSequence();
+        PutOptions claimed = PutOptions.defaults()
+                .forDelivery(DeliveryKey.of("sender", "link", new byte[] {1}));
+        first.put(ORDERS, new byte[] {1}, claimed);
+        secondTakesOver();
+
+        first.repairDivergence(second.epoch(), agreed);
+        replicate(second, first);
+        firstTakesOver();
+        long again = first.put(ORDERS, new byte[] {1}, claimed);
+        assertEquals(List.of(again), waiting(first), "or it is told of a message that nobody has");
     }
 }

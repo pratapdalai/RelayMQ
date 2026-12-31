@@ -31,6 +31,8 @@ import java.time.Clock;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -228,6 +230,23 @@ class AmqpReloadTest {
     }
 
     @Test
+    @DisplayName("but one its sender withdrew is no part of the transaction, and does not stop the commit")
+    void aWithdrawnMessageAfterTheRefusal() throws IOException {
+        app.sendOn(1, "out", FramePeer.to(ORDERS), false);
+        app.sendOn(2, "out-other", FramePeer.to(OTHER), false);
+        allowOnly("app:OTHER:put,consume");
+        app.send(1, "refused");
+        Binary txn = app.begin(0);
+        Object within = Transactions.transactionalState(txn, null);
+        app.send(2, "invoice", within, null);
+        app.perform(new Performative.Transfer(UInt.of(1), null, null, null, null, null, null,
+                within, null, Boolean.TRUE, null));
+        assertEquals("accepted", FramePeer.name(app.commit(0, txn)));
+        assertEquals(1, depth(OTHER));
+        assertFalse(app.isClosed());
+    }
+
+    @Test
     @DisplayName("a message refused for another reason spoils its transaction if its sender is not told")
     void aFullQueueInATransaction() throws IOException {
         manager.limitQueueDepth(1);
@@ -344,6 +363,44 @@ class AmqpReloadTest {
     }
 
     @Test
+    @DisplayName("a link that is closed as its credit runs low is not given more")
+    void closedAsItsCreditRunsLow() throws IOException {
+        manager.defineQueue(QueueConfig.nonPersistent("BUSY"));
+        app.sendOn(0, "out", FramePeer.to("BUSY"), false);
+        app.forget();
+        int between = 0;
+        while (creditGiven() == 0) {
+            assertTrue(between < 1_000, "it is never given more");
+            app.send(0, "t" + between++);
+        }
+        for (int i = 1; i < between; i++) {
+            app.send(0, "again" + i);
+        }
+        app.forget();
+        allowOnly("app:OTHER:put,consume");
+        app.send(0, "last");
+        assertDetached(app, 0, UNAUTHORIZED);
+        assertEquals(0, creditGiven());
+    }
+
+    /** How often a link has been given credit; what is said of the whole session names none. */
+    private long creditGiven() {
+        return app.all(Performative.Flow.class).stream()
+                .filter(said -> said.handle() != null).count();
+    }
+
+    @Test
+    @DisplayName("a producer is told of the message that was refused, and then of its link")
+    void refusedAndThenClosed() throws IOException {
+        app.sendOn(0, "out", FramePeer.to(ORDERS), false);
+        allowOnly("app:OTHER:put,consume");
+        app.forget();
+        app.send(0, "t1");
+        assertEquals(List.of("Disposition", "Detach"), app.all(Performative.class).stream()
+                .map(said -> said.getClass().getSimpleName()).toList());
+    }
+
+    @Test
     @DisplayName("a handle that has been attached again is one that is in use")
     void theHandleOfAClosedLink() throws IOException {
         app.sendOn(0, "out", FramePeer.to(ORDERS), false);
@@ -404,6 +461,19 @@ class AmqpReloadTest {
     }
 
     @Test
+    @DisplayName("a link that was never let in does not get in the way of one that gives up a claim")
+    void givenUpBesideARefusal() throws IOException {
+        app.sendOn(0, "out", FramePeer.to(ORDERS), true);
+        long sent = app.send(0, "t1");
+        assertEquals(1, manager.unsettledDeliveryCount());
+        app.sendOn(1, "nowhere", FramePeer.to("NO.SUCH.QUEUE"), false);
+        assertDetached(app, 1, "amqp:not-found");
+        app.giveUp(sent, sent);
+        assertFalse(app.isClosed());
+        assertEquals(0, manager.unsettledDeliveryCount());
+    }
+
+    @Test
     @DisplayName("a producer hears what became of what is at the disk before it hears of the link")
     void whatIsAtTheDisk() throws IOException {
         app.sendOn(0, "out", FramePeer.to(ORDERS), false);
@@ -421,6 +491,43 @@ class AmqpReloadTest {
         assertDetached(app, 0, UNAUTHORIZED);
         assertEquals(Performative.Detach.class, app.last(Performative.class).getClass());
         assertEquals(2, depth(ORDERS));
+    }
+
+    @Test
+    @DisplayName("and hears of the link as well when what was at the disk could not be stored")
+    void whatTheDiskRefused() throws Exception {
+        app.sendOn(0, "out", FramePeer.to(ORDERS), false);
+        app.forget();
+        CountDownLatch held = new CountDownLatch(1);
+        CountDownLatch sent = new CountDownLatch(1);
+        // Run by the thread that forces the log, between this force and the next. A file is closed
+        // under a thread that is interrupted, so the next one fails.
+        manager.putAsync(OTHER, new byte[] {9}, QueueManager.PutOptions.defaults(), apply -> {
+            apply.run();
+            held.countDown();
+            try {
+                sent.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                // It is about to be interrupted in any case.
+            }
+            Thread.currentThread().interrupt();
+        });
+        assertTrue(held.await(10, TimeUnit.SECONDS), "the log was never forced");
+        try {
+            app.sendAhead(0, "t1");
+            allowOnly("app:OTHER:put,consume");
+            app.sendAhead(0, "t2");
+            assertEquals(List.of(), app.all(Performative.Detach.class));
+        } finally {
+            sent.countDown();
+        }
+        app.thread.settle(app.connection);
+
+        assertEquals(List.of("rejected " + UNAUTHORIZED, "rejected amqp:internal-error"),
+                app.all(Performative.Disposition.class).stream()
+                        .map(said -> FramePeer.name(said.state())).toList());
+        assertDetached(app, 0, UNAUTHORIZED);
+        assertEquals(0, depth(ORDERS));
     }
 
     @Test
@@ -521,6 +628,20 @@ class AmqpReloadTest {
         assertTrue(app.isClosed(), "there is no session to end now, whoever ended the last one");
     }
 
+    @Test
+    @DisplayName("and once it has answered, the channel carries nothing it could end again")
+    void aSessionEndedTwiceByTheClient() throws IOException {
+        manager.put(ORDERS, new byte[] {1});
+        app.receive(0, "in", FramePeer.from(ORDERS), 1);
+        app.answer(0, 0, Transactions.transactionalState(Transactions.txnId(77),
+                DeliveryState.ACCEPTED));
+        assertEquals(1, app.all(Performative.End.class).size());
+        app.perform(new Performative.End(null));
+        assertFalse(app.isClosed());
+        app.perform(new Performative.End(null));
+        assertTrue(app.isClosed(), "the first was the answer to ours, and this is to nothing");
+    }
+
     // -- topics ------------------------------------------------------------------------------
 
     @Test
@@ -606,6 +727,18 @@ class AmqpReloadTest {
         app.wake(queue);
         assertEquals(0, app.received());
         assertDetached(app, 0, UNAUTHORIZED);
+    }
+
+    @Test
+    @DisplayName("and the right to its name, which the right to its topic is not")
+    void aSubscriptionsOwnQueueByTopicAlone() throws IOException {
+        manager.createSubscription(new Subscription("news", TopicFilter.parse("prices"), "", true));
+        String queue = Subscription.queueNameOf("news");
+        allowOnly("app:prices:consume");
+        app.receive(0, "in", FramePeer.from(queue), 1);
+        com.relaymq.amqp.transport.AmqpError why = app.last(Performative.Detach.class).error();
+        assertEquals(UNAUTHORIZED, why.condition().toString());
+        assertTrue(why.description().contains("'" + queue + "'"), why.description());
     }
 
     @Test
