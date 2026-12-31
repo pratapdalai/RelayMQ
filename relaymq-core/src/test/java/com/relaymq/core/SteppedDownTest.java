@@ -193,6 +193,28 @@ class SteppedDownTest {
     }
 
     @Test
+    @DisplayName("whoever waits for a message here is told when it stops leading, and not again until it has led")
+    void saysThatItSteppedDown() throws IOException {
+        List<ReplicationRole> told = new ArrayList<>();
+        first.addActivityListener(new QueueManager.ActivityListener() {
+            @Override
+            public void onQueueActivity(String queue) {
+            }
+
+            @Override
+            public void onSteppedDown() {
+                told.add(first.role());
+            }
+        });
+        first.demote("second");
+        first.demote("second");
+        assertEquals(List.of(ReplicationRole.FOLLOWER), told, "asked now, it has to refuse");
+        first.promote("first");
+        first.demote("");
+        assertEquals(2, told.size());
+    }
+
+    @Test
     @DisplayName("it reads its log again once, and not for every batch it is sent after that")
     void readAgainOnlyOnce() throws IOException {
         AtomicInteger forgotten = new AtomicInteger();

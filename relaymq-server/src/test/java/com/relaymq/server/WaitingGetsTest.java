@@ -6,6 +6,7 @@ import com.relaymq.core.QueueManager.Delivery;
 import com.relaymq.core.queue.QueueConfig;
 import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.protocol.Command;
+import com.relaymq.protocol.ErrorCode;
 import com.relaymq.protocol.Protocol;
 import com.relaymq.protocol.Response;
 import com.relaymq.server.replication.ReplicationService;
@@ -21,6 +22,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -33,11 +35,12 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * A waiting get that gives up in the instant its message is found.
+ * A waiting get that gives up in the instant its message is found, and one that is left with a broker
+ * that stops leading.
  *
- * <p>The rest of what a waiting get does is in {@code LongPollTest}, over a socket. This is the one
- * thing that no client can bring about when a test wants it: the message has been taken off the
- * queue, and there is no longer anybody to give it to.
+ * <p>The rest of what a waiting get does is in {@code LongPollTest}, over a socket. These are what no
+ * client can bring about when a test wants it: that a message has been taken off the queue and there is
+ * no longer anybody to give it to, and that the queue has been looked at and nobody will look again.
  */
 @Timeout(60)
 class WaitingGetsTest {
@@ -137,5 +140,46 @@ class WaitingGetsTest {
             timeouts.shutdownNow();
         }
         assertTrue(timeouts.awaitTermination(10, TimeUnit.SECONDS));
+    }
+
+    @Test
+    @DisplayName("gets that found nothing are asked for again, and refused, when the broker stops leading")
+    void refusedByABrokerThatStandsDown() throws Exception {
+        Deque<Runnable> workers = new ArrayDeque<>();
+        Timeouts timeouts = new Timeouts();
+        try (QueueManager manager = QueueManager.open(tempDir, WriteAheadLog.Config.durable(),
+                Clock.systemUTC())) {
+            manager.defineQueue(QueueConfig.persistent(ORDERS));
+            manager.defineQueue(QueueConfig.persistent("INVOICES"));
+            CommandHandler handler = new CommandHandler(manager, SecurityConfig.insecureDevelopment());
+            CommandDispatcher dispatcher = new CommandDispatcher(manager, handler, workers::add,
+                    Runnable::run, timeouts, 60_000, ReplicationService.standalone(manager));
+            Session session = new Session();
+            handler.handle(session, Command.Connect.anonymous(Protocol.VERSION, "app"));
+
+            List<CompletableFuture<Response>> parked = List.of(
+                    dispatcher.dispatch(session, new Command.Get(ORDERS, 30_000, "colour = 'red'")),
+                    dispatcher.dispatch(session, new Command.Get(ORDERS, 30_000, "")),
+                    dispatcher.dispatch(session, new Command.Get(ORDERS, 30_000, "")),
+                    dispatcher.dispatch(session, new Command.Get("INVOICES", 30_000, "")));
+            while (!workers.isEmpty()) {
+                workers.poll().run();
+            }
+            assertEquals(4, dispatcher.parkedRequests());
+
+            manager.demote("another");
+            while (!workers.isEmpty()) {
+                workers.poll().run();
+            }
+            for (CompletableFuture<Response> get : parked) {
+                assertTrue(get.isDone());
+                assertEquals(ErrorCode.NOT_LEADER,
+                        assertInstanceOf(Response.Error.class, get.join()).errorCode());
+            }
+            assertEquals(0, dispatcher.parkedRequests());
+            dispatcher.close();
+        } finally {
+            timeouts.shutdownNow();
+        }
     }
 }

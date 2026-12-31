@@ -16,7 +16,7 @@ import java.util.stream.Collectors;
  * <p>With one address the client talks to the broker that is there, whatever it is: a follower too,
  * which is what an administrator asking a particular broker about itself wants. With more than one,
  * from {@link #withFailover(String, int)}, it looks for the broker among them that leads, and looks
- * again when the one it is using goes away or stops leading.
+ * again when the one it is using goes away, stops leading or stops answering.
  *
  * @param host            broker host; with more than one address, that of the first
  * @param port            broker port; likewise
@@ -24,7 +24,9 @@ import java.util.stream.Collectors;
  *                        several consumers and one of them is misbehaving
  * @param connectTimeout  how long to wait for the TCP connection and handshake; with more than one
  *                        address, how long to go on looking for the one that leads
- * @param requestTimeout  how long to wait for one command to be answered
+ * @param requestTimeout  how long to wait for one command to be answered; with more than one
+ *                        address, also how long a broker may say nothing: after a quarter of this it
+ *                        is sent a ping, and after three quarters it is left for another
  * @param reconnectPolicy what to do when the connection drops
  * @param ioThreads       Netty I/O threads; one is plenty for a single connection
  * @param failover        the other brokers of the cluster, in the order to try them after the first;
@@ -107,8 +109,9 @@ public record ClientConfig(
      * Adds another broker of the same cluster, tried after the ones already here.
      *
      * <p>Call it once for each. The client then uses whichever of them leads: it asks each as it
-     * connects, and asks them all again when the connection drops or a command is answered
-     * {@link com.relaymq.protocol.ErrorCode#NOT_LEADER}. A command is never sent a second time on
+     * connects, and asks them all again when the connection drops, when a command is answered
+     * {@link com.relaymq.protocol.ErrorCode#NOT_LEADER}, or when the broker has said nothing for most
+     * of the request timeout, not even to a ping. A command is never sent a second time on
      * the caller's behalf, and what belonged to the old connection is lost as it is by any other
      * reconnection; see {@link SessionLostException}.
      *

@@ -9,6 +9,7 @@ import com.relaymq.client.internal.ClientChannelHandler;
 import com.relaymq.client.internal.CommandFrameEncoder;
 import com.relaymq.client.internal.PendingRequests;
 import com.relaymq.client.internal.ResponseFrameDecoder;
+import com.relaymq.client.internal.SilenceWatch;
 import com.relaymq.api.txn.Xid;
 import com.relaymq.protocol.Command;
 import com.relaymq.protocol.ErrorCode;
@@ -97,6 +98,10 @@ import java.util.stream.Collectors;
  * time for the caller: the command that was refused is refused, and one whose answer was lost may or
  * may not have been applied, as {@link ConnectionException} says.
  *
+ * <p>A machine that has lost its power does not close its connections, so a client with a choice also
+ * leaves a broker that has gone silent, in less than the request timeout. A broker that has nothing to
+ * say, or is slow to say it, is asked with a ping, which it answers whatever else it is waiting for.
+ *
  * <p>{@link ErrorCode#NOT_REPLICATED} is no reason to look elsewhere. It comes from the broker that
  * leads, about a message that is on its disk.
  */
@@ -132,6 +137,12 @@ public final class RelayMqClient implements AutoCloseable {
 
         /** Null on a plaintext connection. Kept because the pipeline forgets it as it closes. */
         private volatile SslHandler tls;
+
+        /** Given up for another broker, and open only for the answers still due. On the event loop. */
+        private boolean leaving;
+
+        /** The last ping sent to hear whether anybody is there. On the event loop. */
+        private int ping;
 
         private Link(Address address) {
             this.address = address;
@@ -245,6 +256,11 @@ public final class RelayMqClient implements AutoCloseable {
     /** Whether there is a choice of brokers, and so a question of which one leads. */
     private boolean hasSeveral() {
         return addresses.size() > 1;
+    }
+
+    /** Whether to leave a broker for another, which with reconnection off would only be for nowhere. */
+    private boolean mayMove() {
+        return hasSeveral() && config.reconnectPolicy().enabled();
     }
 
     /** The first connection, made on the thread that asked for it. */
@@ -410,7 +426,7 @@ public final class RelayMqClient implements AutoCloseable {
                         socketChannel.pipeline()
                                 .addLast("frameDecoder", decoder)
                                 .addLast("frameEncoder", new CommandFrameEncoder(decoder));
-                        if (hasSeveral() && config.reconnectPolicy().enabled()) {
+                        if (mayMove()) {
                             socketChannel.pipeline().addLast("leader", new LeaderWatch(link));
                         }
                         socketChannel.pipeline()
@@ -439,6 +455,11 @@ public final class RelayMqClient implements AutoCloseable {
             connected = shakeHands(newChannel, deadline);
             if (hasSeveral()) {
                 requireLeader(newChannel, deadline);
+            }
+            if (mayMove()) {
+                // In front of the encryption, where part of an answer is heard as well as a whole one.
+                newChannel.pipeline().addFirst("silence", new SilenceWatch(config.requestTimeout(),
+                        this::ping, () -> leaveSilent(newChannel)));
             }
             use(newChannel, connected);
         } catch (RuntimeException e) {
@@ -561,19 +582,47 @@ public final class RelayMqClient implements AutoCloseable {
     }
 
     /**
+     * Gives up a connection for another broker, and closes it once the answers still due have come or
+     * {@code patience} has run out. On its event loop.
+     *
+     * <p>Every command from now on waits for the next connection. This one is kept for the answers to
+     * what had already been sent: a producer with a hundred messages under way is told of each that it
+     * was refused, where closing at once would leave it with ninety-nine that may or may not have been
+     * stored.
+     *
+     * @param unanswered what to tell whoever has had no answer by then
+     * @return false if it was not the one in use, and nothing has been done
+     */
+    private boolean leave(Channel left, Duration patience, String unanswered) {
+        if (!stopUsing(left)) {
+            return false;
+        }
+        Link link = left.attr(LINK).get();
+        link.leaving = true;
+        scheduleReconnect(1);
+        left.eventLoop().schedule(() -> {
+            link.pending.failAll(new ConnectionException(unanswered));
+            left.close();
+        }, patience.toMillis(), TimeUnit.MILLISECONDS);
+        return true;
+    }
+
+    /** Closes a connection that has been left and has no answers to come. On its event loop. */
+    private static void closeIfDone(Channel channel) {
+        Link link = channel.attr(LINK).get();
+        if (link.leaving && link.pending.outstanding() == 0) {
+            channel.close();
+        }
+    }
+
+    /**
      * Moves the client on when the broker it is using says that it does not lead.
      *
-     * <p>Every command from now on waits for the next connection. This one is kept for a moment, for
-     * the answers to what had already been sent: a producer with a hundred messages under way is told
-     * of each that it was refused, where closing at once would leave it with ninety-nine that may or
-     * may not have been stored.
-     *
-     * <p>Not there with reconnection turned off, where leaving would only be for nowhere.
+     * <p>Not there with reconnection turned off; see {@link #mayMove}.
      */
     private final class LeaderWatch extends ChannelInboundHandlerAdapter {
 
         private final Link link;
-        private boolean leaving;
 
         private LeaderWatch(Link link) {
             this.link = link;
@@ -583,21 +632,39 @@ public final class RelayMqClient implements AutoCloseable {
         public void channelRead(ChannelHandlerContext ctx, Object message) {
             // Moved on before the caller hears of it, so that one that tries again at once does not
             // do it here.
-            if (!leaving && message instanceof FrameCodec.ResponseEnvelope envelope
+            if (!link.leaving && message instanceof FrameCodec.ResponseEnvelope envelope
                     && envelope.response() instanceof Response.Error error
                     && error.errorCode() == ErrorCode.NOT_LEADER
-                    && stopUsing(ctx.channel())) {
-                leaving = true;
+                    && leave(ctx.channel(), LEAVING, "the connection to the broker at "
+                            + link.address + " closed")) {
                 LOG.fine(() -> link.address + " does not lead (" + error.message()
                         + "); looking for the broker that does");
-                scheduleReconnect(1);
-                ctx.executor().schedule(() -> ctx.channel().close(),
-                        LEAVING.toMillis(), TimeUnit.MILLISECONDS);
             }
             ctx.fireChannelRead(message);
-            if (leaving && link.pending.outstanding() == 0) {
-                ctx.channel().close();
-            }
+            closeIfDone(ctx.channel());
+        }
+    }
+
+    /** Asks the broker for a sign of life. On the event loop. */
+    private CompletableFuture<Response> ping(Channel target) {
+        int correlationId = nextCorrelationId();
+        target.attr(LINK).get().ping = correlationId;
+        return write(target, correlationId, new Command.Ping());
+    }
+
+    /**
+     * Moves the client on when the broker it is using has gone without a word. On the event loop.
+     *
+     * <p>Kept for as long as a request is allowed, in case it was only out of reach. Everybody who is
+     * waiting for an answer is so left to run out of time as they would have, or given it.
+     */
+    private void leaveSilent(Channel silent) {
+        Link link = silent.attr(LINK).get();
+        link.pending.forget(link.ping);
+        if (leave(silent, config.requestTimeout(), "the broker at " + link.address
+                + " stopped answering; what was sent to it may or may not have been applied")) {
+            LOG.info(() -> link.address + " has stopped answering; looking for the broker that leads");
+            closeIfDone(silent);
         }
     }
 

@@ -1034,6 +1034,47 @@ refused  stale ack: message 3 on ORDERS arrived on an earlier connection (sessio
 The alternative — committing a transaction that no longer exists, or acknowledging a message another
 consumer is already working on — fails silently, which is far worse than a `SessionLostException`.
 
+### Following the leader
+
+```java
+ClientConfig config = ClientConfig.of("broker-1.internal", 7999, "orders-service")
+        .withFailover("broker-2.internal", 7999)
+        .withFailover("broker-3.internal", 7999);
+```
+
+Given every broker of a cluster, the client uses the one that leads. It tries each address in turn and asks
+whether that broker leads before anybody is given the connection. It asks by beginning a transaction and
+rolling it back: a follower refuses that with `NOT_LEADER`, it needs no permission, which reading the
+replication status does, and a transaction with nothing in it writes nothing to the log.
+
+- **If none leads it goes round again**, pausing once a round, until the connect timeout. Then it throws, and
+  names every address and what became of it. An election takes a few seconds, so leave the timeout longer
+  than one. Each address gets an equal share of the time left, because a machine that is switched off
+  answers nothing and would otherwise use up all of it.
+- **It looks again when the connection drops, or when a command is answered `NOT_LEADER`.** The next address
+  is asked first. This is the ordinary reconnection, with its backoff, so a client that should move quickly
+  after a long outage wants a `ReconnectPolicy` whose longest wait is a second or two and not thirty.
+- **No command is sent a second time.** The refusal goes to the caller, who knows whether to repeat it. What
+  was already on its way to the old broker is given two seconds to be answered: closed at once, a producer
+  with a hundred puts under way would be told that ninety-nine may or may not have been stored.
+- **It leaves a broker that has gone silent.** A machine that loses its power, or its network, closes nothing,
+  and the operating system may take a quarter of an hour to notice. A client that has heard nothing for a
+  quarter of its request timeout sends a ping, and after three quarters it goes to look for the leader. A
+  broker answers a ping while it holds a long wait open, and anything it sends will do, as does progress in
+  writing a large message. Silence is counted in eighths of the timeout, so that a process that had been
+  suspended does not wake up and give up a good connection. A client that is idle does the same, before its
+  next message has to be the one that finds out. The old connection is kept for one more request timeout, for
+  answers that come late, and a call under way is told that it timed out and may or may not have been applied.
+- **A consumer that is waiting hears of it too.** A broker that stops leading answers every parked `Get` with
+  `NOT_LEADER` at once. It used to leave them for up to thirty seconds and then say that there was no message.
+- **`NOT_REPLICATED` is no reason to move.** It comes from the broker that leads, about a message on its disk.
+- **A wrong password is told to each broker once** in one connect, since each counts them.
+- Over TLS each broker's certificate has to be for the address it was dialled by.
+
+With one address none of this happens. The client stays with that broker, follower or not, which is what
+`relaymq-admin` needs. All the addresses must be of one cluster: brokers that do not replicate to each other
+all lead, and a client given two of them would leave some of its messages on each.
+
 ### What a failed `put` does not tell you
 
 If `put` throws `ConnectionException` or `RequestTimeoutException`, the message **may or may not**
@@ -1053,7 +1094,7 @@ result in practice is a great deal of code that catches and swallows.
 | Type | Means |
 |---|---|
 | `BrokerException` | The broker understood and refused. Carries the wire `ErrorCode`. |
-| `ConnectionException` | The transport failed, or there was no connection. |
+| `ConnectionException` | The transport failed, or there was no connection, or none of several brokers leads. |
 | `RequestTimeoutException` | The broker did not answer in time. |
 | `SessionLostException` | A reconnection invalidated this transaction or message. |
 
@@ -1110,6 +1151,10 @@ credentials or the policy that refused — so an application can tell "you may n
 work" without reading the message. The specification hands passwords over as a `String`, which is in
 the string pool before the provider is called and cannot be taken back out;
 `withCredentials(String, char[])` avoids that and is the better way to configure a factory.
+
+For a cluster, name the other brokers with `withFailover(host, port)`, once for each. A connection then
+[follows the leader](#following-the-leader). The move is not hidden: the call that met it throws, a
+transacted session's open work is lost, and the application repeats what it needs to.
 
 ### What is supported
 
@@ -5070,6 +5115,8 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `ControlPlaneTest` | who may send an administrative command: a consumer that cannot purge, `admin:*` that does not grant `$broker`, a queue that cannot be named `$broker`, a refused purge changing nothing, a policy reload taking effect on a live session, a claimed delivery showing up in the broker's own statistics, because a claim that pins the log and cannot be seen is a support call, and the body cache reported with a put-then-get costing no disk read at all |
 | `PreparedTransactionTest` | two-phase commit as a client sees it, where the session is the part that only exists at this layer: a prepared transaction surviving `onDisconnect` while an open one beside it is rolled back, its reserved message not handed back by that disconnect, its old transaction id naming nothing afterwards, an application with `put` on one queue and no broker rights still able to prepare and commit its own branch, the same application refused on somebody else's branch and on the list, an operator resolving what it left behind, a branch identifier used again by somebody else, which is theirs to decide, and a 64-byte branch qualifier arriving unmangled |
 | `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise -- and costing it nothing to do so, six looks at a message whose limit is two with the dead letter queue still empty afterwards -- a prune that removed nothing explaining why, and `info` showing the body cache and its hit rate |
+| `FailoverTest` | a client given every broker of a cluster, with real pairs and scripted ones: the leader found among followers, moved to when the old one closes, refuses, goes silent or stands down under a consumer that waits, late answers belonging to the session they were asked in, nothing sent twice, and a client with one address left as it was |
+| `SilenceWatchTest` | when a broker counts as silent, on a clock the test moves: not while anything is read, nor while a large message is still being written, nor because the process was suspended |
 | `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, only the epoch nobody else saw discarded, two leaders of one epoch told apart, exactly the shared records kept through random histories of two brokers, a follower refusing every client operation, a sender's claims left to the leader so that what a follower holds is only ever what it was sent, and a batch holding a record from a newer release refused whole — not even the records before it written — as a matter of release and not of damage |
 | `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, a replica below the pruned base told where to start again rather than refused, a parked fetch woken by a write, a write concern satisfied on a broker with **one** broker thread, and a commit held open until a replica has it — distinguished from an outright refusal by which of the two messages comes back, so the test cannot pass by the write never happening |
 | `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch. Also a follower made to believe a dead broker leads it -- by a real vote, the only way in from outside, since granting one counts as contact with the candidate -- after which one of the two that are left must be leading and the other following it. Every wait in it re-asks who leads instead of being handed an answer, which is what it got wrong for three milestones: see [What the flaky election suite turned out to be](#what-the-flaky-election-suite-turned-out-to-be) |

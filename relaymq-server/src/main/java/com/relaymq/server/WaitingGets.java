@@ -123,6 +123,12 @@ final class WaitingGets implements QueueManager.ActivityListener, AutoCloseable 
         drainLater(queue);
     }
 
+    /** Has every parked request made again, and so refused, which tells its client to look elsewhere. */
+    @Override
+    public void onSteppedDown() {
+        waitersByQueue.keySet().forEach(this::drainLater);
+    }
+
     private void drainLater(String queue) {
         Deque<Waiter> waiters = waitersByQueue.get(queue);
         if (waiters == null || waiters.isEmpty()) {

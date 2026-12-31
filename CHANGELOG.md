@@ -20,15 +20,30 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
+### Added
+
+- **The Java client and the JMS provider follow the leader.** Give a client every broker of a cluster, with
+  `ClientConfig.withFailover(host, port)` once for each after the first, or the same on
+  `RelayMqConnectionFactory`, and it uses whichever leads. It looks again when the connection drops, when a
+  command is answered `NOT_LEADER`, and when the broker has gone silent for three quarters of the request
+  timeout, as one does whose machine has lost its power. The command that was refused is still the
+  application's to repeat: nothing is sent twice, and transactions and messages from before the move are lost
+  with a `SessionLostException`, as after any reconnection. A client given one address stays there, as before,
+  and so does `relaymq-admin`. Until now a client whose broker had died or stopped leading stayed with it.
+
 ### Changed
 
+- `ClientConfig` has a tenth component, `failover`. The constructor with nine arguments is still there; code
+  that takes a `ClientConfig` apart with a record pattern has to name the new one.
+- A broker that stops leading answers a consumer that is waiting for a message with `NOT_LEADER` at once. It
+  used to say, up to thirty seconds later, that there was none.
 - `RELAYMQ_SourceQueue`, which the broker puts on a dead letter, is dropped from a message that a client sends.
 
 ### Fixed
 
 - **A broker with a message on its dead letter queue could refuse to start** once it had pruned old records
-  from its log, which it sees to every hour. It said `queue RelayMQ.DEAD.LETTER.QUEUE cannot be its own dead letter queue` and
-  stopped. So did a replica that was sent such a log. No message is lost by it: this release starts on that
+  from its log, which it sees to every hour. It said `queue RelayMQ.DEAD.LETTER.QUEUE cannot be its own dead
+  letter queue` and stopped. So did a replica that was sent such a log. No message is lost by it: this release starts on that
   data directory as it is. It is in every release up to 0.3.4.
 - **A message could be lost from the dead letter queue by looking at it.** One that had got there by being
   delivered 100 times with no answer was deleted the first time somebody took it from there and did not answer
@@ -36,6 +51,10 @@ broker that reads one release's bytes as another's.
   that you defined yourself, unless that had a dead letter queue of its own. A message now arrives there with
   nothing counted against it, and the dead letter queue that the broker makes for itself never deletes any. This
   is in every release up to 0.3.4.
+- **A commit, a rollback or an acknowledgement made while the client was reconnecting is refused with
+  `SessionLostException`.** It used to be sent on the new connection, where the broker normally answered
+  that it knew no such transaction or lease. A transaction there could have had the same number, and would
+  have been committed or rolled back in its place.
 
 ## [0.3.4] - 2026-12-31
 

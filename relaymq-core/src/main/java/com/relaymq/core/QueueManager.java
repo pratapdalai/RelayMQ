@@ -245,6 +245,15 @@ public final class QueueManager implements AutoCloseable {
         void onQueueActivity(String queue);
 
         /**
+         * Told when this broker stops leading.
+         *
+         * <p>Nothing will become available here until it leads again, and whoever waits for a message
+         * would not hear of it by waiting.
+         */
+        default void onSteppedDown() {
+        }
+
+        /**
          * Told when this broker, which has stopped leading, has dropped all it had and read its log
          * again.
          *
@@ -5462,6 +5471,7 @@ public final class QueueManager implements AutoCloseable {
                     + (leaderId == null || leaderId.isBlank()
                             ? "; no leader is known yet"
                             : "; following " + leaderId));
+            tellListeners(ActivityListener::onSteppedDown, "having stepped down");
         }
     }
 

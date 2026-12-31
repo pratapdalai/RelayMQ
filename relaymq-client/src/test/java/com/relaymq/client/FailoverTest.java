@@ -22,12 +22,14 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -126,6 +128,27 @@ class FailoverTest {
             assertEquals(5, follower.received(Command.Connect.class).size(), "once in each round");
             await("the others to be hung up on",
                     () -> follower.openConnections() == 0 && elected.openConnections() == 1);
+        }
+    }
+
+    @Test
+    @DisplayName("nor does it wait out a policy that would have it asleep when one is elected")
+    void theWaitBetweenRoundsHasALimit() throws Exception {
+        AtomicInteger asked = new AtomicInteger();
+        int first = TestPorts.next();
+        int second = TestPorts.next();
+        // After the second round half a minute, which there is not. A tenth of the time there is, though.
+        ReconnectPolicy steep = new ReconnectPolicy(true, ReconnectPolicy.UNLIMITED,
+                Duration.ofMillis(50), Duration.ofSeconds(30), 1000);
+        try (ScriptedBroker follower = new ScriptedBroker(first, FailoverTest::following);
+             ScriptedBroker elected = new ScriptedBroker(second, command -> switch (command) {
+                 case Command.BeginTransaction b when asked.incrementAndGet() < 3 -> FOLLOWS;
+                 default -> leading(c -> new Response.Pong()).apply(command);
+             });
+             RelayMqClient client = RelayMqClient.connect(
+                     config(first, second).withReconnectPolicy(steep))) {
+            client.ping();
+            assertEquals(3, asked.get());
         }
     }
 
@@ -248,6 +271,53 @@ class FailoverTest {
         }
     }
 
+    @Test
+    @DisplayName("what the old broker answers once there is a new one belongs to the old session")
+    void aLateAnswerIsOfItsOwnSession() throws Exception {
+        int first = TestPorts.next();
+        int second = TestPorts.next();
+        CountDownLatch allSent = new CountDownLatch(1);
+        CountDownLatch moved = new CountDownLatch(1);
+        AtomicInteger begun = new AtomicInteger();
+        try (ScriptedBroker old = new ScriptedBroker(first, command -> switch (command) {
+                 case Command.Ping p -> {
+                     awaitLatch(allSent);
+                     yield FOLLOWS;
+                 }
+                 case Command.Get g -> {
+                     awaitLatch(moved);
+                     yield new Response.Delivered(3, ORDERS, (byte) 4, 0, 0, 0, 0,
+                             java.util.Map.of(), new byte[0]);
+                 }
+                 case Command.BeginTransaction b when begun.incrementAndGet() > 1 -> {
+                     awaitLatch(moved);
+                     yield new Response.TransactionBegun(8);
+                 }
+                 default -> leading(c -> new Response.Ok()).apply(command);
+             });
+             ScriptedBroker next = new ScriptedBroker(second, leading(c -> new Response.Ok()));
+             RelayMqClient client = RelayMqClient.connect(config(first, second))) {
+            CompletableFuture<Response> refused = client.sendAsync(new Command.Ping());
+            AtomicReference<RelayMqMessage> message = new AtomicReference<>();
+            AtomicReference<ClientTransaction> transaction = new AtomicReference<>();
+            Waiting get = new Waiting(() -> message.set(client.get(ORDERS).orElseThrow()));
+            Waiting begin = new Waiting(() -> transaction.set(client.beginTransaction()));
+            get.awaitWaiting();
+            begin.awaitWaiting();
+            allSent.countDown();
+            assertEquals(FOLLOWS, refused.get());
+            await("the client to move", () -> client.sessionEpoch() == 2);
+            moved.countDown();
+
+            assertNull(get.failure());
+            assertNull(begin.failure());
+            assertThrows(SessionLostException.class, () -> client.acknowledge(message.get()));
+            assertThrows(SessionLostException.class, () -> transaction.get().commit());
+            assertEquals(0, next.received(Command.Ack.class).size());
+            assertEquals(0, next.received(Command.CommitTransaction.class).size());
+        }
+    }
+
     /** A call made on a thread of its own, that is expected to wait and then to fail. */
     private static final class Waiting {
         private final CompletableFuture<Throwable> outcome = new CompletableFuture<>();
@@ -362,6 +432,139 @@ class FailoverTest {
             assertEquals(1, client.sessionEpoch());
             assertEquals(1, leader.received(Command.Put.class).size(), "nothing is sent twice");
             assertEquals(0, other.received.size());
+        }
+    }
+
+    @Test
+    @DisplayName("a consumer that only waits hears at once that its broker has stopped leading")
+    void aWaitingConsumerMoves() throws Exception {
+        try (BrokerPair brokers = new BrokerPair(directory);
+             RelayMqClient client = RelayMqClient.connect(
+                     config(brokers.first.port, brokers.second.port)
+                             .withRequestTimeout(Duration.ofMinutes(10)));
+             RelayMqClient producer = RelayMqClient.connect(config(brokers.second.port,
+                     brokers.first.port))) {
+            client.defineQueue(QueueDefinition.persistent(ORDERS));
+            // As long as the broker will hold it, which is for thirty seconds.
+            long since = System.nanoTime();
+            CompletableFuture<Response> parked = client.sendAsync(new Command.Get(ORDERS, 600_000));
+            // Parked, and found nothing there. Looked for any later it would be refused for that alone.
+            Thread.sleep(300);
+
+            brokers.changePlaces();
+            assertEquals(ErrorCode.NOT_LEADER,
+                    assertInstanceOf(Response.Error.class, parked.get()).errorCode());
+            assertTrue(System.nanoTime() - since < Duration.ofSeconds(25).toNanos(),
+                    "only when the wait was over");
+            assertThrows(BrokerException.class, producer::beginTransaction);
+            producer.put(ORDERS, "elsewhere");
+            assertEquals("elsewhere", client.receive(ORDERS, Duration.ofSeconds(20))
+                    .orElseThrow().bodyAsString());
+        }
+    }
+
+    // ----------------------------------------------------------------------------------------
+    // Silence, which is all there is to see of a machine without power
+    // ----------------------------------------------------------------------------------------
+
+    /** Leads, and answers what {@code script} does, until it is told to say nothing ever again. */
+    private static Function<Command, Object> untilSilent(AtomicBoolean silent,
+                                                         Function<Command, Object> script) {
+        return command -> silent.get() ? ScriptedBroker.SILENCE : leading(script).apply(command);
+    }
+
+    @Test
+    @DisplayName("a request to a leader that has gone silent times out, and the next goes to another")
+    void leavesALeaderThatGoesSilent() throws Exception {
+        int first = TestPorts.next();
+        int second = TestPorts.next();
+        AtomicBoolean silent = new AtomicBoolean();
+        try (LogLines log = new LogLines(RelayMqClient.class.getName());
+             ScriptedBroker old = new ScriptedBroker(first,
+                     untilSilent(silent, c -> new Response.Pong()));
+             ScriptedBroker next = new ScriptedBroker(second, leading(command ->
+                     command instanceof Command.Put ? new Response.PutAccepted(5)
+                             : new Response.Pong()));
+             RelayMqClient client = RelayMqClient.connect(config(first, second)
+                     .withRequestTimeout(Duration.ofSeconds(2)))) {
+            client.ping();
+            silent.set(true);
+            RequestTimeoutException lost = assertThrows(RequestTimeoutException.class,
+                    () -> client.put(ORDERS, "lost"));
+            assertTrue(lost.getMessage().contains("may or may not have been applied"),
+                    lost.getMessage());
+
+            assertEquals(5, client.put(ORDERS, "accepted"));
+            assertEquals(2, client.sessionEpoch());
+            assertEquals(1, old.received(Command.Put.class).size());
+            assertEquals(List.of("accepted"), next.received(Command.Put.class).stream()
+                    .map(put -> new String(put.body())).toList(), "nothing is sent twice");
+            assertEquals(1, log.with("INFO", "127.0.0.1:" + first + " has stopped answering").size(),
+                    log.toString());
+        }
+    }
+
+    @Test
+    @DisplayName("so does a client that has asked for nothing, or that waits for no answer")
+    void leavesItWithoutBeingAsked() throws Exception {
+        int first = TestPorts.next();
+        int second = TestPorts.next();
+        AtomicBoolean silent = new AtomicBoolean();
+        try (ScriptedBroker old = new ScriptedBroker(first,
+                     untilSilent(silent, c -> new Response.Pong()));
+             ScriptedBroker next = new ScriptedBroker(second, leading(c -> new Response.Pong()));
+             RelayMqClient idle = RelayMqClient.connect(config(first, second)
+                     .withRequestTimeout(Duration.ofSeconds(2)));
+             RelayMqClient pipelining = RelayMqClient.connect(config(first, second)
+                     .withRequestTimeout(Duration.ofSeconds(2)))) {
+            silent.set(true);
+            CompletableFuture<Long> put =
+                    pipelining.putAsync(ORDERS, new byte[1], PutOptions.defaults());
+            await("both to move", () -> idle.sessionEpoch() == 2 && pipelining.sessionEpoch() == 2);
+
+            Throwable lost = assertThrows(ExecutionException.class, put::get).getCause();
+            assertInstanceOf(ConnectionException.class, lost);
+            assertTrue(lost.getMessage().contains("may or may not have been applied"),
+                    lost.getMessage());
+            await("the old connections to be closed", () -> old.openConnections() == 0);
+            assertEquals(0, next.received(Command.Put.class).size());
+            assertEquals(2, idle.sessionEpoch());
+            assertEquals(2, pipelining.sessionEpoch());
+        }
+    }
+
+    @Test
+    @DisplayName("a broker that answers a ping is not left for being slow with something else")
+    void slowIsNotSilent() throws Exception {
+        int first = TestPorts.next();
+        int second = TestPorts.next();
+        try (ScriptedBroker slow = new ScriptedBroker(first, leading(command ->
+                     command instanceof Command.Ping ? new Response.Pong() : ScriptedBroker.SILENCE));
+             ScriptedBroker other = new ScriptedBroker(second, leading(c -> new Response.Pong()));
+             RelayMqClient client = RelayMqClient.connect(config(first, second)
+                     .withRequestTimeout(Duration.ofSeconds(4)))) {
+            CompletableFuture<Response> parked = client.sendAsync(new Command.Get(ORDERS, 600_000));
+            assertThrows(RequestTimeoutException.class, () -> client.put(ORDERS, "slow"));
+            // Each after a second of silence, and three of those in a row are too many.
+            await("it to be asked again", () -> slow.received(Command.Ping.class).size() >= 5);
+
+            assertFalse(parked.isDone());
+            assertEquals(1, client.sessionEpoch());
+            assertEquals(0, other.received.size());
+        }
+    }
+
+    @Test
+    @DisplayName("a real broker answers a ping while it holds a request open, and so keeps its client")
+    void waitingIsNotSilence() throws Exception {
+        try (BrokerPair brokers = new BrokerPair(directory);
+             RelayMqClient client = RelayMqClient.connect(
+                     config(brokers.first.port, brokers.second.port)
+                             .withRequestTimeout(Duration.ofSeconds(4)))) {
+            client.defineQueue(QueueDefinition.persistent(ORDERS));
+            assertInstanceOf(Response.NoMessage.class,
+                    client.sendAsync(new Command.Get(ORDERS, 6_000)).get());
+            assertEquals(1, client.sessionEpoch());
         }
     }
 
@@ -494,6 +697,16 @@ class FailoverTest {
             client.ping();
             assertEquals(List.of(Command.Connect.class, Command.Ping.class),
                     broker.received.stream().map(Object::getClass).toList(), "it is asked nothing else");
+        }
+
+        try (ScriptedBroker silent = new ScriptedBroker(port, command ->
+                     command instanceof Command.Connect ? WELCOME : ScriptedBroker.SILENCE);
+             RelayMqClient client = RelayMqClient.connect(
+                     config(port).withRequestTimeout(Duration.ofSeconds(1)))) {
+            assertThrows(RequestTimeoutException.class, client::ping);
+            assertTrue(client.isConnected(), "there is nowhere else to go");
+            assertEquals(1, client.sessionEpoch());
+            assertEquals(2, silent.received.size());
         }
     }
 
