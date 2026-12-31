@@ -161,8 +161,9 @@ public final class ClientTransaction implements AutoCloseable {
      * {@link RequestTimeoutException} and {@link ConnectionException}, where the outcome is
      * genuinely unknown, and for a refusal that says the prepare did not reach its replicas in time,
      * where the branch stays in doubt. Those cases are what
-     * {@link RelayMqClient#preparedTransactions} is for: ask the broker whether the branch is in
-     * doubt, and the answer is whether the prepare happened.
+     * {@link RelayMqClient#preparedTransactions} is for: ask the broker that leads whether the branch
+     * is in doubt, and the answer is whether the prepare happened. It is not given until it would be
+     * the same after a failover, so it may take asking more than once.
      *
      * @param xid the branch name, which must not already name a prepared transaction on this broker
      */

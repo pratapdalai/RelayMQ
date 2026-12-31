@@ -31,7 +31,7 @@ broker that reads one release's bytes as another's.
   with a `SessionLostException`, as after any reconnection. A client given one address stays there, as before,
   and so does `relaymq-admin`. Until now a client whose broker had died or stopped leading stayed with it.
 - **A queue can be created over HTTP and in the console.** `PUT /api/v1/queues/{name}` answered `501` until
-  now. It takes `persistent`, `maxRedelivery`, `maxAbandoned`, `deadLetterQueue` and
+  now. It takes `persistent`, `maxRedelivery`, `maxAbandoned`, `deadLetterQueue` or `noDeadLetterQueue`, and
   `visibilityTimeoutSeconds` in the query string, all optional, with the defaults `relaymq-admin define` has,
   and answers `201`. A setting that is unknown, repeated or not understood is refused by name, because a queue
   keeps the settings it was created with. The console has a *New queue* button on its Queues page wherever
@@ -46,6 +46,26 @@ broker that reads one release's bytes as another's.
 - A broker that stops leading answers a consumer that is waiting for a message with `NOT_LEADER` at once. It
   used to say, up to thirty seconds later, that there was none.
 - `RELAYMQ_SourceQueue`, which the broker puts on a dead letter, is dropped from a message that a client sends.
+- **What an AMQP client sees when the replicas do not answer within ten seconds.** A transfer is answered
+  `modified` with `delivery-failed`: it is on one disk, and may be sent again. With Qpid JMS the send throws a
+  `JMSException`. For a commit the coordinator link is detached with an error saying that the outcome is not
+  known, and Qpid JMS throws a `JMSException` that is not a `TransactionRolledBackException`; look for what
+  the transaction did before doing it again. The same is said when the broker closes the connection for
+  another reason while the commit waits. The transaction begun after it on the same session is rolled back,
+  and reported so. If the broker stops leading, it closes the connection with `amqp:connection:forced`, and
+  what was not answered should be sent again.
+- **Rolling back a prepared branch is refused by a leader without its replicas**, as committing one already
+  was.
+- **The administration API answers `503` for `NOT_REPLICATED`**, where it answered `400`, and may take up to
+  ten seconds to commit or roll back a prepared branch.
+- **The list of prepared transactions waits for the replicas too**, on the native port, in `relaymq-admin` and
+  over HTTP, where a leader has any to wait for. If they are too slow, or too few are in contact, it is
+  `NOT_REPLICATED`, and the console says that it is not known which transactions are in doubt. A follower
+  lists what it has.
+- **An AMQP sender with 1,000 messages unanswered on a link is given no more credit** until one is answered,
+  so that a slow replica does not have the broker holding any number of them.
+- **The number of replicas a write must reach, in `status` and in the metrics, follows the cluster** as
+  brokers are added and removed.
 
 ### Fixed
 
@@ -132,6 +152,21 @@ broker that reads one release's bytes as another's.
 - **After a broker was killed, a message delivered again to another listener of the same JMS session could be
   settled for the wrong one.** The listener that had it first acknowledged the second delivery, or reported
   its own failure against it.
+- **An AMQP client is told `accepted` only when the replicas have what it sent.** In a cluster, or with
+  `--minimum-replicas`, a transfer, a publication or a commit over AMQP was accepted from the leader's disk
+  alone, and was lost if that broker then died. It now waits as a put over the native protocol does. A leader
+  that is not in contact with enough replicas refuses it at once with `amqp:resource-limit-exceeded`, and
+  rolls back a transaction it is asked to commit. A message sent as settled is promised nothing, as before,
+  and is neither held nor refused.
+- **A prepared transaction is on the replicas before anybody is told so.** `prepare`, and the commit or
+  rollback of a prepared branch, were answered from the leader's disk alone, over the native protocol and over
+  HTTP. After a failover the branch could be gone, or in doubt again. A prepare that does not reach the
+  replicas in time is answered `NOT_REPLICATED`, and says that the branch stays in doubt until it is committed
+  or rolled back by name. Whoever prepared it may repeat that until told that there is no such branch.
+- **A cluster that began with one broker waits for a majority once it has more.** A broker that founded a
+  cluster of one, or that was started to join a cluster, acknowledged writes from its own disk alone when it
+  led, however many brokers there were by then. It waits from its first write as the leader. A broker by
+  itself still waits for nobody.
 
 ## [0.3.4] - 2026-12-31
 

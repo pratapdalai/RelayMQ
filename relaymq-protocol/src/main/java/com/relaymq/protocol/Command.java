@@ -441,7 +441,8 @@ public sealed interface Command {
     /**
      * Asks which branches are in doubt on this broker: XA's {@code recover}.
      *
-     * <p>What a transaction manager sends after its own crash, to find the work it left behind.
+     * <p>What a transaction manager sends after its own crash, to find the work it left behind. A leader
+     * that waits for replicas answers when they have what it says, or {@code NOT_REPLICATED}.
      */
     record PreparedTransactions() implements Command {
         @Override

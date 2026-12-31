@@ -766,11 +766,22 @@
      *
      * <p>And while there are any, the first page says so above its own totals: every one is a message
      * nobody will ever be offered until a human or a transaction manager decides something.
+     *
+     * <p>A leader does not say what is in doubt until its replicas have the same. That is said as well,
+     * and what was listed before is taken away: nobody should decide anything by it.
      */
     function renderTransactions(transactions) {
+        const notice = el('doubtNotice');
+        if (transactions !== null && transactions.unknown) {
+            offer('transactions', true);
+            notice.hidden = false;
+            notice.textContent = 'Not known which transactions are in doubt';
+            el('transactionCount').textContent = '?';
+            placeholder(el('transactions').tBodies[0], 4, transactions.unknown);
+            return;
+        }
         const branches = transactions === null ? [] : (transactions.transactions || []);
         offer('transactions', branches.length > 0);
-        const notice = el('doubtNotice');
         notice.hidden = branches.length === 0;
         notice.textContent = plural(branches.length, 'transaction') + ' in doubt, waiting for a decision';
         el('transactionCount').textContent = count(branches.length);
@@ -930,7 +941,8 @@
      *
      * <p>Replication and the in-doubt list may each be refused without taking the refresh down with
      * them: a principal who may browse queues but not administer the broker is not a problem. Not
-     * being answered is, and must not be shown as there being nothing in doubt.
+     * being answered is, and must not be shown as there being nothing in doubt. A leader without its
+     * replicas does not answer the second, and is the one whose other numbers matter most.
      *
      * <p>Two of these can overlap, when somebody presses Refresh or a write has finished. The answer
      * to the later question is the one that stays.
@@ -948,7 +960,7 @@
                 request('GET', 'replication').catch(unlessRefused),
                 // Refused for a principal without rights over the broker, which is not a fault and
                 // must not take the rest of the page down with it.
-                request('GET', 'transactions').catch(unlessRefused)
+                request('GET', 'transactions').catch(unlessNotKnown)
             ]);
             if (turn < shown) {
                 return;
@@ -1008,6 +1020,13 @@
             return null;
         }
         throw failed;
+    }
+
+    /** The same for the in-doubt list, which may also have to wait for replicas that are not there. */
+    function unlessNotKnown(failed) {
+        // No status is no answer in time. If that is the whole broker, the other requests say so.
+        return failed.status === 503 || failed.status === 0
+                ? {unknown: failed.message} : unlessRefused(failed);
     }
 
     /**

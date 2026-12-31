@@ -22,9 +22,10 @@ import java.util.function.Supplier;
  *
  * <p>What is not answered on the spot is a waiting {@code Get}, a waiting replica fetch, and the
  * writes: those are answered when the record is on the disk, and after replicas have it where that is
- * promised. Everything else is a lookup, so this exists to keep {@link CommandHandler} free of the asynchrony
- * those cases need. That handler stays a plain command-in, response-out function, which is
- * what makes it testable without a socket or a clock.
+ * promised. The list of branches in doubt waits for replicas too. Everything else is a lookup, so
+ * this exists to keep {@link CommandHandler} free of the asynchrony those cases need. That handler
+ * stays a plain command-in, response-out function, which is what makes it testable without a socket or
+ * a clock.
  *
  * <p>Every wait is a registration rather than a blocked thread. The broker pins each connection to
  * one of its threads for that connection's lifetime, so a request that waited by blocking would
@@ -118,9 +119,16 @@ final class CommandDispatcher implements AutoCloseable {
         // The three of a two-phase commit are forced on this thread, which is one thread for the length
         // of one force. The replicas are another matter: a thread that waited for those could be the
         // one their fetches arrive on.
-        if (command instanceof Command.PrepareTransaction || branchResolvedBy(command) != null) {
+        if (command instanceof Command.PrepareTransaction) {
             return whenReplicated(command,
                     () -> CompletableFuture.completedFuture(commands.handle(session, command)));
+        }
+        Xid resolved = branchResolvedBy(command);
+        if (resolved != null) {
+            return resolve(session, command, resolved);
+        }
+        if (command instanceof Command.PreparedTransactions) {
+            return listInDoubt(session, command);
         }
         // Not a disk force but a pair of them, each followed by a wait for a majority. It answers
         // when the cluster has actually changed, which is the only answer worth giving an operator,
@@ -150,12 +158,65 @@ final class CommandDispatcher implements AutoCloseable {
             return write.get();
         }
         return write.get().thenCompose(response -> saysYes(command, response)
-                ? promise.kept().thenApply(outcome -> switch (outcome) {
-                    case REPLICATED -> response;
-                    case TIMED_OUT -> notInTime(command);
-                    case LEADERSHIP_ENDED -> leadershipEnded(command, promise.epoch());
-                })
+                ? onceKept(promise, command, response)
                 : CompletableFuture.completedFuture(response));
+    }
+
+    /** That response when the replicas have what it says, and what is said instead if they do not. */
+    private static CompletableFuture<Response> onceKept(WriteConcern.Promise promise, Command command,
+                                                        Response response) {
+        return promise.kept().thenApply(outcome -> switch (outcome) {
+            case REPLICATED -> response;
+            case TIMED_OUT -> notInTime(command);
+            case LEADERSHIP_ENDED -> leadershipEnded(command, promise.epoch());
+        });
+    }
+
+    /**
+     * Commits or rolls back a prepared branch, and ends this session's claim on it with the answer.
+     *
+     * <p>With the answer and not with the commit. A client whose replicas were too slow is told to ask
+     * again until there is no such branch, and by then there is none: that it prepared the one there was
+     * is all that lets it ask without rights over the whole broker.
+     */
+    private CompletableFuture<Response> resolve(Session session, Command command, Xid branch) {
+        long claimed = session.preparedHereAs(branch);
+        return whenReplicated(command,
+                () -> CompletableFuture.completedFuture(commands.handle(session, command)))
+                .thenApply(answer -> {
+                    if (saysYes(command, answer)) {
+                        session.removePreparedBranch(branch, claimed);
+                    }
+                    return answer;
+                });
+    }
+
+    /**
+     * Lists the branches in doubt, once the replicas have what the list says.
+     *
+     * <p>A transaction manager acts on it. A branch that is there was prepared, so the other half is
+     * committed somewhere else; one that is not there is over, and is forgotten. Neither can be taken
+     * back, and after a failover both would be wrong of a change that only this broker had.
+     *
+     * <p>Without its replicas a leader says so at once, as it does to a write, unless they had
+     * everything before they went. A follower names what its own log holds and can vouch for none of it;
+     * whoever is deciding something has to ask the leader.
+     */
+    private CompletableFuture<Response> listInDoubt(Session session, Command command) {
+        WriteConcern.Promise promise = writeConcern.beforeWriting();
+        boolean led = manager.leadsEpoch(promise.epoch());
+        Response list = commands.handle(session, command);
+        if (list instanceof Response.Error || promise.asksForNothing()
+                || (!led && !manager.role().isLeader())) {
+            return CompletableFuture.completedFuture(list);
+        }
+        String refusal = promise.isKept() ? null : writeConcern.refusal();
+        if (refusal != null) {
+            return CompletableFuture.completedFuture(new Response.Error(ErrorCode.NOT_REPLICATED,
+                    "which branches are in doubt cannot be said until the replicas have the same: "
+                            + refusal));
+        }
+        return onceKept(promise, command, list);
     }
 
     /**
@@ -223,6 +284,9 @@ final class CommandDispatcher implements AutoCloseable {
                     + "but that did not reach the replicas it needs in time, so it has not been "
                     + "acknowledged and the branch may be in doubt again after a failover; send the "
                     + "same request again, until the answer is that there is no such branch";
+        } else if (command instanceof Command.PreparedTransactions) {
+            why = "the list of branches in doubt says something that did not reach the replicas it "
+                    + "needs in time, and that may not be so after a failover; ask again";
         } else {
             why = "the write is on this broker's disk but did not reach the replicas it needs in "
                     + "time, so it has not been acknowledged; retry it";
@@ -242,6 +306,8 @@ final class CommandDispatcher implements AutoCloseable {
             why = stopped + "the outcome of branch " + resolved.canonical() + ", so it has not been "
                     + "acknowledged and the branch may still be in doubt; send the same request to "
                     + "the broker that leads now";
+        } else if (command instanceof Command.PreparedTransactions) {
+            why = stopped + "what its list of branches in doubt says; ask the broker that leads now";
         } else {
             why = stopped + "the write, so it has not been acknowledged and may have been discarded; "
                     + "retry it";

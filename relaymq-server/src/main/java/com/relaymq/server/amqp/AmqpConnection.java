@@ -98,8 +98,9 @@ import java.util.logging.Logger;
  * consumer that means the broker holds messages back until a {@code flow} grants credit, and sends
  * at most that many before stopping, which is the thing this protocol has that the RelayMQ one does
  * not: a slow consumer exerts backpressure by simply not granting more. For a producer it means
- * this broker grants a fixed window and tops it up as each message becomes durable, so a producer
- * can have several writes in flight but not an unbounded number.
+ * this broker grants a fixed window and tops it up as messages arrive, for as long as not too many of
+ * them are waiting to be answered. Past that it is topped up as they are, so a producer can have many
+ * writes in flight but not an unbounded number, however long the disk and the replicas take.
  *
  * <h2>What "accepted" waits for</h2>
  *
@@ -172,6 +173,16 @@ public final class AmqpConnection {
 
     /** How much credit a producer link is granted, and topped back up to. */
     private static final int PRODUCER_CREDIT = 100;
+
+    /**
+     * How many messages may be waiting for an answer on one link when it is given more credit.
+     *
+     * <p>Each keeps a wait of its own, and every fetch by a replica looks through all of them. While the
+     * disk was all there was to wait for they could not become many; a replica that is slow may take
+     * ten seconds. Enough that a sender does not notice while the replicas keep up, since a thousand is
+     * more than one force and one fetch ordinarily carry. The credit already given comes on top.
+     */
+    private static final int MAX_UNANSWERED = 1_000;
 
     /**
      * The most deliveries of closed links that a session remembers.
@@ -914,6 +925,9 @@ public final class AmqpConnection {
         }
         LOG.fine(() -> "closing AMQP connection from " + remoteAddress + ": "
                 + error.condition() + " " + error.description());
+        for (SessionState session : sessions.values()) {
+            session.leaveCommitsInDoubt();
+        }
         releaseEverything();
         closed = true;
         closing = true;
@@ -1002,9 +1016,6 @@ public final class AmqpConnection {
      * any more use; see {@link #onForgotten}.
      */
     private void leadershipEnded(long epoch) {
-        for (SessionState session : sessions.values()) {
-            session.leaveCommitsInDoubt(epoch);
-        }
         String leader = manager.replicationState().leaderId();
         closeWithError(AmqpError.of(AmqpError.CONNECTION_FORCED, "this broker stopped leading epoch "
                 + epoch + " before enough replicas had what was sent on this connection, so it has not "
@@ -2457,7 +2468,7 @@ public final class AmqpConnection {
                     }
                     reject(deliveryId, presettled, AmqpError.of(AmqpError.INTERNAL_ERROR,
                             "this broker could not store the message: " + rootMessage(failure)));
-                    detachIfAnswered(link);
+                    goOnWith(link);
                     return;
                 }
                 // Accepted only now, and now is once the record is on the disk and on the replicas
@@ -2497,7 +2508,13 @@ public final class AmqpConnection {
                     return;
                 }
             }
+            goOnWith(link);
+        }
+
+        /** What a link is owed once something sent on it has had its answer: its detach, or credit. */
+        private void goOnWith(LinkState link) {
             detachIfAnswered(link);
+            topUp(link);
         }
 
         /** Refuses a message, and what it was part of if its sender will not hear that. */
@@ -2746,7 +2763,7 @@ public final class AmqpConnection {
                     reject(deliveryId, false, AmqpError.of(Transactions.ROLLBACK,
                             "the commit record did not reach the disk, so the transaction did not "
                                     + "commit: " + rootMessage(failure)));
-                    detachIfAnswered(link);
+                    goOnWith(link);
                     return;
                 }
                 if (outcome == WriteConcern.Outcome.TIMED_OUT) {
@@ -2758,7 +2775,7 @@ public final class AmqpConnection {
                     // acknowledgements took effect as it was forced.
                     settle(deliveryId, false, DeliveryState.ACCEPTED);
                 }
-                detachIfAnswered(link);
+                goOnWith(link);
             }));
         }
 
@@ -2780,19 +2797,25 @@ public final class AmqpConnection {
         }
 
         /**
-         * Says the same for every commit that is still waiting, before the connection is closed.
+         * Says the same for every commit that is still waiting, before this broker closes the connection
+         * or ends the session, whatever it does that for.
          *
          * <p>The close by itself would do for most. But Qpid's client, when it is one that reconnects by
          * itself, reports a commit that was cut off by its connection as rolled back.
          */
-        private void leaveCommitsInDoubt(long epoch) {
-            for (LinkState link : links.values()) {
+        private void leaveCommitsInDoubt() {
+            List<LinkState> untold = new ArrayList<>(links.values());
+            // And the coordinators closed already, whose detach was to come after their answers.
+            refused.values().stream().filter(link -> link != null && link.closedBecause != null)
+                    .forEach(untold::add);
+            for (LinkState link : untold) {
                 if (link.isCoordinator && link.unanswered > 0) {
+                    link.closedBecause = null;
                     say(new Performative.Detach(UInt.of(link.handle), Boolean.TRUE,
-                            AmqpError.of(AmqpError.INTERNAL_ERROR, "this broker stopped leading epoch "
-                                    + epoch + " before enough replicas had the commit, so it is not "
-                                    + "known whether the transaction committed; look for what it did "
-                                    + "before doing it again")));
+                            AmqpError.of(AmqpError.INTERNAL_ERROR, "this broker is closing the "
+                                    + "connection or the session before the commit could be answered, "
+                                    + "so it is not known whether the transaction committed; look for "
+                                    + "what it did before doing it again")));
                 }
             }
         }
@@ -2930,11 +2953,23 @@ public final class AmqpConnection {
             }
             link.deliveryCount++;
             link.credit--;
-            if (link.credit <= PRODUCER_CREDIT / 2) {
+            topUp(link);
+            out.flush();
+        }
+
+        /**
+         * Lets a sender go on, unless too much of what it sent has yet to be answered.
+         *
+         * <p>Asked as a message arrives and again as one is answered, however it is answered. One of the
+         * two finds that the sender may have more: a link is only passed over with answers outstanding,
+         * and each of those comes, or is timed out, or takes the connection with it.
+         */
+        private void topUp(LinkState link) {
+            if (link.credit <= PRODUCER_CREDIT / 2 && link.unanswered < MAX_UNANSWERED
+                    && links.get(link.handle) == link) {
                 link.credit = PRODUCER_CREDIT;
                 sendFlow(link, false);
             }
-            out.flush();
         }
 
         // -- dispositions ------------------------------------------------------------------
@@ -3282,6 +3317,7 @@ public final class AmqpConnection {
         private void endSession(AmqpError error) {
             LOG.fine(() -> "ending AMQP session on channel " + channel + ": "
                     + error.condition() + " " + error.description());
+            leaveCommitsInDoubt();
             releaseEverything();
             sessions.remove(channel);
             endedHere.add(channel);

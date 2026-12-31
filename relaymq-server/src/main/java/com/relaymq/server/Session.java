@@ -233,7 +233,7 @@ public final class Session {
         }
     }
 
-    /** Whether this session has prepared a branch of that name and has not resolved it. */
+    /** Whether this session has prepared a branch of that name and not been told that it is over. */
     public boolean preparedBranch(Xid xid) {
         synchronized (lock) {
             return preparedHere.containsKey(xid);
@@ -247,10 +247,22 @@ public final class Session {
         }
     }
 
-    /** Forgets a branch this session prepared, once it has been resolved. */
-    public void removePreparedBranch(Xid xid) {
+    /** Which transaction this session last prepared as this branch, or 0 if it has none. */
+    public long preparedHereAs(Xid xid) {
         synchronized (lock) {
-            preparedHere.remove(xid);
+            return preparedHere.getOrDefault(xid, 0L);
+        }
+    }
+
+    /**
+     * Forgets a branch this session prepared, once it has been told for good that it is resolved.
+     *
+     * @param txnId which use of the identifier is over, because this session may have prepared another
+     *              under it before it heard
+     */
+    public void removePreparedBranch(Xid xid, long txnId) {
+        synchronized (lock) {
+            preparedHere.remove(xid, txnId);
         }
     }
 

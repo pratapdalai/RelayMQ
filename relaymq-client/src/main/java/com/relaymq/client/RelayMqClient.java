@@ -1410,6 +1410,13 @@ public final class RelayMqClient implements AutoCloseable {
      * list of what somebody else is in the middle of.
      *
      * <p>In the order the broker prepared them, which is the order they are easiest to read in.
+     *
+     * <p>A leader that waits for replicas answers when they have what the list says, because whoever
+     * asks will act on it. A follower lists what is in its own log, which may be behind or be discarded:
+     * enough to look at, and not to decide anything by.
+     *
+     * @throws BrokerException if the replicas did not have it in time. What is in doubt is then not
+     *                         known, and in particular it is not known that nothing is; ask again
      */
     public List<Xid> preparedTransactions() {
         return expect(send(new Command.PreparedTransactions()),

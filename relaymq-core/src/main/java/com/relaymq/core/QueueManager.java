@@ -5648,6 +5648,19 @@ public final class QueueManager implements AutoCloseable {
      * @param taken an epoch somebody else is known to be in, which must not be taken a second time
      */
     public long promote(String leaderId, long taken) throws IOException {
+        return promote(leaderId, taken, cluster -> { });
+    }
+
+    /**
+     * The same, for a caller with something to get ready before anybody can find this broker leading.
+     *
+     * @param beforeLeading told the membership this broker is about to lead, when it is certain that
+     *                      it will. Runs holding this class's lock, so that no write can be accepted
+     *                      and no membership record applied between it and the leadership. It must not
+     *                      wait for anything
+     */
+    public long promote(String leaderId, long taken, Consumer<Membership> beforeLeading)
+            throws IOException {
         synchronized (lock) {
             requireOpen();
             if (role.isLeader()) {
@@ -5655,6 +5668,7 @@ public final class QueueManager implements AutoCloseable {
             }
             int abandoned = settleBufferedTransactions();
             nextMessageId = Math.max(nextMessageId, counters[2] + 1);
+            beforeLeading.accept(membership);
             role = ReplicationRole.LEADER;
             this.epoch = Math.max(epoch, taken) + 1;
             this.leaderId = leaderId;
@@ -5680,6 +5694,16 @@ public final class QueueManager implements AutoCloseable {
      * @return the epoch this broker now leads
      */
     public long assumeLeadership(long epoch, String leaderId) throws IOException {
+        return assumeLeadership(epoch, leaderId, cluster -> { });
+    }
+
+    /**
+     * The same, for a caller with something to get ready before anybody can find this broker leading.
+     *
+     * @param beforeLeading as for {@link #promote(String, long, Consumer)}
+     */
+    public long assumeLeadership(long epoch, String leaderId, Consumer<Membership> beforeLeading)
+            throws IOException {
         synchronized (lock) {
             requireOpen();
             if (epoch < this.epoch) {
@@ -5693,6 +5717,7 @@ public final class QueueManager implements AutoCloseable {
             // when the transaction is put back in doubt, which is here, and giving its id to another
             // would leave two messages with one body between them and a commit that cannot apply.
             nextMessageId = Math.max(nextMessageId, counters[2] + 1);
+            beforeLeading.accept(membership);
             role = ReplicationRole.LEADER;
             this.epoch = epoch;
             this.leaderId = leaderId;

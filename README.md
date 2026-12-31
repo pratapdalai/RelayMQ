@@ -2,7 +2,7 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 36** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 37** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
 administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
@@ -45,6 +45,8 @@ it untouched and says which release to start instead — held to that by fixture
 wrote themselves. Clients and brokers of different releases **agree a protocol version** when they
 connect, so an upgrade can be taken one broker at a time under load, and its clients whenever suits
 them.
+Its clients **follow the leader**: given every broker of a cluster they use the one that leads, and
+move when it closes, refuses or falls silent.
 It is not wire-compatible with IBM MQ and does not try to be.
 
 ## What it guarantees today
@@ -1662,8 +1664,10 @@ producer                                     broker
    |-- disposition(settled=true) ------------->|   claim released, tag reusable
 ```
 
-The attach's unsettled map is the whole of it from the client's side: a tag listed there must not be
-sent again, and a tag missing from it never landed and must be.
+The attach's unsettled map is the whole of it from the client's side: a tag listed there as
+`accepted` must not be sent again, and a tag missing from it never landed and must be. While the
+replicas are behind, what is held is listed without an outcome. The sender resumes those to find
+out, and the answer waits for the replicas.
 
 **The decisions, and what each one costs.**
 
@@ -1901,6 +1905,9 @@ broker has the message. Milestone 19 moved *when* that frame is written without 
 The transfer is taken, the record appended, the thread given back, and the disposition written by
 whichever thread the force released — a few hundred microseconds later and on the other side of an
 `fsync`, which is the only side on which the word is true.
+
+In a cluster, or with `--minimum-replicas`, the promise is about the replicas' disks too, and the
+frame waits for those as well: see [Write concern](#write-concern).
 
 Nothing a client can see distinguishes that from a broker which answers first and writes afterwards,
 until it is killed. So the tests for it drive a connection frame by frame through the `Output` it was
@@ -2483,7 +2490,10 @@ Four things follow, and each of them is a cost somewhere:
 **The record is forced before the answer leaves.** Exactly as a commit is. A transaction manager told
 "prepared" may immediately commit another resource manager's branch on the strength of it, so the
 promise has to be on the disk first. A prepare therefore costs the same `fsync` a commit costs, and a
-distributed transaction costs two of them where a local one costs one.
+distributed transaction costs two of them where a local one costs one. Where there are replicas to
+wait for, it is on those first as well. A prepare they did not have in time is answered
+`NOT_REPLICATED` and leaves the branch in doubt, as the message says: it was prepared here, and only
+a commit or a rollback naming it ends that.
 
 **The name is taken before the record is written.** The broker's lock is let go of for the length of
 that force, and the branch used to be registered only after it. A second transaction prepared under
@@ -3389,10 +3399,11 @@ replacement character of all of them, so two names would have become one.
 A refusal comes back as the status that means what the refusal means: `403` for a permission the
 principal does not hold, `404` for a queue that does not exist, `409` for a command that reached a
 broker which is not the leader, or for a queue that is already there (`error` in the body says
-which), `400` for a request that was not understood, `500` for a change the disk did not take. That
-last one was `400` until it was noticed that it told whoever asked for a purge that they had asked
-wrongly. It is not `503`, which invites the same request again shortly: a log that has failed a
-write takes nothing more until the broker is restarted.
+which), `503` for a write that its replicas do not have, `400` for a request that was not
+understood, `500` for a change the disk did not take. That last one was `400` until it was noticed
+that it told whoever asked for a purge that they had asked wrongly. It is not `503`, which invites
+the same request again shortly: a log that has failed a write takes nothing more until the broker is
+restarted.
 
 An API that answered `200` with the failure in the body would make every client write its own error
 handling and make every proxy, log and dashboard look as though nothing had gone wrong — and a purge
@@ -4258,7 +4269,8 @@ or leader exchanges neither the name nor the instruction, and is treated as it a
 
 ### Write concern
 
-`--minimum-replicas N` makes the leader hold a `put` or `commit` until *N* replicas hold the record.
+`--minimum-replicas N` makes the leader hold a `put`, a publication, a `commit`, or any of the three
+commands of a two-phase commit until *N* replicas hold the record, whichever protocol it came in by.
 Without it, replication is asynchronous: the leader acknowledges from its own disk, and a failover
 loses whatever had not been fetched yet.
 
@@ -4289,6 +4301,38 @@ wait for a network round trip would double the cost of consuming for a guarantee
 Queue definitions are not held either: a replica cannot receive a message without having received
 the definition that precedes it in the log, so definitions catch up on their own.
 
+**There is one wait, and every listener asks it.** Up to 0.3.4 it was in the native dispatcher and
+nowhere else. An AMQP transfer was accepted from the leader's disk alone, and so was a branch
+committed over HTTP, because neither went through the dispatcher. It is `WriteConcern` now. It notes
+the epoch before the write, registers before it checks, and asks last whether the epoch is still
+led.
+
+What a client is told when the wait ends badly depends on the protocol. A native client gets
+`NOT_REPLICATED`. An AMQP transfer is `modified` with `delivery-failed`: `rejected` makes clients
+drop a message, and `released` says nothing was done with it. A discharge has no such outcome.
+Qpid's client reports any rejection of a commit as a rollback, and takes `modified` and `released`
+for success, so the coordinator is detached with an error instead. When the leadership ends, the
+connection is closed with everything on it unsettled. Whenever the broker closes a connection or
+ends a session, for whatever reason, the coordinators with a commit waiting are detached first,
+because Qpid's failover transport reports a commit cut off by its connection as rolled back.
+
+A link is given no more credit while a thousand of its messages are unanswered. Credit used to
+follow arrival alone, so with a slow replica nothing bounded what waited.
+
+A **prepared** branch is held at both ends. The rollback of an ordinary transaction is not held,
+because the next leader rolls it back whether or not it hears of it. A prepared one that it did not
+hear the end of is in doubt again. "There is no such branch" is held for the same reason: it is how
+a transaction manager that asks twice learns that the first time worked. So a session keeps its
+claim on a branch it prepared until that answer, and not only until its first attempt to end it. The
+**list** of branches in doubt waits as well: a transaction manager commits or forgets by it, and
+read off one disk it could be wrong about both after a failover. A follower lists its own log
+without waiting, so nothing should be decided by what a follower says.
+
+**A new leader knows whom to wait for before anybody can see that it leads.** The registry of
+replicas is given the membership, and forgets the last leadership, while the queue manager still
+holds its lock. It used to be told a moment later, and a broker that had been started to join a
+cluster answered a write in that moment from one disk.
+
 In a cluster the write concern is **not a knob**. It is the same majority an election needs — two of
 three, three of five — and `--minimum-replicas` is refused alongside `--peer`. Those two numbers have
 to be the same one. A write acknowledged by fewer brokers than an election requires can be lost by an
@@ -4296,6 +4340,10 @@ election that was entitled to proceed without them, and that is precisely the fa
 failover exists to rule out. Leaving it configurable would mean letting an operator set the two
 numbers so that they contradict each other, with the broker then promising a durability it could not
 deliver.
+
+The majority is that of the membership in force. A broker that founded a cluster of one, or was
+started to join one, is configured with nobody to wait for, and up to 0.3.4 it went on waiting for
+nobody after it came to lead three. A cluster of one is a majority by itself and waits for nothing.
 
 ### Electing a leader
 
@@ -4850,7 +4898,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 2,025 tests
+mvn test        # 2,201 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -5074,7 +5122,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-2,025 tests, with the weight on the failure cases rather than the happy path. Every suite above
+2,201 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -5264,6 +5312,10 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `SilenceWatchTest` | when a broker counts as silent, on a clock the test moves: not while anything is read, nor while a large message is still being written, nor because the process was suspended |
 | `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, only the epoch nobody else saw discarded, two leaders of one epoch told apart, exactly the shared records kept through random histories of two brokers, a follower refusing every client operation, a sender's claims left to the leader so that what a follower holds is only ever what it was sent, and a batch holding a record from a newer release refused whole — not even the records before it written — as a matter of release and not of damage |
 | `ReplicationIntegrationTest` | a real leader and a real follower over real sockets: a queue definition learned from the log, a follower that refuses clients but answers statistics, `replicate` not implied by `admin`, writes refused with no replica in contact, a promotion refused while behind and allowed with force, a replica below the pruned base told where to start again rather than refused, a parked fetch woken by a write, a write concern satisfied on a broker with **one** broker thread, and a commit held open until a replica has it — distinguished from an outright refusal by which of the two messages comes back, so the test cannot pass by the write never happening |
+| `ReplicatedAnswersTest` | what a client hears while the one replica, played by the test, has not fetched: a send, a publication and a commit through Qpid, the three commands of a two-phase commit, a branch committed over HTTP and the list of those in doubt, each held until it does; what each is told when it does not; a claim on a branch lasting until the answer; a step-down with a commit waiting; and a cluster of one that is given a second broker |
+| `AmqpWriteConcernTest` | the same frame by frame, with the ten seconds over when the test says so: resends, the unsettled map, transactions, detaches, closes of every kind and dropped connections in the middle of the wait, and the credit held back |
+| `NewLeaderTest` | that a leader waits for a majority from the first record of its leadership, promoted or elected |
+| `WriteConcernTest` | that a later leadership does not vouch for an earlier one's write, and that a broker with no replicas is asked for nothing |
 | `ClusterElectionTest` | three real brokers electing their own leader: a leader chosen from a cold start, the old leader's records surviving the election, a candidate with a short log refused the vote, one vote per epoch honoured across a restart, a cluster of three surviving one loss and refusing writes after two, a follower naming the leader in its refusal, and a broker closing cleanly while its consensus thread is mid-fetch. Also a follower made to believe a dead broker leads it -- by a real vote, the only way in from outside, since granting one counts as contact with the candidate -- after which one of the two that are left must be leading and the other following it. Every wait in it re-asks who leads instead of being handed an answer, which is what it got wrong for three milestones: see [What the flaky election suite turned out to be](#what-the-flaky-election-suite-turned-out-to-be) |
 | `PrometheusExporterTest` | the scrape read as a string, with no socket: every sample line matched against the format’s grammar, HELP and TYPE declared once per family rather than once per sample, counters named `_total` and gauges not, and the two mistakes that are silently fatal — histogram buckets emitted non-cumulatively, which makes every quantile wrong while nothing complains, and a decimal comma, which makes the metric vanish on exactly the hosts nobody tested on. Plus a queue name that would otherwise close its own label, and replica lag floored at zero for a replica ahead of its leader |
 | `AmqpInteropTest` (selectors) | somebody else's client sending a selector as an AMQP filter: qpid-jms refuses the attach unless the broker echoes the filter it asked for, so reaching the assertion at all proves the handshake was honest, and the message being the right one proves the filter was obeyed. Plus an int sent by an AMQP sender compared as a number, which had nothing to work with before the property types went into the format |
@@ -5577,6 +5629,30 @@ frames it compared were the ones that had not changed, so a version 13 field wri
 peer went past it. Two more were in the tests of what the reviews found: a voter that elected the same
 broker again so quickly that its second leadership tidied up after the first, and a follower that,
 told to discard an epoch, could have discarded it a record at a time and arrived at the same place.
+
+Milestone 37 began as a question: read as somebody who has to run it, what does this product lack,
+and what in it is wrong? The largest answer was outside the broker. The brokers of a cluster elected
+a new leader in seconds, and a client that had been given the old one's address stayed with it. It
+takes them all now, and [follows the leader](#following-the-leader), including away from one that
+has lost its power and so says nothing at all.
+
+The rest is faults, and nearly all of them were old. What an AMQP client was told, and what any
+client was told of a prepared transaction, was true of the leader's disk and not of its replicas',
+because the wait for those sat in the native listener. A second broker on one data directory did its
+damage before it was refused its port. A message was lost from the dead letter queue by somebody
+looking at it, and a broker that had pruned its log with one waiting there did not start again. The
+console could purge a queue other than the one on the button. A JMS listener could be stopped by a
+message, or by a reconnection, and look alive.
+
+Each piece was then given to a reviewer who had not written it, and the reviews found as much in the
+fixes as the fixes had been for: a lock that kept a broker from starting under an account with few
+rights, a leader that waited for nobody in its first moment, a claim on a prepared branch forgotten
+one answer too early. The last milestone had said as much about reviews. About a hundred and fifty
+lines were broken on purpose, and the tests that did not notice were as a rule those that reached
+the right answer by another way.
+
+Not covered: the lock on a data directory over a network file system, and a client following a
+leader through TLS for long enough to be pinged.
 
 ### Known limits
 

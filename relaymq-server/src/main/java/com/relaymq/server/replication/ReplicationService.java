@@ -697,13 +697,11 @@ public final class ReplicationService implements AutoCloseable {
      * is what this is. Nothing is decided here: the destination was decided when the joint record was
      * written, and this writes the list that record already named.
      *
-     * <p>Also where a new leader tells its registry what the cluster is, which is not the same
-     * question as what the election counted -- the election is over and the writes are what comes
-     * next.
+     * <p>The registry has been told what the cluster is by now, and must have been: see
+     * {@link ConsensusNode#countAfresh}. Telling it here again could undo what a change made since.
      */
     private void finishInheritedChange() {
         Membership cluster = manager.membership();
-        registry.useMembership(cluster, config.brokerId());
         if (!cluster.isJoint()) {
             return;
         }
@@ -887,8 +885,7 @@ public final class ReplicationService implements AutoCloseable {
         if (loop != null && config.electsItsLeader()) {
             epoch = loop.promote();
         } else {
-            epoch = manager.promote(config.brokerId());
-            registry.forgetAll();
+            epoch = manager.promote(config.brokerId(), 0, cluster -> registry.forgetAll());
         }
         if (lost > 0) {
             LOG.warning(() -> "forced promotion discarded " + lost

@@ -391,6 +391,64 @@ class AmqpWriteConcernTest {
         assertTrue(why.description().contains("other"), "it says who leads: " + why.description());
     }
 
+    /** A commit that is on this broker's queue and waits for the replica. */
+    private void commitAhead() {
+        peer.sendOn(PRODUCER, "orders", FramePeer.to(ORDERS), false);
+        Binary txn = peer.begin(COORDINATOR);
+        peer.send(PRODUCER, "one", Transactions.transactionalState(txn, null), null);
+        peer.forget();
+        peer.dischargeAhead(COORDINATOR, txn, false);
+        untilWaitingForReplicas(1);
+    }
+
+    /** That the client was told, once and before the end, that nobody knows about its commit. */
+    private void assertLeftInDoubt(Class<? extends Performative> end) {
+        assertEquals(List.of(), answers());
+        List<Performative> last = peer.all(Performative.class).stream()
+                .filter(said -> !(said instanceof Performative.Flow)).toList();
+        assertEquals(List.of(Performative.Detach.class, end),
+                last.stream().map(Object::getClass).toList());
+        Performative.Detach detach = (Performative.Detach) last.get(0);
+        assertEquals(COORDINATOR, detach.handle().longValue());
+        assertTrue(detach.error().description().contains("not known whether the transaction committed"),
+                detach.error().description());
+
+        replicaCatchesUp();
+        peer.thread.settle(peer.connection);
+        assertEquals(List.of(), answers(), "it has been said");
+        assertEquals(1, peer.all(Performative.Detach.class).size());
+        assertEquals(1, depth(), "and the commit stands");
+    }
+
+    @Test
+    @DisplayName("a connection closed over something else leaves a waiting commit in doubt too")
+    void closedOverSomethingElse() {
+        commitAhead();
+        peer.sendAhead(99, "on a link that was never attached");
+        assertLeftInDoubt(Performative.Close.class);
+    }
+
+    @Test
+    @DisplayName("and so does a session that is ended")
+    void sessionEndedOverSomethingElse() {
+        commitAhead();
+        peer.performAhead(new Performative.Disposition(Boolean.TRUE, UInt.ZERO, UInt.ZERO,
+                Boolean.TRUE, Transactions.transactionalState(FramePeer.binary("no such"),
+                        DeliveryState.ACCEPTED), null));
+        assertLeftInDoubt(Performative.End.class);
+    }
+
+    @Test
+    @DisplayName("and one whose coordinator was closed already, and was to be told after the answer")
+    void closedAfterItsCoordinator() {
+        commitAhead();
+        // What a coordinator cannot answer, for which it is closed.
+        peer.sendAhead(COORDINATOR, "sent as settled", null, Boolean.TRUE);
+        assertEquals(List.of(), peer.all(Performative.Detach.class), "the commit comes first");
+        peer.sendAhead(99, "on a link that was never attached");
+        assertLeftInDoubt(Performative.Close.class);
+    }
+
     @Test
     @DisplayName("a resend to a broker that stops leading while it waits is not accepted")
     void leadershipEndsUnderAResend() throws Exception {
@@ -471,6 +529,50 @@ class AmqpWriteConcernTest {
                 answers().stream().map(said -> FramePeer.name(said.state())).toList());
         assertEquals(String.valueOf(AmqpError.UNAUTHORIZED_ACCESS),
                 condition(peer.last(Performative.Detach.class).error()));
+    }
+
+    /** Sends for as long as there is credit, as any client does, and says how many that was. */
+    private int sendAllThatIsAllowed(int before) {
+        int sent = before;
+        while (sent < allowed()) {
+            assertTrue(sent - before < 5_000, "nothing holds this sender back");
+            peer.sendAhead(PRODUCER, "message-" + sent++);
+        }
+        return sent - before;
+    }
+
+    private long allowed() {
+        List<Performative.Flow> flows = peer.all(Performative.Flow.class).stream()
+                .filter(flow -> flow.handle() != null).toList();
+        Performative.Flow credit = flows.get(flows.size() - 1);
+        return credit.deliveryCount().longValue() + credit.linkCredit().longValue();
+    }
+
+    @Test
+    @DisplayName("a sender with a thousand answers outstanding gets no more credit until it has some")
+    void creditIsHeldBack() throws Exception {
+        peer.sendOn(PRODUCER, "orders", FramePeer.to(ORDERS), false);
+        int first = sendAllThatIsAllowed(0);
+        assertTrue(first >= 1_000 && first < 1_200, "sent " + first);
+        untilWaitingForReplicas(first);
+        assertEquals(first, allowed(), "being on this broker's disk gives it no more");
+
+        replicaCatchesUp();
+        peer.thread.settle(peer.connection);
+        assertEquals(first, answers().size());
+        assertTrue(allowed() > first, "it may go on once they are answered");
+
+        // And whatever the answer is, or a client whose replicas are too slow would stop for good.
+        int second = sendAllThatIsAllowed(first);
+        assertTrue(second >= 1_000 && second < 1_200, "sent " + second);
+        untilWaitingForReplicas(second);
+        timeouts.runOut();
+        peer.thread.settle(peer.connection);
+        assertEquals(first + second, answers().size());
+        assertEquals(DeliveryState.MODIFIED_CODE, DeliveryState.outcomeOf(
+                peer.last(Performative.Disposition.class).state()).code());
+        assertTrue(allowed() > first + second);
+        assertEquals(0, replication.registry().waitingWrites());
     }
 
     @Test

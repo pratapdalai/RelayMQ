@@ -9,11 +9,17 @@ import com.relaymq.core.topic.Subscription;
 import com.relaymq.core.wal.LogSegment;
 import com.relaymq.core.wal.WriteAheadLog;
 import com.relaymq.protocol.Command;
+import com.relaymq.protocol.Credentials;
 import com.relaymq.protocol.ErrorCode;
 import com.relaymq.protocol.Protocol;
 import com.relaymq.protocol.Response;
 import com.relaymq.server.admin.AdminConfig;
 import com.relaymq.server.replication.ReplicationConfig;
+import com.relaymq.server.security.AccessPolicy;
+import com.relaymq.server.security.Authenticator;
+import com.relaymq.server.security.Permission;
+import com.relaymq.server.security.Principal;
+import com.relaymq.server.security.SecurityConfig;
 import jakarta.jms.Connection;
 import jakarta.jms.Destination;
 import jakarta.jms.JMSException;
@@ -42,6 +48,7 @@ import java.util.Base64;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -69,10 +76,14 @@ class ReplicatedAnswersTest {
 
     private static final String ORDERS = "ORDERS";
 
+    /** The one user here with no rights but to put and consume; everybody else may do anything. */
+    private static final String APPLICATION = "application";
+
     @TempDir
     Path tempDir;
 
     private final Deque<AutoCloseable> open = new ArrayDeque<>();
+    private WriteAheadLog.Config log = WriteAheadLog.Config.durable();
     private QueueManager manager;
     private RelayMqServer server;
     private TestClient replica;
@@ -91,20 +102,63 @@ class ReplicatedAnswersTest {
 
     /** A leader told to wait for one replica, with one that has everything there is so far. */
     private void leadWithOneReplica() throws Exception {
-        start(ReplicationConfig.leader("leader").withMinimumReplicas(1), 0);
+        leadWithOneReplica(TestBrokers.lettingAnybodyReplicate());
+    }
+
+    private void leadWithOneReplica(SecurityConfig security) throws Exception {
+        start(ReplicationConfig.leader("leader").withMinimumReplicas(1), 0, security);
         manager.defineQueue(QueueConfig.persistent(ORDERS));
         replica = client("replica");
         fetchTheEnd("replica");
     }
 
     private void start(ReplicationConfig replication, int port) throws Exception {
-        manager = closing(QueueManager.open(tempDir, WriteAheadLog.Config.durable(),
+        start(replication, port, TestBrokers.lettingAnybodyReplicate());
+    }
+
+    private void start(ReplicationConfig replication, int port, SecurityConfig security)
+            throws Exception {
+        manager = closing(QueueManager.open(tempDir, log,
                 Clock.systemUTC(), replication.role()));
         server = closing(RelayMqServer.start(manager, ServerConfig.ephemeral()
                 .withPort(port).withAmqpPort(0)
                 .withAdmin(AdminConfig.on(0).withTransport(AdminConfig.Transport.PLAINTEXT))
-                .withSecurity(TestBrokers.lettingAnybodyReplicate())
+                .withSecurity(security)
                 .withReplication(replication.withLeaseTimeout(Duration.ofSeconds(60)))));
+    }
+
+    /** Users who are whoever they say they are, until this one's account is changed. */
+    private static final class Accounts implements Authenticator {
+
+        private volatile String changed = "";
+
+        @Override
+        public Principal authenticate(Credentials credentials) {
+            String name = credentials instanceof Credentials.Password password
+                    ? password.username() : "tester";
+            return new Principal(name, Set.of(name.equals(APPLICATION) ? "limited" : "trusted"));
+        }
+
+        @Override
+        public boolean isCurrent(Principal principal) {
+            return !principal.name().equals(changed);
+        }
+
+        SecurityConfig security() {
+            return new SecurityConfig(this, AccessPolicy.of(List.of(
+                    AccessPolicy.rule("limited", "*", Permission.PUT, Permission.CONSUME),
+                    AccessPolicy.rule("trusted", "*", Permission.values()),
+                    AccessPolicy.rule("trusted", Protocol.BROKER_TARGET, Permission.values()))),
+                    null, true);
+        }
+    }
+
+    private TestClient application() throws IOException {
+        TestClient client = closing(TestClient.open("127.0.0.1", server.port()));
+        client.readTimeout(30_000);
+        assertInstanceOf(Response.Connected.class, client.send(new Command.Connect(Protocol.VERSION,
+                "app", Credentials.password(APPLICATION, "password".toCharArray()))));
+        return client;
     }
 
     private TestClient client(String id) throws IOException {
@@ -204,13 +258,28 @@ class ReplicatedAnswersTest {
         return new Command.PrepareTransaction(txn, xid);
     }
 
+    /** That this has not been answered, although it could have been. */
+    private static void nothingYet(TestClient client, String why) throws IOException {
+        client.readTimeout(500);
+        assertThrows(SocketTimeoutException.class, client::receive, why);
+        client.readTimeout(30_000);
+    }
+
+    private static ErrorCode refusalIn(Response response) {
+        return assertInstanceOf(Response.Error.class, response).errorCode();
+    }
+
     private HttpResponse<String> post(String path) throws Exception {
+        return request("POST", path);
+    }
+
+    private HttpResponse<String> request(String method, String path) throws Exception {
         try (HttpClient http = HttpClient.newHttpClient()) {
             return http.send(HttpRequest.newBuilder(
                             URI.create("http://127.0.0.1:" + server.adminPort() + path))
                     .header("Authorization", "Basic " + Base64.getEncoder()
                             .encodeToString("app:password".getBytes(StandardCharsets.UTF_8)))
-                    .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                    .method(method, HttpRequest.BodyPublishers.noBody()).build(),
                     HttpResponse.BodyHandlers.ofString());
         }
     }
@@ -381,6 +450,60 @@ class ReplicatedAnswersTest {
         assertInstanceOf(JMSException.class, failureOf(sending));
     }
 
+    @Test
+    @DisplayName("a connection closed for its user's sake leaves Qpid with a commit in doubt as well")
+    void amqpWhenTheUserIsChanged() throws Exception {
+        Accounts accounts = new Accounts();
+        leadWithOneReplica(accounts.security());
+        Session transacted = amqp("failover:(" + amqpUri() + ")")
+                .createSession(Session.SESSION_TRANSACTED);
+        send(transacted, transacted.createQueue(ORDERS));
+        fetchTheEnd("replica");
+        CompletableFuture<Void> committing = background(() -> {
+            transacted.commit();
+            return null;
+        });
+        await("the commit", () -> depth() == 1);
+
+        accounts.changed = "app";
+        // Refused, since there is no file to read, and the connections are looked at all the same.
+        client("operator").send(new Command.ReloadSecurity());
+        Throwable inDoubt = failureOf(committing);
+        assertFalse(inDoubt instanceof TransactionRolledBackException, "it is not known: " + inDoubt);
+        assertTrue(inDoubt.getMessage().contains("not known whether the transaction committed"),
+                inDoubt.getMessage());
+        assertEquals(1, depth(), "and it had");
+    }
+
+    @Test
+    @DisplayName("Qpid sending without waiting goes on when a slow replica has caught up")
+    void amqpGoesOnAfterASlowReplica() throws Exception {
+        log = WriteAheadLog.Config.unsynced(); // It is the replica that is to be slow, not the disk.
+        leadWithOneReplica();
+        int messages = 1_500;
+        Session session = amqp(amqpUri() + "?jms.forceAsyncSend=true")
+                .createSession(Session.AUTO_ACKNOWLEDGE);
+        CompletableFuture<Void> sending = background(() -> {
+            try (MessageProducer producer = session.createProducer(session.createQueue(ORDERS))) {
+                for (int i = 0; i < messages; i++) {
+                    producer.send(session.createTextMessage("one"));
+                }
+            }
+            return null;
+        });
+        // A thousand unanswered and the fifty it had credit for by then, after which it can send nothing
+        // until it is given more. A machine too slow to get there before the first of them are timed out
+        // has less to show; AmqpWriteConcernTest has the rest.
+        long silentUntil = System.nanoTime() + Duration.ofSeconds(9).toNanos();
+        while (depth() < 1_050 && System.nanoTime() < silentUntil) {
+            Thread.sleep(5);
+        }
+        try (AutoCloseable keepingUp = keepingUp("replica")) {
+            sending.get(60, TimeUnit.SECONDS);
+        }
+        assertEquals(messages, depth());
+    }
+
     // -- two-phase commit ------------------------------------------------------------------------
 
     @Test
@@ -421,6 +544,132 @@ class ReplicatedAnswersTest {
         fetchTheEnd("replica");
         assertEquals(ErrorCode.UNKNOWN_TRANSACTION, assertInstanceOf(Response.Error.class,
                 client.receive().response()).errorCode());
+    }
+
+    @Test
+    @DisplayName("whoever prepared a branch may ask until the end of it is replicated, by that alone")
+    void theClaimOnABranchLastsUntilTheAnswer() throws Exception {
+        leadWithOneReplica(new Accounts().security());
+        TestClient app = application();
+        Xid xid = branch("the application's");
+        app.sendWithoutWaiting(workToPrepare(app, xid));
+        await("the prepare", () -> manager.preparedTransactions().contains(xid));
+        fetchTheEnd("replica");
+        assertInstanceOf(Response.Ok.class, app.receive().response());
+
+        // Three that take the ten seconds that a wait does, at once.
+        CompletableFuture<Response> committing =
+                background(() -> app.send(new Command.CommitPrepared(xid)));
+        await("the commit", () -> depth() == 1);
+        TestClient operator = client("operator");
+        CompletableFuture<Response> listing =
+                background(() -> operator.send(new Command.PreparedTransactions()));
+        CompletableFuture<HttpResponse<String>> listingOverHttp =
+                background(() -> request("GET", "/api/v1/transactions"));
+        Response.Error unknown = assertInstanceOf(Response.Error.class,
+                committing.get(30, TimeUnit.SECONDS));
+        assertEquals(ErrorCode.NOT_REPLICATED, unknown.errorCode());
+        assertTrue(unknown.message().contains("send the same request again"), unknown.message());
+        Response.Error unlisted = assertInstanceOf(Response.Error.class,
+                listing.get(30, TimeUnit.SECONDS));
+        assertEquals(ErrorCode.NOT_REPLICATED, unlisted.errorCode());
+        assertTrue(unlisted.message().contains("ask again"), unlisted.message());
+        assertEquals(503, listingOverHttp.get(30, TimeUnit.SECONDS).statusCode());
+
+        // So it does as it was told.
+        app.sendWithoutWaiting(new Command.CommitPrepared(xid));
+        nothingYet(app, "one disk has it");
+        fetchTheEnd("replica");
+        assertEquals(ErrorCode.UNKNOWN_TRANSACTION, refusalIn(app.receive().response()));
+        assertEquals(new Response.PreparedTransactions(List.of()),
+                operator.send(new Command.PreparedTransactions()));
+        assertEquals(ErrorCode.NOT_AUTHORIZED, refusalIn(app.send(new Command.CommitPrepared(xid))),
+                "it has had its answer, and has no more to do with branches of that name");
+    }
+
+    @Test
+    @DisplayName("the end of a branch does not take away the next one that its client gives the name to")
+    void aNameUsedAgainBeforeTheAnswer() throws Exception {
+        leadWithOneReplica(new Accounts().security());
+        TestClient app = application();
+        Xid xid = branch("used twice");
+        app.sendWithoutWaiting(workToPrepare(app, xid));
+        await("the prepare", () -> manager.preparedTransactions().contains(xid));
+        fetchTheEnd("replica");
+        assertInstanceOf(Response.Ok.class, app.receive().response());
+
+        app.sendWithoutWaiting(new Command.CommitPrepared(xid));
+        await("the commit", () -> depth() == 1);
+        app.sendWithoutWaiting(workToPrepare(app, xid));
+        await("the second prepare", () -> manager.preparedTransactions().contains(xid));
+        fetchTheEnd("replica");
+        assertInstanceOf(Response.Ok.class, app.receive().response());
+        assertInstanceOf(Response.Ok.class, app.receive().response());
+
+        app.sendWithoutWaiting(new Command.RollbackPrepared(xid));
+        await("the rollback", () -> manager.preparedTransactions().isEmpty());
+        fetchTheEnd("replica");
+        assertInstanceOf(Response.Ok.class, app.receive().response());
+    }
+
+    @Test
+    @DisplayName("a list of the branches in doubt waits until a replica has what it says")
+    void theListWaits() throws Exception {
+        leadWithOneReplica();
+        Xid prepared = inDoubt("prepared");
+        TestClient client = client("transaction manager");
+        client.sendWithoutWaiting(new Command.PreparedTransactions());
+        CompletableFuture<HttpResponse<String>> overHttp =
+                background(() -> request("GET", "/api/v1/transactions"));
+        nothingYet(client, "the prepare is on one disk");
+        stillWaiting(overHttp, "over HTTP too");
+        fetchTheEnd("replica");
+        assertEquals(new Response.PreparedTransactions(List.of(prepared)),
+                client.receive().response());
+        HttpResponse<String> listed = overHttp.get(20, TimeUnit.SECONDS);
+        assertEquals(200, listed.statusCode());
+        assertTrue(listed.body().contains(prepared.canonical()), listed.body());
+
+        // That there is none any longer is acted on just as much.
+        manager.rollbackPrepared(prepared);
+        client.sendWithoutWaiting(new Command.PreparedTransactions());
+        nothingYet(client, "the rollback is on one disk");
+        fetchTheEnd("replica");
+        assertEquals(new Response.PreparedTransactions(List.of()), client.receive().response());
+    }
+
+    @Test
+    @DisplayName("a leader with no replica in contact says at once that it cannot list them")
+    void theListIsRefusedWithoutReplicas() throws Exception {
+        start(ReplicationConfig.leader("leader").withMinimumReplicas(1), 0);
+        manager.defineQueue(QueueConfig.persistent(ORDERS));
+        inDoubt("left");
+        TestClient client = client("transaction manager");
+        client.readTimeout(5_000); // Half of what it would wait for a replica that is only slow.
+        Response.Error refused = assertInstanceOf(Response.Error.class,
+                client.send(new Command.PreparedTransactions()));
+        assertEquals(ErrorCode.NOT_REPLICATED, refused.errorCode());
+        assertTrue(refused.message().contains("0 are in contact"), refused.message());
+    }
+
+    @Test
+    @DisplayName("a member of a cluster that does not lead lists what its own log has, and waits for nobody")
+    void aFollowerListsWhatItHas() throws Exception {
+        Xid xid;
+        try (QueueManager before = QueueManager.open(tempDir)) {
+            manager = before;
+            manager.defineQueue(QueueConfig.persistent(ORDERS));
+            xid = inDoubt("left");
+        }
+        int port = TestPorts.next();
+        start(ReplicationConfig.cluster("follower", List.of(
+                        new ReplicationConfig.Peer("follower", "127.0.0.1", port),
+                        new ReplicationConfig.Peer("gone", "127.0.0.1", TestPorts.next())))
+                .withElectionTimeout(Duration.ofSeconds(5)), port);
+        TestClient client = client("operator");
+        client.readTimeout(5_000);
+        assertEquals(new Response.PreparedTransactions(List.of(xid)),
+                client.send(new Command.PreparedTransactions()));
     }
 
     @Test

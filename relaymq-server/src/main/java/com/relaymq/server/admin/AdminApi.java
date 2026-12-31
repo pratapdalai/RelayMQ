@@ -217,6 +217,9 @@ public final class AdminApi {
      * <p>Resolving is a {@code POST} to {@code commit} or {@code rollback} rather than a method on
      * the branch itself, because the two are different decisions and a deployment that exposes the
      * read half and withholds the write half should not have to tell them apart by verb alone.
+     *
+     * <p>All three can be a 503, the listing as well: it is acted on, so a leader answers when its
+     * replicas have the same.
      */
     private Result transactions(String method, List<String> segments, Session session) {
         if (segments.size() == 1) {

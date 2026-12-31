@@ -131,9 +131,13 @@ final class FramePeer implements AmqpConnection.Output {
 
     /** Sends without waiting for the disk: what it is owed stays with {@link #thread}. */
     long sendAhead(long handle, String tag) {
+        return sendAhead(handle, tag, null, null);
+    }
+
+    long sendAhead(long handle, String tag, Object state, Boolean settled) {
         ByteBuf payload = Unpooled.buffer();
         AmqpMessage.ofData(tag.getBytes(StandardCharsets.UTF_8)).encode(payload);
-        return hand(handle, tag, null, null, payload);
+        return hand(handle, tag, state, settled, payload);
     }
 
     /** What a sender that settles in two phases says when it is finished with these. */

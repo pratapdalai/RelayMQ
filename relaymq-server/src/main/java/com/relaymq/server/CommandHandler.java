@@ -1196,7 +1196,9 @@ public final class CommandHandler {
         } else {
             manager.rollbackPrepared(xid, here);
         }
-        session.removePreparedBranch(xid);
+        // The session keeps its claim on the branch. This is not yet the answer: the replicas may be too
+        // slow, and the client is then told to ask again, which it can only do with the claim. The
+        // dispatcher takes it away with the answer that ends the matter.
         Audit.administered(session.sessionId(), session.principal(),
                 commit ? "commit-prepared" : "rollback-prepared",
                 Protocol.BROKER_TARGET, "branch " + xid.canonical());
@@ -1210,6 +1212,8 @@ public final class CommandHandler {
      * distributed transaction somebody else is in the middle of, and the list of them is a list of
      * what is currently stuck -- neither of which is any client's business. A transaction manager
      * recovering from its own crash is an operational principal and has the rights.
+     *
+     * <p>What it says is acted on, so the dispatcher holds it until the replicas have the same.
      */
     private Response preparedTransactions(Session session) {
         requirePermission(session, Permission.ADMIN, Protocol.BROKER_TARGET);

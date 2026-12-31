@@ -229,14 +229,32 @@ final class ConsensusNode implements AutoCloseable {
         synchronized (electionLock) {
             // After whatever epoch it has heard of, as an election would be: two leaders of one epoch
             // write logs that its number cannot tell apart.
-            epoch = manager.promote(config.brokerId(), latestEpochHeardOf);
-            registry.forgetAll();
+            epoch = manager.promote(config.brokerId(), latestEpochHeardOf, this::countAfresh);
             noteContact(config.brokerId());
             state = State.LEADER;
         }
         closeLink();
         announceLeadership();
         return epoch;
+    }
+
+    /**
+     * Has the registry count for the leadership that is about to begin, and for no other.
+     *
+     * <p>Before it begins and not after. From the moment that this broker is a leader a client can
+     * write to it, and what the registry was last told may be from long ago: a broker that was started
+     * to join a cluster was told of none, and would answer that write from one disk. Done afterwards it
+     * would also forget what belongs to the new leadership, a write already waiting for its replicas
+     * and a position already reported to it.
+     *
+     * <p>Positions learned under a different leadership say nothing about what this one has sent, so
+     * every replica proves itself again before it counts towards a write.
+     */
+    private void countAfresh(Membership cluster) {
+        registry.forgetAll();
+        if (config.electsItsLeader()) {
+            registry.useMembership(cluster, config.brokerId());
+        }
     }
 
     /** Told that somebody is in a later epoch than this broker, which therefore leads nobody. */
@@ -824,12 +842,7 @@ final class ConsensusNode implements AutoCloseable {
                             + manager.epoch() + " in the meantime");
                     return;
                 }
-                manager.assumeLeadership(contested, config.brokerId());
-                // Positions learned while following a different leader say nothing about what this
-                // one has sent, so every replica proves itself again before it counts towards a
-                // write.
-                registry.forgetAll();
-                registry.useMembership(membership(), config.brokerId());
+                manager.assumeLeadership(contested, config.brokerId(), this::countAfresh);
                 // The contact clock starts now. It was last set while this broker was following
                 // somebody else, and a leader reads it as "when I last had a majority behind me" —
                 // so leaving it alone means a new leader stands itself down before its replicas have

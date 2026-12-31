@@ -14,7 +14,7 @@ JDK 21 and Maven 3.9+. `mvn` and `java` are **not** on `PATH` in a tool shell he
 source the untracked, machine-specific helper first, in the same command:
 
 ```bash
-. ./env.sh && mvn test                 # all 2,025 tests, about 6 minutes; most of it is relaymq-server
+. ./env.sh && mvn test                 # all 2,201 tests, about 6 minutes; most of it is relaymq-server
 . ./env.sh && mvn -pl relaymq-core test    # one module that has no upstream changes to pick up
 
 # One class, or one method, in a module that depends on others. -am builds the upstream modules
@@ -156,6 +156,10 @@ that blocks stalls every other connection on that thread.
 - Nothing interrupts a thread that may be at a file: a `FileChannel` closes for good. The one interrupt
   is in `HttpWorkers`, which runs the admin and metrics ports and cuts off callers who never finish. A
   handler there calls `answering()` before it touches the broker and `sending()` after.
+
+A client is told yes only when the replicas a leader has to wait for have the write. Every listener asks
+`WriteConcern` for that, and so does the list of prepared transactions, which a transaction manager decides
+by. The registry it asks is given the membership under the queue manager's lock, before the broker leads.
 
 ### One gate
 
