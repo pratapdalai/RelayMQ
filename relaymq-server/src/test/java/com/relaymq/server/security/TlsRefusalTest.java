@@ -139,14 +139,14 @@ class TlsRefusalTest {
     void noPassword() throws Exception {
         Path encrypted = encryptedKey();
         assertEquals("TLS private key is encrypted, and no password was given for it with"
-                + " --tls-key-password: " + encrypted, refusal(TlsConfig.of(chain, encrypted)));
+                + " --tls-key-password-file or --tls-key-password: " + encrypted, refusal(TlsConfig.of(chain, encrypted)));
     }
 
     @Test
     @DisplayName("a password for a key that has none")
     void aPasswordTooMany() throws Exception {
         assertEquals("TLS private key is not encrypted, and a password was given for it: " + key
-                        + ". Leave out --tls-key-password",
+                        + ". Leave out --tls-key-password-file or --tls-key-password",
                 refusal(TlsConfig.of(chain, key).withPrivateKeyPassword(PASSWORD)));
     }
 

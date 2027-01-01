@@ -484,9 +484,11 @@ public final class RelayMqServer implements AutoCloseable {
      */
     private SslContext buildTlsContext() {
         TlsConfig tls = config.security().tls();
-        if (tls == null) {
-            return null;
-        }
+        return tls == null ? null : tlsContext(tls);
+    }
+
+    /** The TLS a broker would serve from these files, or the refusal it would stop with. */
+    static SslContext tlsContext(TlsConfig tls) {
         SslContext context;
         try {
             SslContextBuilder builder = SslContextBuilder

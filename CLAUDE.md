@@ -14,7 +14,7 @@ JDK 21 and Maven 3.9+. `mvn` and `java` are **not** on `PATH` in a tool shell he
 source the untracked, machine-specific helper first, in the same command:
 
 ```bash
-. ./env.sh && mvn test                 # all 2,203 tests, about 6 minutes; most of it is relaymq-server
+. ./env.sh && mvn test                 # all 2,223 tests, about 6 minutes; most of it is relaymq-server
 . ./env.sh && mvn -pl relaymq-core test    # one module that has no upstream changes to pick up
 
 # One class, or one method, in a module that depends on others. -am builds the upstream modules
@@ -50,12 +50,18 @@ tar -xzf relaymq-dist/target/relaymq-*.tar.gz -C <somewhere outside the repo>
 <somewhere>/relaymq-*/bin/relaymq --data ./relaymq-data --port 7999 --amqp-port off
 ```
 
-- `bin/relaymq` — the broker, `com.relaymq.server.Launcher`. `--help` lists every flag. It refuses
+- `bin/relaymq` — the broker, `com.relaymq.server.Launcher`. `--help` lists every flag. The flags are
+  read by `BrokerOptions`, for the command line and for the file `--config` names alike; a new one goes
+  in its lists, in `set` and in `--help`, and `BrokerOptionsTest` fails if one is missing. It refuses
   to bind beyond loopback without `--users` and `--policy`.
 - `bin/relaymq-admin` — the administration CLI, `com.relaymq.client.admin.AdminCli`.
 - `bin/relaymq-passwd` — writes a user-file line, `com.relaymq.server.security.PasswordTool`.
 - Each has a `.cmd` twin. The scripts live in `relaymq-dist/src/main/dist/bin`; `relaymq-dist` has
-  no code, only those, the third-party licence texts and the assembly descriptor.
+  only those, the service files, the third-party licence texts and the assembly descriptor.
+- `service/` — `install.sh` and a unit for systemd, `install.ps1` and `RelayMqService.cs` for Windows
+  (compiled on the customer's machine by the .NET Framework's compiler: C# 5, no newer syntax), a
+  Dockerfile. CI installs each for real with `.github/scripts/service-test.sh` and `.ps1`, which are for
+  a machine that is thrown away: do not run them on your own.
 - Use `clean package` after changing a pom: the jar plugin does not rebuild a jar whose classes are
   unchanged, so a manifest change (which is where the broker's reported version comes from) is
   silently left out. `-pl relaymq-dist` without `-am` packages whatever jars are in `~/.m2`.

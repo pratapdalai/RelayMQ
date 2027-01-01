@@ -106,6 +106,19 @@ class LauncherTest {
                 new com.relaymq.core.wal.LogWriteFailedException(new java.io.IOException("no space"))));
         assertEquals(2, Launcher.statusOf(new com.relaymq.core.wal.CorruptLogException("damaged")));
         assertEquals(2, Launcher.statusOf(new IllegalArgumentException("--port takes a number")));
+        assertEquals(2, Launcher.statusOf(new java.nio.file.NoSuchFileException("users")));
+        assertEquals(1, Launcher.statusOf(new java.net.BindException("Address already in use")),
+                "it may be free in a moment");
+    }
+
+    @Test
+    @DisplayName("a file that is not there and one that may not be read are told apart")
+    void aFileIsMoreThanItsName() {
+        assertEquals("no such file: users",
+                Launcher.sentence(new java.nio.file.NoSuchFileException("users")));
+        assertEquals("the user the broker runs as is not allowed to use: users",
+                Launcher.sentence(new java.nio.file.AccessDeniedException("users")));
+        assertEquals("damaged", Launcher.sentence(new java.io.IOException("damaged")));
     }
 
     @Test
@@ -166,7 +179,9 @@ class LauncherTest {
                 "and the words are read whatever their case, as --amqp-port's are");
         assertThrows(IllegalArgumentException.class, () -> Launcher.parseMetricsPort("-1"),
                 "a negative port is a typo, not a way of turning it off");
-        assertThrows(NumberFormatException.class, () -> Launcher.parseMetricsPort("yes"));
+        assertTrue(assertThrows(IllegalArgumentException.class,
+                () -> Launcher.parseMetricsPort("yes")).getMessage().contains("--metrics-port"),
+                "the refusal names the flag");
     }
 
     @Test
@@ -192,7 +207,9 @@ class LauncherTest {
         assertEquals(AdminConfig.DISABLED, Launcher.parseAdminPort("NONE"));
         assertThrows(IllegalArgumentException.class, () -> Launcher.parseAdminPort("-1"),
                 "a negative port is a typo, not a way of turning it off");
-        assertThrows(NumberFormatException.class, () -> Launcher.parseAdminPort("yes"));
+        assertTrue(assertThrows(IllegalArgumentException.class,
+                () -> Launcher.parseAdminPort("yes")).getMessage().contains("--admin-port"),
+                "the refusal names the flag");
     }
 
     @Test

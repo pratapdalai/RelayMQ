@@ -20,6 +20,28 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
+### Added
+
+- **Settings can be kept in a file**, with `--config FILE`: `key = value`, the keys being the flags without
+  their dashes. The command line wins over the file.
+- **`--check`** reads the settings and the files they name, says what the broker would start with, and
+  stops, without touching the data directory or a port.
+- **Service files**, in `service/`: an installer for systemd and one for Windows, and a Dockerfile. The
+  broker runs as a user of its own, starts with the machine and is started again when it fails, but not when
+  it has refused its settings. (In a container Docker decides that, and does try again.)
+- **`--tls-key-password-file`** and **`--replica-password-file`** read a password from the first line of a
+  file, so that it need not be on a command line or typed at each start.
+
+### Changed
+
+- A flag that is given something it cannot use says which flag it is and what it takes. `--port abc` used
+  to be answered with `For input string: "abc"`.
+- A setting that does nothing without another is refused where that is missing: `--tls-client-certificates`,
+  `--tls-client-ca` and a key's password without `--tls-cert`, and any replication option without `--role` or
+  `--peer`. A broker told to require client certificates used to start unencrypted if it had none of its own.
+- A broker that cannot have its address or port exits with status 1, and no longer with 2, because trying
+  again may help.
+
 ## [0.3.5] - 2027-01-01
 
 Take this one. A broker that has a message on its dead letter queue may not start again after its log has been

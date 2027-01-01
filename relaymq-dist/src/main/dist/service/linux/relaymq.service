@@ -1,0 +1,40 @@
+[Unit]
+Description=RelayMQ message broker
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+User=relaymq
+Group=relaymq
+# JAVA_HOME and RELAYMQ_OPTS.
+EnvironmentFile=-/etc/relaymq/relaymq.env
+ExecStart=@HOME@/bin/relaymq --config /etc/relaymq/relaymq.conf
+WorkingDirectory=/var/lib/relaymq
+StateDirectory=relaymq
+StateDirectoryMode=0750
+
+# 3 is a log the disk would not take a write to, and a start is what recovers from it. 1 is an address or
+# a port that was not to be had, and may be in a moment. 2 is a start the broker refused, which is for a
+# person: the reason is in "journalctl -u relaymq".
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2
+# What a JVM exits with when it has been asked to stop, and has.
+SuccessExitStatus=143
+TimeoutStopSec=120
+
+# Each connection is an open file, and so is each segment of the log.
+LimitNOFILE=65536
+
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -2,7 +2,7 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 37** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 38** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
 administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
@@ -47,6 +47,7 @@ connect, so an upgrade can be taken one broker at a time under load, and its cli
 them.
 Its clients **follow the leader**: given every broker of a cluster they use the one that leads, and
 move when it closes, refuses or falls silent.
+It **runs as a service** on Linux and on Windows, and keeps its settings in a file.
 It is not wire-compatible with IBM MQ and does not try to be.
 
 ## What it guarantees today
@@ -938,6 +939,7 @@ bin/relaymq          the broker                     (relaymq.cmd on Windows)
 bin/relaymq-admin    the administration CLI
 bin/relaymq-passwd   prints a line for a user file
 lib/                 every jar: the broker, the client, the JMS provider, and what they need
+service/             a settings file to start from, and what runs the broker as a service
 LICENSE, CHANGELOG.md, THIRD-PARTY-NOTICES.txt, licenses/
 ```
 
@@ -952,6 +954,8 @@ An application takes what it links against from `lib/` as well: `relaymq-client`
 top of those for JMS. Nothing is shaded, so the client can be taken without the broker.
 
 ```
+  --config FILE   read settings from a file; see below
+  --check         say what the broker would start with, and stop
   --data DIR      data directory (default: ./relaymq-data)
   --port N        TCP port, 0 for any free port (default: 7999)
   --amqp-port N   TCP port for AMQP 1.0, 0 for any free port, or 'off'
@@ -989,18 +993,114 @@ top of those for JMS. Nothing is shaded, so the client can be taken without the 
                   acknowledged (leader only; in a cluster this is the
                   election majority and is not configurable)
   --replica-user NAME       the account this replica uses
+  --replica-password-file FILE  a file whose first line is its password
   --replica-password-stdin  its password, read from standard input
   --leader-trust FILE       the CA that issued the leader's certificate
 ```
 
 It exits with status 3 when a write to its log has failed and it has to be
-[started again](#a-write-the-disk-refuses), so run it under something that restarts it. A command line,
+[started again](#a-write-the-disk-refuses), so run it [as a service](#as-a-service). A command line,
 a TLS file or a data directory it will not start with, one that
-[another broker is using](#one-broker-to-a-directory) included, is status 2, and the reason in a sentence.
+[another broker is using](#one-broker-to-a-directory) included, is status 2, and the reason in a
+sentence. An address or a port it cannot have is status 1, since it may be had in a moment.
 
 Every default is the one that cannot lose a message or expose a queue by accident. Binding beyond
 loopback is **refused** unless `--users` and `--policy` are given; see [Security](#security) for the
 flags and for the other configurations the broker will not start with.
+
+### Settings in a file
+
+```
+# relaymq.conf
+data = /var/lib/relaymq
+bind = 0.0.0.0
+admin-port = on
+users = users
+policy = policy
+tls-cert = broker.crt
+tls-key = broker.key
+```
+
+```bash
+relaymq --config /etc/relaymq/relaymq.conf --check    # exits 0, or says why not
+relaymq --config /etc/relaymq/relaymq.conf
+```
+
+The keys are the flags without their dashes, and both are read by the same code, so there is nothing to
+learn twice and nothing that one takes and the other does not. A flag without a value is `true` or
+`false`. Everything after the `=` is the value: a Windows path is written as it is, without quotes or
+doubled backslashes, and a `#` begins a comment only at the start of a line.
+
+- **The command line wins over the file**, except that a `--peer` there replaces the file's whole list.
+  Two halves of two lists would be a third cluster, with a majority of its own.
+- **A path in the file is relative to the file**, not to where the broker was started. Otherwise the
+  same file would name a new and empty data directory each time somebody started the broker from
+  somewhere else, and that looks exactly like a broker that has lost its messages.
+- **A mistake stops the start.** An unknown key, a key given twice or a value that cannot be read is
+  refused with the file and the line, and so is a setting that does nothing without another that is
+  missing, as `tls-client-certificates` does without `tls-cert`.
+- **No password goes in it.** `tls-key-password-file` and `replica-password-file` name files whose
+  first line is the password, and work as flags too. `--tls-key-password` still does, on a command line
+  that every user of the machine can read.
+
+`--check` reads the settings and the user, policy and TLS files they name, refuses whatever a start
+would refuse in them, and prints what would be in force and which line said so. It opens no data
+directory and binds no port, so it can be run beside the broker whose settings are being changed. That a
+port is free, or a data directory sound, is therefore not something it can say.
+
+### As a service
+
+The distribution carries what is needed in `service/`. Unpack the release where it is to stay, install,
+edit the settings, start.
+
+```bash
+sudo tar --no-same-owner -xzf relaymq-<version>.tar.gz -C /opt     # Linux, with systemd
+sudo JAVA_HOME="$JAVA_HOME" /opt/relaymq-<version>/service/linux/install.sh
+sudo systemctl enable --now relaymq
+journalctl -u relaymq
+```
+
+```powershell
+# Windows, as an administrator, from the release's directory in C:\Program Files\RelayMQ
+powershell -ExecutionPolicy Bypass -File service\windows\install.ps1
+Start-Service RelayMQ
+```
+
+```bash
+docker build -t relaymq -f service/container/Dockerfile .         # from the release's directory
+```
+
+| | Linux | Windows |
+|---|---|---|
+| Settings | `/etc/relaymq/relaymq.conf` | `C:\ProgramData\RelayMQ\relaymq.conf` |
+| Messages | `/var/lib/relaymq` | `C:\ProgramData\RelayMQ\data` |
+| What it says | the journal | `C:\ProgramData\RelayMQ\logs`, five files of 10 MB behind the current one |
+| Java, and its options | `/etc/relaymq/relaymq.env` | `-Java` and `-Options` of `install.ps1` |
+| Runs as | the user `relaymq` | the account `NT SERVICE\RelayMQ` |
+
+Either way the broker starts with the machine, is started again five seconds after it fails, and is
+**not** started again when it exits with 2: a start it refuses is for a person, and trying every five
+seconds would bury the reason. (Docker cannot tell a 2 from another failure, and does try again.) On Windows that reason is in the event log as well. The settings start out
+as the ones the broker has without any, so nothing outside the machine can connect until `bind`, `users`
+and `policy` are set.
+
+To move a service to a newer release, unpack that beside the old one, run its `install.sh` or
+`install.ps1`, and restart the service. Both leave settings and messages alone, and on Windows the
+directory, the Java and the options it was installed with are kept unless others are named. Read
+[Upgrading](#upgrading) first. To remove it from Windows, run `uninstall.ps1`. To remove it from Linux:
+`systemctl disable --now relaymq`, and delete `/etc/systemd/system/relaymq.service`.
+
+The Windows service is a program of a few hundred lines, `RelayMqService.cs`, that `install.ps1` compiles
+with the compiler Windows comes with. Windows will only run a program that answers its service manager, and
+`java.exe` is not one. The usual answer is somebody else's wrapper, which would be a dependency to
+license, ship and keep patched. It stops the broker with the Ctrl-C a person would use, so that the log is
+closed and not cut off, and it holds the broker in a job, so that ending the service ends the broker too
+and never leaves one behind with the port and the data.
+
+A container has its own loopback, so a broker in one is reached by nobody until `bind = 0.0.0.0` is set,
+and that needs `users` and `policy` as it does anywhere. The settings are mounted at `/etc/relaymq` and
+the messages belong in a volume at `/var/lib/relaymq`. The first lines of the `Dockerfile` have the
+command.
 
 ## Using the client
 
@@ -4898,7 +4998,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 2,203 tests
+mvn test        # 2,223 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -5122,7 +5222,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-2,203 tests, with the weight on the failure cases rather than the happy path. Every suite above
+2,223 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -5654,6 +5754,18 @@ the right answer by another way.
 
 Not covered: the lock on a data directory over a network file system, and a client following a
 leader through TLS for long enough to be pinged.
+
+Milestone 38 is what somebody meets before the first message: how the broker is given its settings,
+and what starts it in the morning. A command line as long as a paragraph is an answer to neither.
+The [settings file](#settings-in-a-file) has the flags for its keys and the same code to read both,
+and the [service files](#as-a-service) are for systemd, Windows and a container.
+
+The reviews found seventeen faults, and the worst were not in the broker. Unpacked as the
+instructions then said, the release belonged to whichever user of the machine had the number 1001,
+who could so change what the service ran. The Windows upgrade, followed as it was written, started a
+broker with a directory of its own on an empty one. What a service does can only be seen where one
+may be installed and killed, so CI does that, on Linux, on Windows and in a container, for every
+push.
 
 ### Known limits
 

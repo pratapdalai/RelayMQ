@@ -55,6 +55,14 @@
               <descriptors>
                 <descriptor>src/assembly/dist.xml</descriptor>
               </descriptors>
+              <!-- Root's, and not the number of whoever built it: unpacked as root, an archive gives its
+                   files to the user with that number, who is somebody else on every other machine. -->
+              <archiverConfig>
+                <overrideUid>0</overrideUid>
+                <overrideGid>0</overrideGid>
+                <overrideUserName>root</overrideUserName>
+                <overrideGroupName>root</overrideGroupName>
+              </archiverConfig>
             </configuration>
           </execution>
         </executions>

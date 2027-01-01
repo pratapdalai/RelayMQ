@@ -3,8 +3,15 @@ package com.relaymq.server.replication;
 import com.relaymq.core.Membership;
 import com.relaymq.core.ReplicationRole;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
 import java.time.Duration;
+import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
 import java.util.logging.Logger;
@@ -392,6 +399,25 @@ public record ReplicationConfig(
 
     public boolean isFollower() {
         return role == ReplicationRole.FOLLOWER;
+    }
+
+    /**
+     * The authorities the leader's certificate has to come from, read from their file as it is now.
+     *
+     * @throws IOException if it cannot be read, or holds anything but certificates
+     */
+    public Collection<? extends Certificate> readLeaderTrust() throws IOException {
+        Collection<? extends Certificate> certificates;
+        try (InputStream file = Files.newInputStream(leaderTrustCertificates)) {
+            certificates = CertificateFactory.getInstance("X.509").generateCertificates(file);
+        } catch (CertificateException e) {
+            throw new IOException(leaderTrustCertificates + " is not a file of certificates", e);
+        }
+        if (certificates.isEmpty()) {
+            throw new IOException(leaderTrustCertificates
+                    + " holds no certificates, so nothing would be trusted");
+        }
+        return certificates;
     }
 
     public boolean isLeaderTlsConfigured() {

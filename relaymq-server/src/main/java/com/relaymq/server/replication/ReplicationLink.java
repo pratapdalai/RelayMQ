@@ -20,12 +20,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.security.KeyStore;
-import java.security.cert.CertificateFactory;
-import java.security.cert.X509Certificate;
-import java.util.Collection;
 
 /**
  * A follower's connection to its leader: one socket, one request at a time.
@@ -128,18 +123,9 @@ final class ReplicationLink implements AutoCloseable {
         try {
             KeyStore trust = KeyStore.getInstance(KeyStore.getDefaultType());
             trust.load(null, null);
-            CertificateFactory certificates = CertificateFactory.getInstance("X.509");
-            try (var stream = Files.newInputStream(config.leaderTrustCertificates())) {
-                Collection<? extends java.security.cert.Certificate> chain =
-                        certificates.generateCertificates(stream);
-                int index = 0;
-                for (java.security.cert.Certificate certificate : chain) {
-                    trust.setCertificateEntry("leader-" + index++, certificate);
-                }
-                if (index == 0) {
-                    throw new IOException(config.leaderTrustCertificates()
-                            + " holds no certificates, so nothing would be trusted");
-                }
+            int index = 0;
+            for (java.security.cert.Certificate certificate : config.readLeaderTrust()) {
+                trust.setCertificateEntry("leader-" + index++, certificate);
             }
             TrustManagerFactory trustManagers =
                     TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());

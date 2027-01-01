@@ -65,6 +65,17 @@ jobs:
             .github/scripts/smoke-test.sh "$archive"
           done
 
+      # And this installs it, the way its own scripts do, on a machine nobody minds it being left on.
+      - name: Run it as a service and in a container
+        if: runner.os == 'Linux'
+        run: .github/scripts/service-test.sh relaymq-dist/target/relaymq-*.tar.gz
+
+      - name: Run it as a Windows service
+        if: runner.os == 'Windows'
+        # The older one, which is what a customer's machine has.
+        shell: powershell
+        run: .github/scripts/service-test.ps1 (Resolve-Path relaymq-dist/target/relaymq-*.zip)
+
       # Everything above was built from this tree, both ends of it. This has the last published
       # release at the other end: its client, its broker, and a cluster of it upgraded under load.
       # On one platform, because what it asks is about bytes and not about files.

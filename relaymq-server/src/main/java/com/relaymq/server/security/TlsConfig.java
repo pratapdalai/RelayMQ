@@ -285,7 +285,7 @@ public record TlsConfig(
         if (encrypted.find()) {
             if (privateKeyPassword == null) {
                 return "TLS private key is encrypted, and no password was given for it with"
-                        + " --tls-key-password: " + privateKey;
+                        + " --tls-key-password-file or --tls-key-password: " + privateKey;
             }
             try {
                 // Fails for a cipher the JDK does not have, before any password comes into it.
@@ -303,7 +303,7 @@ public record TlsConfig(
         }
         return privateKeyPassword != null
                 ? "TLS private key is not encrypted, and a password was given for it: " + privateKey
-                        + ". Leave out --tls-key-password"
+                        + ". Leave out --tls-key-password-file or --tls-key-password"
                 : "TLS private key cannot be read: " + privateKey
                         + ". Either it is damaged, or it is not an RSA, DSA or EC key";
     }

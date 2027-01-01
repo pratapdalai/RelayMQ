@@ -1,7 +1,6 @@
 package com.relaymq.server;
 
 import com.relaymq.core.QueueManager;
-import com.relaymq.core.queue.BodyCache;
 import com.relaymq.core.wal.LogWriteFailedException;
 import com.relaymq.core.wal.SyncPolicy;
 import com.relaymq.core.wal.WriteAheadLog;
@@ -20,15 +19,14 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
-import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 
 /**
  * Starts a broker from the command line.
  *
  * <pre>
- *   java -jar relaymq-server.jar [--data DIR] [--port N] [--amqp-port N] [--bind ADDRESS]
- *                              [--sync POLICY]
+ *   relaymq [--config FILE] [--check] [--data DIR] [--port N] [--amqp-port N] [--bind ADDRESS]
+ *           [--sync POLICY]
  * </pre>
  *
  * <p>Defaults are the safe ones: {@code ./relaymq-data}, port {@value ServerConfig#DEFAULT_PORT},
@@ -40,6 +38,13 @@ public final class Launcher {
 
     /** What the process exits with when a write to the log has failed; a refused start is 2. */
     static final int LOG_FAILED = 3;
+
+    /**
+     * What the process exits with when an address or a port is not to be had, which may be so for a
+     * moment only: a machine that is starting may not have been given its address yet. What runs the
+     * broker as a service starts it again after this and not after a 2.
+     */
+    static final int CANNOT_LISTEN = 1;
 
     private Launcher() {
     }
@@ -77,134 +82,62 @@ public final class Launcher {
         try {
             run(args);
         } catch (IllegalArgumentException | java.io.IOException e) {
-            System.err.println("relaymq: " + e.getMessage());
+            System.err.println("relaymq: " + sentence(e));
             System.exit(statusOf(e));
         }
     }
 
-    /** A start that is refused is for a person to put right. One the disk failed may work next time. */
+    /** The whole message of some of these is the name of a file. */
+    static String sentence(Exception refusal) {
+        String what = switch (refusal) {
+            case java.nio.file.NoSuchFileException e -> "no such file: ";
+            case java.nio.file.AccessDeniedException e ->
+                    "the user the broker runs as is not allowed to use: ";
+            default -> "";
+        };
+        return what + refusal.getMessage();
+    }
+
+    /** A start that is refused is for a person to put right. These others may work next time. */
     static int statusOf(Exception refusal) {
-        return refusal instanceof LogWriteFailedException ? LOG_FAILED : 2;
+        return switch (refusal) {
+            case LogWriteFailedException e -> LOG_FAILED;
+            case java.net.BindException e -> CANNOT_LISTEN;
+            default -> 2;
+        };
     }
 
     private static void run(String[] args) throws Exception {
-        Path dataDirectory = Path.of("relaymq-data");
-        int port = ServerConfig.DEFAULT_PORT;
-        int amqpPort = ServerConfig.DEFAULT_AMQP_PORT;
-        int metricsPort = ServerConfig.METRICS_DISABLED;
-        int adminPort = AdminConfig.DISABLED;
-        AdminConfig.Access adminAccess = AdminConfig.Access.READ_WRITE;
-        AdminConfig.Transport adminTransport = null;
-        String bindAddress = ServerConfig.LOOPBACK;
-        SyncPolicy syncPolicy = SyncPolicy.ALWAYS;
-        Path userFile = null;
-        Path policyFile = null;
-        Path tlsCertificate = null;
-        Path tlsKey = null;
-        String tlsKeyPassword = null;
-        Path tlsClientAuthorities = null;
-        TlsConfig.ClientCertificates clientCertificates = TlsConfig.ClientCertificates.NONE;
-        boolean allowPasswordsOverPlaintext = false;
-        Duration prunePeriod = ServerConfig.DEFAULT_PRUNE_PERIOD;
-        int brokerThreads = ServerConfig.defaultBrokerThreads();
-        long bodyCacheBytes = BodyCache.DEFAULT_MAX_BYTES;
-        int maxQueueDepth = QueueManager.UNLIMITED_QUEUE_DEPTH;
-        int maxConnections = ConnectionLimit.UNLIMITED;
-        int maxLoginFailures = LoginLimit.DEFAULT_FAILURES;
-        long minFreeDiskBytes = DEFAULT_MIN_FREE_DISK_BYTES;
-        String role = null;
-        String brokerId = null;
-        String leaderAddress = null;
-        int minimumReplicas = 0;
-        String replicaUser = null;
-        char[] replicaPassword = null;
-        Path leaderTrust = null;
-        java.util.List<ReplicationConfig.Peer> peers = new java.util.ArrayList<>();
-        Duration electionTimeout = ReplicationConfig.DEFAULT_ELECTION_TIMEOUT;
-
-        for (int i = 0; i < args.length; i++) {
-            String flag = args[i];
-            switch (flag) {
-                case "--data" -> dataDirectory = Path.of(requireValue(args, ++i, flag));
-                case "--port" -> port = Integer.parseInt(requireValue(args, ++i, flag));
-                case "--amqp-port" -> amqpPort = parseAmqpPort(requireValue(args, ++i, flag));
-                case "--metrics-port" -> metricsPort =
-                        parseMetricsPort(requireValue(args, ++i, flag));
-                case "--admin-port" -> adminPort = parseAdminPort(requireValue(args, ++i, flag));
-                case "--admin-read-only" -> adminAccess = AdminConfig.Access.READ_ONLY;
-                case "--admin-transport" -> adminTransport = AdminConfig.Transport.valueOf(
-                        requireValue(args, ++i, flag).toUpperCase(Locale.ROOT));
-                case "--bind" -> bindAddress = requireValue(args, ++i, flag);
-                case "--sync" -> syncPolicy = SyncPolicy.valueOf(
-                        requireValue(args, ++i, flag).toUpperCase());
-                case "--users" -> userFile = Path.of(requireValue(args, ++i, flag));
-                case "--policy" -> policyFile = Path.of(requireValue(args, ++i, flag));
-                case "--tls-cert" -> tlsCertificate = Path.of(requireValue(args, ++i, flag));
-                case "--tls-key" -> tlsKey = Path.of(requireValue(args, ++i, flag));
-                case "--tls-key-password" -> tlsKeyPassword = requireValue(args, ++i, flag);
-                case "--tls-client-ca" -> tlsClientAuthorities =
-                        Path.of(requireValue(args, ++i, flag));
-                case "--tls-client-certificates" -> clientCertificates =
-                        TlsConfig.ClientCertificates.valueOf(
-                                requireValue(args, ++i, flag).toUpperCase());
-                case "--prune-period" -> prunePeriod =
-                        parsePrunePeriod(requireValue(args, ++i, flag));
-                case "--broker-threads" -> brokerThreads =
-                        Integer.parseInt(requireValue(args, ++i, flag));
-                case "--body-cache" -> bodyCacheBytes =
-                        parseBodyCacheBytes(requireValue(args, ++i, flag));
-                case "--max-queue-depth" -> maxQueueDepth =
-                        parseLimit(flag, requireValue(args, ++i, flag));
-                case "--max-connections" -> maxConnections =
-                        parseLimit(flag, requireValue(args, ++i, flag));
-                case "--max-login-failures" -> maxLoginFailures =
-                        parseLimit(flag, requireValue(args, ++i, flag));
-                case "--min-free-disk" -> minFreeDiskBytes =
-                        parseMinFreeDisk(requireValue(args, ++i, flag));
-                case "--role" -> role = requireValue(args, ++i, flag);
-                case "--broker-id" -> brokerId = requireValue(args, ++i, flag);
-                case "--leader" -> leaderAddress = requireValue(args, ++i, flag);
-                case "--minimum-replicas" -> minimumReplicas =
-                        Integer.parseInt(requireValue(args, ++i, flag));
-                case "--replica-user" -> replicaUser = requireValue(args, ++i, flag);
-                case "--replica-password-stdin" -> replicaPassword = readPasswordFromStdin();
-                case "--leader-trust" -> leaderTrust = Path.of(requireValue(args, ++i, flag));
-                case "--peer" -> peers.add(parsePeer(requireValue(args, ++i, flag)));
-                case "--election-timeout" -> electionTimeout = Duration.ofMillis(
-                        Math.round(Double.parseDouble(requireValue(args, ++i, flag)) * 1000));
-                case "--insecure-allow-plaintext-passwords" -> allowPasswordsOverPlaintext = true;
-                case "--help", "-h" -> {
-                    printUsage();
-                    return;
-                }
-                default -> {
-                    System.err.println("unknown option: " + flag);
-                    printUsage();
-                    System.exit(2);
-                }
-            }
+        BrokerOptions options;
+        try {
+            options = BrokerOptions.read(args);
+        } catch (BrokerOptions.UnknownOption e) {
+            System.err.println(e.getMessage());
+            printUsage();
+            System.exit(2);
+            return;
         }
-
+        if (options.help) {
+            printUsage();
+            return;
+        }
+        ServerConfig serverConfig = serverConfig(options);
+        if (options.check) {
+            check(options, serverConfig, System.out);
+            return;
+        }
+        SyncPolicy syncPolicy = options.syncPolicy;
+        ReplicationConfig replication = serverConfig.replication();
         WriteAheadLog.Config walConfig = new WriteAheadLog.Config(
                 syncPolicy, 64L * 1024 * 1024, syncPolicy == SyncPolicy.INTERVAL ? 100 : 0);
-
-        SecurityConfig security = buildSecurity(userFile, policyFile, tlsCertificate, tlsKey,
-                tlsKeyPassword, clientCertificates, tlsClientAuthorities,
-                allowPasswordsOverPlaintext).withLoginLimit(new LoginLimit(maxLoginFailures));
-        ReplicationConfig replication = buildReplication(role, brokerId, leaderAddress,
-                minimumReplicas, replicaUser, replicaPassword, leaderTrust, peers, electionTimeout);
-        ServerConfig serverConfig = new ServerConfig(bindAddress, port, amqpPort, 1, 0, brokerThreads,
-                Duration.ofSeconds(5), prunePeriod, Protocol.MAX_FRAME_BYTES,
-                Duration.ofSeconds(30), security, replication, metricsPort,
-                buildAdmin(adminPort, adminAccess, adminTransport, security), maxConnections);
 
         if (syncPolicy != SyncPolicy.ALWAYS) {
             System.err.println("WARNING: --sync " + syncPolicy
                     + " does not give assured delivery; a power failure can lose acknowledged messages");
         }
 
-        QueueManager manager = QueueManager.open(dataDirectory, walConfig, Clock.systemUTC(),
-                replication.role(), bodyCacheBytes);
+        QueueManager manager = QueueManager.open(options.dataDirectory, walConfig,
+                Clock.systemUTC(), replication.role(), options.bodyCacheBytes);
         stopWhenTheLogFails(manager, System::exit);
         QueueManager.RecoveryReport report = manager.recoveryReport();
         System.out.println("recovered " + report.messagesRecovered() + " message(s) across "
@@ -223,10 +156,9 @@ public final class Launcher {
 
         // Before the listener starts, so there is no moment at which a client is served by a broker
         // that has not yet been told its limits.
-        manager.limitQueueDepth(maxQueueDepth);
-        manager.requireFreeSpace(minFreeDiskBytes);
-        System.out.println(describeLimits(maxQueueDepth, maxConnections, minFreeDiskBytes,
-                maxLoginFailures));
+        manager.limitQueueDepth(options.maxQueueDepth);
+        manager.requireFreeSpace(options.minFreeDiskBytes);
+        System.out.println(describeLimits(options));
 
         RelayMqServer server;
         try {
@@ -281,22 +213,68 @@ public final class Launcher {
         stopped.await();
     }
 
+    /** Everything the listeners are told, refused here if it cannot work and before a file is opened. */
+    static ServerConfig serverConfig(BrokerOptions options) throws IOException {
+        if (new java.net.InetSocketAddress(options.bindAddress, 0).isUnresolved()) {
+            // Binding to it would fail without a word about what was wrong, and after the recovery.
+            throw new java.net.BindException("--bind takes an address of this machine or a name for"
+                    + " one, and nothing is found for '" + options.bindAddress + "'");
+        }
+        SecurityConfig security = buildSecurity(options.userFile, options.policyFile,
+                options.tlsCertificate, options.tlsKey, options.tlsKeyPassword(),
+                options.clientCertificates, options.tlsClientAuthorities,
+                options.allowPasswordsOverPlaintext)
+                .withLoginLimit(new LoginLimit(options.maxLoginFailures));
+        ReplicationConfig replication = buildReplication(options.role, options.brokerId,
+                options.leaderAddress, options.minimumReplicas, options.replicaUser,
+                options.replicaPassword(), options.leaderTrust, options.peers,
+                options.electionTimeout);
+        return new ServerConfig(options.bindAddress, options.port, options.amqpPort, 1, 0,
+                options.brokerThreads, Duration.ofSeconds(5), options.prunePeriod,
+                Protocol.MAX_FRAME_BYTES, Duration.ofSeconds(30), security, replication,
+                options.metricsPort, buildAdmin(options.adminPort, options.adminAccess,
+                options.adminTransport, security), options.maxConnections);
+    }
+
+    /**
+     * Says what the broker would start with, having refused whatever it would refuse.
+     *
+     * <p>For trying a change before the restart that puts it into force. It reads the user, policy and
+     * TLS files, and leaves alone what a broker that is running may be using: the data directory is
+     * looked for and not opened, and no port is bound.
+     */
+    static void check(BrokerOptions options, ServerConfig config, java.io.PrintStream out) {
+        if (config.security().tls() != null) {
+            RelayMqServer.tlsContext(config.security().tls());
+        }
+        if (config.replication().isLeaderTlsConfigured()) {
+            // Not refused by a start, which would try again at each connection and never have one.
+            try {
+                config.replication().readLeaderTrust();
+            } catch (IOException e) {
+                throw new IllegalArgumentException("this broker would never reach its leader, because"
+                        + " --leader-trust cannot be used: " + sentence(e), e);
+            }
+        }
+        options.describe().forEach(out::println);
+        out.println(describeLimits(options));
+        Path data = options.dataDirectory.toAbsolutePath().normalize();
+        out.println("data directory: " + data + (java.nio.file.Files.exists(data)
+                ? "" : " (not there yet; a start would make it, empty)"));
+        out.println("the settings are good; everything not listed has its default");
+    }
+
     /**
      * Parses an AMQP port, where 'off' is a legitimate answer.
      *
      * <p>Spelled as a word rather than as -1, because an operator turning the listener off should
      * be able to read the command line back and see that they did.
      */
-    private static int parseAmqpPort(String value) {
+    static int parseAmqpPort(String value) {
         if ("off".equalsIgnoreCase(value) || "none".equalsIgnoreCase(value)) {
             return ServerConfig.AMQP_DISABLED;
         }
-        int port = Integer.parseInt(value);
-        if (port < 0) {
-            throw new IllegalArgumentException(
-                    "--amqp-port takes a port or 'off', not " + value);
-        }
-        return port;
+        return BrokerOptions.port("--amqp-port", value, "a port or 'off'");
     }
 
     /**
@@ -330,12 +308,7 @@ public final class Launcher {
         if ("on".equalsIgnoreCase(value)) {
             return AdminConfig.DEFAULT_PORT;
         }
-        int port = Integer.parseInt(value);
-        if (port < 0) {
-            throw new IllegalArgumentException(
-                    "--admin-port takes a port, 'on' or 'off', not " + value);
-        }
-        return port;
+        return BrokerOptions.port("--admin-port", value, "a port, 'on' or 'off'");
     }
 
     /**
@@ -351,19 +324,7 @@ public final class Launcher {
         if ("on".equalsIgnoreCase(value)) {
             return ServerConfig.DEFAULT_METRICS_PORT;
         }
-        int port = Integer.parseInt(value);
-        if (port < 0) {
-            throw new IllegalArgumentException(
-                    "--metrics-port takes a port, 'on' or 'off', not " + value);
-        }
-        return port;
-    }
-
-    private static String requireValue(String[] args, int index, String flag) {
-        if (index >= args.length) {
-            throw new IllegalArgumentException(flag + " needs a value");
-        }
-        return args[index];
+        return BrokerOptions.port("--metrics-port", value, "a port, 'on' or 'off'");
     }
 
     /**
@@ -382,6 +343,13 @@ public final class Launcher {
         if ((tlsCertificate == null) != (tlsKey == null)) {
             throw new IllegalArgumentException(
                     "--tls-cert and --tls-key go together; one without the other configures nothing");
+        }
+        if (tlsCertificate == null && (tlsKeyPassword != null || tlsClientAuthorities != null
+                || clientCertificates != TlsConfig.ClientCertificates.NONE)) {
+            // Whoever asked for client certificates believes that nobody gets in without one.
+            throw new IllegalArgumentException("--tls-client-certificates, --tls-client-ca and a"
+                    + " password for the key do nothing without --tls-cert and --tls-key, and this"
+                    + " broker would not be encrypted");
         }
         if (userFile == null && policyFile != null) {
             throw new IllegalArgumentException(
@@ -461,11 +429,11 @@ public final class Launcher {
             if (replicaUser != null) {
                 if (replicaPassword == null) {
                     throw new IllegalArgumentException(
-                            "--replica-user needs --replica-password-stdin");
+                            "--replica-user needs --replica-password-file or --replica-password-stdin");
                 }
                 cluster = cluster.withCredentials(replicaUser, replicaPassword);
             } else if (replicaPassword != null) {
-                throw new IllegalArgumentException("--replica-password-stdin needs --replica-user");
+                throw new IllegalArgumentException("a replica password needs --replica-user");
             }
             if (leaderTrust != null) {
                 cluster = cluster.withLeaderTrust(leaderTrust);
@@ -477,10 +445,12 @@ public final class Launcher {
         }
 
         if (role == null) {
-            if (leaderAddress != null || minimumReplicas > 0 || brokerId != null) {
+            if (leaderAddress != null || minimumReplicas > 0 || brokerId != null
+                    || replicaUser != null || replicaPassword != null || leaderTrust != null
+                    || !electionTimeout.equals(ReplicationConfig.DEFAULT_ELECTION_TIMEOUT)) {
                 throw new IllegalArgumentException(
-                        "--role leader or --role follower is needed before any other replication "
-                                + "option takes effect");
+                        "--role leader, --role follower or --peer is needed before any other"
+                                + " replication option takes effect");
             }
             return ReplicationConfig.standalone();
         }
@@ -529,11 +499,11 @@ public final class Launcher {
         }
         if (replicaUser != null && replicaPassword == null) {
             throw new IllegalArgumentException(
-                    "--replica-user needs --replica-password-stdin; a replica has to authenticate "
-                            + "like anything else that connects");
+                    "--replica-user needs --replica-password-file or --replica-password-stdin; a "
+                            + "replica has to authenticate like anything else that connects");
         }
         if (replicaPassword != null && replicaUser == null) {
-            throw new IllegalArgumentException("--replica-password-stdin needs --replica-user");
+            throw new IllegalArgumentException("a replica password needs --replica-user");
         }
 
         ReplicationConfig follower = ReplicationConfig.follower(brokerId, host, leaderPort);
@@ -550,7 +520,7 @@ public final class Launcher {
     }
 
     /** Reads {@code id@host:port}. */
-    private static ReplicationConfig.Peer parsePeer(String value) {
+    static ReplicationConfig.Peer parsePeer(String value) {
         int at = value.indexOf('@');
         int colon = value.lastIndexOf(':');
         if (at < 1 || colon < at + 2 || colon == value.length() - 1) {
@@ -570,10 +540,10 @@ public final class Launcher {
     /**
      * Reads the replica's password from standard input.
      *
-     * <p>Not a {@code --replica-password} flag, because a password on a command line is visible in
+     * <p>Or from a file, with {@code --replica-password-file}. Not a {@code --replica-password} flag, because a password on a command line is visible in
      * the process list to every user on the machine and is written to the shell's history.
      */
-    private static char[] readPasswordFromStdin() throws IOException {
+    static char[] readPasswordFromStdin() throws IOException {
         java.io.BufferedReader reader = new java.io.BufferedReader(
                 new java.io.InputStreamReader(System.in, java.nio.charset.StandardCharsets.UTF_8));
         String line = reader.readLine();
@@ -669,6 +639,11 @@ public final class Launcher {
     }
 
     /** The limits a broker is starting with, as the one line an operator reads at start-up. */
+    private static String describeLimits(BrokerOptions options) {
+        return describeLimits(options.maxQueueDepth, options.maxConnections,
+                options.minFreeDiskBytes, options.maxLoginFailures);
+    }
+
     static String describeLimits(int maxQueueDepth, int maxConnections, long minFreeDiskBytes,
                                  int maxLoginFailures) {
         return "limits: "
@@ -708,6 +683,13 @@ public final class Launcher {
         System.out.println("""
                 RelayMQ broker
 
+                  --config FILE   read settings from a file: 'key = value', one to a line,
+                                  the keys being these flags without their dashes. The
+                                  command line wins over the file. A path in the file is
+                                  relative to the directory the file is in.
+                  --check         read the settings and every file they name, say what the
+                                  broker would start with, and stop. Exits 0, or 2 with
+                                  the reason. Opens no data directory and binds no port.
                   --data DIR      data directory (default: ./relaymq-data)
                   --port N        TCP port, 0 for any free port (default: 7999)
                   --amqp-port N   TCP port for AMQP 1.0, 0 for any free port, or 'off'
@@ -767,7 +749,10 @@ public final class Launcher {
                   --policy FILE   role:queuePattern:permissions, one rule per line
                   --tls-cert FILE certificate chain, PEM
                   --tls-key FILE  private key, PEM
-                  --tls-key-password PASSWORD        if the key is encrypted
+                  --tls-key-password-file FILE       if the key is encrypted: a file
+                                  whose first line is its password
+                  --tls-key-password PASSWORD        the same on the command line, where
+                                  every user of the machine can read it
                   --tls-client-certificates MODE     none | optional | required
                   --tls-client-ca FILE               the CA that issues client
                                   certificates, PEM. Required whenever client
@@ -812,6 +797,8 @@ public final class Launcher {
                                   write before the leader acknowledges it (leader
                                   only, default 0, which replicates without waiting)
                   --replica-user NAME                the account this replica uses
+                  --replica-password-file FILE       a file whose first line is its
+                                  password
                   --replica-password-stdin           its password, read from stdin
                   --leader-trust FILE                the CA that issued the leader's
                                   certificate, PEM. Without it the link to the leader

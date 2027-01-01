@@ -39,6 +39,35 @@
       <lineEnding>dos</lineEnding>
     </fileSet>
     <fileSet>
+      <directory>src/main/dist/service</directory>
+      <outputDirectory>service</outputDirectory>
+      <includes>
+        <include>linux/install.sh</include>
+      </includes>
+      <lineEnding>unix</lineEnding>
+      <fileMode>0755</fileMode>
+    </fileSet>
+    <fileSet>
+      <directory>src/main/dist/service</directory>
+      <outputDirectory>service</outputDirectory>
+      <includes>
+        <include>relaymq.conf</include>
+        <include>linux/relaymq.service</include>
+        <include>container/Dockerfile</include>
+      </includes>
+      <lineEnding>unix</lineEnding>
+      <fileMode>0644</fileMode>
+    </fileSet>
+    <fileSet>
+      <directory>src/main/dist/service</directory>
+      <outputDirectory>service</outputDirectory>
+      <includes>
+        <include>windows/*.ps1</include>
+        <include>windows/*.cs</include>
+      </includes>
+      <lineEnding>dos</lineEnding>
+    </fileSet>
+    <fileSet>
       <directory>src/main/dist</directory>
       <outputDirectory>.</outputDirectory>
       <includes>
