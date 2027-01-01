@@ -31,6 +31,12 @@ broker that reads one release's bytes as another's.
   it has refused its settings. (In a container Docker decides that, and does try again.)
 - **`--tls-key-password-file`** and **`--replica-password-file`** read a password from the first line of a
   file, so that it need not be on a command line or typed at each start.
+- **A certificate can be renewed without a restart.** Put the new files where the old ones are: the broker
+  notices within about ten seconds and presents the new certificate to every connection made after that, on
+  every port, the console's included. Open connections are kept. Files that cannot be used, or a
+  certificate that has expired, leave the old one in use and a warning in the log. `reload-security` now
+  reads the certificate again too, and says why if it cannot be used. In the last two weeks of a certificate
+  that nobody has renewed the log says so once a day.
 
 ### Changed
 

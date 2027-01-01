@@ -164,7 +164,8 @@ public final class AdminCli {
             case "reload-security" -> {
                 client.reloadSecurity();
                 report(options, "reloaded", "target", "security", "ok", true,
-                        () -> "re-read the user and policy files");
+                        () -> "re-read the user and policy files and the certificate; the"
+                                + " broker's audit log says what was in them");
             }
             case "replication" -> showReplication(client, options);
             case "promote" -> promote(client, options);
@@ -730,8 +731,9 @@ public final class AdminCli {
                   purge NAME               discard every message on a queue
                   delete NAME              remove a queue and its messages
                   prune                    discard log records recovery no longer reads
-                  reload-security          re-read the user and policy files, and
-                                           disconnect users whose line has changed
+                  reload-security          re-read the user and policy files and the
+                                           certificate, and disconnect users whose
+                                           line has changed
                   replication              this broker's role and how its replicas
                                            are keeping up
                   promote                  make this broker the leader of a new epoch

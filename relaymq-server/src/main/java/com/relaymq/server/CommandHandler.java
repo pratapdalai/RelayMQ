@@ -28,6 +28,7 @@ import com.relaymq.server.security.Audit;
 import com.relaymq.server.security.Permission;
 import com.relaymq.server.security.Principal;
 import com.relaymq.server.security.SecurityConfig;
+import com.relaymq.server.security.ServedTls;
 import com.relaymq.server.security.TooManyAttemptsException;
 import com.relaymq.server.replication.ReplicationService;
 
@@ -71,6 +72,9 @@ public final class CommandHandler {
     private final ConnectionLimit connections;
     private final VersionRange versions;
     private volatile Runnable usersReloaded = () -> { };
+
+    /** Null where there is no certificate to read again. */
+    private volatile ServedTls tls;
 
     public CommandHandler(QueueManager manager, SecurityConfig security, BrokerMetrics metrics,
                           ReplicationService replication, ConnectionLimit connections) {
@@ -466,6 +470,13 @@ public final class CommandHandler {
     /** What to do when the users have been read again. Configuration: call it before listening. */
     void whenUsersAreReloaded(Runnable action) {
         usersReloaded = Objects.requireNonNull(action, "action");
+    }
+
+    /**
+     * The certificate this broker presents, or null. Configuration: call it before listening.
+     */
+    void presents(ServedTls certificate) {
+        tls = certificate;
     }
 
     /**
@@ -1376,7 +1387,7 @@ public final class CommandHandler {
     }
 
     /**
-     * Re-reads the user and policy files.
+     * Re-reads the user and policy files, and then the certificate.
      *
      * <p>The new policy applies to every request from now on, those of sessions already open included.
      * An AMQP client makes no requests, only messages down a link that was attached once, so that
@@ -1386,12 +1397,19 @@ public final class CommandHandler {
      * closed: it was let in on the strength of what that line said. Every other one stays up, or
      * changing one user would disconnect the clients of all of them. See
      * {@link com.relaymq.server.security.Authenticator#isCurrent}.
+     *
+     * <p>A new certificate is for connections made from now on. It is read whatever became of the two
+     * files, and they are in force whatever becomes of it.
      */
     private Response reloadSecurity(Session session) {
         requirePermission(session, Permission.ADMIN, Protocol.BROKER_TARGET);
-        SecurityConfig.ReloadReport report;
+        SecurityConfig.ReloadReport report = null;
+        List<String> done = new ArrayList<>();
+        List<String> refused = new ArrayList<>();
         try {
             report = security.reload();
+            done.add(report.users() < 0 ? "no user file" : report.users() + " user(s)");
+            done.add(report.rules() < 0 ? "no policy file" : report.rules() + " rule(s)");
         } catch (IOException e) {
             // Not a storage failure: almost always a file the operator has just edited and got
             // wrong, and the message names the file and the line. Reported as a bad argument so the
@@ -1400,23 +1418,37 @@ public final class CommandHandler {
             LOG.log(Level.WARNING, "security reload refused: " + e.getMessage());
             Audit.refused(session.sessionId(), session.remoteAddress(),
                     "security reload failed: " + e.getMessage());
-            return new Response.Error(ErrorCode.INVALID_ARGUMENT,
-                    "a security file could not be reloaded, and what was in force from it still is: "
-                            + e.getMessage());
+            refused.add("a security file could not be reloaded, and what was in force from it still is: "
+                    + e.getMessage());
         } finally {
             // Whatever came of it. The user file is read first, so a mistake in the policy leaves the
             // new users in force.
             usersReloaded.run();
         }
-        if (!report.reloadedAnything()) {
+        ServedTls certificate = tls;
+        if (certificate != null) {
+            try {
+                done.add(certificate.reload());
+            } catch (IllegalArgumentException e) {
+                LOG.log(Level.WARNING, "certificate reload refused: " + e.getMessage());
+                Audit.refused(session.sessionId(), session.remoteAddress(),
+                        "certificate reload failed: " + e.getMessage());
+                refused.add("the certificate could not be reloaded, and the one that was in use still"
+                        + " is: " + e.getMessage());
+            }
+        } else if (report != null && !report.reloadedAnything()) {
             return new Response.Error(ErrorCode.INVALID_ARGUMENT,
                     "this broker has no user or policy file to reload; its security is configured "
                             + "in code and can only be changed by restarting it");
         }
-        Audit.administered(session.sessionId(), session.principal(), "reload-security",
-                Protocol.BROKER_TARGET,
-                (report.users() < 0 ? "no user file" : report.users() + " user(s)")
-                        + ", " + (report.rules() < 0 ? "no policy file" : report.rules() + " rule(s)"));
+        if (!done.isEmpty()) {
+            Audit.administered(session.sessionId(), session.principal(), "reload-security",
+                    Protocol.BROKER_TARGET, String.join(", ", done));
+        }
+        if (!refused.isEmpty()) {
+            return new Response.Error(ErrorCode.INVALID_ARGUMENT, String.join("; and ", refused)
+                    + (done.isEmpty() ? "" : "; reloaded: " + String.join(", ", done)));
+        }
         return new Response.Ok();
     }
 

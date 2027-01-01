@@ -12,9 +12,6 @@ import io.netty.channel.group.DefaultChannelGroup;
 import io.netty.channel.nio.NioIoHandler;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
-import io.netty.handler.ssl.ClientAuth;
-import io.netty.handler.ssl.SslContext;
-import io.netty.handler.ssl.SslContextBuilder;
 import io.netty.util.concurrent.DefaultEventExecutorGroup;
 import io.netty.util.concurrent.EventExecutorGroup;
 import io.netty.util.concurrent.GlobalEventExecutor;
@@ -28,7 +25,7 @@ import com.relaymq.server.admin.AdminEndpoint;
 import com.relaymq.server.metrics.MetricsEndpoint;
 import com.relaymq.server.metrics.PrometheusExporter;
 import com.relaymq.server.replication.ReplicationService;
-import com.relaymq.server.security.TlsConfig;
+import com.relaymq.server.security.ServedTls;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -84,11 +81,12 @@ import java.util.logging.Logger;
  * <h2>Security</h2>
  *
  * <p>TLS, authentication and authorization all come from the {@link ServerConfig#security()}
- * configuration. The TLS context is built once here and the {@code SslHandler} goes first in the
- * pipeline, so everything after it sees decrypted bytes and the session's encryption state is read
- * off the channel rather than from anything a client claims. A TLS setup that fails is fatal: a
- * broker that bound without the encryption it was configured for would be serving plaintext on the
- * port its clients believe is encrypted.
+ * configuration. The certificate is read as the broker starts and again when it has been renewed; see
+ * {@link ServedTls}. The {@code SslHandler} goes first in the pipeline, so everything after it sees
+ * decrypted bytes and the session's encryption state is read off the channel rather than from
+ * anything a client claims. A TLS setup that fails is fatal to a start: a broker that bound without
+ * the encryption it was configured for would be serving plaintext on the port its clients believe is
+ * encrypted.
  *
  * <p>The default configuration authenticates nobody and permits everything, which is why the default
  * also binds to loopback; {@link ServerConfig} refuses to combine an unenforced policy with a
@@ -138,6 +136,15 @@ public final class RelayMqServer implements AutoCloseable {
      */
     private final ChannelGroup connected = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
 
+    /** Null unless this broker was given a certificate. */
+    private final ServedTls tls;
+
+    /**
+     * Looks for a renewed certificate. A thread of its own, and none without TLS: it reads files that
+     * may be on another machine, and what else is on a schedule here is what gives messages back.
+     */
+    private final ScheduledExecutorService certificateWatch;
+
     private final long startedAtMillis = System.currentTimeMillis();
 
     private Channel serverChannel;
@@ -149,6 +156,8 @@ public final class RelayMqServer implements AutoCloseable {
     private final VersionRange versions;
 
     private RelayMqServer(QueueManager manager, ServerConfig config, VersionRange versions) {
+        // First, while there is nothing to give back if the files are refused.
+        this.tls = config.security().tls() == null ? null : new ServedTls(config.security().tls());
         this.manager = manager;
         this.config = config;
         this.versions = versions;
@@ -174,6 +183,7 @@ public final class RelayMqServer implements AutoCloseable {
                 connections, versions);
         this.commands.whenUsersAreReloaded(() -> connected.forEach(
                 channel -> channel.pipeline().fireUserEventTriggered(UsersReloaded.EVENT)));
+        this.commands.presents(tls);
         this.acceptors = new MultiThreadIoEventLoopGroup(
                 config.acceptorThreads(), NioIoHandler.newFactory());
         this.ioThreads = new MultiThreadIoEventLoopGroup(
@@ -203,6 +213,12 @@ public final class RelayMqServer implements AutoCloseable {
             thread.setDaemon(true);
             return thread;
         });
+        this.certificateWatch = tls == null ? null
+                : Executors.newSingleThreadScheduledExecutor(runnable -> {
+                    Thread thread = new Thread(runnable, "relaymq-certificates");
+                    thread.setDaemon(true);
+                    return thread;
+                });
         // Parked requests are woken on broker threads, and timed out by the housekeeping scheduler:
         // completing a timeout is a few microseconds of work and does not deserve a pool of its own.
         this.dispatcher = new CommandDispatcher(manager, commands, brokerThreads, applyThreads,
@@ -253,7 +269,7 @@ public final class RelayMqServer implements AutoCloseable {
             // the audit log -- from the same action taken over the wire.
             if (config.isAdminEnabled()) {
                 server.admin = AdminEndpoint.start(config.bindAddress(), config.admin(),
-                        config.security(), server.dispatcher::answer);
+                        config.security(), server.tls, server.dispatcher::answer);
             }
         } catch (InterruptedException | IOException | RuntimeException e) {
             server.closeAdmin();
@@ -271,8 +287,6 @@ public final class RelayMqServer implements AutoCloseable {
                     + " with no authentication and an unrestricted policy: anyone who can reach "
                     + "this port can read and write every queue");
         }
-        SslContext tls = buildTlsContext();
-
         ServerBootstrap bootstrap = new ServerBootstrap()
                 .group(acceptors, ioThreads)
                 .channel(NioServerSocketChannel.class)
@@ -289,7 +303,7 @@ public final class RelayMqServer implements AutoCloseable {
                             // First in the pipeline: everything after it sees decrypted bytes, and
                             // nothing before it can read what a client sent.
                             channel.pipeline().addLast("tls",
-                                    tls.newHandler(channel.alloc()));
+                                    tls.forClients().newHandler(channel.alloc()));
                         }
                         CommandFrameDecoder decoder =
                                 new CommandFrameDecoder(config.maxFrameBytes(), versions);
@@ -310,12 +324,16 @@ public final class RelayMqServer implements AutoCloseable {
                 .channel();
 
         if (config.isAmqpEnabled()) {
-            bindAmqp(tls);
+            bindAmqp();
         }
 
         long periodMillis = config.housekeepingPeriod().toMillis();
         housekeeping.scheduleWithFixedDelay(this::runHousekeeping,
                 periodMillis, periodMillis, TimeUnit.MILLISECONDS);
+        if (tls != null) {
+            certificateWatch.scheduleWithFixedDelay(this::lookForACertificate,
+                    periodMillis, periodMillis, TimeUnit.MILLISECONDS);
+        }
 
         LOG.info(() -> "RelayMQ, speaking protocol " + versions + ", listening on "
                 + config.bindAddress() + ":" + port());
@@ -330,10 +348,10 @@ public final class RelayMqServer implements AutoCloseable {
      * a client's first bytes while guessing who it is, and guessing wrong is a connection that
      * hangs rather than one that fails.
      *
-     * <p>The same {@code SslContext}, so a broker configured for TLS is encrypted on both ports.
+     * <p>The same certificate, so a broker configured for TLS is encrypted on both ports.
      * Binding one of them in the clear would make the encryption on the other decorative.
      */
-    private void bindAmqp(SslContext tls) throws InterruptedException {
+    private void bindAmqp() throws InterruptedException {
         ServerBootstrap bootstrap = new ServerBootstrap()
                 .group(acceptors, ioThreads)
                 .channel(NioServerSocketChannel.class)
@@ -345,7 +363,8 @@ public final class RelayMqServer implements AutoCloseable {
                     @Override
                     protected void initChannel(SocketChannel channel) {
                         if (tls != null) {
-                            channel.pipeline().addLast("tls", tls.newHandler(channel.alloc()));
+                            channel.pipeline().addLast("tls",
+                                    tls.forClients().newHandler(channel.alloc()));
                         }
                         AmqpFrameDecoder decoder =
                                 new AmqpFrameDecoder(AmqpConnection.MAX_FRAME_SIZE);
@@ -471,51 +490,13 @@ public final class RelayMqServer implements AutoCloseable {
         }
     }
 
-    /**
-     * Builds the TLS context, or returns null for a plaintext listener.
-     *
-     * <p>Built once and shared by every connection: it holds the parsed certificate and key, and
-     * re-reading them per connection would be both slow and a way for a half-written certificate
-     * file to be picked up.
-     *
-     * <p>The protocol list is set explicitly rather than inherited from the JVM, so that running
-     * this broker on an older or differently configured JVM cannot quietly re-enable a protocol
-     * version nobody chose.
-     */
-    private SslContext buildTlsContext() {
-        TlsConfig tls = config.security().tls();
-        return tls == null ? null : tlsContext(tls);
-    }
-
-    /** The TLS a broker would serve from these files, or the refusal it would stop with. */
-    static SslContext tlsContext(TlsConfig tls) {
-        SslContext context;
+    private void lookForACertificate() {
         try {
-            SslContextBuilder builder = SslContextBuilder
-                    .forServer(tls.certificateChain().toFile(), tls.privateKey().toFile(),
-                            tls.privateKeyPassword())
-                    .protocols(TlsConfig.PROTOCOLS.toArray(String[]::new))
-                    .clientAuth(switch (tls.clientCertificates()) {
-                        case NONE -> ClientAuth.NONE;
-                        case OPTIONAL -> ClientAuth.OPTIONAL;
-                        case REQUIRED -> ClientAuth.REQUIRE;
-                    });
-            if (tls.clientCertificateAuthorities() != null) {
-                // Only this authority's client certificates are accepted. Left unset, Netty would
-                // use the JVM's default trust store and let any publicly issued certificate in.
-                builder.trustManager(tls.clientCertificateAuthorities().toFile());
-            }
-            context = builder.build();
-        } catch (Exception e) {
-            // Fatal on purpose. A broker that bound without the TLS it was configured for would be
-            // serving plaintext on the port its clients believe is encrypted. And an argument that
-            // is refused, like a file that is not there: it is for whoever wrote the command line.
-            throw new IllegalArgumentException(tls.explain(e), e);
+            tls.look();
+        } catch (RuntimeException e) {
+            // Thrown out of here it would be the last look there ever was.
+            LOG.log(Level.WARNING, "could not look for a renewed certificate", e);
         }
-        tls.requireKeyOfCertificate();
-        LOG.info(() -> "TLS enabled: " + TlsConfig.PROTOCOLS
-                + ", client certificates " + tls.clientCertificates());
-        return context;
     }
 
     private void closeMetrics() {
@@ -674,6 +655,9 @@ public final class RelayMqServer implements AutoCloseable {
                 | !amqpThreads.terminationFuture().awaitUninterruptibly(3, TimeUnit.SECONDS)) {
             LOG.warning("some sessions had not given back what they held at shutdown; those messages "
                     + "are delivered again when their leases run out, or when the broker starts again");
+        }
+        if (certificateWatch != null) {
+            certificateWatch.shutdown();
         }
     }
 }

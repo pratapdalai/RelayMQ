@@ -7,6 +7,9 @@
 #   docker run -d --name relaymq --restart unless-stopped -p 7999:7999 -p 5672:5672 \
 #       -v /etc/relaymq:/etc/relaymq:ro -v relaymq-data:/var/lib/relaymq relaymq
 #
+# Mount the directory, as here, and not the files in it one by one: a container goes on seeing the file it
+# was given after another has taken its place, so the broker would never find a renewed certificate.
+#
 # Docker starts it again whatever it stopped with, settings the broker refuses included, so if it keeps
 # starting, "docker logs relaymq" has the reason.
 #

@@ -13,6 +13,7 @@ import com.relaymq.server.security.Authenticator;
 import com.relaymq.server.security.LoginLimit;
 import com.relaymq.server.security.PasswordFileAuthenticator;
 import com.relaymq.server.security.SecurityConfig;
+import com.relaymq.server.security.ServedTls;
 import com.relaymq.server.security.TlsConfig;
 
 import java.io.IOException;
@@ -245,7 +246,7 @@ public final class Launcher {
      */
     static void check(BrokerOptions options, ServerConfig config, java.io.PrintStream out) {
         if (config.security().tls() != null) {
-            RelayMqServer.tlsContext(config.security().tls());
+            new ServedTls(config.security().tls());
         }
         if (config.replication().isLeaderTlsConfigured()) {
             // Not refused by a start, which would try again at each connection and never have one.

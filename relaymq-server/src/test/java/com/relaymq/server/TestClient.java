@@ -45,6 +45,11 @@ final class TestClient implements AutoCloseable {
     static TestClient open(String host, int port) throws IOException {
         Socket socket = new Socket();
         socket.connect(new InetSocketAddress(host, port), 5_000);
+        return over(socket);
+    }
+
+    /** Speaks down a socket that is connected already, such as an encrypted one. */
+    static TestClient over(Socket socket) throws IOException {
         socket.setSoTimeout(10_000);
         socket.setTcpNoDelay(true);
         return new TestClient(socket);

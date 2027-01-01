@@ -2,7 +2,7 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 38** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 39** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
 administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
@@ -48,6 +48,7 @@ them.
 Its clients **follow the leader**: given every broker of a cluster they use the one that leads, and
 move when it closes, refuses or falls silent.
 It **runs as a service** on Linux and on Windows, and keeps its settings in a file.
+It takes up a **renewed certificate** while it serves, on every port.
 It is not wire-compatible with IBM MQ and does not try to be.
 
 ## What it guarantees today
@@ -2944,6 +2945,60 @@ client checks that the certificate chains to a trusted authority and, by default
 `ClientTlsConfig.insecurelySkippingHostnameVerification()` exists for certificates issued to an
 address rather than a name, and says what it costs in its own name.
 
+**A certificate is renewed by putting the new files where the old ones are.** The broker looks at the
+certificate, the key and the client authorities every five seconds, and once they have changed and then
+stayed the same from one look to the next, it presents the new certificate to every connection made after
+that, on every port. Up to 0.3.5 a new certificate needed a restart. Its log says so:
+
+```
+TLS files read again, for connections made from now on: certificate renewed, CN=broker.internal valid until 2027-03-31T00:00:00Z
+```
+
+`reload-security` does the same without waiting, and is refused with the reason if the files will not do.
+Connections that are open keep the keys they agreed on and are not disturbed, so an authority taken out
+of `--tls-client-ca` stops the next connection made with one of its certificates and not one that is open.
+
+Files that cannot be used change nothing: whatever a start would refuse is refused, and so is a
+certificate that has expired or is not valid yet. The broker goes on with the one it has and logs a
+warning, at once and every hour until it is put right. The certificate and its key are two files and
+nobody can replace two at once, so a pair that does not match for a moment is ordinary; replace them
+within a few seconds of each other and nothing is said. The contents are compared and not the dates,
+because what renews certificates often does it by pointing a link at another file. (In a container, mount
+the directory they are in and not the files one by one, which go on being the old ones.) The paths, and the
+password of an encrypted key, are the ones the broker started with, so a new key is encrypted with the
+same password or not at all.
+
+Files that nobody replaced look like files that need no replacing. So the broker also logs a warning once
+a day when the certificate in use is within two weeks of its end, or in the last fifth of its time if that
+is shorter, and goes on saying so once it has expired.
+
+The broker does not run as root, and what certbot writes can be read by root alone. A hook hands it over,
+here in `/etc/letsencrypt/renewal-hooks/deploy/relaymq`:
+
+```bash
+#!/bin/sh
+# Certbot runs this for every certificate it renews, the web site's too. This one is the broker's.
+[ "$RENEWED_LINEAGE" = /etc/letsencrypt/live/broker.internal ] || exit 0
+install -m 640 -g relaymq "$RENEWED_LINEAGE/privkey.pem"   /etc/relaymq/broker.key
+install -m 640 -g relaymq "$RENEWED_LINEAGE/fullchain.pem" /etc/relaymq/broker.crt
+```
+
+Certbot passes over a hook that is not executable without a word, so make it so, and run it once by hand to
+see the broker log the line above:
+
+```bash
+chmod 755 /etc/letsencrypt/renewal-hooks/deploy/relaymq
+RENEWED_LINEAGE=/etc/letsencrypt/live/broker.internal /etc/letsencrypt/renewal-hooks/deploy/relaymq
+```
+
+A replica reads the authorities it trusts its leader by (`--leader-trust`) at each connection, so those can
+be replaced in the same way. A client reads its files when it is made. One that trusts an authority rather
+than the broker's own certificate does not notice a renewal.
+
+The console's port is why this is more than building the thing again. The JDK's HTTPS server takes its
+`SSLContext` before it starts and refuses another afterwards, so it is given one that lasts as long as the
+broker and makes each connection's engine from whatever was loaded last (`ServedTls`).
+
 Client certificates are supported (`none`, `optional`, `required`) and need `--tls-client-ca`.
 Requiring them without naming an authority is refused: Netty would fall back to the JVM's public
 trust store, and a certificate from *any* public authority would then be accepted as a client of this
@@ -3029,7 +3084,8 @@ define NAME              create a queue
 purge NAME               discard every message on a queue
 delete NAME              remove a queue and its messages
 prune                    discard log records recovery no longer reads
-reload-security          re-read the user and policy files, and disconnect
+reload-security          re-read the user and policy files and the
+                         certificate, and disconnect
                          users whose line has changed
 replication              this broker's role, who it thinks leads, and
                          how its replicas keep up
@@ -3470,7 +3526,7 @@ Everything the administration CLI can do, as JSON over HTTP, on a port of its ow
 | `/api/v1/transactions/{xid}/commit` | `POST` | commit one of them |
 | `/api/v1/transactions/{xid}/rollback` | `POST` | roll one of them back |
 | `/api/v1/log/prune` | `POST` | discard log segments nothing still needs |
-| `/api/v1/security/reload` | `POST` | re-read the user file and the policy, and disconnect users whose line has changed |
+| `/api/v1/security/reload` | `POST` | re-read the user file, the policy and the certificate, and disconnect users whose line has changed |
 | `/api/v1/session` | `GET`, `POST`, `DELETE` | the console's own: who is signed in, sign in, sign out |
 
 `PUT /api/v1/queues/{name}` creates a queue and answers `201`. Its settings are in the query string,
@@ -3789,8 +3845,8 @@ two branches of one distributed transaction can differ in their last few charact
 
 ### Reloading security
 
-`reload-security` re-reads the user file and the policy file. Each is all-or-nothing and the two are
-independent, so a broken policy file leaves the old policy in force rather than taking the users
+`reload-security` re-reads the user file and the policy file, and then [the certificate](#tls). Each is
+all-or-nothing and they are independent, so a broken policy file leaves the old policy in force rather than taking the users
 down with it. A file that no longer parses is refused with its name and line number, and the answer
 says that what was in force from it still is. The user file is read first, so a mistake in the policy
 file leaves the new users in force, and whoever they turn out is disconnected all the same.
@@ -4998,7 +5054,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 2,223 tests
+mvn test        # 2,238 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -5222,7 +5278,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-2,223 tests, with the weight on the failure cases rather than the happy path. Every suite above
+2,238 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -5404,6 +5460,8 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `PasswordFileAuthenticatorTest` | an unknown user and a wrong password refused in identical words, reserved names, duplicate users, all-or-nothing reload, and who is still who they were after one |
 | `SecurityIntegrationTest` | authentication and authorization through a socket: the connection dropped after a refusal, `NOT_AUTHORIZED` before `UNKNOWN_QUEUE`, filtered listing, the dead-letter injection path, a transaction not widening permissions, a subscription authorized against its **topic filter** rather than against the `RelayMQ.SUB.*` queue it is stored in — and the other half of that, a principal who may not consume the topic refused when it names the backing queue directly, so the indirection is not a back door — and every command that bypasses `handle` — a put, an acknowledgement, a commit — refused before `Connect` just as the ones that go through it are |
 | `TlsRefusalTest` | TLS files that are there and cannot be used, one mistake to a test: a wrong password, a forgotten one, one too many, a cipher the JDK does not have, a key in the older form, a damaged one, a chain out of order, a file with no key or no certificate in it, and a key that belongs to another certificate, each refused in a sentence that names the file and never the password |
+| `ServedTlsTest` | when a certificate replaced on disk is taken up: after two looks that agree, not while somebody is writing, not without its key, not once expired or before its time; what is said about one that cannot be used or is near its end, and how often; a list of client authorities replaced under a certificate that has expired |
+| `RenewedCertificateTest` | the certificate each of the three ports presents before and after a renewal, a connection that was open throughout, and what `reload-security` answers and audits when the new files are good and when they are not |
 | `TlsConnectionTest` | real certificates: a wrong authority refused, a hostname the certificate does not cover refused, plaintext refused by a TLS listener, mutual TLS, re-authentication on reconnect |
 | `JmsSecurityTest` | `createConnection(user, password)` end to end, `JMSSecurityException` for both kinds of refusal, a session surviving a refusal |
 | `ControlPlaneTest` | who may send an administrative command: a consumer that cannot purge, `admin:*` that does not grant `$broker`, a queue that cannot be named `$broker`, a refused purge changing nothing, a policy reload taking effect on a live session, a claimed delivery showing up in the broker's own statistics, because a claim that pins the log and cannot be seen is a support call, and the body cache reported with a put-then-get costing no disk read at all |
@@ -5766,6 +5824,16 @@ who could so change what the service ran. The Windows upgrade, followed as it wa
 broker with a directory of its own on an empty one. What a service does can only be seen where one
 may be installed and killed, so CI does that, on Linux, on Windows and in a container, for every
 push.
+
+Milestone 39 is a [certificate renewed without a restart](#tls). Many certificates live for ninety
+days, and soon for less, and each one meant a restart, which in a cluster is an election. The part
+that reads the files again is small. Most of the work is in when not to: while one of the two has
+been replaced and the other has not, or when what was put there is worse than what is in use.
+
+One review tried the certbot hook in the instructions as it stood. It installed whichever
+certificate had been renewed last, the web site's included, and it did nothing at all without a
+permission that nobody had mentioned. Instructions are part of the feature, and nothing else tests
+them.
 
 ### Known limits
 

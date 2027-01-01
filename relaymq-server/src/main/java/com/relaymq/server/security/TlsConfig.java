@@ -147,6 +147,11 @@ public record TlsConfig(
         }
     }
 
+    /** The broker's own certificate, which is the first in its file. */
+    X509Certificate certificate() throws GeneralSecurityException {
+        return AsNettyReads.certificates(certificateChain)[0];
+    }
+
     private static boolean mayBelong(PrivateKey key, PublicKey certified) {
         if (key instanceof RSAKey mine && certified instanceof RSAKey theirs) {
             return mine.getModulus().equals(theirs.getModulus());

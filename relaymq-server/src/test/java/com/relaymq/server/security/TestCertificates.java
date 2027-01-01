@@ -86,6 +86,23 @@ public final class TestCertificates {
         return write(directory.resolve("other-ca.crt"), other.getCertificatePEM());
     }
 
+    /**
+     * A certificate for localhost with a name to tell it by, and its key, written over whatever is at
+     * those two paths.
+     */
+    public static void selfSigned(String name, Instant from, Instant until, Path certificate, Path key)
+            throws Exception {
+        X509Bundle made = new CertificateBuilder()
+                .subject("CN=" + name)
+                .addSanDnsName("localhost")
+                .setIsCertificateAuthority(true)
+                .notBefore(from)
+                .notAfter(until)
+                .buildSelfSigned();
+        write(certificate, made.getCertificatePEM());
+        write(key, made.getPrivateKeyPEM());
+    }
+
     private static Path write(Path path, String pem) throws Exception {
         Files.writeString(path, pem);
         return path;

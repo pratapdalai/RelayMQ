@@ -14,7 +14,7 @@ JDK 21 and Maven 3.9+. `mvn` and `java` are **not** on `PATH` in a tool shell he
 source the untracked, machine-specific helper first, in the same command:
 
 ```bash
-. ./env.sh && mvn test                 # all 2,223 tests, about 6 minutes; most of it is relaymq-server
+. ./env.sh && mvn test                 # all 2,238 tests, about 6 minutes; most of it is relaymq-server
 . ./env.sh && mvn -pl relaymq-core test    # one module that has no upstream changes to pick up
 
 # One class, or one method, in a module that depends on others. -am builds the upstream modules
@@ -178,6 +178,9 @@ never a second path — a path that bypassed the dispatcher has already been a s
 Never call `authenticator().authenticate` from a listener: `SecurityConfig.authenticate` is what counts
 wrong passwords (`LoginLimit`), over all the ports together. Anything that remembers a proved password
 hands its memory to that call, to be asked inside the attempt, and never looks first.
+
+What encrypts a new connection comes from `ServedTls`, on every port, and is asked for again at each one:
+the certificate is replaced while the broker runs, so nothing may hold on to a context it was given.
 
 The console signs a person in through that same check and then holds a cookie (`ConsoleSessions`). A
 request with the `X-RelayMQ-Console` header is identified by the cookie alone, and one without it by

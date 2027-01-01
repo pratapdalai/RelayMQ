@@ -702,7 +702,7 @@ public sealed interface Command {
     }
 
     /**
-     * Re-reads the user and policy files from disk.
+     * Re-reads the user and policy files from disk, and the certificate if there is one.
      *
      * <p>So that revoking someone's access does not require a restart, which is the one time an
      * operator least wants to drop every connection the broker is holding.

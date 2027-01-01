@@ -1555,11 +1555,13 @@ public final class RelayMqClient implements AutoCloseable {
     }
 
     /**
-     * Has the broker re-read its user and policy files.
+     * Has the broker re-read its user and policy files, and its certificate if it has one.
      *
      * <p>The new policy governs the next request of every session already open. A connection whose
      * user's line in the user file has gone or changed, a new password included, is closed; every other
      * one is left alone. This client's own is no exception, and is closed after it has been answered.
+     *
+     * <p>A new certificate is given to connections made from then on and closes none.
      */
     public void reloadSecurity() {
         expect(send(new Command.ReloadSecurity()), Response.Ok.class);

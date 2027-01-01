@@ -8,15 +8,13 @@ import com.relaymq.server.Session;
 import com.relaymq.server.security.Audit;
 import com.relaymq.server.security.Authenticator;
 import com.relaymq.server.security.SecurityConfig;
+import com.relaymq.server.security.ServedTls;
 import com.relaymq.server.security.TlsConfig;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsParameters;
 import com.sun.net.httpserver.HttpsServer;
-import io.netty.handler.ssl.JdkSslContext;
-import io.netty.handler.ssl.SslContextBuilder;
-import io.netty.handler.ssl.SslProvider;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
@@ -145,12 +143,13 @@ public final class AdminEndpoint implements AutoCloseable {
      *
      * @param bindAddress the interface to bind, the broker's own
      * @param config      the port, the read/write split and the transport
-     * @param security    the broker's security configuration, used to authenticate and, for
-     *                    {@link AdminConfig.Transport#TLS}, to encrypt
+     * @param security    the broker's security configuration, used to authenticate
+     * @param tls         what to encrypt with, for {@link AdminConfig.Transport#TLS}; otherwise unused
+     *                    and may be null
      * @param commands    the one dispatcher every client's commands go through
      */
     public static AdminEndpoint start(String bindAddress, AdminConfig config,
-                                      SecurityConfig security,
+                                      SecurityConfig security, ServedTls tls,
                                       BiFunction<Session, Command, Response> commands)
             throws IOException {
         AdminApi api = new AdminApi(commands, config.access());
@@ -165,7 +164,7 @@ public final class AdminEndpoint implements AutoCloseable {
 
         InetSocketAddress address = new InetSocketAddress(bindAddress, config.port());
         HttpServer http = config.transport() == AdminConfig.Transport.TLS
-                ? https(address, security.tls())
+                ? https(address, tls)
                 : HttpServer.create(address, HttpWorkers.BACKLOG);
 
         HttpWorkers workers = new HttpWorkers("relaymq-admin", 4);
@@ -222,18 +221,9 @@ public final class AdminEndpoint implements AutoCloseable {
     /**
      * An HTTPS server using the broker's own certificate.
      *
-     * <p>The key and certificate are PEM files, which the JDK cannot load into an {@link SSLContext}
-     * without being handed a {@code KeyStore} first. Rather than write a PEM parser, this goes
-     * through the one already on the classpath: Netty's builder, pinned to the JDK provider so that
-     * what comes back really is a {@link JdkSslContext} and its {@link SSLContext} can be taken out.
-     * The alternative was a second way of reading the same two files, which is a second way for them
-     * to be read differently.
-     *
-     * <p>Client certificates are not requested here even when the wire listener requires them. A
-     * browser cannot be asked for one usefully, and an endpoint that demanded one would be an
-     * endpoint no console could reach; the credential for this API is the password.
+     * <p>Which certificate that is can change while this is running; see {@link ServedTls#forAdmin}.
      */
-    private static HttpsServer https(InetSocketAddress address, TlsConfig tls) throws IOException {
+    private static HttpsServer https(InetSocketAddress address, ServedTls tls) throws IOException {
         if (tls == null) {
             // Belt and braces: ServerConfig refuses this combination at construction, so reaching
             // here means something built an AdminEndpoint directly. Still refused rather than
@@ -242,20 +232,8 @@ public final class AdminEndpoint implements AutoCloseable {
             throw new IllegalStateException(
                     "the admin API was configured for TLS but this broker has no TLS configuration");
         }
-        SSLContext context;
-        try {
-            io.netty.handler.ssl.SslContext netty = SslContextBuilder
-                    .forServer(tls.certificateChain().toFile(), tls.privateKey().toFile(),
-                            tls.privateKeyPassword())
-                    .sslProvider(SslProvider.JDK)
-                    .protocols(TlsConfig.PROTOCOLS.toArray(String[]::new))
-                    .build();
-            context = ((JdkSslContext) netty).context();
-        } catch (Exception e) {
-            throw new IOException("could not set up TLS for the admin API from " + tls, e);
-        }
         HttpsServer https = HttpsServer.create(address, HttpWorkers.BACKLOG);
-        SSLContext configured = context;
+        SSLContext configured = tls.forAdmin();
         https.setHttpsConfigurator(new HttpsConfigurator(configured) {
             @Override
             public void configure(HttpsParameters parameters) {
