@@ -133,6 +133,8 @@ public final class ReleasedFrames {
                 Credentials.anonymous()));
         commands.add(new Command.Connect(new VersionRange(12, 13), "reporting-service",
                 Credentials.password("alice", "secret".toCharArray())));
+        commands.add(new Command.Requeue("ORDERS.DLQ", "", Integer.MAX_VALUE, ""));
+        commands.add(new Command.Requeue("ORDERS.DLQ", "REPAIR", 10, "4.1700000000000.42"));
         return commands;
     }
 
@@ -208,6 +210,7 @@ public final class ReleasedFrames {
         responses.add(error(ErrorCode.TOO_MANY_CONNECTIONS));
         responses.add(error(ErrorCode.LOG_FORMAT_UNSUPPORTED));
         responses.add(error(ErrorCode.TOO_MANY_ATTEMPTS));
+        responses.add(new Response.Requeued(256, 2, 3, 4, 5, 6, 7, 8, "4.1700000000000.42"));
         return responses;
     }
 

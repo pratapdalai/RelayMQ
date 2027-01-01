@@ -154,11 +154,16 @@ class ReleasedFramesTest {
                 "an error code has been added: add one to ReleasedFrames.responses(), at the end");
 
         for (Fixture fixture : fixtures()) {
-            // Of the kinds that existed when it was written, which for the first fixture is all of
-            // them. Narrow this, to the kinds the release had, when a later one adds another.
-            assertEquals(kinds(Command.class), kindsOf(fixture.commands().stream()
+            // Of the kinds that existed when it was written.
+            Set<Class<?>> commands = kinds(Command.class);
+            Set<Class<?>> responses = kinds(Response.class);
+            if (fixture.protocol() < Protocol.REQUEUE_SINCE) {
+                commands.remove(Command.Requeue.class);
+                responses.remove(Response.Requeued.class);
+            }
+            assertEquals(commands, kindsOf(fixture.commands().stream()
                     .map(frame -> decodedCommand(frame, fixture.protocol())).toList()), fixture.release());
-            assertEquals(kinds(Response.class), kindsOf(fixture.responses().stream()
+            assertEquals(responses, kindsOf(fixture.responses().stream()
                     .map(frame -> decodedResponse(frame, fixture.protocol())).toList()), fixture.release());
         }
     }

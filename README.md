@@ -2,7 +2,7 @@
 
 A durable, transactional message queuing broker.
 
-Through **milestone 39** it has a durable core, a binary wire protocol with a Netty listener, a Java
+Through **milestone 40** it has a durable core, a binary wire protocol with a Netty listener, a Java
 client, a Jakarta Messaging 3.1 provider — so an existing JMS application can be pointed at it
 without being rewritten — TLS, authentication and per-queue authorization, an operations layer (an
 administration CLI, a control plane, and log pruning that bounds the data directory), single-leader
@@ -49,6 +49,8 @@ Its clients **follow the leader**: given every broker of a cluster they use the 
 move when it closes, refuses or falls silent.
 It **runs as a service** on Linux and on Windows, and keeps its settings in a file.
 It takes up a **renewed certificate** while it serves, on every port.
+What a consumer could not handle is **sent back from the dead letter queue** to where it came from,
+in one transaction a message, once whatever was wrong has been put right.
 It is not wire-compatible with IBM MQ and does not try to be.
 
 ## What it guarantees today
@@ -728,8 +730,8 @@ The length prefix comes first so a reader can frame the stream without understan
 Response codes have the high bit set, so a captured frame is obviously a request or an answer.
 `correlationId` carries no meaning for the server; it exists so a client can pipeline.
 
-The version is **13**, and this release also speaks **12**, which is what 0.1.0 and 0.1.1 speak. It
-is bumped whenever a payload changes shape, not only when a command is added, because a client that
+The version is **14**. This release also speaks **13**, which is what 0.2.0 to 0.3.x speak, and **12**,
+which is what 0.1.0 and 0.1.1 do. It is bumped whenever a payload changes shape, not only when a command is added, because a client that
 reads a new field as an old one reports numbers that are wrong rather than missing — which is worse
 than failing at the handshake. Version 13 has a replica say which log format it can read and which
 epoch it is in, has a vote say the same of the format, and tells an operator the oldest version a
@@ -2905,6 +2907,12 @@ Two decisions worth stating:
 - **A dead letter queue needs `put` on the target.** Otherwise a caller who may administer `ORDERS.*`
   could point `ORDERS.ANYTHING` at `PAYROLL` and have the broker deliver into it on their behalf —
   an injection path that never required permission on the target.
+- **[Sending dead letters back](#sending-dead-letters-back) is held to the queues they go to.** `admin` on
+  the dead letter queue and `put` on each queue a message came from; the ones for a queue the caller may not
+  write to stay, and are counted. Sent to a queue the caller names instead, they are messages that caller could
+  not otherwise have read, so that takes `consume` on the dead letter queue as well. Where a message came from
+  is written by the broker (`RELAYMQ_SourceQueue`), and a client that sends that property has it dropped:
+  otherwise whoever may write to a dead letter queue could choose where an administrator's requeue delivers.
 - **`consume` on a queue is not a claim on every message in it.** A settlement is refused unless the
   session it comes from has that message leased now. The permission says which queues a caller may
   consume; it does not say which of that queue's in-flight messages are theirs. The session remembers
@@ -3082,6 +3090,9 @@ commit-prepared XID      commit one of them
 rollback-prepared XID    roll one of them back
 define NAME              create a queue
 purge NAME               discard every message on a queue
+requeue NAME             send the messages on a dead letter queue back to
+                         where they came from; --to QUEUE for one queue
+                         instead, --max N for only that many
 delete NAME              remove a queue and its messages
 prune                    discard log records recovery no longer reads
 reload-security          re-read the user and policy files and the
@@ -3234,6 +3245,55 @@ inventing a rule for what a commit against a deleted queue should mean. The refu
 try again. Up to 0.3.2 any transaction would do, on any queue, so one client that kept one open stopped
 every delete in the broker, and the refusal counted other people's transactions out loud.
 
+### Sending dead letters back
+
+A message is on the dead letter queue because something could not handle it. Usually that something is then
+put right, and the messages have to be tried again:
+
+```bash
+relaymq-admin requeue RelayMQ.DEAD.LETTER.QUEUE              # each to the queue it came from
+relaymq-admin requeue RelayMQ.DEAD.LETTER.QUEUE --max 1      # one, to see whether it works now
+relaymq-admin requeue ORDERS.DLQ --to ORDERS.REPAIR          # all of them to a queue that is named
+```
+
+The console has a button for the first, and `RelayMqClient.requeue` and
+`POST /api/v1/queues/{name}/requeue` do all three. Before this the way to do it was a program that took each
+message and put a copy back, which needs a transaction to be safe and changes the message's id.
+
+**A requeued message is the same message, starting again.** It keeps its id, body, properties and priority,
+and goes in where its age puts it, which is usually the front. Both of its
+[counts](#what-a-returned-delivery-counts) are gone, along with what the broker noted on it when it
+gave up. If what made it fail has not been put right, it is back on the dead letter queue after as many
+attempts as the first time.
+
+**Each move is one transaction in the log**, as the one that brought it was: its removal and its arrival are
+both there after a crash or neither is, so it is never on both queues or on none. What is in flight is with a
+consumer, and is left alone.
+
+**What cannot go stays where it is**, and the answer says how many stayed and why: the queue it came from has
+been deleted, or is full, or is one the caller may not write to; the broker did not dead-letter it, so there is
+nothing to say where it came from; it is with a consumer; its body cannot be read, which the log explains. The
+[limits](#limits) apply here, as they do to nothing else the broker already holds. They are left out
+elsewhere because refusing would lose the message, and here it would only leave it where it was. A
+subscription's queue is never a place to send one, since what is on it is what was published to its topic.
+
+**A long queue is done in parts**, of 256 messages or 4 MiB, each forced to disk by itself. The broker does
+nothing else while it writes a part, and between parts everybody else gets a turn. Each answer says where it
+stopped, and the tool, the client and the console ask on from there until they come to the end; over HTTP that
+is `next` in the answer, to be sent as `after`.
+
+In the first version each began at the front. But that is where a message comes back to that has failed again,
+being as old as it ever was. With a consumer that is still broken, a queue of 600 would have its first 256 sent round
+two or three times and its last 344 not at all, and the tool would report 600 moved. A review found it.
+
+The bodies are read before the broker's lock is taken. They were read under it at first, 256 of them one at a
+time, and a trial on a busy Windows machine, where opening a file is slow, had every other client waiting most
+of a second for each part.
+
+**It does not wait for replicas**, in the way a purge does not. If the leader is lost straight afterwards, the
+one that takes over may never have heard of it; the messages are then still on the dead letter queue, and the
+answer to that is to ask again.
+
 ### Limits
 
 A broker with no limits has them anyway: the disk, the heap and the operating system's supply of
@@ -3294,7 +3354,8 @@ the limit a message at a time, and the refusal comes at the put, where a produce
 something about it. **A commit is never refused.** A commit that fails for want of room is a unit of
 work the application has no way to make smaller.
 
-Nothing the broker does on its own behalf is refused either: a redelivery, a dead-lettering, a
+[Sending dead letters back](#sending-dead-letters-back) does stop at a full queue, since the message is
+still on the queue it was to leave. Nothing the broker does on its own behalf is refused, though: a redelivery, a dead-lettering, a
 rollback returning a message, replay, and a record arriving by replication all pass. Each is a
 message the broker already accepted, and the alternative to keeping it is losing it. For the same
 reason a queue already deeper than a newly set limit keeps everything it has and takes nothing more
@@ -3517,6 +3578,7 @@ Everything the administration CLI can do, as JSON over HTTP, on a port of its ow
 | `/api/v1/queues/{name}` | `DELETE` | delete the queue and everything on it |
 | `/api/v1/queues/{name}` | `PUT` | create the queue, with its settings in the query string |
 | `/api/v1/queues/{name}/purge` | `POST` | delete every message, keep the queue |
+| `/api/v1/queues/{name}/requeue` | `POST` | [send dead letters back](#sending-dead-letters-back), a part of them at a time: again, with `?after=` and what the answer has as `next`, until that is empty. `?to=QUEUE` for one queue instead, `?max=N` for that many |
 | `/api/v1/subscriptions` | `GET` | every topic subscription, with its filter and selector |
 | `/api/v1/subscriptions/{name}` | `DELETE` | unsubscribe |
 | `/api/v1/broker` | `GET` | version, uptime, log size, body cache, totals |
@@ -3715,8 +3777,9 @@ relaymq --data ./relaymq-data --admin-port on
 
 An overview with the broker's totals, two charts and the deepest queues; then a page each for the
 queues, the subscriptions and — when there is one — the cluster or a distributed transaction left in
-doubt, refreshing every five seconds, with a button to create, purge or delete a queue, unsubscribe, prune the
-log, reload security, promote a follower, and commit or roll back a prepared transaction. The bar
+doubt, refreshing every five seconds, with a button to create, purge or delete a queue, send
+[dead letters back](#sending-dead-letters-back), unsubscribe, prune the log, reload security, promote
+a follower, and commit or roll back a prepared transaction. The bar
 across the top stays in view and says which release this is, whether it uses TLS and asks for a
 password, and whether the numbers below are still being updated. It follows the browser's light or
 dark setting.
@@ -5054,7 +5117,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 2,238 tests
+mvn test        # 2,279 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -5278,7 +5341,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-2,238 tests, with the weight on the failure cases rather than the happy path. Every suite above
+2,279 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -5417,6 +5480,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `QueueAdministrationTest` | purge and delete across a kill, in-flight messages, a purge that must not reach forwards, delete refused while a transaction that has used the queue is unresolved and by nobody else's, a subscription's queue that goes only with its subscription and is nobody's dead letter queue, a reused queue name honouring its *second* definition, and an empty queue reporting no outstanding work however the messages left it |
 | `GroupCommitTest` | the write path with several producers on it, which is the one place the lock is let go mid-operation: that forces really are shared rather than one per record, that every put which returned survives a kill, that priority order is indifferent to the order applies land in, and that a purge, a delete or a commit racing concurrent puts leaves memory and replay describing the same queue |
 | `RedeliveryTest` | lapsed leases, acknowledgement after a lapse, poison messages, dead-letter atomicity across a crash, arrival counts that a redelivery must not inflate, and the two counts kept apart: twenty lapses not reaching a redelivery limit of two, either limit dead-lettering, and both surviving a restart along with the limit they are measured against |
+| `RequeueTest` (core) | dead letters going back: each to its own queue or all to one, the same message with nothing held against it, one that fails again not taking the turn of another, a log cut at every byte of a move leaving it on exactly one queue, and every reason to stay — with a consumer, no source, no such queue, not allowed, full, no room on the disk — counted and moved nowhere |
 | `DeadLetterKeptTest` | a dead letter queue losing nothing: a message that arrived at its limit outliving hundreds of looks nobody answered for, a defined one counting from the arrival, both after a restart and from an older log, and no client able to say how often its message has failed |
 | `FrameCodecTest` | every command and response round-tripped, truncated frames, declared lengths that exceed the frame, one property of every type surviving the wire, an unknown property type code answered as a protocol error rather than an exception, and a get frame from a client older than selectors reading as no selector |
 | `ReleasedFramesTest` | 97 frames the published 0.1.0 jars encoded, read by this build and written by it again byte for byte at version 12 |
@@ -5464,9 +5528,10 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `RenewedCertificateTest` | the certificate each of the three ports presents before and after a renewal, a connection that was open throughout, and what `reload-security` answers and audits when the new files are good and when they are not |
 | `TlsConnectionTest` | real certificates: a wrong authority refused, a hostname the certificate does not cover refused, plaintext refused by a TLS listener, mutual TLS, re-authentication on reconnect |
 | `JmsSecurityTest` | `createConnection(user, password)` end to end, `JMSSecurityException` for both kinds of refusal, a session surviving a refusal |
+| `RequeueRightsTest` | who may send dead letters back and where to: `put` asked of each queue they came from, `consume` for a queue the caller chose, a source a client made up being worth nothing, and a consumer that was waiting given what arrives |
 | `ControlPlaneTest` | who may send an administrative command: a consumer that cannot purge, `admin:*` that does not grant `$broker`, a queue that cannot be named `$broker`, a refused purge changing nothing, a policy reload taking effect on a live session, a claimed delivery showing up in the broker's own statistics, because a claim that pins the log and cannot be seen is a support call, and the body cache reported with a put-then-get costing no disk read at all |
 | `PreparedTransactionTest` | two-phase commit as a client sees it, where the session is the part that only exists at this layer: a prepared transaction surviving `onDisconnect` while an open one beside it is rolled back, its reserved message not handed back by that disconnect, its old transaction id naming nothing afterwards, an application with `put` on one queue and no broker rights still able to prepare and commit its own branch, the same application refused on somebody else's branch and on the list, an operator resolving what it left behind, a branch identifier used again by somebody else, which is theirs to decide, and a 64-byte branch qualifier arriving unmangled |
-| `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise -- and costing it nothing to do so, six looks at a message whose limit is two with the dead letter queue still empty afterwards -- a prune that removed nothing explaining why, and `info` showing the body cache and its hit rate |
+| `AdminCliTest` | the tool in process against a real broker: exit status telling a refusal from a usage error, `--json` staying parseable when a queue name contains a quote, `get` returning the message unless told otherwise -- and costing it nothing to do so, six looks at a message whose limit is two with the dead letter queue still empty afterwards -- a prune that removed nothing explaining why, `info` showing the body cache and its hit rate, and a requeue saying what stayed and why |
 | `FailoverTest` | a client given every broker of a cluster, with real pairs and scripted ones: the leader found among followers, moved to when the old one closes, refuses, goes silent or stands down under a consumer that waits, late answers belonging to the session they were asked in, nothing sent twice, and a client with one address left as it was |
 | `SilenceWatchTest` | when a broker counts as silent, on a clock the test moves: not while anything is read, nor while a large message is still being written, nor because the process was suspended |
 | `ReplicationTest` | the core's half of replication without a socket: an epoch adopted from the first batch, a stale epoch refused, a diverged log truncated and rebuilt by replay, divergence below the oldest surviving record reported as unrepairable, only the epoch nobody else saw discarded, two leaders of one epoch told apart, exactly the shared records kept through random histories of two brokers, a follower refusing every client operation, a sender's claims left to the leader so that what a follower holds is only ever what it was sent, and a batch holding a record from a newer release refused whole — not even the records before it written — as a matter of release and not of damage |
@@ -5835,6 +5900,16 @@ certificate had been renewed last, the web site's included, and it did nothing a
 permission that nobody had mentioned. Instructions are part of the feature, and nothing else tests
 them.
 
+Milestone 40 is the way back from the dead letter queue. Until now a message could be read there and
+could be purged, and [sending it back](#sending-dead-letters-back) was a program for somebody to
+write, with a transaction in it if they thought of that.
+
+The move itself is the one that brought the message, the other way round, and was never the
+difficulty. Everything found in review was about the rest: a long queue done in parts, whose first
+messages failed again and came round before its last had moved once; who may choose where a message
+goes that they were not allowed to read; and two faults in the dead letter queue itself, older than
+this, of which one kept a broker from starting. Those two went out ahead of it, in 0.3.5.
+
 ### Known limits
 
 - One lock serialises every operation except the `fsync`, which happens with it released; see
@@ -5896,7 +5971,7 @@ them.
   of an exclusive consumer at all; that is the piece to build, not a check to bolt on here.
 - **Dead-lettering is off on a subscription queue.** A subscription's backing queue is defined with no
   dead-letter target, so a message that repeatedly fails there is eventually dropped rather than
-  moved. The alternative is a dead-letter queue per subscription, created implicitly, which multiplies
+  moved, and there is nothing to [send back](#sending-dead-letters-back). The alternative is a dead-letter queue per subscription, created implicitly, which multiplies
   the queue count by two for something most subscribers will never use. A subscriber that needs poison
   handling should subscribe and then forward, or wait for per-subscription configuration.
 - **A subscription's selector cannot be changed, only replaced.** Because the selector is applied at
@@ -6186,6 +6261,9 @@ Security, specifically:
 - **The console polls; the broker does not push.** Five requests every five seconds per open page,
   and nothing tells it that a depth changed in between. A queue drained and refilled inside one
   interval is never seen.
+- **Dead letters are sent back by the queue, not by the message.** `--max` takes the ones at the front,
+  and there is no choosing by id or by a selector. And no queue says that it is somebody's dead letter
+  queue, so the console offers its button on the ones whose names look like it; the tool takes any.
 - **The queue depth limit is one number for the whole broker.** There is no per-queue limit, so a
   broker carrying one queue that should hold ten messages and one that should hold ten million has to
   be given the larger. A per-queue limit belongs in the queue's definition, which makes it a log

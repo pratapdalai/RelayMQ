@@ -46,6 +46,7 @@ public sealed interface Command {
     byte CODE_COMMIT_PREPARED = 0x1C;
     byte CODE_ROLLBACK_PREPARED = 0x1D;
     byte CODE_PREPARED_TRANSACTIONS = 0x1E;
+    byte CODE_REQUEUE = 0x1F;
 
     /** Transaction id meaning "not part of a transaction", matching the log's convention. */
     long NO_TRANSACTION = 0L;
@@ -497,6 +498,30 @@ public sealed interface Command {
         @Override
         public byte code() {
             return CODE_DELETE_QUEUE;
+        }
+    }
+
+    /**
+     * Moves messages off a dead letter queue, back to where they came from or to a queue that is named.
+     *
+     * <p>One request moves part of a long queue and the answer says where it stopped, so that whoever
+     * wants all of it asks again from there. New in version 14: a broker that speaks nothing newer than 13 closes
+     * the connection on it, so a client looks at the version first.
+     *
+     * @param queue  the queue to take them from
+     * @param target the queue to put them on, or empty for the one each of them came from
+     * @param max    the most to move, which the broker has a limit of its own on
+     * @param after  the {@code next} of the answer before, or empty to begin at the front
+     */
+    record Requeue(String queue, String target, int max, String after) implements Command {
+        public Requeue {
+            target = target == null ? "" : target;
+            after = after == null ? "" : after;
+        }
+
+        @Override
+        public byte code() {
+            return CODE_REQUEUE;
         }
     }
 

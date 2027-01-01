@@ -315,7 +315,12 @@
      * @param told what to do with a failure in place of putting it in the banner, for a form that is
      *             still open over it; answers whether it did
      */
-    async function write(method, path, done, told) {
+    function write(method, path, done, told) {
+        return perform(() => request(method, path), done, told);
+    }
+
+    /** The same, for something that takes more than one request. */
+    async function perform(work, done, told) {
         if (writing) {
             return;
         }
@@ -326,15 +331,16 @@
         outcome = '';
         showProblem();
         try {
-            await request(method, path);
+            const answer = await work();
             if (done) {
-                done();
+                done(answer);
             }
         } catch (failed) {
             if (!told || !told(failed)) {
                 refused = failed.message;
             }
-            outcome = failed.status === 0
+            outcome = failed.partly ? 'The last thing you asked for was done in part. ' + failed.message + '. '
+                : failed.status === 0
                 ? 'There was no answer to the last thing you asked for, which may have been done. '
                 : failed.status === 401 ? 'The last thing you asked for was not done. '
                 : 'The last thing you asked for was refused: ' + failed.message + '. ';
@@ -684,6 +690,21 @@
         if (!writesAllowed) {
             return row;
         }
+        if (DEAD_LETTERS.test(queue.queue) && queue.depth > 0) {
+            actions.appendChild(action('Requeue',
+                    'Send these messages back to the queues they came from', false, async () => {
+                if (await ask('Requeue ' + queue.queue + '?', [
+                    (queue.depth === 1 ? 'Its message goes' : 'Its ' + count(queue.depth)
+                        + ' messages go') + ' back to where consumers gave up on '
+                        + (queue.depth === 1 ? 'it' : 'them') + ', to be tried again.',
+                    'If what made them fail has not been put right, they will be back here.'],
+                        'Requeue')) {
+                    perform(() => requeue(queue.queue), (left) => {
+                        refused = left;
+                    });
+                }
+            }));
+        }
         actions.appendChild(action('Purge', 'Delete every message on this queue', true, async () => {
             if (await confirmLoss('Purge ' + queue.queue + '?', queue.depth,
                     'Messages that have not been acknowledged yet are deleted too.',
@@ -704,6 +725,57 @@
             }
         }));
         return row;
+    }
+
+    /**
+     * The names a dead letter queue is given if nobody chooses one, and most that somebody would. The
+     * listing does not say which queues are, and a button on all of them would mean nothing on most.
+     */
+    const DEAD_LETTERS = /dlq|dead[^a-z]?letter/i;
+
+    /**
+     * Goes through a dead letter queue once, asking on from where the broker stopped, and answers with
+     * what there is to say about the messages that stayed, or null.
+     *
+     * <p>As many as there were at the start and no more: others may be dead-lettered while this runs.
+     */
+    async function requeue(name) {
+        const all = {moved: 0, noSource: 0, noQueue: 0, notAuthorized: 0, queueFull: 0, faulty: 0};
+        let part = {next: ''};
+        let there = Infinity;
+        let seen = 0;
+        do {
+            const after = part.next;
+            try {
+                part = await request('POST', 'queues/' + encodeURIComponent(name) + '/requeue'
+                    + (after === '' ? '' : '?after=' + encodeURIComponent(after)));
+            } catch (failed) {
+                if (all.moved > 0) {
+                    failed.message = count(all.moved) + (all.moved === 1 ? ' message' : ' messages')
+                        + ' left ' + name + ' before this: ' + failed.message;
+                    failed.partly = true;
+                }
+                throw failed;
+            }
+            if (after === '') {
+                there = part.moved + part.waiting;
+            }
+            for (const what of Object.keys(all)) {
+                all[what] += part[what];
+                seen += part[what];
+            }
+        } while (part.next !== '' && seen < there);
+        const why = [
+            [part.inFlight, 'with a consumer'],
+            [all.noSource, 'not dead-lettered by the broker'],
+            [all.noQueue, 'from a queue that is no longer there'],
+            [all.notAuthorized, 'from a queue you may not write to'],
+            [all.queueFull, 'for a queue that is full'],
+            [all.faulty, 'could not be moved; the broker\u2019s log says why']]
+            .filter(([messages]) => messages > 0)
+            .map(([messages, reason]) => count(messages) + ' ' + reason);
+        return why.length === 0 ? null : count(all.moved) + (all.moved === 1 ? ' message' : ' messages')
+            + ' left ' + name + '. Still there: ' + why.join('; ') + '.';
     }
 
     /**

@@ -287,6 +287,7 @@ public final class CommandHandler {
                 case Command.Ping ignored -> new Response.Pong();
                 case Command.PurgeQueue c -> purgeQueue(session, c);
                 case Command.DeleteQueue c -> deleteQueue(session, c);
+                case Command.Requeue c -> requeue(session, c);
                 case Command.BrokerInfo ignored -> brokerInfo(session);
                 case Command.PruneLog ignored -> pruneLog(session);
                 case Command.ReloadSecurity ignored -> reloadSecurity(session);
@@ -1305,7 +1306,7 @@ public final class CommandHandler {
      * consume rights so it can do its job should not be one bug away from emptying the queue.
      */
     private Response purgeQueue(Session session, Command.PurgeQueue c) throws IOException {
-        requireAdminOn(session, c.queue(), "purge a queue");
+        requireRightTo(session, Permission.ADMIN, c.queue(), "purge a queue");
         int removed = manager.purgeQueue(c.queue());
         Audit.administered(session.sessionId(), session.principal(), "purge", c.queue(),
                 removed + " message(s)");
@@ -1315,9 +1316,10 @@ public final class CommandHandler {
     }
 
     /** A broker that is not leading says so before it says whether there is such a queue. */
-    private void requireAdminOn(Session session, String queue, String operation) {
+    private void requireRightTo(Session session, Permission permission, String queue,
+                                String operation) {
         try {
-            requirePermission(session, Permission.ADMIN, queue);
+            requirePermission(session, permission, queue);
         } catch (HiddenQueueException e) {
             requireLeadership(operation);
             throw e;
@@ -1325,12 +1327,57 @@ public final class CommandHandler {
     }
 
     private Response deleteQueue(Session session, Command.DeleteQueue c) throws IOException {
-        requireAdminOn(session, c.queue(), "delete a queue");
+        requireRightTo(session, Permission.ADMIN, c.queue(), "delete a queue");
         int removed = manager.deleteQueue(c.queue());
         Audit.administered(session.sessionId(), session.principal(), "delete", c.queue(),
                 removed + " message(s)");
         session.forgetLeases(c.queue());
         return new Response.Purged(removed);
+    }
+
+    /**
+     * Moves messages off a dead letter queue.
+     *
+     * <p>Needs {@link Permission#ADMIN} on that queue, as a purge does, and {@link Permission#PUT} on
+     * every queue a message goes to. Messages from a queue the caller may not write to are left where
+     * they are and counted, and the rest are moved: one dead letter queue serves many queues, and the
+     * administrator of some of those has no business with the others.
+     *
+     * <p>To a queue the caller names it needs {@link Permission#CONSUME} on the dead letter queue as
+     * well. Back where it came from, a message can be read by whoever could read it before. On a queue
+     * of the caller's choosing it can be read by the caller.
+     */
+    private Response requeue(Session session, Command.Requeue c) throws IOException {
+        String operation = "requeue messages";
+        requireRightTo(session, Permission.ADMIN, c.queue(), operation);
+        String target = c.target().isBlank() ? null : c.target();
+        if (target != null) {
+            requireRightTo(session, Permission.CONSUME, c.queue(), operation);
+            Response refusal = refuseToWriteTo(session, target);
+            if (refusal != null) {
+                return refusal;
+            }
+        }
+        if (c.max() < 1) {
+            return new Response.Error(ErrorCode.INVALID_ARGUMENT,
+                    "the most messages to requeue has to be at least 1, not " + c.max());
+        }
+        QueueManager.Requeued done = manager.requeue(c.queue(), target, c.max(), c.after(),
+                origin -> mayWriteBack(session, origin));
+        Audit.administered(session.sessionId(), session.principal(), "requeue", c.queue(),
+                done.moved() + " message(s) to " + (target == null ? "where they came from" : target));
+        return new Response.Requeued(done.moved(), done.waiting(), done.inFlight(),
+                done.noSource(), done.noQueue(), done.refused(), done.full(), done.faulty(),
+                done.next());
+    }
+
+    /** Whether a caller may have messages put back on the queue they came from, which nobody named. */
+    private boolean mayWriteBack(Session session, String origin) {
+        if (security.policy().isAllowed(session.principal(), Permission.PUT, origin)) {
+            return true;
+        }
+        Audit.denied(session.sessionId(), session.principal(), Permission.PUT, origin);
+        return false;
     }
 
     /**

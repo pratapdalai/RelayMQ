@@ -63,6 +63,7 @@ import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -91,7 +92,8 @@ class AdminEndpointTest {
                 ""));
         AccessPolicy policy = AccessPolicy.of(List.of(
                 AccessPolicy.rule("admin", "*",
-                        Permission.ADMIN, Permission.BROWSE, Permission.PUT),
+                        Permission.ADMIN, Permission.BROWSE, Permission.PUT,
+                        Permission.CONSUME),
                 // A rule of its own, because a wildcard deliberately never covers $broker: an
                 // operator who writes admin:* means every queue, and reading that as "and also
                 // reload the user file" would grant more than was asked for. The admin API reaches
@@ -432,7 +434,7 @@ class AdminEndpointTest {
         assertEquals(200, get("/api/v1/queues", "admin:admin-password").statusCode());
         HttpResponse<String> broker = get("/api/v1/broker", "admin:admin-password");
         assertEquals(200, broker.statusCode());
-        assertTrue(broker.body().contains("\"protocolVersion\":13,\"oldestProtocolVersion\":12,"
+        assertTrue(broker.body().contains("\"protocolVersion\":14,\"oldestProtocolVersion\":12,"
                 + "\"logFormat\":1"), broker.body());
     }
 
@@ -1632,5 +1634,42 @@ class AdminEndpointTest {
         SSLContext context = SSLContext.getInstance("TLS");
         context.init(null, trustManagers.getTrustManagers(), null);
         return context;
+    }
+
+    @Test
+    @DisplayName("dead letters are sent back over HTTP, or to a queue named in the query")
+    void requeueOverHttp() throws Exception {
+        startBroker();
+        manager.defineQueue(new QueueConfig("LATE", true, 0, "DEAD", Duration.ofSeconds(30)));
+        for (int i = 0; i < 3; i++) {
+            manager.put("LATE", new byte[1]);
+            manager.negativeAcknowledge("LATE", manager.get("LATE").orElseThrow().id());
+        }
+
+        HttpResponse<String> one = post("/api/v1/queues/DEAD/requeue?max=1", "admin:admin-password");
+        assertEquals(200, one.statusCode(), one.body());
+        Matcher answer = Pattern.compile("\\{\"moved\":1,\"waiting\":2,\"inFlight\":0,\"noSource\":0,"
+                + "\"noQueue\":0,\"notAuthorized\":0,\"queueFull\":0,\"faulty\":0,\"next\":\"([^\"]+)\"}")
+                .matcher(one.body());
+        assertTrue(answer.matches(), one.body());
+        long first = manager.get("LATE").orElseThrow().id();
+        manager.negativeAcknowledge("LATE", first);
+
+        manager.defineQueue(new QueueConfig("a+b c", true, 0, null, Duration.ofSeconds(30)));
+        assertEquals(200, post("/api/v1/queues/DEAD/requeue?to=a%2Bb%20c&max=1&after="
+                + answer.group(1), "admin:admin-password").statusCode());
+        assertNotEquals(first, manager.get("a+b c").orElseThrow().id(), "it is behind that one");
+
+        for (String wrong : List.of("?tp=LATE", "?max=few", "?max=0", "?LATE", "?to=",
+                "?to=%20", "?after=here")) {
+            assertEquals(400, post("/api/v1/queues/DEAD/requeue" + wrong, "admin:admin-password")
+                    .statusCode(), wrong);
+        }
+        assertEquals(403, post("/api/v1/queues/DEAD/requeue", "watcher:watcher-password").statusCode());
+        assertEquals(405, get("/api/v1/queues/DEAD/requeue", "admin:admin-password").statusCode());
+        assertEquals(2, manager.queueStats("DEAD").orElseThrow().depth());
+
+        assertEquals(200, post("/api/v1/queues/DEAD/requeue", "admin:admin-password").statusCode());
+        assertEquals(2, manager.queueStats("LATE").orElseThrow().depth());
     }
 }

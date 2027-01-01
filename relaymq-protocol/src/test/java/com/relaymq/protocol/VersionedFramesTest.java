@@ -17,8 +17,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * What the versions this build speaks do differently, and what they do alike.
  *
- * <p>Version 12 is held to the bytes a release wrote by {@link ReleasedFramesTest}. Version 13 has no
- * such bytes until a release has spoken it, so its shapes are written out here by hand.
+ * <p>Versions 12 and 13 are held to the bytes a release wrote by {@link ReleasedFramesTest}. Version 14
+ * has no such bytes until a release has spoken it, so its shapes are written out here by hand.
  */
 class VersionedFramesTest {
 
@@ -79,6 +79,29 @@ class VersionedFramesTest {
                     !hex(ReleasedFrames.encoded(response, 12))
                             .equals(hex(ReleasedFrames.encoded(response, 13))), response.toString());
         }
+    }
+
+    @Test
+    @DisplayName("version 14 added a command and its answer, and changed nothing that was there")
+    void nothingElseChangedInVersion14() {
+        for (Command command : ReleasedFrames.commands()) {
+            assertEquals(hex(ReleasedFrames.encoded(command, 13)),
+                    hex(ReleasedFrames.encoded(command, 14)), command.toString());
+        }
+        for (Response response : ReleasedFrames.responses()) {
+            assertEquals(hex(ReleasedFrames.encoded(response, 13)),
+                    hex(ReleasedFrames.encoded(response, 14)), response.toString());
+        }
+        assertEquals("0000001d" + "1f" + "00" + "01020304" + "00000001" + "44" + "00000005"
+                        + "4f52444552" + "00000007" + "00000001" + "50",
+                hex(ReleasedFrames.encoded(new Command.Requeue("D", "ORDER", 7, "P"), 14)));
+        assertEquals("0000002b" + "98" + "00" + "01020304" + "00000001" + "00000002" + "00000003"
+                        + "00000004" + "00000005" + "00000006" + "00000007" + "00000008" + "00000001" + "50",
+                hex(ReleasedFrames.encoded(new Response.Requeued(1, 2, 3, 4, 5, 6, 7, 8, "P"), 14)));
+        assertEquals(new Command.Requeue("D", "", 7, ""),
+                decoded(ReleasedFrames.encoded(new Command.Requeue("D", null, 7, null), 14), 14));
+        assertEquals(new Response.Requeued(1, 2, 3, 4, 5, 6, 7, 8, "P"), decodedAnswer(
+                ReleasedFrames.encoded(new Response.Requeued(1, 2, 3, 4, 5, 6, 7, 8, "P"), 14), 14));
     }
 
     @Test

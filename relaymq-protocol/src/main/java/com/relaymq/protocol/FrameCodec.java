@@ -149,6 +149,12 @@ public final class FrameCodec {
             case Command.Ping ignored -> { }
             case Command.PurgeQueue c -> WireFormat.writeString(out, c.queue());
             case Command.DeleteQueue c -> WireFormat.writeString(out, c.queue());
+            case Command.Requeue c -> {
+                WireFormat.writeString(out, c.queue());
+                WireFormat.writeString(out, c.target());
+                out.writeInt(c.max());
+                WireFormat.writeString(out, c.after());
+            }
             case Command.BrokerInfo ignored -> { }
             case Command.SubscriptionStats ignored -> { }
             case Command.PruneLog ignored -> { }
@@ -244,6 +250,17 @@ public final class FrameCodec {
             }
             case Response.Pong ignored -> { }
             case Response.Purged r -> out.writeLong(r.messagesRemoved());
+            case Response.Requeued r -> {
+                out.writeInt(r.moved());
+                out.writeInt(r.waiting());
+                out.writeInt(r.inFlight());
+                out.writeInt(r.noSource());
+                out.writeInt(r.noQueue());
+                out.writeInt(r.notAuthorized());
+                out.writeInt(r.queueFull());
+                out.writeInt(r.faulty());
+                WireFormat.writeString(out, r.next());
+            }
             case Response.BrokerInfo r -> {
                 WireFormat.writeString(out, r.version());
                 out.writeInt(r.protocolVersion());
@@ -489,6 +506,13 @@ public final class FrameCodec {
                     new Command.PurgeQueue(WireFormat.readString(in, "purgeQueue.queue"));
             case Command.CODE_DELETE_QUEUE ->
                     new Command.DeleteQueue(WireFormat.readString(in, "deleteQueue.queue"));
+            case Command.CODE_REQUEUE -> {
+                String queue = WireFormat.readString(in, "requeue.queue");
+                String target = WireFormat.readString(in, "requeue.target");
+                WireFormat.require(in, Integer.BYTES, "requeue.max");
+                yield new Command.Requeue(queue, target, in.readInt(),
+                        WireFormat.readString(in, "requeue.after"));
+            }
             case Command.CODE_BROKER_INFO -> new Command.BrokerInfo();
             case Command.CODE_SUBSCRIPTION_STATS -> new Command.SubscriptionStats();
             case Command.CODE_PRUNE_LOG -> new Command.PruneLog();
@@ -707,6 +731,12 @@ public final class FrameCodec {
                     records.add(WireFormat.readBytes(in, "records.record", Protocol.MAX_FRAME_BYTES));
                 }
                 yield new Response.Records(epoch, fromSequence, leaderNextSequence, records);
+            }
+            case Response.CODE_REQUEUED -> {
+                WireFormat.require(in, Integer.BYTES * 8, "requeued.counts");
+                yield new Response.Requeued(in.readInt(), in.readInt(), in.readInt(), in.readInt(),
+                        in.readInt(), in.readInt(), in.readInt(), in.readInt(),
+                        WireFormat.readString(in, "requeued.next"));
             }
             case Response.CODE_PROMOTED -> {
                 WireFormat.require(in, Long.BYTES * 2, "promoted.epoch");

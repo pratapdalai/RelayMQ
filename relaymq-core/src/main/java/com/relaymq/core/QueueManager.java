@@ -32,8 +32,10 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -48,6 +50,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.UnaryOperator;
@@ -159,6 +162,26 @@ public final class QueueManager implements AutoCloseable {
         public PutOptions forDelivery(DeliveryKey deliveryKey) {
             return new PutOptions(priority, properties, timeToLive, txnId, deliveryKey);
         }
+    }
+
+    /**
+     * What one {@link #requeue} did, and what became of the messages it did not move. All of those are
+     * still where they were.
+     *
+     * @param moved    messages that are on another queue now
+     * @param waiting  messages on the dead letter queue now that nobody has, whether or not this came to
+     *                 them
+     * @param inFlight messages a consumer or an unresolved transaction has
+     * @param noSource messages that do not say which queue they came from, because a client put them
+     *                 where they are
+     * @param noQueue  messages from a queue that no longer exists
+     * @param refused  messages from a queue the caller may not write to
+     * @param full     messages for a queue that is holding as many as it may
+     * @param faulty   messages that could not be moved, for a reason that is in the broker's log
+     * @param next     where to go on from, or empty if this came to the end of the queue
+     */
+    public record Requeued(int moved, int waiting, int inFlight, int noSource, int noQueue,
+                           int refused, int full, int faulty, String next) {
     }
 
     /** What recovery found and did. Worth logging at startup and asserting on in tests. */
@@ -1438,6 +1461,208 @@ public final class QueueManager implements AutoCloseable {
             queue.clear().forEach(this::unpin);
             LOG.log(Level.INFO, () -> "purged " + depth + " message(s) from " + name);
             return depth;
+        }
+    }
+
+    /** The most messages one {@link #requeue} moves. */
+    public static final int MAX_REQUEUED_AT_ONCE = 256;
+
+    /** The bytes of bodies after which one {@link #requeue} moves no more. */
+    private static final long MAX_REQUEUED_BYTES = 4L * 1024 * 1024;
+
+    /**
+     * Moves messages off a dead letter queue: back to the queues they came from, or to one that is
+     * named.
+     *
+     * <p>Each move is the reverse of the one that brought the message there, and as atomic: the removal
+     * and the arrival share a transaction in the log, so that no crash leaves the message on both
+     * queues or on neither. The message starts again with no attempts against it. One that a consumer
+     * is holding is left where it is.
+     *
+     * <p>Limits apply, unlike to any other message the broker already has. Refusing one of those would
+     * lose it, and one that is not requeued is still on the queue it was on.
+     *
+     * <p>None goes to a subscription's queue, which is given what is published to its topic. No message
+     * says that it came from one: a subscription has no dead letter queue.
+     *
+     * <p>Does a part of a long queue and says where it stopped, because the bodies are written again and
+     * forced under the lock. The rest is asked for from there and not from the front, which is where a
+     * message that has failed again meanwhile comes back to: it would go round and round, and the ones
+     * behind it would never have their turn.
+     *
+     * @param from     the queue to take them from
+     * @param to       the queue to put them on, or null for the one each came from
+     * @param max      the most to move, however many more there are; at most
+     *                 {@link #MAX_REQUEUED_AT_ONCE} are
+     * @param after    {@link Requeued#next} of the request before, or empty to begin at the front
+     * @param mayWrite whether messages may be put back on a queue. Asked once for each that they came
+     *                 from, before it is looked up, and not asked about {@code to}
+     * @throws IllegalArgumentException if either queue does not exist, they are the same one, or
+     *                                  {@code after} is not a place
+     * @throws ResourceLimitException   if the disk is too full to move even one
+     */
+    public Requeued requeue(String from, String to, int max, String after, Predicate<String> mayWrite)
+            throws IOException {
+        int most = Math.min(max, MAX_REQUEUED_AT_ONCE);
+        Map<String, Boolean> allowed = new HashMap<>();
+        List<Message> going = new ArrayList<>();
+        synchronized (lock) {
+            requireOpen();
+            requireLeader("requeue messages");
+            // What has lapsed is ready to be moved, and what has expired is not worth moving.
+            sweep(requireQueue(from), clock.millis());
+            Destinations destinations = new Destinations(from, to, mayWrite, allowed);
+            long bytes = 0;
+            for (Message waiting : destinations.source.waitingAfter(after)) {
+                if (going.size() >= most || bytes >= MAX_REQUEUED_BYTES) {
+                    break;
+                }
+                if (destinations.of(waiting) != null) {
+                    going.add(waiting);
+                    bytes += waiting.hasResidentBody() ? waiting.bodyNoCopy().length
+                            : waiting.bodyLocation().length();
+                }
+            }
+        }
+        // Reading them is most of the work, and nobody else has to wait for it. What cannot be read now
+        // is tried again below, where it is known whether it is still there to be moved. By the message
+        // itself and not its id: a broker that has followed another meanwhile may have reused that.
+        Map<Message, byte[]> read = new IdentityHashMap<>();
+        for (Message message : going) {
+            try {
+                read.put(message, materialise(message).bodyNoCopy());
+            } catch (IOException e) {
+                LOG.log(Level.FINE, "message " + message.id() + " could not be read yet", e);
+            }
+        }
+        synchronized (lock) {
+            requireOpen();
+            requireLeader("requeue messages");
+            Destinations destinations = new Destinations(from, to, mayWrite, allowed);
+            MessageQueue source = destinations.source;
+            List<PendingReturn> moves = new ArrayList<>();
+            long bytes = 0;
+            boolean logged = false;
+            Message last = null;
+            String next = "";
+            for (Message waiting : source.waitingAfter(after)) {
+                if (moves.size() >= most || bytes >= MAX_REQUEUED_BYTES) {
+                    next = MessageQueue.placeOf(last);
+                    break;
+                }
+                MessageQueue target = destinations.of(waiting);
+                Message whole = target == null ? null
+                        : readableAndNew(source, target, waiting, read.get(waiting));
+                if (whole == null) {
+                    if (target != null) {
+                        destinations.stays(Stays.FAULTY);
+                    }
+                    last = waiting;
+                    continue;
+                }
+                if (target.config().persistent()) {
+                    try {
+                        refuseIfShortOfSpace(whole.bodyNoCopy().length);
+                    } catch (ResourceLimitException e) {
+                        if (moves.isEmpty()) {
+                            throw e;
+                        }
+                        next = MessageQueue.placeOf(last);
+                        break; // What has been written is moved. Whoever asks again is told.
+                    }
+                }
+                PendingReturn move = planMove(source, target,
+                        whole.requeuedTo(target.name(), target.config().persistent()));
+                moves.add(move);
+                logged |= move.sequence() >= 0;
+                bytes += whole.bodyNoCopy().length;
+                last = waiting;
+            }
+            if (logged) {
+                log.sync();
+            }
+            moves.forEach(this::applyReturn);
+            LOG.log(Level.INFO, () -> "requeued " + moves.size() + " message(s) from " + from);
+            return new Requeued(moves.size(), source.depth(), source.inFlightCount(),
+                    destinations.staying(Stays.NO_SOURCE), destinations.staying(Stays.NO_QUEUE),
+                    destinations.staying(Stays.REFUSED), destinations.staying(Stays.FULL),
+                    destinations.staying(Stays.FAULTY), next);
+        }
+    }
+
+    /** Why a message stays on a dead letter queue. */
+    private enum Stays { NO_SOURCE, NO_QUEUE, REFUSED, FULL, FAULTY }
+
+    /** Says where each message of a dead letter queue is to go, and counts the ones that stay. */
+    private final class Destinations {
+
+        private final MessageQueue source;
+        private final MessageQueue named;
+        private final Predicate<String> mayWrite;
+        private final Map<String, Boolean> allowed;
+        private final Map<MessageQueue, Integer> arriving = new IdentityHashMap<>();
+        private final Map<Stays, Integer> staying = new EnumMap<>(Stays.class);
+
+        /** @param allowed what {@code mayWrite} has said already, added to here */
+        Destinations(String from, String to, Predicate<String> mayWrite, Map<String, Boolean> allowed) {
+            this.source = requireQueue(from);
+            this.named = to == null ? null : requireQueue(to);
+            this.mayWrite = mayWrite;
+            this.allowed = allowed;
+            if (named == source) {
+                throw new IllegalArgumentException("messages on " + from + " are there already");
+            }
+        }
+
+        /** The queue to put a message on, which has it reckoned with from then on, or null. */
+        MessageQueue of(Message waiting) {
+            MessageQueue target = named;
+            if (target == null) {
+                String origin = waiting.sourceQueue();
+                if (origin == null || origin.equals(source.name())) {
+                    return stays(Stays.NO_SOURCE);
+                }
+                if (!allowed.computeIfAbsent(origin, mayWrite::test)) {
+                    return stays(Stays.REFUSED);
+                }
+                target = Subscription.isSubscriptionQueue(origin) ? null : queues.get(origin);
+                if (target == null) {
+                    return stays(Stays.NO_QUEUE);
+                }
+            }
+            if (maxQueueDepth != UNLIMITED_QUEUE_DEPTH
+                    && target.occupancy() + arriving.getOrDefault(target, 0) >= maxQueueDepth) {
+                return stays(Stays.FULL);
+            }
+            arriving.merge(target, 1, Integer::sum);
+            return target;
+        }
+
+        MessageQueue stays(Stays why) {
+            staying.merge(why, 1, Integer::sum);
+            return null;
+        }
+
+        int staying(Stays why) {
+            return staying.getOrDefault(why, 0);
+        }
+    }
+
+    /** The message with its body, or null, and a line in the log, if it cannot be moved. */
+    private Message readableAndNew(MessageQueue source, MessageQueue target, Message message,
+                                   byte[] body) {
+        if (target.contains(message.id())) {
+            // Only a log written before 0.3.3 can say that one message is in two places.
+            LOG.log(Level.SEVERE, () -> "message " + message.id() + " stays on " + source.name()
+                    + " because " + target.name() + " has it as well");
+            return null;
+        }
+        try {
+            return body == null ? materialise(message) : message.withBody(body);
+        } catch (IOException e) {
+            LOG.log(Level.SEVERE, "message " + message.id() + " stays on " + source.name()
+                    + " because its body could not be read to move it to " + target.name(), e);
+            return null;
         }
     }
 
@@ -4807,15 +5032,15 @@ public final class QueueManager implements AutoCloseable {
         }
 
         /**
-         * Tried too often, and moved.
+         * Moved to another queue: tried too often, or requeued from where that had put it.
          *
-         * @param dead        the message as it will sit on the dead letter queue: a new location, no
-         *                    body, and the new queue's name on it
-         * @param newSequence the record the moved message is to be read back from, or -1 if the dead
-         *                    letter queue is not persistent and there is nothing to read back
+         * @param moved       the message as it will sit on the other queue: a new location, no body, and
+         *                    the new queue's name on it
+         * @param newSequence the record the moved message is to be read back from, or -1 if the other
+         *                    queue is not persistent and there is nothing to read back
          */
-        record DeadLetter(MessageQueue source, MessageQueue target, long messageId, Message dead,
-                          long newSequence, long sequence) implements PendingReturn {
+        record Move(MessageQueue source, MessageQueue target, Message moved,
+                    long newSequence, long sequence) implements PendingReturn {
         }
     }
 
@@ -4924,26 +5149,22 @@ public final class QueueManager implements AutoCloseable {
                 discard.queue().discard(discard.messageId());
                 unpin(discard.messageId());
             }
-            case PendingReturn.DeadLetter moved -> {
+            case PendingReturn.Move move -> {
                 // The message keeps its id across the move, so this overwrites the pin rather than
-                // adding one: what has to survive now is the arrival on the dead letter queue.
-                unpin(moved.messageId());
-                if (moved.newSequence() >= 0) {
-                    putSequence.put(moved.dead().id(), moved.newSequence());
+                // adding one: what has to survive now is the arrival on the other queue.
+                long id = move.moved().id();
+                unpin(id);
+                if (move.newSequence() >= 0) {
+                    putSequence.put(id, move.newSequence());
                 }
-                moved.source().discard(moved.messageId());
-                moved.target().enqueue(moved.dead());
-                fireActivity(moved.target().name());
+                move.source().discard(id);
+                move.target().enqueue(move.moved());
+                fireActivity(move.target().name());
             }
         }
     }
 
-    /**
-     * Moves a poison message off its queue, atomically.
-     *
-     * <p>The removal and the arrival on the dead letter queue share one transaction in the log, so
-     * recovery can never see the message on both queues or on neither.
-     */
+    /** Moves a poison message off its queue, or discards it if that is what the queue is set to do. */
     private PendingReturn planDeadLetter(MessageQueue source, Message message) throws IOException {
         if (!source.config().hasDeadLetterQueue()) {
             // Configured to discard. Still logged, or recovery would resurrect it.
@@ -4970,26 +5191,37 @@ public final class QueueManager implements AutoCloseable {
         // whose body has usually been in the log for a while, and the move writes a new record under
         // the new queue's name -- so this is the one path that has to hold the body to do its work.
         // It is also the rarest, which is why it may pay for the read.
-        Message dead = message.movedTo(dlqName);
-        boolean logged = source.config().persistent() || dlq.config().persistent();
-        if (!logged) {
-            return new PendingReturn.DeadLetter(source, dlq, message.id(), dead, -1, -1);
+        return planMove(source, dlq, message.movedTo(dlqName));
+    }
+
+    /**
+     * Writes down that a message goes from one queue to another, atomically.
+     *
+     * <p>The removal and the arrival share one transaction in the log, so recovery can never see the
+     * message on both queues or on neither.
+     *
+     * @param moved the message as it is to be on {@code target}, with its body
+     */
+    private PendingReturn planMove(MessageQueue source, MessageQueue target, Message moved)
+            throws IOException {
+        if (!source.config().persistent() && !target.config().persistent()) {
+            return new PendingReturn.Move(source, target, moved, -1, -1);
         }
 
         long internalTxn = transactions.nextInternalId();
         if (source.config().persistent()) {
-            log.append(new LogRecord.Ack(internalTxn, source.name(), message.id()));
+            log.append(new LogRecord.Ack(internalTxn, source.name(), moved.id()));
         }
         long newSequence = -1;
-        if (dlq.config().persistent()) {
-            WriteAheadLog.Location written = log.appendLocating(toPutRecord(internalTxn, dead));
+        if (target.config().persistent()) {
+            WriteAheadLog.Location written = log.appendLocating(toPutRecord(internalTxn, moved));
             newSequence = written.sequence();
             // Pointed at the new record, not the old one: the old put is being acknowledged
             // away in this same transaction, and may be pruned the moment it is.
-            dead = dead.at(written).withoutBody();
+            moved = moved.at(written).withoutBody();
         }
         long sequence = log.append(new LogRecord.TxnCommit(internalTxn));
-        return new PendingReturn.DeadLetter(source, dlq, message.id(), dead, newSequence, sequence);
+        return new PendingReturn.Move(source, target, moved, newSequence, sequence);
     }
 
     // ----------------------------------------------------------------------------------------

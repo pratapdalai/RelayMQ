@@ -128,7 +128,7 @@ class ClientVersionTest {
                 client.defineQueue(QueueDefinition.persistent(ORDERS));
                 client.put(ORDERS, "hello");
                 assertEquals("hello", client.get(ORDERS).orElseThrow().bodyAsString());
-                assertEquals(13, client.brokerStatistics().protocolVersion(), "what the broker can speak");
+                assertEquals(Protocol.VERSION, client.brokerStatistics().protocolVersion(), "what the broker can speak");
             }
         });
     }
@@ -265,5 +265,20 @@ class ClientVersionTest {
 
             await("all but the last to be hung up on", () -> broker.openConnections() <= 1);
         }
+    }
+
+    @Test
+    @DisplayName("a broker too old to requeue is not asked to, and the connection lives on")
+    void aBrokerThatCannotRequeue() throws Exception {
+        whileBrokerSpeaks(new VersionRange(12, 13), () -> {
+            try (RelayMqClient client = RelayMqClient.connect(config())) {
+                BrokerException refusal =
+                        assertThrows(BrokerException.class, () -> client.requeue(ORDERS));
+                assertEquals(ErrorCode.UNSUPPORTED_VERSION, refusal.errorCode());
+                assertTrue(refusal.getMessage().contains("cannot requeue"), refusal.getMessage());
+                client.ping();
+                assertEquals(1, client.sessionEpoch(), "it was not cut off for asking");
+            }
+        });
     }
 }

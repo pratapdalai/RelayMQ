@@ -14,7 +14,7 @@ JDK 21 and Maven 3.9+. `mvn` and `java` are **not** on `PATH` in a tool shell he
 source the untracked, machine-specific helper first, in the same command:
 
 ```bash
-. ./env.sh && mvn test                 # all 2,238 tests, about 6 minutes; most of it is relaymq-server
+. ./env.sh && mvn test                 # all 2,279 tests, about 6 minutes; most of it is relaymq-server
 . ./env.sh && mvn -pl relaymq-core test    # one module that has no upstream changes to pick up
 
 # One class, or one method, in a module that depends on others. -am builds the upstream modules
@@ -140,7 +140,8 @@ What follows from that, and has to be preserved by any change to the write path:
 - **Limits are checked where a client's message is accepted and nowhere else** (`beginPut`,
   `beginPublish`): queue depth, and free disk for a write that carries a body. An apply, replay, a
   redelivery, a dead-lettering, a commit and a replicated record never consult them — each is a
-  message already accepted, and refusing it would lose it. A refusal is a `ResourceLimitException`,
+  message already accepted, and refusing it would lose it. `requeue` alone does, because what it refuses
+  stays on the dead letter queue. A refusal is a `ResourceLimitException`,
   which both listeners map to their own "come back later" (`QUEUE_FULL` / `STORAGE_LOW`,
   `amqp:resource-limit-exceeded`) before the general `IllegalStateException` case.
 
@@ -196,9 +197,9 @@ are worded so they cannot be used to probe for queues, transactions or other con
 AMQP container id and link name are whatever the client says: anything found again by them (a
 subscription, a held delivery) has to be checked for what it is, not for what the attach asked for.
 
-Properties the broker writes for itself to act on (`RELAYMQ_SourceQueue`) are dropped from what a client
-sends, in `PutOptions`. A dead-lettered message brings its counts with it, so limits are compared with what
-happened on this queue (`QueueManager.returnedTooOften`).
+Properties the broker writes for itself to act on (`RELAYMQ_SourceQueue`, which says where a requeue
+delivers) are dropped from what a client sends, in `PutOptions`. A dead-lettered message brings its counts
+with it, so limits are compared with what happened on this queue (`QueueManager.returnedTooOften`).
 
 A subscription is authorized by its topic, never by its queue's name alone: `AccessPolicy.lacksOnTopics` for
 a filter, which may take in a topic the rule does not cover (`orders/#` includes `orders`), and

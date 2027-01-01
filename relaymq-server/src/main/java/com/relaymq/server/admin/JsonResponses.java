@@ -41,6 +41,16 @@ final class JsonResponses {
             case Response.Subscriptions r -> Json.object("subscriptions",
                     Json.array(r.subscriptions().stream().map(JsonResponses::subscription).toList()));
             case Response.Purged r -> Json.object("messagesRemoved", Json.number(r.messagesRemoved()));
+            case Response.Requeued r -> Json.object(
+                    "moved", Json.number(r.moved()),
+                    "waiting", Json.number(r.waiting()),
+                    "inFlight", Json.number(r.inFlight()),
+                    "noSource", Json.number(r.noSource()),
+                    "noQueue", Json.number(r.noQueue()),
+                    "notAuthorized", Json.number(r.notAuthorized()),
+                    "queueFull", Json.number(r.queueFull()),
+                    "faulty", Json.number(r.faulty()),
+                    "next", Json.string(r.next()));
             case Response.Pruned r -> Json.object(
                     "horizonSequence", Json.number(r.horizonSequence()),
                     "segmentsRemoved", Json.number(r.segmentsRemoved()),

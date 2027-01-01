@@ -37,6 +37,12 @@ broker that reads one release's bytes as another's.
   certificate that has expired, leave the old one in use and a warning in the log. `reload-security` now
   reads the certificate again too, and says why if it cannot be used. In the last two weeks of a certificate
   that nobody has renewed the log says so once a day.
+- **Dead letters can be sent back** to the queues they came from, once what made them fail has been put
+  right: `relaymq-admin requeue NAME`, a button in the console, `RelayMqClient.requeue`, or
+  `POST /api/v1/queues/{name}/requeue`. `--to QUEUE` sends them somewhere else and `--max N` only some.
+  A message is never on both queues or on neither, whatever happens meanwhile, and starts again with no
+  failures against it. It takes `admin` on the dead letter queue and `put` on the queues they go to. The client
+  and the tool need a broker of this release for it, and say so if they have an older one.
 
 ### Changed
 
@@ -47,6 +53,8 @@ broker that reads one release's bytes as another's.
   `--peer`. A broker told to require client certificates used to start unencrypted if it had none of its own.
 - A broker that cannot have its address or port exits with status 1, and no longer with 2, because trying
   again may help.
+- The wire protocol is version 14, for the new command. Nothing else in it changed: versions 12 and 13 are
+  still spoken, so clients and brokers may be upgraded in any order.
 
 ## [0.3.5] - 2027-01-01
 

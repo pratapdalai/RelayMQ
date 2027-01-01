@@ -46,6 +46,7 @@ public sealed interface Response {
     byte CODE_SUBSCRIBED = (byte) 0x95;
     byte CODE_SUBSCRIPTIONS = (byte) 0x96;
     byte CODE_PREPARED_TRANSACTIONS = (byte) 0x97;
+    byte CODE_REQUEUED = (byte) 0x98;
 
     byte code();
 
@@ -273,6 +274,30 @@ public sealed interface Response {
         @Override
         public byte code() {
             return CODE_PURGED;
+        }
+    }
+
+    /**
+     * What one {@link Command.Requeue} moved, and what became of the messages it did not. All of those
+     * are still where they were.
+     *
+     * @param moved         messages that are on another queue now
+     * @param waiting       messages on the dead letter queue now that nobody has, whether or not this
+     *                      request came to them
+     * @param inFlight      messages that a consumer or an unresolved transaction has
+     * @param noSource      messages that do not say which queue they came from
+     * @param noQueue       messages from a queue that is no longer there
+     * @param notAuthorized messages from a queue the caller may not write to
+     * @param queueFull     messages for a queue that is holding as many as it may
+     * @param faulty        messages that could not be moved, for a reason that is in the broker's log
+     * @param next          what to ask on from, or empty if this came to the end of the queue. For the
+     *                      broker to read and nobody else
+     */
+    record Requeued(int moved, int waiting, int inFlight, int noSource, int noQueue,
+                    int notAuthorized, int queueFull, int faulty, String next) implements Response {
+        @Override
+        public byte code() {
+            return CODE_REQUEUED;
         }
     }
 

@@ -14,6 +14,7 @@ import com.relaymq.api.txn.Xid;
 import com.relaymq.protocol.Command;
 import com.relaymq.protocol.ErrorCode;
 import com.relaymq.protocol.FrameCodec;
+import com.relaymq.protocol.Protocol;
 import com.relaymq.protocol.Response;
 import com.relaymq.protocol.VersionRange;
 import io.netty.bootstrap.Bootstrap;
@@ -1540,6 +1541,84 @@ public final class RelayMqClient implements AutoCloseable {
      */
     public long deleteQueue(String queue) {
         return expect(send(new Command.DeleteQueue(queue)), Response.Purged.class).messagesRemoved();
+    }
+
+    /**
+     * Sends every message on a dead letter queue back to the queue it came from, to be tried again.
+     *
+     * @see #requeue(String, String, long)
+     */
+    public RequeueResult requeue(String queue) {
+        return requeue(queue, null, Long.MAX_VALUE);
+    }
+
+    /**
+     * Moves messages off a dead letter queue, to be tried again.
+     *
+     * <p>A message starts again with no attempts against it, in its old place in the order. Each is
+     * moved in one step, so that a crash leaves it on one queue or on the other. One that a consumer has
+     * taken from the dead letter queue stays there.
+     *
+     * <p>Goes through the queue once. A message that fails again meanwhile is not sent round a second
+     * time, and the ones behind it still have their turn.
+     *
+     * <p>Needs admin rights on the dead letter queue and the right to put on each queue a message goes
+     * to. Messages from a queue that this user has no such right to are left, and counted. With a target,
+     * it also needs the right to consume from the dead letter queue.
+     *
+     * @param queue  the queue to take them from
+     * @param target the queue to put them on, or null for the one each of them came from
+     * @param max    the most to move, those of the highest priority and the oldest first
+     * @throws BrokerException if the broker refuses, or is of a release that cannot do this. Its message
+     *                         says how many had been moved by then, if any had
+     */
+    public RequeueResult requeue(String queue, String target, long max) {
+        if (max < 1) {
+            throw new IllegalArgumentException("the most messages to requeue has to be at least 1, not "
+                    + max);
+        }
+        if (target != null && target.isBlank()) {
+            throw new IllegalArgumentException("a queue to requeue to needs a name; null is for the one"
+                    + " that each message came from");
+        }
+        RequeueResult all = new RequeueResult(0, 0, 0, 0, 0, 0, 0);
+        // As many as there are now, and no more: others may be dead-lettered for as long as this runs.
+        long there = Long.MAX_VALUE;
+        String after = "";
+        while (true) {
+            Response.Requeued part;
+            try {
+                requireRequeue();
+                part = expect(send(new Command.Requeue(queue, target,
+                        (int) Math.min(max - all.moved(), Integer.MAX_VALUE), after)),
+                        Response.Requeued.class);
+            } catch (BrokerException e) {
+                throw all.moved() == 0 ? e : new BrokerException(e.errorCode(),
+                        e.getMessage().substring(e.errorCode().name().length() + 2) + ", after "
+                                + all.moved() + " message(s) had been requeued");
+            }
+            if (after.isEmpty()) {
+                there = (long) part.moved() + part.waiting();
+            }
+            all = all.and(part);
+            after = part.next();
+            if (after.isEmpty() || all.moved() >= max || all.moved() + all.stayed() >= there) {
+                return all;
+            }
+        }
+    }
+
+    /** An older broker answers a command it does not know by closing the connection. */
+    private void requireRequeue() {
+        if (protocolVersion.isEmpty()) {
+            ping();
+        }
+        int version = protocolVersion.orElse(Protocol.REQUEUE_SINCE);
+        if (version < Protocol.REQUEUE_SINCE) {
+            throw new BrokerException(ErrorCode.UNSUPPORTED_VERSION, "this broker is of a release that"
+                    + " cannot requeue messages: it speaks protocol " + version + ", and that came with "
+                    + Protocol.REQUEUE_SINCE);
+        }
     }
 
     /**

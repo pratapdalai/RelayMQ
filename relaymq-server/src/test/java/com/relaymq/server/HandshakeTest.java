@@ -502,7 +502,7 @@ class HandshakeTest {
             Response.BrokerInfo info = assertInstanceOf(Response.BrokerInfo.class,
                     client.send(new Command.BrokerInfo()));
             assertEquals(12, info.oldestProtocolVersion());
-            assertEquals(13, info.protocolVersion());
+            assertEquals(Protocol.VERSION, info.protocolVersion());
         }
     }
 }

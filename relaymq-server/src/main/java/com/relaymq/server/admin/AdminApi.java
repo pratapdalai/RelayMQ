@@ -84,6 +84,7 @@ public final class AdminApi {
     /** What a queue can be created with, as the query string of its {@code PUT} spells it. */
     private static final Set<String> QUEUE_SETTINGS = Set.of("persistent", "maxRedelivery",
             "maxAbandoned", "deadLetterQueue", "noDeadLetterQueue", "visibilityTimeoutSeconds");
+    private static final Set<String> REQUEUE_ARGUMENTS = Set.of("to", "max", "after");
 
     /** A request that cannot be read, with what is wrong with it in words for whoever sent it. */
     private static final class BadRequestException extends Exception {
@@ -193,6 +194,9 @@ public final class AdminApi {
         if (segments.size() == 3 && "purge".equals(segments.get(2))) {
             return only(method, "POST", () -> dispatch(new Command.PurgeQueue(queue), session));
         }
+        if (segments.size() == 3 && "requeue".equals(segments.get(2))) {
+            return only(method, "POST", () -> requeue(queue, query, session));
+        }
         return error(404, "no such queue route: " + String.join("/", segments));
     }
 
@@ -271,6 +275,29 @@ public final class AdminApi {
     }
 
     /**
+     * Moves dead letters: {@code to} says where, if not where each came from, and {@code max} how many.
+     *
+     * <p>Answers with what one command did, which is a part of a long queue. While there is more,
+     * {@code next} is what to give as {@code after} the next time, and it is empty at the end.
+     */
+    private Result requeue(String queue, String query, Session session) {
+        try {
+            Map<String, String> given = argumentsOf(query, REQUEUE_ARGUMENTS, "argument", "a requeue has");
+            String to = given.getOrDefault("to", "");
+            if (given.containsKey("to") && to.isBlank()) {
+                // What a script sends whose variable is not set, and it means some other queue than the
+                // ones these messages failed on.
+                throw new BadRequestException("to has no queue in it; leave it out to send each message"
+                        + " back where it came from");
+            }
+            return dispatch(new Command.Requeue(queue, to, number(given, "max", 1, Integer.MAX_VALUE),
+                    given.getOrDefault("after", "")), session);
+        } catch (BadRequestException e) {
+            return error(400, e.getMessage());
+        }
+    }
+
+    /**
      * Creates a queue, with whatever settings the query string gives and the CLI's defaults for the
      * rest.
      *
@@ -282,7 +309,7 @@ public final class AdminApi {
     private Result define(String queue, String query, Session session) {
         Command.DefineQueue command;
         try {
-            Map<String, String> given = settingsOf(query);
+            Map<String, String> given = argumentsOf(query, QUEUE_SETTINGS, "setting", "a queue has");
             boolean persistent = flag(given, "persistent", true);
             command = new Command.DefineQueue(queue, persistent,
                     number(given, "maxRedelivery", 0, 5),
@@ -296,7 +323,12 @@ public final class AdminApi {
         return result.status() == 200 ? new Result(201, result.json()) : result;
     }
 
-    private static Map<String, String> settingsOf(String query) throws BadRequestException {
+    /**
+     * What a query string has in it, decoded once and by name. One that is not known, given twice or not
+     * understood is refused and not passed over: a misspelled setting would be left at its default.
+     */
+    private static Map<String, String> argumentsOf(String query, Set<String> known, String what,
+                                                   String whoseTheyAre) throws BadRequestException {
         Map<String, String> settings = new HashMap<>();
         for (String setting : query == null ? new String[0] : query.split("&")) {
             if (setting.isEmpty()) {
@@ -304,11 +336,11 @@ public final class AdminApi {
             }
             int equals = setting.indexOf('=');
             String name = decode(equals < 0 ? setting : setting.substring(0, equals),
-                    "the name of a setting");
+                    "the name of " + (what.equals("argument") ? "an " : "a ") + what);
             String value = equals < 0 ? "" : setting.substring(equals + 1);
-            if (!QUEUE_SETTINGS.contains(name)) {
-                throw new BadRequestException("there is no setting called '" + name
-                        + "'; a queue has " + String.join(", ", QUEUE_SETTINGS.stream().sorted().toList()));
+            if (!known.contains(name)) {
+                throw new BadRequestException("there is no " + what + " called '" + name + "'; "
+                        + whoseTheyAre + " " + String.join(", ", known.stream().sorted().toList()));
             }
             if (value.indexOf('+') >= 0) {
                 // Half of what writes a query string means a space by it and the rest means a plus

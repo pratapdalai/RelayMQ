@@ -592,6 +592,34 @@ class ReturnedOnceTest {
         }
     }
 
+    @Test
+    @DisplayName("nor is it lost by a requeue, which leaves it and takes the others")
+    void aBodyThatCannotBeReadIsNotRequeued() throws IOException {
+        QueueManager manager = QueueManager.open(tempDir, WriteAheadLog.Config.durable(), clock,
+                ReplicationRole.LEADER, 0);
+        try {
+            manager.defineQueue(ONE_CHANCE);
+            for (String body : List.of("unreadable", "readable")) {
+                manager.put(ORDERS, bytes(body));
+                assertTrue(manager.negativeAcknowledge(ORDERS, manager.get(ORDERS).orElseThrow().id()));
+            }
+            // Twice, because the record it was moved from is still in the log as well.
+            overwrite("unreadable", "unreadablE");
+            overwrite("unreadable", "unreadablE");
+            assertEquals(new QueueManager.Requeued(1, 1, 0, 0, 0, 0, 0, 1, ""),
+                    manager.requeue(DEAD, null, 10, "", origin -> true));
+            assertEquals(1, depth(manager, DEAD));
+
+            overwrite("unreadablE", "unreadable");
+            overwrite("unreadablE", "unreadable");
+            assertEquals(new QueueManager.Requeued(1, 0, 0, 0, 0, 0, 0, 0, ""),
+                    manager.requeue(DEAD, null, 10, "", origin -> true));
+            assertEquals(2, depth(manager, ORDERS));
+        } finally {
+            manager.stopAbruptly();
+        }
+    }
+
     /** Changes some bytes of the log where they lie, under a broker that has it open. */
     private void overwrite(String from, String to) throws IOException {
         try (var segments = Files.newDirectoryStream(tempDir.resolve("wal"), "*.seg")) {

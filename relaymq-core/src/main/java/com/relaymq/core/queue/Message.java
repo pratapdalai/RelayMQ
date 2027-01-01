@@ -6,6 +6,7 @@ import com.relaymq.core.wal.WriteAheadLog;
 
 import java.util.Arrays;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
@@ -88,9 +89,10 @@ public record Message(
     /**
      * The property that says which queue a dead-lettered message came from.
      *
-     * <p>Only the broker's to say. One in a message that a client sends is dropped, because it is what
-     * has the counts beside it believed: a client could otherwise give a message more attempts than its
-     * queue allows.
+     * <p>Only the broker's to say. One in a message that a client sends is dropped. This is what
+     * {@code QueueManager.requeue} goes by, so a client that may write to a dead letter queue could
+     * otherwise have the broker write to any queue it liked. And it is what has the counts beside it
+     * believed, which would give a message more attempts than its queue allows.
      */
     public static final String SOURCE_QUEUE = "RELAYMQ_SourceQueue";
 
@@ -301,6 +303,22 @@ public record Message(
         // pointing at it would be pointing at a record that is no longer this message's.
         return new Message(id, targetQueue, priority, persistent, enqueueTime, expiryTime,
                 redeliveryCount, abandonedCount, annotated, body, null);
+    }
+
+    /**
+     * This message on its way back from a dead letter queue, with nothing left on it to say that it was
+     * ever there: a new start, with every attempt still to come.
+     *
+     * <p>It keeps its id and the time it was first put, so it takes its old place in the queue.
+     *
+     * @param persistent whether the queue it goes to is
+     */
+    public Message requeuedTo(String targetQueue, boolean persistent) {
+        Map<String, PropertyValue> cleaned = new LinkedHashMap<>(properties);
+        cleaned.keySet().removeAll(
+                List.of(SOURCE_QUEUE, REDELIVERIES_WHEN_MOVED, ABANDONMENTS_WHEN_MOVED));
+        return new Message(id, targetQueue, priority, persistent, enqueueTime, expiryTime, 0, 0,
+                cleaned, body, null);
     }
 
     /** The queue this was dead-lettered from, or null if it was not. */

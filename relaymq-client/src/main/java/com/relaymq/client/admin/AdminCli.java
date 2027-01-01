@@ -10,6 +10,7 @@ import com.relaymq.client.RelayMqClient;
 import com.relaymq.client.RelayMqException;
 import com.relaymq.client.RelayMqMessage;
 import com.relaymq.client.PruneResult;
+import com.relaymq.client.RequeueResult;
 import com.relaymq.client.ReplicationStatus;
 import com.relaymq.client.PutOptions;
 import com.relaymq.client.QueueDefinition;
@@ -160,6 +161,7 @@ public final class AdminCli {
                 report(options, "deleted", "queue", queue, "messagesRemoved", removed,
                         () -> "deleted " + queue + " and " + removed + " message(s)");
             }
+            case "requeue" -> requeue(client, options, requireArgument(arguments, 0, "queue name"));
             case "prune" -> prune(client, options);
             case "reload-security" -> {
                 client.reloadSecurity();
@@ -518,6 +520,39 @@ public final class AdminCli {
                 + "clients. Two brokers that both lead will both accept writes.");
     }
 
+    /** Moves dead letters, and says of each one that stayed why it did. */
+    private void requeue(RelayMqClient client, Options options, String queue) {
+        RequeueResult result = client.requeue(queue, options.requeueTo(), options.max());
+        if (options.json()) {
+            out.println(Json.object(
+                    "action", Json.string("requeued"),
+                    "queue", Json.string(queue),
+                    "moved", Json.number(result.moved()),
+                    "inFlight", Json.number(result.inFlight()),
+                    "noSource", Json.number(result.noSource()),
+                    "noQueue", Json.number(result.noQueue()),
+                    "notAuthorized", Json.number(result.notAuthorized()),
+                    "queueFull", Json.number(result.queueFull()),
+                    "faulty", Json.number(result.faulty())));
+            return;
+        }
+        out.println("requeued " + result.moved() + " message(s) from " + queue
+                + (options.requeueTo() == null ? "" : " to " + options.requeueTo()));
+        stayed(result.inFlight(), "with a consumer or in an unresolved transaction");
+        stayed(result.noSource(), "not dead-lettered by the broker, so there is nowhere to send"
+                + " them back to; name a queue with --to");
+        stayed(result.noQueue(), "from a queue that is no longer there; name another with --to");
+        stayed(result.notAuthorized(), "from a queue this user may not write to");
+        stayed(result.queueFull(), "for a queue that is full");
+        stayed(result.faulty(), "could not be moved; the broker's log says why");
+    }
+
+    private void stayed(int messages, String why) {
+        if (messages > 0) {
+            out.println("  " + messages + " stayed: " + why);
+        }
+    }
+
     private void prune(RelayMqClient client, Options options) {
         PruneResult result = client.pruneLog();
         if (options.json()) {
@@ -730,6 +765,8 @@ public final class AdminCli {
                   define NAME              create a queue
                   purge NAME               discard every message on a queue
                   delete NAME              remove a queue and its messages
+                  requeue NAME             send the messages on a dead letter queue back
+                                           to the queues they came from
                   prune                    discard log records recovery no longer reads
                   reload-security          re-read the user and policy files and the
                                            certificate, and disconnect users whose
@@ -772,6 +809,9 @@ public final class AdminCli {
                                            nothing said -- a dropped connection, a lease
                                            that ran out -- before dead-lettering
                   --visibility-timeout S   with 'define': lease length, in seconds
+                  --to QUEUE               with 'requeue': send them all to this queue
+                                           instead
+                  --max N                  with 'requeue': the most messages to move
                   --priority N             with 'put': 0 (lowest) to 9 (highest)
                   --ack                    with 'get': consume the message rather than
                                            returning it to the queue
@@ -808,6 +848,8 @@ public final class AdminCli {
             int priority,
             boolean acknowledge,
             boolean force,
+            String requeueTo,
+            long max,
             boolean wantsHelp) {
 
         static Options parse(String[] args) {
@@ -831,6 +873,8 @@ public final class AdminCli {
             int priority = -1;
             boolean acknowledge = false;
             boolean force = false;
+            String requeueTo = null;
+            long max = Long.MAX_VALUE;
             boolean wantsHelp = false;
 
             for (int i = 0; i < args.length; i++) {
@@ -859,6 +903,14 @@ public final class AdminCli {
                     case "--priority" -> priority = integer(value(args, ++i, argument), argument);
                     case "--ack" -> acknowledge = true;
                     case "--force" -> force = true;
+                    case "--to" -> {
+                        requeueTo = value(args, ++i, argument);
+                        if (requeueTo.isBlank()) {
+                            throw new IllegalArgumentException("--to has no queue in it; leave it out to"
+                                    + " send each message back where it came from");
+                        }
+                    }
+                    case "--max" -> max = integer(value(args, ++i, argument), argument);
                     case "--help", "-h" -> wantsHelp = true;
                     default -> {
                         if (argument.startsWith("-")) {
@@ -886,7 +938,7 @@ public final class AdminCli {
                     tlsTrust, tlsClientCertificate, tlsClientKey, skipHostnameVerification,
                     timeout, json, memoryOnly, deadLetterQueue, maxRedelivery, maxAbandoned,
                     visibilityTimeout,
-                    priority, acknowledge, force, wantsHelp);
+                    priority, acknowledge, force, requeueTo, max, wantsHelp);
         }
 
         /**

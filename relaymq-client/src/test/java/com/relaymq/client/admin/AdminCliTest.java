@@ -282,7 +282,7 @@ class AdminCliTest {
         assertEquals(0, cli("info"));
 
         String report = output();
-        assertTrue(report.contains("v12 to v13, this connection v13"), report);
+        assertTrue(report.contains("v12 to v14, this connection v14"), report);
         assertTrue(report.lines().anyMatch(line -> line.matches("\\W*log format\\W+1\\W*")), report);
         assertTrue(report.contains("messages waiting"), report);
         assertTrue(report.contains("log size"), report);
@@ -300,9 +300,9 @@ class AdminCliTest {
         assertEquals(0, cli("--json", "info"));
 
         String json = output();
-        assertTrue(json.contains("\"protocolVersion\":13"), json);
+        assertTrue(json.contains("\"protocolVersion\":14"), json);
         assertTrue(json.contains("\"oldestProtocolVersion\":12"), json);
-        assertTrue(json.contains("\"connectionProtocolVersion\":13"), json);
+        assertTrue(json.contains("\"connectionProtocolVersion\":14"), json);
         assertTrue(json.contains("\"logFormat\":1"), json);
     }
 
@@ -683,5 +683,58 @@ class AdminCliTest {
         assertEquals(0, cli("queue", ORDERS));
 
         assertEquals("1", cell("in doubt", "VALUE"));
+    }
+
+    /** Has a message of a queue given up on. */
+    private void deadLetter(String queue) throws Exception {
+        manager.put(queue, "x".getBytes(StandardCharsets.UTF_8));
+        manager.negativeAcknowledge(queue, manager.get(queue).orElseThrow().id());
+    }
+
+    private void defineWithDeadLetters(String queue) throws Exception {
+        manager.defineQueue(new com.relaymq.core.queue.QueueConfig(queue, true, 0, "DEAD",
+                java.time.Duration.ofSeconds(30)));
+    }
+
+    @Test
+    @DisplayName("requeue sends dead letters back and says why any stayed")
+    void requeueSendsThemBack() throws Exception {
+        defineWithDeadLetters(ORDERS);
+        defineWithDeadLetters("GONE");
+        deadLetter(ORDERS);
+        deadLetter(ORDERS);
+        deadLetter("GONE");
+        manager.deleteQueue("GONE");
+        manager.put("DEAD", new byte[1]);
+
+        assertEquals(0, cli("requeue", "DEAD", "--max", "1"));
+        assertTrue(output().contains("requeued 1 message(s) from DEAD"), output());
+        assertFalse(output().contains("stayed"), output());
+        assertEquals(1, manager.queueStats(ORDERS).orElseThrow().depth());
+
+        out.reset();
+        assertEquals(0, cli("requeue", "DEAD"));
+        assertTrue(output().contains("requeued 1 message(s) from DEAD"), output());
+        assertTrue(output().contains("  1 stayed: from a queue that is no longer there"), output());
+        assertTrue(output().contains("  1 stayed: not dead-lettered by the broker"), output());
+
+        out.reset();
+        assertEquals(0, cli("--json", "requeue", "DEAD", "--to", ORDERS));
+        assertEquals("{\"action\":\"requeued\",\"queue\":\"DEAD\",\"moved\":2,\"inFlight\":0,"
+                + "\"noSource\":0,\"noQueue\":0,\"notAuthorized\":0,\"queueFull\":0,"
+                + "\"faulty\":0}", output().strip());
+        assertEquals(4, manager.queueStats(ORDERS).orElseThrow().depth());
+    }
+
+    @Test
+    @DisplayName("requeue refuses what makes no sense before it asks the broker, and after")
+    void requeueRefusals() {
+        assertEquals(2, cli("requeue"));
+        assertEquals(2, cli("requeue", "DEAD", "--max", "0"));
+        assertEquals(2, cli("requeue", "DEAD", "--max", "some"));
+        assertEquals(2, cli("requeue", "DEAD", "--to", ""), "a script whose variable is not set");
+        assertTrue(errors().contains("leave it out to send each message back"), errors());
+        assertEquals(1, cli("requeue", "DEAD"));
+        assertTrue(errors().contains("UNKNOWN_QUEUE"), errors());
     }
 }

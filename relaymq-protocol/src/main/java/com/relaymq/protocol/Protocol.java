@@ -122,8 +122,13 @@ public final class Protocol {
      * which has been superseded hears of it from the replica that will no longer follow it; and who
      * led the epoch of its last record, so that two leaderships of the same number are told apart. A
      * leader that disagrees can say that the replica's whole last epoch has to go.
+     *
+     * <p>Version 14 added {@code Requeue} and its answer {@code Requeued}, which move messages off a
+     * dead letter queue. No payload that version 13 had is different in it. The number is there for a
+     * client to look at: a broker of version 13 closes the connection on a command it does not know, and
+     * an operator is better told that the broker is too old.
      */
-    public static final int VERSION = 13;
+    public static final int VERSION = 14;
 
     /**
      * What a frame's shape is compared with where version 13 changed it. Deleted when
@@ -131,6 +136,9 @@ public final class Protocol {
      * dead.
      */
     static final int V13 = 13;
+
+    /** The version that has {@code Requeue}. */
+    public static final int REQUEUE_SINCE = 14;
 
     /**
      * The oldest protocol version this build still speaks: that of the 0.1.x releases.

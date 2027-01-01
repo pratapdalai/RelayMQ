@@ -3,6 +3,8 @@ package com.relaymq.core.queue;
 import com.relaymq.api.selector.Selector;
 
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -718,6 +720,35 @@ public final class MessageQueue {
     /** The ready messages in delivery order. A copy, for monitoring and for tests. */
     public List<Message> snapshotReady() {
         return List.copyOf(ready);
+    }
+
+    /**
+     * The ready messages in delivery order from a place on, as they are: not to be kept, nor read while
+     * one is taken.
+     *
+     * @param place what {@link #placeOf} says of the message before the first of them, which need not be
+     *              here any more, or empty for all of them
+     */
+    public Collection<Message> waitingAfter(String place) {
+        if (place.isEmpty()) {
+            return Collections.unmodifiableCollection(ready);
+        }
+        String[] parts = place.split("\\.", -1);
+        try {
+            if (parts.length == 3) {
+                Message there = new Message(Long.parseLong(parts[2]), name(), Byte.parseByte(parts[0]),
+                        false, Long.parseLong(parts[1]), Message.NEVER_EXPIRES, 0, 0, Map.of(), new byte[0]);
+                return Collections.unmodifiableCollection(ready.tailSet(there, false));
+            }
+        } catch (IllegalArgumentException e) {
+            // Said below.
+        }
+        throw new IllegalArgumentException("not a place on a queue: " + place);
+    }
+
+    /** Where a message is among the others of its queue, which outlasts its being there. */
+    public static String placeOf(Message message) {
+        return message.priority() + "." + message.enqueueTime() + "." + message.id();
     }
 
     /** Whether this queue still holds the given message, wherever it currently sits. */
