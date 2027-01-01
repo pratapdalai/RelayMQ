@@ -4898,7 +4898,7 @@ core like this skips the protocol entirely; most applications want `relaymq-clie
 Needs JDK 21 and Maven 3.9+.
 
 ```bash
-mvn test        # 2,201 tests
+mvn test        # 2,203 tests
 mvn package     # the same, and then the distribution
 ```
 
@@ -5122,7 +5122,7 @@ describes how well writes are being collected rather than how fast this particul
 
 ## Tests
 
-2,201 tests, with the weight on the failure cases rather than the happy path. Every suite above
+2,203 tests, with the weight on the failure cases rather than the happy path. Every suite above
 `relaymq-core` runs against a real broker on a real socket rather than a stub, because what breaks is
 framing, correlation, and what happens when a connection drops — exactly the things a stub would be
 written to agree with. Two suites go further and run somebody else's client against the broker; see
@@ -5287,6 +5287,7 @@ way. It is the same trade `AppliesAreNotStarvedTest` makes on purpose, arrived a
 | `FollowerTest` | a real follower whose peer is a script, for what no broker of this tree will do: lead an epoch that is over, be in one nobody voted for, ask for a vote in the middle of a pre-vote, answer nothing, or something unreadable, or in a version not offered, or as 0.1.x does. A vote decided on the log as it is once the epoch has moved, a vote for a broker that is then gone, a promotion that takes no epoch it was told is taken, a whole epoch discarded in one step when the leader says so, and silence once its own disk has refused a write |
 | `LostLeadershipTest` | a write waiting for its replicas when its broker is told of a later epoch, or stands down for want of followers: refused then, and not acknowledged by whatever leadership comes after. And one waiting while a broker comes back with a longer log than its leader's, which must not count |
 | `ServerIntegrationTest` | real sockets: ordering per connection, malformed frames, what a disconnect releases |
+| `StoppedListenerTest` | a listener that is stopped while its queue manager goes on: what its clients held, on either port, is back before `close` returns |
 | `LongPollTest` | parked requests: delivery on arrival, timeout, disconnect, two consumers on one queue, no leaked waiters |
 | `RelayMqClientTest` | pipelining, correlation, timeouts, statistics |
 | `ClientVersionTest` | a client and brokers of other releases: followed through an upgrade and a rollback, refused at first and then not trying again, refused while reconnecting and saying why once in the log and to every caller, a broker that lets it in and leaves, and a handshake nobody answers leaving no socket behind |

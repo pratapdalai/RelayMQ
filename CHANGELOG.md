@@ -167,6 +167,9 @@ broker that reads one release's bytes as another's.
   cluster of one, or that was started to join a cluster, acknowledged writes from its own disk alone when it
   led, however many brokers there were by then. It waits from its first write as the leader. A broker by
   itself still waits for nobody.
+- **Stopping a listener and starting another on the same open `QueueManager` could leave messages held** for
+  clients of the first until their leases ran out. It is a case for applications that embed the broker; the
+  launcher stops both together and was not affected.
 
 ## [0.3.4] - 2026-12-31
 

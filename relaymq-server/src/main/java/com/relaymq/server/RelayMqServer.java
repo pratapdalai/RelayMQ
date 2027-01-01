@@ -650,12 +650,28 @@ public final class RelayMqServer implements AutoCloseable {
         LOG.info("RelayMQ listener stopped");
     }
 
+    /**
+     * Ends the connections, and then the threads on which their sessions give back what they held.
+     *
+     * <p>In that order and not all at once. The I/O threads close the sockets as they stop, and hand
+     * the end of each session to its broker or AMQP thread. A pool that had stopped already refused
+     * that, so a transaction went on holding its messages, in a queue manager that whoever opened it
+     * may go on using, until their leases ran out. And that queue manager may be closed as soon as
+     * this returns, so what the sessions write has to be over by then.
+     */
     private void shutdownPools() {
         // Quiet period zero: the listener is already closed, so waiting for more work to arrive
         // would only slow shutdown down.
         acceptors.shutdownGracefully(0, 2, TimeUnit.SECONDS);
         ioThreads.shutdownGracefully(0, 2, TimeUnit.SECONDS);
+        boolean closed = ioThreads.terminationFuture().awaitUninterruptibly(3, TimeUnit.SECONDS);
         brokerThreads.shutdownGracefully(0, 2, TimeUnit.SECONDS);
         amqpThreads.shutdownGracefully(0, 2, TimeUnit.SECONDS);
+        // Bounded like everything here: a thread may be waiting for a disk that does not answer.
+        if (!closed | !brokerThreads.terminationFuture().awaitUninterruptibly(3, TimeUnit.SECONDS)
+                | !amqpThreads.terminationFuture().awaitUninterruptibly(3, TimeUnit.SECONDS)) {
+            LOG.warning("some sessions had not given back what they held at shutdown; those messages "
+                    + "are delivered again when their leases run out, or when the broker starts again");
+        }
     }
 }

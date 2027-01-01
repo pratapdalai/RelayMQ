@@ -43,6 +43,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 /** One broker to a data directory, and never none because of one that is gone. */
 @Timeout(60)
@@ -210,13 +211,21 @@ class DataDirectoryLockTest {
                 .setPermissions(AclEntryPermission.LIST_DIRECTORY).build());
         above.setAcl(unlisted);
         try {
-            assertThrows(IOException.class, () -> Files.newDirectoryStream(directory).close());
+            assumeFalse(lists(directory), "this account may back files up, and no entry keeps it out");
             try (QueueManager manager = QueueManager.open(data)) {
                 manager.defineQueue(QueueConfig.persistent(ORDERS));
                 assertThrows(IOException.class, () -> QueueManager.open(data));
             }
         } finally {
             above.setAcl(before);
+        }
+    }
+
+    private static boolean lists(Path directory) {
+        try (var entries = Files.newDirectoryStream(directory)) {
+            return true;
+        } catch (IOException e) {
+            return false;
         }
     }
 
