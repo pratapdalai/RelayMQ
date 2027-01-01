@@ -20,6 +20,31 @@ broker that reads one release's bytes as another's.
 
 ## [Unreleased]
 
+## [0.3.5] - 2027-01-01
+
+Take this one. A broker that has a message on its dead letter queue may not start again after its log has been
+pruned, and messages could be lost from that queue by looking at them; both are in every release up to 0.3.4.
+Take it soon if you run a cluster with AMQP clients or with distributed transactions, whose writes were
+confirmed before the replicas had them, or if you use the console with queue names that contain `+` or `%`.
+
+Neither the log format (1) nor the wire protocol (13, and 12 as well) has changed since 0.2.0. Upgrading is
+replacing the release and starting it, once you have looked at what follows.
+
+### Before upgrading
+
+- **In a cluster, or with `--minimum-replicas`, AMQP producers now wait for the replicas**, as the native
+  protocol always had its clients do. Each send takes a round trip longer, and is refused with
+  `amqp:resource-limit-exceeded` while too few replicas are in contact. Applications that send one message at
+  a time and wait for each will notice.
+- **A script that calls the admin API** has to write a space in a queue's name as `%20` and not as `+`, and
+  gets `503` or `500` in some cases where it got `400`: see below.
+- **In JMS**, a send with a `JMSReplyTo` that nobody could reply to is refused, where the reply-to used to be
+  dropped, and `Message.acknowledge()` does nothing in the sessions where JMS says so. A `commit()` after the
+  connection was lost in a transaction throws `TransactionRolledBackException`.
+- **The data directory gains an empty file named `lock`.** Leave it there; it can be copied or restored with
+  the rest. This release and an older one are not kept from using one directory at the same time.
+- **In a cluster, upgrade the leader last**, as always.
+
 ### Added
 
 - **The Java client and the JMS provider follow the leader.** Give a client every broker of a cluster, with
